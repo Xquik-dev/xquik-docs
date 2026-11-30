@@ -4915,7 +4915,7 @@ const REQUIRED_COMMUNITY_TWEETS_API_HANDOFF_SNIPPETS = [
   "`has_next_page` is `true` and `next_cursor` is present.",
   '<Card title="Default page" icon="rows-3">',
   '<Card title="Saved export" icon="file-spreadsheet">',
-  "Request 1 to 100 tweets with `pageSize`. The default is 20.",
+  "Request up to 10,000 tweets with `pageSize`. The default is 20.",
   "## Which community endpoint?",
   '<Card title="Community tweets" icon="message-square-text">',
   '<Card title="Community tweet search" icon="search">',
