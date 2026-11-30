@@ -302,11 +302,16 @@ function collectStatedRangeFindings(spec: OpenApiDocument): readonly FieldFindin
         });
         const lowest = ranges
           .filter(([low]): boolean => minimum !== undefined && low !== minimum)
-          .map(([low]): FieldFinding => finding(`States ${low} as the lowest value, OpenAPI sets ${minimum}.`));
+          .map(([low]): FieldFinding =>
+            finding(`States ${low} as the lowest value, OpenAPI sets ${minimum}.`),
+          );
         const highest = Math.max(...ranges.map(([, high]): number => high));
         return maximum === undefined || ranges.length === 0 || highest === maximum
           ? lowest
-          : [...lowest, finding(`States ${highest} as the highest value, OpenAPI sets ${maximum}.`)];
+          : [
+              ...lowest,
+              finding(`States ${highest} as the highest value, OpenAPI sets ${maximum}.`),
+            ];
       },
     );
   });
