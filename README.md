@@ -20,7 +20,7 @@ The Xquik REST API read 45 tweets per second on 2026-10-15. That cost $0.15 per 
 
 ## X (Twitter) API documentation quickstart
 
-Create an API key in the [Xquik dashboard](https://dashboard.xquik.com/en/account?tab=api-keys).
+Create an API key in the [Xquik dashboard](https://dashboard.xquik.com/en/api-keys).
 Then search tweets & posts with 1 request.
 
 ```bash
@@ -58,11 +58,11 @@ Next, read the [Quickstart](https://docs.xquik.com/x-api-quickstart), the [Webho
 [![Xquik X (Twitter) API accounts](https://img.shields.io/endpoint?url=https%3A%2F%2Fxquik.com%2Fbadges%2Faccounts.json)](https://xquik.com/benchmarks#accounts)
 [![X (Twitter) API package downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fxquik.com%2Fbadges%2Fdownloads.json)](https://xquik.com/benchmarks#downloads)
 
-- 25.3 s p99 REST server read time over 7 days, failures included ([source](https://xquik.com/benchmarks#speed)) <!-- trust:rest-p99 25268 -->
-- 4,500+ accounts on xquik.com ([source](https://xquik.com/benchmarks#accounts)) <!-- trust:accounts 4560 -->
-- 70,000+ downloads of Xquik's X (Twitter) API packages across 6 registries ([source](https://xquik.com/benchmarks#downloads)) <!-- trust:downloads 70956 -->
+- 35.8 s p99 REST server read time over 7 days, failures included ([source](https://xquik.com/benchmarks#speed)) <!-- trust:rest-p99 35734 -->
+- 4,700+ accounts on xquik.com ([source](https://xquik.com/benchmarks#accounts)) <!-- trust:accounts 4712 -->
+- 74,000+ downloads of Xquik's X (Twitter) API packages across 6 registries ([source](https://xquik.com/benchmarks#downloads)) <!-- trust:downloads 74679 -->
 
-Checked on 2026-11-23. See each number with its date & source on [xquik.com/benchmarks](https://xquik.com/benchmarks) or as [JSON](https://xquik.com/trust.json).
+Checked on 2026-11-30. See each number with its date & source on [xquik.com/benchmarks](https://xquik.com/benchmarks) or as [JSON](https://xquik.com/trust.json).
 
 <!-- trust:end -->
 
@@ -82,7 +82,7 @@ SDK clients and X (Twitter) automation guides sit beside them.
 ## Start here
 
 - [Quickstart](https://docs.xquik.com/x-api-quickstart). Make the first authenticated API call.
-- [API reference](https://docs.xquik.com/api-reference). Browse every OpenAPI-backed operation.
+- [API reference](https://docs.xquik.com/api-reference/overview). Browse every OpenAPI-backed operation.
 - [Guest wallets](https://docs.xquik.com/guides/guest-wallets). Fund accountless paid reads through a confirmed hosted checkout.
 - [Direct MPP](https://docs.xquik.com/mpp/machine-payments-protocol). Pay per request on fixed-price GET operations.
 - [SDKs](https://docs.xquik.com/sdks). Install a typed client, the CLI or the Terraform provider.
@@ -202,7 +202,7 @@ These docs cover that API, not the official X API.
 - [Twitter CLI & X CLI](https://github.com/Xquik-dev/x-twitter-scraper-cli) for terminal workflows.
 - Twitter agent plugins for [OpenClaw](https://github.com/Xquik-dev/tweetclaw) & [Hermes Agent](https://github.com/Xquik-dev/hermes-tweet).
 - [Twitter advanced search operators](https://github.com/Xquik-dev/x-twitter-advanced-search) with tested examples.
-- [Xquik X API & Twitter scraper](https://xquik.com) and its [main dashboard](https://dashboard.xquik.com).
+- [Xquik X API & Twitter scraper](https://xquik.com/en) and its [main dashboard](https://dashboard.xquik.com/en).
 
 ## License
 
