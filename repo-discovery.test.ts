@@ -3957,7 +3957,7 @@ const REQUIRED_CRM_EXPORT_WORKFLOW_SNIPPETS = [
   "`users[].username` to `x_username`",
   "`users[].createdAt` to `account_created_at`",
   "`statusesCount`",
-  "Automatic `pageSize` accepts `20` to `10000`.",
+  "Automatic `pageSize` accepts `1` to `10000`.",
   "Credits can reduce the returned row count.",
   "`402 insufficient_credits`",
   '"page_checkpoint": "44196397:DAACCgACGE..."',
