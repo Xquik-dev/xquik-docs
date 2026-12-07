@@ -11462,7 +11462,7 @@ const REQUIRED_TYPEFULLY_ALTERNATIVE_SNIPPETS = [
   "Official Typefully MCP",
   "Typefully scheduling help",
   "Typefully analytics help",
-  "Typefully Auto-DM help",
+  "Typefully Auto-DM changelog",
 ] as const;
 
 const REQUIRED_APIFY_ALTERNATIVE_SNIPPETS = [
