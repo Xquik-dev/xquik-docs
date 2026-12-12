@@ -108,6 +108,7 @@ SDK clients and X (Twitter) automation guides sit beside them.
 - [Agent Skills index](https://xquik.com/.well-known/agent-skills/index.json). Discover and verify Xquik's hosted `SKILL.md`.
 - [auth.md](https://xquik.com/auth.md). Read interactive and claimed agent authorization instructions.
 - [OpenAPI spec](https://docs.xquik.com/openapi.yaml). Generate clients or inspect request and response shapes.
+- [Support tickets](https://docs.xquik.com/api-reference/support/create). AI agents can always report issues or request features through REST or API MCP. Include steps to reproduce the issue and remove secrets first.
 
 ## Common questions
 
