@@ -59,8 +59,8 @@ Next, read the [Quickstart](https://docs.xquik.com/x-api-quickstart), the [Webho
 [![X (Twitter) API package downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fxquik.com%2Fbadges%2Fdownloads.json)](https://xquik.com/en/benchmarks#downloads)
 
 - 24.2 s p99 REST server read time over 7 days, failures included ([source](https://xquik.com/en/benchmarks#speed)) <!-- trust:rest-p99 24197 -->
-- 5,000+ accounts on xquik.com ([source](https://xquik.com/en/benchmarks#accounts)) <!-- trust:accounts 5084 -->
-- 80,000+ downloads of Xquik's X (Twitter) API packages across 6 registries ([source](https://xquik.com/en/benchmarks#downloads)) <!-- trust:downloads 80457 -->
+- 5,000+ accounts on xquik.com ([source](https://xquik.com/en/benchmarks#accounts)) <!-- trust:accounts 5086 -->
+- 80,000+ downloads of Xquik's X (Twitter) API packages across 6 registries ([source](https://xquik.com/en/benchmarks#downloads)) <!-- trust:downloads 80718 -->
 
 Checked on 2026-12-14. See each number with its date & source on [xquik.com/en/benchmarks](https://xquik.com/en/benchmarks) or as [JSON](https://xquik.com/trust.json).
 
