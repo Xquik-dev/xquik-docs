@@ -143,7 +143,7 @@ const REQUIRED_OPERATIONAL_CONTENT = [
   {
     file: "api-reference/x-write/upload-media.mdx",
     snippets: [
-      "Upload media for tweets & DMs, X (Twitter) API docs",
+      "Upload media for tweets and DMs, X (Twitter) API",
       "## Use the X (Twitter) API upload media workflow",
       "The route accepts one local file",
       "Each request uses one connected",
@@ -650,7 +650,7 @@ const REQUIRED_OVERVIEW_KEYWORDS = [
 ] as const;
 
 const REQUIRED_CHANGELOG_CONTENT = [
-  'title: "Xquik changelog for X (Twitter) API & scraper news"',
+  'title: "Xquik changelog for X (Twitter) API and scraper news"',
   "Xquik documentation updates",
   "Xquik changelog",
   "API keys",
