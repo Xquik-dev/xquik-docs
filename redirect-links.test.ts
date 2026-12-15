@@ -4,8 +4,7 @@ import { readFileSync, statSync } from "node:fs";
 import { expect, it } from "vitest";
 
 const LINK_TARGET = /(?:\]\(|href="|"href": ")(https:\/\/(?:dashboard|docs)\.xquik\.com[^\s)"]*)/gu;
-const DASHBOARD_PAGE =
-  /^https:\/\/dashboard\.xquik\.com\/en(?:\/[a-z0-9-]+)+(?:\?[\w=&-]+)?$/u;
+const DASHBOARD_PAGE = /^https:\/\/dashboard\.xquik\.com\/en(?:\/[a-z0-9-]+)+(?:\?[\w=&-]+)?$/u;
 const DOCS_ADDRESS = /^https:\/\/docs\.xquik\.com(?<path>\/[\w./-]*)?(?:#[\w-]+)?$/u;
 const ACCOUNT_TABS_WITH_OWN_PAGE = new Set(["api-keys", "x-accounts"]);
 const DOCS_MCP_ENDPOINT = "/mcp";
