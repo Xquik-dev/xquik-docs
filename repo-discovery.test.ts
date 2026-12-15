@@ -2087,7 +2087,7 @@ const FORBIDDEN_CURRENT_MCP_CLIENT_SETUP_SNIPPETS = [
 ] as const;
 
 const REQUIRED_DOCS_MCP_SERVER_SNIPPETS = [
-  'title: "Docs MCP server for tweet, follower & webhook docs"',
+  'title: "Docs MCP server for tweet, follower and webhook docs"',
   "Xquik documentation is available as an MCP server at `https://docs.xquik.com/mcp`.",
   "AI tools can search the full docs site and retrieve indexed public pages",
   "This differs from the [Xquik API MCP server](/mcp/overview) at `xquik.com/mcp`.",
@@ -2724,7 +2724,7 @@ const REQUIRED_EVENT_TYPES_GUIDE_SNIPPETS = [
 ] as const;
 
 const REQUIRED_EVENT_LIST_API_HANDOFF_SNIPPETS = [
-  'description: "Query stored events from account, keyword & post monitors, follower changes included. Filter by monitor or event type & paginate with a cursor. Listing is free."',
+  'description: "List stored events for account, keyword and post monitors, including follower changes. Filter by monitor or event type and page by cursor. Listing is free."',
   "jq '. as $page | .events[] | {",
   "event_id: .id",
   "monitor_type: .monitorType",
@@ -3345,7 +3345,7 @@ const FORBIDDEN_PUBLIC_DM_REPLY_FIELD_EXAMPLES = [
 ] as const;
 
 const REQUIRED_WRITE_ACTION_STATUS_API_SNIPPETS = [
-  'title: "Write action status & errors, X (Twitter) API docs"',
+  'title: "Write action status and errors, X (Twitter) API"',
   '"Twitter API error handling"',
   "Every X write returns a stored `x_write_action` record.",
   "Trust `terminal`, `safeToRetry`, and `nextAction`.",
@@ -4367,7 +4367,7 @@ const FORBIDDEN_GET_USER_API_RAW_OUTPUT_SNIPPETS = [
 ] as const;
 
 const REQUIRED_NOTIFICATIONS_API_HANDOFF_SNIPPETS = [
-  `description: "Retrieve a connected X account's notifications. Filter mentions or verified activity, store triage rows, and page older rows with next_cursor. 1 credit each."`,
+  `description: "Get notifications for a connected X account. Filter mentions or verified activity, save results and use next_cursor to read older notifications. 1 credit each."`,
   "Get notifications reads the connected account inbox.",
   "Use `type=Mentions` for",
   "mention triage or `type=Verified` for verified-account activity",
@@ -4598,7 +4598,7 @@ const FORBIDDEN_GET_ARTICLE_API_RAW_OUTPUT_SNIPPETS = [
 ] as const;
 
 const REQUIRED_TWEET_THREAD_API_HANDOFF_SNIPPETS = [
-  'title: "Tweet thread & conversation, X (Twitter) API docs"',
+  'title: "Tweet thread and conversation, X (Twitter) API"',
   "`GET /x/tweets/{id}/thread`",
   "`GET /api/v1/x/tweets/{id}/thread`",
   "tweet thread API",
@@ -5287,7 +5287,7 @@ const FORBIDDEN_LIST_MEMBERS_API_RAW_OUTPUT_SNIPPETS = [
 ] as const;
 
 const REQUIRED_LIST_TWEETS_API_HANDOFF_SNIPPETS = [
-  'title: "Get a list\'s tweet timeline, X (Twitter) API docs"',
+  'title: "Get tweets from a list, X (Twitter) API docs"',
   "This route retrieves tweets from one curated X List",
   "## X (Twitter) list tweets questions",
   "### What does the Twitter lists API return?",
@@ -5545,7 +5545,7 @@ const FORBIDDEN_SEARCH_USERS_API_RAW_OUTPUT_SNIPPETS = [
 ] as const;
 
 const REQUIRED_USER_MENTIONS_API_HANDOFF_SNIPPETS = [
-  'title: "A user\'s mentions timeline, X (Twitter) API docs"',
+  'title: "Get user mentions by date, X (Twitter) API docs"',
   "This route returns tweets that mention one X account.",
   "brand mentions, support inboxes, lead routing, and agent handoffs",
   "`GET /api/v1/x/users/{id}/mentions`",
@@ -6111,7 +6111,7 @@ const FORBIDDEN_TIMELINE_API_RAW_SNIPPETS = [
 ] as const;
 
 const REQUIRED_USER_TWEETS_API_HANDOFF_SNIPPETS = [
-  'title: "X (Twitter) timeline of a user\'s tweets, API docs"',
+  'title: "Get a user timeline of tweets, X (Twitter) API docs"',
   "This route returns the public profile timeline for one Twitter or X",
   "account. The route is",
   "Protected accounts return HTTP 403 with `x_account_protected`.",
@@ -6275,7 +6275,7 @@ const FORBIDDEN_USER_MEDIA_API_RAW_SNIPPETS = [
 
 const REQUIRED_EXTRACTION_WORKFLOW_SNIPPETS = [
   "Use the Twitter scraper API to scrape tweets, export follower and following profiles, collect reply authors, paginate JSON, and download CSV, JSON, or XLSX.",
-  'title: "Twitter scraper API extraction of tweets & followers"',
+  'title: "Twitter API extraction of tweets and followers"',
   "Use `reply_extractor` for reply authors and `follower_explorer` for profiles.",
   "Jobs also cover posts, communities, lists, likes, reposts, quotes, and media.",
   "Retrieve structured JSON or export CSV, JSON, or XLSX files.",
@@ -6658,7 +6658,7 @@ const REQUIRED_EXTRACTION_EXPORT_RESPONSE_SNIPPETS = [
 ] as const;
 
 const REQUIRED_DRAW_HISTORY_SNIPPETS = [
-  'title: "Giveaway history & past draws, X (Twitter) API docs"',
+  'title: "Giveaway history and past draws, X (Twitter) API"',
   '"Twitter giveaway history"',
   "This endpoint returns draw summaries.",
   "It does not return winner objects or",
@@ -6703,7 +6703,7 @@ const FORBIDDEN_DRAW_HISTORY_SNIPPETS = [
 ] as const;
 
 const REQUIRED_DRAW_DETAIL_SNIPPETS = [
-  'title: "Giveaway draw & winner details, X (Twitter) API docs"',
+  'title: "Giveaway draw and winner details, X (Twitter) API"',
   '"Twitter giveaway winner API"',
   "This endpoint does not return create-time eligibility rules or exclusion",
   "## Verify one Twitter giveaway draw",
@@ -7010,7 +7010,7 @@ const FORBIDDEN_MEDIA_UPLOAD_WORKFLOW_SNIPPETS = [
 ] as const;
 
 const REQUIRED_UPLOAD_MEDIA_API_HANDOFF_SNIPPETS = [
-  'title: "Upload media for tweets & DMs, X (Twitter) API docs"',
+  'title: "Upload media for tweets and DMs, X (Twitter) API"',
   "twitter media upload api",
   "twitter api media upload",
   "twitter api upload media",
@@ -7060,7 +7060,7 @@ const FORBIDDEN_UPLOAD_MEDIA_API_HANDOFF_SNIPPETS = [
 ] as const;
 
 const REQUIRED_DOWNLOAD_MEDIA_API_HANDOFF_SNIPPETS = [
-  'title: "Download tweet photos & video, X (Twitter) API docs"',
+  'title: "Download tweet photos and video, X (Twitter) API"',
   "Download media",
   "Send 1 tweet ID or URL, or a list of them.",
   "download Twitter media",
@@ -7120,7 +7120,7 @@ const FORBIDDEN_DOWNLOAD_MEDIA_RAW_OUTPUT_SNIPPETS = [
 
 const REQUIRED_DIRECT_MESSAGE_WORKFLOW_SNIPPETS = [
   "Read DM history and send direct messages from a connected X account.",
-  'title: "X (Twitter) direct message API, DMs, history & media"',
+  'title: "X (Twitter) direct message API, DM history and media"',
   '"Twitter DM API"',
   '"Twitter API DM"',
   '"Twitter direct message API"',
@@ -8173,7 +8173,7 @@ const FORBIDDEN_DM_HISTORY_LOG_SNIPPETS = [
 ] as const;
 
 const REQUIRED_SEND_DM_API_SNIPPETS = [
-  'title: "Send a DM with text & media, X (Twitter) API docs"',
+  'title: "Send a DM with text and media, X (Twitter) API"',
   'sidebarTitle: "Send DM"',
   'description: "Send text or one media attachment as a direct message from a connected X account.',
   "Twitter DM API",
@@ -8559,7 +8559,7 @@ const REQUIRED_TARGET_AUDIENCE_DISCOVERY_WORKFLOW_SNIPPETS = [
 ] as const;
 
 const REQUIRED_BRAND_MONITORING_WORKFLOW_SNIPPETS = [
-  'title: "Twitter brand monitoring with keywords & webhooks"',
+  'title: "Twitter brand monitoring with keywords and webhooks"',
   "sidebarTitle: Brand monitoring",
   "Monitor Twitter accounts, keywords, mentions, hashtags, products, and campaigns every second. Deliver signed webhook alerts with replayable stored events.",
   "## Pick the monitor path",
@@ -8633,7 +8633,7 @@ const REQUIRED_BRAND_MONITORING_WORKFLOW_SNIPPETS = [
 ] as const;
 
 const REQUIRED_NO_CODE_WORKFLOW_HANDOFF_SNIPPETS = [
-  'title: "No-code Twitter automation with webhooks & exports"',
+  'title: "No-code Twitter automation with webhooks and exports"',
   "Connect Xquik monitor webhooks, extraction jobs, tweet search pages, and follower exports to Zapier, Make, Pipedream, n8n, Sheets, CRM, and queue workflows.",
   '"Twitter automation tools"',
   '"n8n Twitter"',
@@ -8804,7 +8804,7 @@ const REQUIRED_TWEET_PROFILE_API_FIELDS_SNIPPETS = [
 ] as const;
 
 const REQUIRED_REQUEST_EFFICIENT_API_USAGE_SNIPPETS = [
-  'title: "X (Twitter) API pagination, batching & tweet exports"',
+  'title: "X (Twitter) API pagination and batch tweet exports"',
   'sidebarTitle: "Efficient API usage"',
   '"Twitter API pagination"',
   '"Twitter cursor pagination"',
@@ -9971,7 +9971,7 @@ const FORBIDDEN_ZAPIER_GUIDE_SNIPPETS = [
 ] as const;
 
 const REQUIRED_PIPEDREAM_GUIDE_SNIPPETS = [
-  'title: "Pipedream automation for X (Twitter) API & webhooks"',
+  'title: "Pipedream workflows for X (Twitter) API and webhooks"',
   "## Choose a Pipedream automation pattern",
   "The workflow uses prebuilt actions for Slack, Google Sheets, and CRM handoffs.",
   "`GET /x/users/{id}` returns the profile fields required for enrichment.",
@@ -10306,7 +10306,7 @@ const FORBIDDEN_HAYSTACK_GUIDE_SNIPPETS = [
 ] as const;
 
 const REQUIRED_COMPOSIO_MIGRATION_SNIPPETS = [
-  'title: "Composio Twitter MCP alternative & migration guide"',
+  'title: "Composio Twitter MCP alternative and migration guide"',
   'sidebarTitle: "Composio migration"',
   "## Evaluate Composio alternatives for Twitter MCP",
   "Composio AI connects users to pre-built tools and handles OAuth. It also exposes AI tools through MCP.",
@@ -10800,7 +10800,7 @@ const FORBIDDEN_PYDANTIC_AI_GUIDE_SNIPPETS = [
 ] as const;
 
 const REQUIRED_LANGCHAIN_GUIDE_SNIPPETS = [
-  'title: "LangChain X (Twitter) API agent with MCP & LangGraph"',
+  'title: "LangChain X (Twitter) API agents, MCP and LangGraph"',
   "Build a LangChain X (Twitter) API agent through Xquik",
   "This LangChain X (Twitter) API integration helps when building agents for Twitter.",
   "It keeps tweet IDs, timestamps, cursors, and route errors as typed values.",

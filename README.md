@@ -203,7 +203,7 @@ These docs cover that API, not the official X API.
 - [Twitter CLI & X CLI](https://github.com/Xquik-dev/x-twitter-scraper-cli) for terminal workflows.
 - Twitter agent plugins for [OpenClaw](https://github.com/Xquik-dev/tweetclaw) & [Hermes Agent](https://github.com/Xquik-dev/hermes-tweet).
 - [Twitter advanced search operators](https://github.com/Xquik-dev/x-twitter-advanced-search) with tested examples.
-- [Xquik X API & Twitter scraper](https://xquik.com/en) and its [main dashboard](https://dashboard.xquik.com/en).
+- [Xquik X API & Twitter scraper](https://xquik.com/en) and its [main dashboard](https://dashboard.xquik.com/en/login).
 
 ## License
 
