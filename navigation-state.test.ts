@@ -21,9 +21,10 @@ const docsConfigSchema = z.looseObject({
       .optional(),
   }),
   banner: z.looseObject({ content: z.string().optional() }).optional(),
-  navbar: z
-    .looseObject({ primary: z.looseObject({ href: z.string().optional() }).optional() })
-    .optional(),
+  navbar: z.looseObject({
+    links: z.array(z.looseObject({ href: z.string(), label: z.string() })),
+    primary: z.looseObject({ href: z.string() }),
+  }),
   navigation: navigationNode,
   redirects: z.array(docsRedirect),
 });
@@ -117,12 +118,14 @@ describe("navigation default state", (): void => {
     expect(existsSync("fonts/outfit-latin.woff2")).toBe(true);
   });
 
-  it("tags the navbar sign-up button with the docs ref, so docs sign-ups are counted", (): void => {
-    expect.assertions(1);
+  it("links the navbar directly to login and signup", (): void => {
+    expect.assertions(2);
 
-    expect(docsConfig().navbar?.primary?.href).toBe(
-      "https://dashboard.xquik.com/en/signup?ref=docs-navbar",
+    const { navbar } = docsConfig();
+    expect(navbar.links).toContainEqual(
+      expect.objectContaining({ label: "Dashboard", href: "https://dashboard.xquik.com/en/login" }),
     );
+    expect(navbar.primary.href).toBe("https://dashboard.xquik.com/en/signup");
   });
 
   it("keeps the sticky affiliation banner concise", (): void => {
