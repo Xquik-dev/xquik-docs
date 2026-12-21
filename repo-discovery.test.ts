@@ -10408,7 +10408,7 @@ const REQUIRED_HERMES_TWEET_GUIDE_SNIPPETS = [
   "For an existing Hermes Agent install, use the plugin installer.",
   "Hermes records plugin enablement in `~/.hermes/config.yaml`.",
   "New agent runs read the updated environment after restart.",
-  "## Hermes Agent Twitter search",
+  "## Hermes Twitter search workflow",
   "For a tweet search agent, summarize patterns after collecting the selected pages.",
   "A Twitter follower export supports audience analysis and CRM enrichment.",
   "For keyword searches, use `GET /api/v1/x/tweets/search`.",
@@ -10449,8 +10449,8 @@ const REQUIRED_HERMES_TWEET_GUIDE_SNIPPETS = [
   "Hermes Tweet includes 102 agent-callable Xquik endpoints.",
   "OpenAPI generates the catalog.",
   "The catalog includes MPP-tagged read endpoints at fixed prices.",
-  "## Hermes Agent Twitter FAQ",
-  "### Is Hermes tweet a Hermes Agent skill or plugin?",
+  "## Hermes Twitter FAQ",
+  "### Hermes Twitter skill vs plugin, what is included?",
   "A skill supplies operating guidance. The plugin supplies the Python tools that make API calls.",
   "### Hermes Agent vs OpenClaw, which plugin should I use?",
   "Choose Hermes Tweet for Hermes Agent. Choose TweetClaw for OpenClaw.",
@@ -11287,7 +11287,7 @@ const REQUIRED_ALTERNATIVES_SECTOR_SNIPPETS = [
 ] as const;
 
 const REQUIRED_TWEETDECK_ALTERNATIVE_SNIPPETS = [
-  "## Source-backed TweetDeck/X Pro scope",
+  "## TweetDeck features and X access rules",
   "X's official X Pro help describes X Pro as the global replacement for TweetDeck",
   "multi-column workspace that includes more of X.com",
   "full post composer, scheduled posts, advanced search, top or latest post order, Decks",
@@ -11306,7 +11306,7 @@ const REQUIRED_TWEETDECK_ALTERNATIVE_SNIPPETS = [
 ] as const;
 
 const REQUIRED_ZERNIO_ALTERNATIVE_SNIPPETS = [
-  "## Source-backed Zernio scope",
+  "## Zernio API features, accounts, and X pricing",
   "Zernio's official rebrand page says Late is now Zernio",
   "same API, team, webhooks, `/api/v1` endpoints, route parameters, and response schemas",
   "`getlate.dev` redirects to `zernio.com`",
@@ -11350,7 +11350,7 @@ const REQUIRED_HYPEFURY_ALTERNATIVE_SNIPPETS = [
 ] as const;
 
 const REQUIRED_TWEET_HUNTER_ALTERNATIVE_SNIPPETS = [
-  "## Source-backed Tweet Hunter scope",
+  "## Pricing, plans, and DM limits",
   "all-in-one AI X tool. The page says it is for growing an audience and brand on X",
   "Discover at USD 29/month with 1 X account",
   "3,000 Auto-DMs/month, auto-plug, auto-retweet, and X (Twitter) analytics",
@@ -11369,7 +11369,7 @@ const REQUIRED_TWEET_HUNTER_ALTERNATIVE_SNIPPETS = [
 const REQUIRED_HOOTSUITE_ALTERNATIVE_SNIPPETS = [
   "scheduling posts, reviewing inboxes, and analyzing campaigns. Add tweet search, follower exports, and account or keyword monitors. Also add webhooks and app or agent connections.",
   "Social media management, publishing, engagement, listening, analytics, ads, and enterprise collaboration suite.",
-  "## Source-backed Hootsuite scope",
+  "## Hootsuite features, seats, and plan scope",
   "Standard with up to 10 social accounts and unlimited scheduling",
   "It also automates inbox replies and workflows.",
   "team approvals, message assignment and routing",
@@ -11393,7 +11393,7 @@ const REQUIRED_HOOTSUITE_ALTERNATIVE_SNIPPETS = [
 const REQUIRED_SPROUT_SOCIAL_ALTERNATIVE_SNIPPETS = [
   "planning posts, managing a Smart Inbox, and analyzing reports. Add tweet search, follower exports, and account or keyword monitors. Also add webhooks and app or agent connections.",
   "Social media management, publishing, engagement, analytics, listening, advocacy, influencer, and customer-care suite.",
-  "## Source-backed Sprout Social scope",
+  "## Social suite features, plans, and API scope",
   "Brand Keywords search X by keyword, hashtag, and location",
   "Optimal Send Times based on 16 weeks of audience data",
   "network, cross-network, paid, competitive, and internal reports",
@@ -11418,7 +11418,7 @@ const REQUIRED_SPROUT_SOCIAL_ALTERNATIVE_SNIPPETS = [
 const REQUIRED_BUFFER_ALTERNATIVE_SNIPPETS = [
   "planning posts, scheduling threads, managing comments, and analyzing posts. Add tweet search, follower exports, and account or keyword monitors. Also add webhooks",
   "Social media scheduling, publishing, analytics, community, and collaboration platform.",
-  "## Source-backed Buffer scope",
+  "## Buffer features, channels, and pricing scope",
   "Free plan for up to 3 channels. The Free plan allows 10 scheduled posts per channel",
   "5,000-post fair-use cap per channel",
   "supported channels for Bluesky, Facebook, and Google Business Profile. They also cover Instagram, LinkedIn, Mastodon, Pinterest, Threads, TikTok, X, and YouTube",
