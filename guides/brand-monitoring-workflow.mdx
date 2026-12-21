@@ -97,16 +97,10 @@ Test identical queries before full rollout.
 Compare Tweet IDs, author IDs, timestamps, webhook delivery, and replay results side by side.
 
 ```text
-1. Account monitor (/api/v1/monitors)        -> profile posts, replies, edits, follows
-2. Keyword monitor (/api/v1/monitors/keywords) -> brand, handle, hashtag, campaign queries
-3. Post monitor (/api/v1/monitors/posts)     -> launch thread replies, quotes, metrics
-         |
-         v
-   Xquik Event Store (30-day retention, GET /api/v1/events, GET /api/v1/events/stream)
-         |
-         +--> Signed HTTPS webhook (/api/v1/webhooks) -> Queue -> AI triage -> Support/CRM
-         +--> Discord or Slack channel webhook URL
-         +--> Managed Telegram alerts (/api/v1/webhooks/telegram)
+Monitors: account (/monitors), keyword (/monitors/keywords), post (/monitors/posts)
+  -> Event Store (30d, /events, /events/stream)
+  -> Signed webhook (/webhooks) -> Queue -> Triage/CRM
+  -> Discord, Slack, or Telegram (/webhooks/telegram)
 ```
 
 {"\n"}
@@ -456,46 +450,36 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import express from "express";
 
 const app = express();
-const WEBHOOK_SECRET = process.env.XQUIK_WEBHOOK_SECRET ?? "";
-const REPLAY_WINDOW_MS = 5 * 60 * 1000;
-const seenNonces = new Map<string, number>();
-const seenDeliveries = new Set<string>();
-const seenEvents = new Set<string>();
+const SECRET = process.env.XQUIK_WEBHOOK_SECRET ?? "";
+const WINDOW_MS = 5 * 60 * 1000;
+const nonces = new Map<string, number>();
+const deliveries = new Set<string>();
+const events = new Set<string>();
 
-function verifySignedDelivery(req: express.Request): boolean {
-  const timestamp = req.header("x-xquik-timestamp") ?? "";
+function verify(req: express.Request): boolean {
+  const ts = req.header("x-xquik-timestamp") ?? "";
   const nonce = req.header("x-xquik-nonce") ?? "";
-  const signature = req.header("x-xquik-signature") ?? "";
-  const rawBody = Buffer.isBuffer(req.body) ? req.body.toString("utf8") : "";
-
-  if (!WEBHOOK_SECRET.trim() || !timestamp || !nonce || !signature) return false;
-  const ts = Number(timestamp);
+  const sig = req.header("x-xquik-signature") ?? "";
+  const body = Buffer.isBuffer(req.body) ? req.body.toString("utf8") : "";
+  const numTs = Number(ts);
   const now = Date.now();
-  if (!Number.isFinite(ts) || Math.abs(now - ts) > REPLAY_WINDOW_MS) return false;
-
-  const expected = `sha256=${createHmac("sha256", WEBHOOK_SECRET)
-    .update(`${timestamp}.${nonce}.${rawBody}`)
+  if (!SECRET.trim() || !ts || !nonce || !sig) return false;
+  if (!Number.isFinite(numTs) || Math.abs(now - numTs) > WINDOW_MS) return false;
+  const expected = `sha256=${createHmac("sha256", SECRET)
+    .update(`${ts}.${nonce}.${body}`)
     .digest("hex")}`;
-  const expectedBuf = Buffer.from(expected, "utf8");
-  const signatureBuf = Buffer.from(signature, "utf8");
-  if (expectedBuf.length !== signatureBuf.length) return false;
-  if (!timingSafeEqual(expectedBuf, signatureBuf)) return false;
-
-  for (const [k, exp] of seenNonces) {
-    if (exp <= now) seenNonces.delete(k);
-  }
-  if (seenNonces.has(nonce)) return false;
-  seenNonces.set(nonce, now + REPLAY_WINDOW_MS);
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(sig, "utf8");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return false;
+  for (const [k, exp] of nonces) if (exp <= now) nonces.delete(k);
+  if (nonces.has(nonce)) return false;
+  nonces.set(nonce, now + WINDOW_MS);
   return true;
 }
 
 app.post("/xquik/brand-monitor", express.raw({ type: "application/json" }), (req, res) => {
-  if (!verifySignedDelivery(req)) {
-    res.status(401).send("Invalid signature");
-    return;
-  }
-
-  const event = JSON.parse(req.body.toString("utf8")) as {
+  if (!verify(req)) return void res.status(401).send("Invalid signature");
+  const ev = JSON.parse(req.body.toString("utf8")) as {
     eventType: string;
     deliveryId?: string;
     streamEventId?: string;
@@ -504,131 +488,101 @@ app.post("/xquik/brand-monitor", express.raw({ type: "application/json" }), (req
     monitorName?: string;
     query?: string;
     username?: string;
-    occurredAt?: string;
-    data?: { id?: string; text?: string; author?: { id?: string; username?: string } };
+    data?: { id?: string; author?: { id?: string; username?: string } };
   };
-
-  if (event.eventType === "webhook.test") {
-    res.status(200).json({ ok: true });
-    return;
+  if (ev.eventType === "webhook.test") return void res.status(200).json({ ok: true });
+  if (!ev.deliveryId || !ev.streamEventId) {
+    return void res.status(400).send("Missing idempotency fields");
   }
-  if (!event.deliveryId || !event.streamEventId) {
-    res.status(400).send("Missing idempotency fields");
-    return;
+  if (deliveries.has(ev.deliveryId) || events.has(ev.streamEventId)) {
+    return void res.status(200).json({ duplicate: true });
   }
-  if (seenDeliveries.has(event.deliveryId) || seenEvents.has(event.streamEventId)) {
-    res.status(200).json({ duplicate: true });
-    return;
-  }
-
-  seenDeliveries.add(event.deliveryId);
-  seenEvents.add(event.streamEventId);
-
-  const row = {
-    monitor_type: event.monitorType,
-    monitor_id: event.monitorId,
-    monitor_name: event.monitorName ?? null,
-    delivery_id: event.deliveryId,
-    stream_event_id: event.streamEventId,
-    event_type: event.eventType,
-    tweet_id: event.data?.id ?? null,
-    x_user_id: event.data?.author?.id ?? null,
-    username: event.data?.author?.username ?? event.username ?? null,
-    query: event.query ?? null,
-    signature_verified: true,
-    received_at: new Date().toISOString(),
-  };
-
-  console.log(JSON.stringify(row));
-  res.status(202).json({ queued: true, streamEventId: event.streamEventId });
+  deliveries.add(ev.deliveryId);
+  events.add(ev.streamEventId);
+  console.log(
+    JSON.stringify({
+      monitor_type: ev.monitorType,
+      monitor_id: ev.monitorId,
+      monitor_name: ev.monitorName ?? null,
+      delivery_id: ev.deliveryId,
+      stream_event_id: ev.streamEventId,
+      event_type: ev.eventType,
+      tweet_id: ev.data?.id ?? null,
+      x_user_id: ev.data?.author?.id ?? null,
+      username: ev.data?.author?.username ?? ev.username ?? null,
+      query: ev.query ?? null,
+      signature_verified: true,
+      received_at: new Date().toISOString(),
+    }),
+  );
+  res.status(202).json({ queued: true, streamEventId: ev.streamEventId });
 });
 
 app.listen(3000);
 ```
 
 ```python Python
-import hashlib
-import hmac
-import json
-import os
-import time
+import hashlib, hmac, json, os, time
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
-WEBHOOK_SECRET = os.environ["XQUIK_WEBHOOK_SECRET"]
-REPLAY_WINDOW_MS = 5 * 60 * 1000
-seen_nonces: dict[str, int] = {}
-seen_deliveries: set[str] = set()
-seen_events: set[str] = set()
+SECRET = os.environ["XQUIK_WEBHOOK_SECRET"]
+WINDOW_MS = 5 * 60 * 1000
+nonces: dict[str, int] = {}
+deliveries: set[str] = set()
+events: set[str] = set()
 
 
-def verify_signed_delivery() -> bool:
-    timestamp = request.headers.get("X-Xquik-Timestamp", "")
+def verify_delivery() -> bool:
+    ts = request.headers.get("X-Xquik-Timestamp", "")
     nonce = request.headers.get("X-Xquik-Nonce", "")
-    signature = request.headers.get("X-Xquik-Signature", "")
-    raw_body = request.get_data()
-
-    if not (WEBHOOK_SECRET.strip() and timestamp and nonce and signature):
+    sig = request.headers.get("X-Xquik-Signature", "")
+    body = request.get_data()
+    if not (SECRET.strip() and ts and nonce and sig):
         return False
     try:
-        ts = int(timestamp)
+        num_ts = int(ts)
     except ValueError:
         return False
-
     now_ms = int(time.time() * 1000)
-    if abs(now_ms - ts) > REPLAY_WINDOW_MS:
+    if abs(now_ms - num_ts) > WINDOW_MS:
         return False
-
-    signing_bytes = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
-    expected = "sha256=" + hmac.new(
-        WEBHOOK_SECRET.encode("utf-8"), signing_bytes, hashlib.sha256
-    ).hexdigest()
-    if not hmac.compare_digest(expected, signature):
+    msg = f"{ts}.{nonce}.".encode("utf-8") + body
+    expected = "sha256=" + hmac.new(SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
         return False
-
-    for old_nonce in [k for k, exp in seen_nonces.items() if exp <= now_ms]:
-        seen_nonces.pop(old_nonce, None)
-    if nonce in seen_nonces:
+    for old in [k for k, exp in nonces.items() if exp <= now_ms]:
+        nonces.pop(old, None)
+    if nonce in nonces:
         return False
-    seen_nonces[nonce] = now_ms + REPLAY_WINDOW_MS
+    nonces[nonce] = now_ms + WINDOW_MS
     return True
 
 
 @app.post("/xquik/brand-monitor")
 def brand_monitor_webhook():
-    if not verify_signed_delivery():
+    if not verify_delivery():
         return "Invalid signature", 401
-
-    event = json.loads(request.get_data())
-    if event.get("eventType") == "webhook.test":
+    ev = json.loads(request.get_data())
+    if ev.get("eventType") == "webhook.test":
         return jsonify({"ok": True}), 200
-
-    delivery_id = event.get("deliveryId")
-    stream_event_id = event.get("streamEventId")
-    if not isinstance(delivery_id, str) or not isinstance(stream_event_id, str):
+    did, eid = ev.get("deliveryId"), ev.get("streamEventId")
+    if not isinstance(did, str) or not isinstance(eid, str):
         return "Missing idempotency fields", 400
-    if delivery_id in seen_deliveries or stream_event_id in seen_events:
+    if did in deliveries or eid in events:
         return jsonify({"duplicate": True}), 200
-
-    seen_deliveries.add(delivery_id)
-    seen_events.add(stream_event_id)
-
-    data = event.get("data") or {}
+    deliveries.add(did)
+    events.add(eid)
+    data = ev.get("data") or {}
     author = data.get("author") or {}
-    row = {
-        "monitor_type": event.get("monitorType"),
-        "monitor_id": event.get("monitorId"),
-        "delivery_id": delivery_id,
-        "stream_event_id": stream_event_id,
-        "event_type": event.get("eventType"),
-        "tweet_id": data.get("id"),
-        "x_user_id": author.get("id"),
-        "username": author.get("username") or event.get("username"),
-        "query": event.get("query"),
+    print(json.dumps({
+        "monitor_type": ev.get("monitorType"), "monitor_id": ev.get("monitorId"),
+        "delivery_id": did, "stream_event_id": eid, "event_type": ev.get("eventType"),
+        "tweet_id": data.get("id"), "x_user_id": author.get("id"),
+        "username": author.get("username") or ev.get("username"), "query": ev.get("query"),
         "signature_verified": True,
-    }
-    print(json.dumps(row))
-    return jsonify({"queued": True, "streamEventId": stream_event_id}), 202
+    }))
+    return jsonify({"queued": True, "streamEventId": eid}), 202
 ```
 
 </CodeGroup>
@@ -702,15 +656,9 @@ You can score stored tweets in batches with [`POST /api/v1/x/analysis/brand`](/a
 
 ```bash
 curl -sS -X POST https://xquik.com/api/v1/x/analysis/brand \
-  -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "tweetIds": ["1893704267862470862"],
-    "analysis": {
-      "targets": [{ "name": "NASA", "aliases": ["@NASA", "Artemis"] }],
-      "preset": "complaints"
-    }
-  }' | jq '.results[] | {id: .tweet.id, answers}'
+  -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+  -d '{"tweetIds":["1893704267862470862"],"analysis":{"targets":[{"name":"NASA","aliases":["@NASA","Artemis"]}],"preset":"complaints"}}' \
+  | jq '.results[] | {id: .tweet.id, answers}'
 ```
 
 ### Report delivery health
@@ -788,11 +736,9 @@ read backfills by returned rows.
 
 </Check>
 
-One active monitor bills 720 credits per day, or USD 0.108 daily PAYG.
-Search backfills bill USD 0.15 per 1,000 results PAYG.
-Each returned row costs 1 credit.
-Monitor creation and reads require zero connected X account.
-Monitors and webhooks require a full account API key or OAuth token.
+One active monitor bills 720 credits a day (USD 0.108 PAYG).
+Search backfills cost 1 credit a row (USD 0.15 per 1,000 PAYG).
+Monitors and webhooks need a full API key or OAuth token and no connected X account.
 Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` covers only the 21 fixed-price GET routes.
 Prepaid [guest wallets](/guides/guest-wallets) cover all 93 paid-read routes, including search backfills, but never monitors or webhooks.
 Persist one UUID v4 `Idempotency-Key` before calling `POST /api/v1/guest-wallets` and reuse it on retries.
