@@ -90,7 +90,7 @@ Every endpoint below requires only an Xquik API key or OAuth bearer token.
 
 Create monitors via `POST /api/v1/monitors`, `POST /api/v1/monitors/keywords`, or `POST /api/v1/monitors/posts`.
 Pause any monitor with `PATCH /api/v1/monitors/{id}`, `PATCH /api/v1/monitors/keywords/{id}`, or `PATCH /api/v1/monitors/posts/{id}` to stop hourly billing immediately.
-Read [Webhooks overview](/webhooks/overview) for all 15 delivery payload fields.
+Read [Webhooks overview](/webhooks/overview) for all 16 delivery payload fields.
 
 </section>
 
@@ -351,6 +351,7 @@ async function sendToSlack(event: XquikEvent): Promise<void> {
   const response = await fetch(targetUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(8_000),
     body: JSON.stringify({
       text: `${event.eventType} from @${handle}: ${postUrl}`,
       blocks: [
@@ -377,48 +378,62 @@ async function sendToSlack(event: XquikEvent): Promise<void> {
   if (!response.ok) throw new Error(`Slack returned ${response.status}`);
 
   if (PUSHOVER_TOKEN && PUSHOVER_USER && event.monitorName === "brand-keyword-alerts") {
-    await fetch("https://api.pushover.net/1/messages.json", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        token: PUSHOVER_TOKEN,
-        user: PUSHOVER_USER,
-        title: `X alert from @${handle}`,
-        message: (event.data?.text ?? "New keyword match").slice(0, 1000),
-        url: postUrl,
-      }),
-    });
+    try {
+      const pushRes = await fetch("https://api.pushover.net/1/messages.json", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(5_000),
+        body: JSON.stringify({
+          token: PUSHOVER_TOKEN,
+          user: PUSHOVER_USER,
+          title: `X alert from @${handle}`,
+          message: (event.data?.text ?? "New keyword match").slice(0, 1000),
+          url: postUrl,
+        }),
+      });
+      if (!pushRes.ok) console.error("Pushover returned", pushRes.status);
+    } catch (error: unknown) {
+      console.error("Pushover fan-out error", error);
+    }
   }
 }
 
-app.post("/xquik-slack", express.raw({ type: "application/json", limit: "1mb" }), (req, res) => {
-  if (!verifyXquikSignature(req)) {
-    res.status(401).send("Invalid signature");
-    return;
-  }
+app.post(
+  "/xquik-slack",
+  express.raw({ type: "application/json", limit: "1mb" }),
+  async (req, res) => {
+    if (!verifyXquikSignature(req)) {
+      res.status(401).send("Invalid signature");
+      return;
+    }
 
-  const event = JSON.parse(req.body.toString("utf8")) as XquikEvent;
-  if (event.eventType === "webhook.test") {
-    res.status(200).json({ ok: true });
-    return;
-  }
-  if (!event.deliveryId || !event.streamEventId) {
-    res.status(400).send("Missing idempotency fields");
-    return;
-  }
-  if (seenDeliveries.has(event.deliveryId) || seenEvents.has(event.streamEventId)) {
-    res.status(200).json({ duplicate: true });
-    return;
-  }
+    const event = JSON.parse(req.body.toString("utf8")) as XquikEvent;
+    if (event.eventType === "webhook.test") {
+      res.status(200).json({ ok: true });
+      return;
+    }
+    if (!event.deliveryId || !event.streamEventId) {
+      res.status(400).send("Missing idempotency fields");
+      return;
+    }
+    if (seenDeliveries.has(event.deliveryId) || seenEvents.has(event.streamEventId)) {
+      res.status(200).json({ duplicate: true });
+      return;
+    }
 
-  seenDeliveries.add(event.deliveryId);
-  seenEvents.add(event.streamEventId);
-  res.status(202).json({ accepted: true });
+    try {
+      await sendToSlack(event);
+    } catch (error: unknown) {
+      console.error("Slack relay error", error);
+      res.status(502).send("Slack delivery failed");
+      return;
+    }
 
-  void sendToSlack(event).catch((error: unknown) => {
-    console.error("Slack relay error", error);
-  });
-});
+    seenDeliveries.add(event.deliveryId);
+    seenEvents.add(event.streamEventId);
+    res.status(200).json({ accepted: true });
+  },
+);
 
 app.listen(3000);
 ```
@@ -432,7 +447,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -520,6 +537,12 @@ func verifyXquikRequest(payload []byte, headers http.Header, secret string) bool
 	return !replayed
 }
 
+var slackMrkdwnEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+func escapeMrkdwn(text string) string {
+	return slackMrkdwnEscaper.Replace(text)
+}
+
 func postSlackAlert(event xquikEvent) error {
 	targetURL := slackRoutes[event.MonitorName]
 	if targetURL == "" {
@@ -533,15 +556,25 @@ func postSlackAlert(event xquikEvent) error {
 	if handle == "" {
 		handle = event.Username
 	}
+	if handle == "" {
+		handle = "unknown"
+	}
 	postURL := "https://x.com"
-	if event.Data.ID != "" && handle != "" {
+	if event.Data.ID != "" && handle != "unknown" {
 		postURL = "https://x.com/" + handle + "/status/" + event.Data.ID
 	}
 
 	text := event.Data.Text
-	if len(text) > 2800 {
-		text = text[:2800]
+	if text == "" {
+		text = "Monitor update received."
 	}
+	if runes := []rune(text); len(runes) > 2800 {
+		text = string(runes[:2800])
+	}
+	safeText := escapeMrkdwn(text)
+	safeHandle := escapeMrkdwn(handle)
+	safeEventType := escapeMrkdwn(event.EventType)
+
 	payload := map[string]any{
 		"text": event.EventType + " from @" + handle + " " + postURL,
 		"blocks": []map[string]any{
@@ -549,7 +582,7 @@ func postSlackAlert(event xquikEvent) error {
 				"type": "section",
 				"text": map[string]string{
 					"type": "mrkdwn",
-					"text": "*" + event.EventType + "* from @" + handle + "\n" + text + "\n<" + postURL + "|Open post on X>",
+					"text": "*" + safeEventType + "* from @" + safeHandle + "\n" + safeText + "\n<" + postURL + "|Open post on X>",
 				},
 			},
 		},
@@ -564,6 +597,10 @@ func postSlackAlert(event xquikEvent) error {
 		return err
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("slack returned status %d", resp.StatusCode)
+	}
 	return nil
 }
 
@@ -596,19 +633,23 @@ func slackWebhookHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Missing idempotency fields", http.StatusBadRequest)
 		return
 	}
-	if _, dupDelivery := seenDeliveries.LoadOrStore(event.DeliveryID, struct{}{}); dupDelivery {
+	if _, dupDelivery := seenDeliveries.Load(event.DeliveryID); dupDelivery {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	if _, dupEvent := seenEvents.LoadOrStore(event.StreamEventID, struct{}{}); dupEvent {
+	if _, dupEvent := seenEvents.Load(event.StreamEventID); dupEvent {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
-	w.WriteHeader(http.StatusAccepted)
-	go func() {
-		_ = postSlackAlert(event)
-	}()
+	if err := postSlackAlert(event); err != nil {
+		log.Printf("slack relay error for event %s: %v", event.StreamEventID, err)
+		http.Error(w, "Slack delivery failed", http.StatusBadGateway)
+		return
+	}
+	seenDeliveries.Store(event.DeliveryID, struct{}{})
+	seenEvents.Store(event.StreamEventID, struct{}{})
+	w.WriteHeader(http.StatusOK)
 }
 ```
 
@@ -669,6 +710,10 @@ def verify_signature() -> bool:
     return True
 
 
+def escape_mrkdwn(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 @app.post("/xquik-slack")
 def handle_xquik_slack():
     if not verify_signature():
@@ -685,32 +730,39 @@ def handle_xquik_slack():
     if delivery_id in seen_deliveries or stream_event_id in seen_events:
         return jsonify({"duplicate": True}), 200
 
-    seen_deliveries.add(delivery_id)
-    seen_events.add(stream_event_id)
-
     data = event.get("data") or {}
     author = data.get("author") or {}
     handle = author.get("username") or event.get("username") or "unknown"
     tweet_id = data.get("id")
     post_url = f"https://x.com/{handle}/status/{tweet_id}" if tweet_id else "https://x.com"
+    body_text = escape_mrkdwn((data.get("text") or "Monitor update received.")[:2800])
+    safe_event_type = escape_mrkdwn(str(event.get("eventType", "tweet.new")))
+    safe_handle = escape_mrkdwn(str(handle))
     target_url = SLACK_ROUTES.get(event.get("monitorName") or "") or DEFAULT_SLACK_URL
     if target_url:
-        requests.post(
-            target_url,
-            json={
-                "text": f"{event['eventType']} from @{handle} {post_url}",
-                "blocks": [
-                    {
-                        "type": "section",
-                        "text": {
-                            "type": "mrkdwn",
-                            "text": f"*{event['eventType']}* from @{handle}\n{(data.get('text') or '')[:2800]}\n<{post_url}|Open post on X>",
-                        },
-                    }
-                ],
-            },
-            timeout=8,
-        ).raise_for_status()
+        try:
+            requests.post(
+                target_url,
+                json={
+                    "text": f"{event['eventType']} from @{handle} {post_url}",
+                    "blocks": [
+                        {
+                            "type": "section",
+                            "text": {
+                                "type": "mrkdwn",
+                                "text": f"*{safe_event_type}* from @{safe_handle}\n{body_text}\n<{post_url}|Open post on X>",
+                            },
+                        }
+                    ],
+                },
+                timeout=8,
+            ).raise_for_status()
+        except requests.RequestException as exc:
+            app.logger.error("Slack relay error for event %s: %s", stream_event_id, exc)
+            return "Slack delivery failed", 502
+
+    seen_deliveries.add(delivery_id)
+    seen_events.add(stream_event_id)
     return jsonify({"accepted": True}), 200
 ```
 
@@ -718,7 +770,8 @@ def handle_xquik_slack():
 
 {"\n"}
 
-Return HTTP `2xx` within 10 seconds and offload Slack HTTP calls to a background queue in high-volume rooms.
+Each handler waits up to 8 seconds for Slack and returns `502` on failure so Xquik retries automatically.
+For high-volume rooms, persist verified events to a durable queue before returning `202` so Slack outages never drop alerts.
 Store nonces in Redis for 5 minutes and persist `deliveryId` and `streamEventId` in PostgreSQL for 30 days.
 Read [Verify X (Twitter) webhook signatures in Go](/webhooks/verification-go) and [Webhook idempotency](/webhooks/idempotency) for multi-replica stores.
 

@@ -34,7 +34,8 @@ Business plans reduce the rate to USD 0.119 per 1,000 rows, and unused plan cred
 Invalid inputs, failed calls, empty filtered searches, and extraction file exports cost 0 credits.
 There is no free tier on xquik.com or marketplaces.
 
-Open [Xquik API keys](https://dashboard.xquik.com/en/api-keys) to generate an `x-api-key`, or check [Xquik extractions](https://dashboard.xquik.com/en/extractions) for one-click CSV and XLSX downloads.
+Open [Xquik API keys](https://dashboard.xquik.com/en/api-keys) to generate an `x-api-key`.
+Open each extraction job's returned `url` field for one-click CSV and XLSX downloads.
 
 <section>
 
@@ -69,7 +70,7 @@ Map exact OpenAPI fields into consistent spreadsheet columns so backfill rows an
 | Search historical posts     | `GET /api/v1/x/tweets/search`         | 1 credit per returned post         | `tweets[]`, `has_next_page`, `next_cursor`            |
 | Pull one profile timeline   | `GET /api/v1/x/users/{id}/tweets`     | 1 credit per returned post         | `tweets[]`, `has_next_page`, `next_cursor`            |
 | Estimate bulk archive cost  | `POST /api/v1/extractions/estimate`   | 0 credits                          | `allowed`, `creditsRequired`, `estimatedResults`      |
-| Start a bulk archive job    | `POST /api/v1/extractions`            | 1 credit per extracted row         | `id`, `status`, `pollAfterMs`, `waitUrl`              |
+| Start a bulk archive job    | `POST /api/v1/extractions`            | 1 credit per extracted row         | `id`, `url`, `status`, `pollAfterMs`, `waitUrl`       |
 | Read extraction pages       | `GET /api/v1/extractions/{id}`        | 0 extra credits                    | `job`, `results[]`, `hasMore`, `nextCursor`           |
 | Export CSV or XLSX file     | `GET /api/v1/extractions/{id}/export` | 0 extra credits                    | Direct `csv`, `xlsx`, `json`, `md`, or `pdf` download |
 | Stream new posts live       | `POST /api/v1/monitors/keywords`      | 30 credits per active monitor-hour | Emits `tweet.new`, `tweet.quote`, `tweet.reply`       |
@@ -109,66 +110,109 @@ function syncTweetsToGoogleSheet() {
   const props = PropertiesService.getScriptProperties();
   const apiKey = props.getProperty("XQUIK_API_KEY");
   const query = props.getProperty("XQUIK_ARCHIVE_QUERY") || "from:NASA -is:retweet";
-  const lastCursor = props.getProperty("XQUIK_LAST_CURSOR") || "";
+  const savedSinceTime = props.getProperty("XQUIK_SINCE_TIME") || "";
+  let cursor = props.getProperty("XQUIK_CURSOR") || "";
+  let newestMs = Date.parse(props.getProperty("XQUIK_PENDING_SINCE_TIME") || "") || 0;
   if (!apiKey) throw new Error("Set XQUIK_API_KEY in Script Properties.");
 
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("TweetArchive");
   if (!sheet) throw new Error("Create a sheet named TweetArchive first.");
 
-  const existingIds = new Set(
-    sheet
-      .getRange(2, 1, Math.max(sheet.getLastRow() - 1, 1), 1)
-      .getValues()
-      .flat()
-      .map(String)
-      .filter(Boolean),
+  const lastRow = sheet.getLastRow();
+  const sheetIds = new Set(
+    lastRow > 1
+      ? sheet
+          .getRange(2, 1, lastRow - 1, 1)
+          .getDisplayValues()
+          .flat()
+          .map((value) => value.trim())
+          .filter(Boolean)
+      : [],
   );
 
-  const params = [
-    "q=" + encodeURIComponent(query),
-    "queryType=Latest",
-    "limit=50",
-    "fields=id,url,createdAt,text,likeCount,retweetCount,viewCount,author.id,author.username",
-  ];
-  if (lastCursor) params.push("cursor=" + encodeURIComponent(lastCursor));
-
-  const response = UrlFetchApp.fetch(
-    "https://xquik.com/api/v1/x/tweets/search?" + params.join("&"),
-    {
-      method: "get",
-      headers: { "x-api-key": apiKey },
-      muteHttpExceptions: true,
-    },
-  );
-  if (response.getResponseCode() !== 200) {
-    throw new Error("Xquik error " + response.getResponseCode() + ": " + response.getContentText());
-  }
-
-  const page = JSON.parse(response.getContentText());
+  const batchIds = new Set();
   const rows = [];
-  for (const tweet of page.tweets || []) {
-    if (existingIds.has(String(tweet.id))) continue;
-    existingIds.add(String(tweet.id));
-    rows.push([
-      String(tweet.id),
-      tweet.url || "",
-      tweet.createdAt || "",
-      tweet.author ? String(tweet.author.id || "") : "",
-      tweet.author ? tweet.author.username || "" : "",
-      tweet.text || "",
-      tweet.likeCount || 0,
-      tweet.retweetCount || 0,
-      tweet.viewCount || 0,
-    ]);
+  const maxPagesPerRun = 5;
+  let completedSweep = false;
+
+  for (let pageIndex = 0; pageIndex < maxPagesPerRun; pageIndex += 1) {
+    const params = [
+      "q=" + encodeURIComponent(query),
+      "queryType=Latest",
+      "limit=50",
+      "fields=id,url,createdAt,text,likeCount,retweetCount,viewCount,author.id,author.username",
+    ];
+    if (savedSinceTime) params.push("sinceTime=" + encodeURIComponent(savedSinceTime));
+    if (cursor) params.push("cursor=" + encodeURIComponent(cursor));
+
+    const response = UrlFetchApp.fetch(
+      "https://xquik.com/api/v1/x/tweets/search?" + params.join("&"),
+      {
+        method: "get",
+        headers: { "x-api-key": apiKey },
+        muteHttpExceptions: true,
+      },
+    );
+    if (response.getResponseCode() !== 200) {
+      throw new Error(
+        "Xquik error " + response.getResponseCode() + ": " + response.getContentText(),
+      );
+    }
+
+    const page = JSON.parse(response.getContentText());
+    let hitExisting = false;
+    for (const tweet of page.tweets || []) {
+      const id = String(tweet.id);
+      if (sheetIds.has(id)) {
+        hitExisting = true;
+        break;
+      }
+      if (batchIds.has(id)) continue;
+      batchIds.add(id);
+
+      const createdMs = Date.parse(tweet.createdAt || "");
+      if (Number.isFinite(createdMs) && createdMs > newestMs) newestMs = createdMs;
+
+      rows.push([
+        id,
+        tweet.url || "",
+        tweet.createdAt || "",
+        tweet.author ? String(tweet.author.id || "") : "",
+        tweet.author ? tweet.author.username || "" : "",
+        tweet.text || "",
+        tweet.likeCount || 0,
+        tweet.retweetCount || 0,
+        tweet.viewCount || 0,
+      ]);
+    }
+
+    if (hitExisting || !page.has_next_page || !page.next_cursor) {
+      completedSweep = true;
+      cursor = "";
+      break;
+    }
+    cursor = page.next_cursor;
   }
 
   if (rows.length > 0) {
-    sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows);
+    const startRow = sheet.getLastRow() + 1;
+    sheet.getRange(startRow, 1, rows.length, 1).setNumberFormat("@");
+    sheet.getRange(startRow, 4, rows.length, 1).setNumberFormat("@");
+    sheet.getRange(startRow, 1, rows.length, rows[0].length).setValues(rows);
   }
-  if (page.has_next_page && page.next_cursor) {
-    props.setProperty("XQUIK_LAST_CURSOR", page.next_cursor);
+
+  if (completedSweep) {
+    const savedSinceMs = Date.parse(savedSinceTime) || 0;
+    if (newestMs > savedSinceMs) {
+      props.setProperty("XQUIK_SINCE_TIME", new Date(newestMs).toISOString());
+    }
+    props.deleteProperty("XQUIK_CURSOR");
+    props.deleteProperty("XQUIK_PENDING_SINCE_TIME");
   } else {
-    props.deleteProperty("XQUIK_LAST_CURSOR");
+    props.setProperty("XQUIK_CURSOR", cursor);
+    if (newestMs > 0) {
+      props.setProperty("XQUIK_PENDING_SINCE_TIME", new Date(newestMs).toISOString());
+    }
   }
 }
 ```
@@ -268,16 +312,21 @@ for tweet in tweets:
         continue
 
     author = tweet.get("author") or {}
-    text = (tweet.get("text") or "")[:1900]
+    full_text = tweet.get("text") or ""
+    text_chunks = [
+        {"text": {"content": full_text[i : i + 2000]}}
+        for i in range(0, len(full_text), 2000)
+    ] or [{"text": {"content": ""}}]
     create_res = requests.post(
         "https://api.notion.com/v1/pages",
         headers=NOTION_HEADERS,
         json={
             "parent": {"database_id": NOTION_DB_ID},
             "properties": {
-                "Title": {"title": [{"text": {"content": text[:80] or tweet_id}}]},
+                "Title": {"title": [{"text": {"content": full_text[:80] or tweet_id}}]},
                 "Tweet ID": {"rich_text": [{"text": {"content": tweet_id}}]},
                 "Author": {"rich_text": [{"text": {"content": author.get("username", "")}}]},
+                "Post Text": {"rich_text": text_chunks},
                 "URL": {"url": tweet.get("url")},
                 "Likes": {"number": tweet.get("likeCount", 0)},
             },
@@ -294,6 +343,9 @@ print({"fetched": len(tweets), "inserted": inserted})
 
 {"\n"}
 
+Google Apps Script formats columns A and D with `setNumberFormat("@")` before `setValues` so 19-digit IDs stay exact strings.
+When writing through the Google Sheets REST API, pass `valueInputOption=RAW` or prefix IDs with an apostrophe.
+Stopping at the first stored ID and saving `XQUIK_SINCE_TIME` prevents later runs from re-billing archived history.
 Airtable's `performUpsert` merges on `Tweet ID` in batches of 10 rows and updates engagement metrics without duplicates.
 In Google Sheets, connect the populated sheet straight to Looker Studio for automated trend and engagement dashboards.
 
@@ -328,10 +380,22 @@ JOB_ID=$(curl -sS -X POST "https://xquik.com/api/v1/extractions" \
     "resultsLimit": 5000
   }' | jq -r '.id')
 
-curl -sS "https://xquik.com/api/v1/extractions/$JOB_ID?wait=10&limit=10000" \
-  -H "x-api-key: $XQUIK_API_KEY" | jq '{status: .job.status, total: .job.totalResults, hasMore}'
+while true; do
+  STATE=$(curl -sS "https://xquik.com/api/v1/extractions/$JOB_ID?wait=10&limit=1" \
+    -H "x-api-key: $XQUIK_API_KEY")
+  STATUS=$(printf '%s' "$STATE" | jq -r '.job.status')
+  case "$STATUS" in
+    completed) break ;;
+    failed|canceled)
+      printf 'Extraction %s: %s\n' "$STATUS" "$(printf '%s' "$STATE" | jq -r '.job.errorMessage // "stopped"')" >&2
+      exit 1
+      ;;
+  esac
+  POLL_MS=$(printf '%s' "$STATE" | jq -r '.pollAfterMs // 2000')
+  sleep "$(( (POLL_MS + 999) / 1000 ))"
+done
 
-curl -sS -L "https://xquik.com/api/v1/extractions/$JOB_ID/export?format=xlsx" \
+curl -sS -f -L "https://xquik.com/api/v1/extractions/$JOB_ID/export?format=xlsx" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -o nasa-2026-archive.xlsx
 ```
@@ -363,13 +427,18 @@ while True:
     status_res = requests.get(
         f"{BASE_URL}/extractions/{job_id}",
         headers=HEADERS,
-        params={"wait": 10, "limit": 10000},
+        params={"wait": 10, "limit": 1},
         timeout=30,
     )
     status_res.raise_for_status()
     body = status_res.json()
-    if body["job"]["status"] in ("completed", "failed", "cancelled"):
+    job_status = body["job"]["status"]
+    if job_status == "completed":
         break
+    if job_status in ("failed", "canceled"):
+        raise RuntimeError(
+            f"Extraction {job_id} ended with status {job_status}: {body['job'].get('errorMessage')}"
+        )
     time.sleep(max(body.get("pollAfterMs", 2000) / 1000, 1))
 
 export_res = requests.get(
@@ -424,8 +493,8 @@ You can also archive tweets conversationally from Claude, Cursor, or Codex via R
 
 ### How do I prevent duplicate rows when archiving tweets to Google Sheets?
 
-Store `tweet.id` (`result.tweetId`) in column A and load existing IDs into a `Set` before appending new rows.
-Persist `next_cursor` in Script Properties across scheduled runs.
+Format ID columns with `setNumberFormat("@")` before `setValues` and load column A into a `Set` via `getDisplayValues()`.
+Stop at the first stored ID and save `XQUIK_SINCE_TIME` in Script Properties so later runs read only new posts.
 
 ### Does archiving public tweets to Airtable or Notion need a connected X account?
 
