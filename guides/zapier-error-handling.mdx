@@ -2,14 +2,67 @@
 title: "Zapier Twitter automation error handling helper"
 sidebarTitle: "Zapier error handling"
 description: "Normalize Xquik X (Twitter) API auth, credit, rate-limit, and input errors in Zapier. Give every Zap action consistent retry and recovery guidance today."
-keywords: ["Zapier Twitter", "Zapier error handling", "Zapier Twitter automation", "Xquik Zapier"]
+keywords:
+  [
+    "Zapier Twitter",
+    "Zapier error handling",
+    "Zapier Twitter automation",
+    "Zapier X",
+    "Xquik Zapier",
+    "Twitter API error handling",
+    "Twitter API errors",
+    "Twitter errors",
+    "Twitter rate limit exceeded",
+    "rate limit exceeded Twitter",
+    "X rate limit exceeded",
+    "Twitter rate limit",
+    "API rate limit",
+    "API rate limit exceeded",
+    "Twitter automation",
+  ]
 ---
 
 import LlmsDirective from "/snippets/llms-directive.mdx";
 
 <LlmsDirective />
 
+Normalize every Xquik X (Twitter) API error in one Zapier Platform CLI helper.
+Retry only HTTP `429` responses carrying `Retry-After` through `z.errors.ThrottledError`.
+Halt `400`, `401`, `402`, `403`, `404`, and `422` immediately so Zaps avoid wasted runs.
+
+Bad input, failed calls, empty searches, and over-budget `403` refusals cost 0 credits.
+Xquik allows 500 reads per second and 6,000 changes per minute.
+Connected X actions allow 120 per minute.
+Manage keys and scopes in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+Check balances in [Xquik billing](https://dashboard.xquik.com/en/billing) and delivery health in [Xquik webhooks](https://dashboard.xquik.com/en/webhooks).
+
 This guide belongs to the [Zapier Twitter integration](/guides/zapier) build.
+
+<section>
+
+## HTTP status and error recovery matrix
+
+Branch on HTTP status and the Xquik `error` code before reading response fields.
+Default v1 responses return a string in `error`.
+Send `xquik-api-contract: 2026-04-29` if your helper prefers a structured `error` object.
+
+| HTTP status | Common Xquik `error` codes                                                         | Zapier error class                   | Credit cost | Safe recovery step                                                                                   |
+| ----------- | ---------------------------------------------------------------------------------- | ------------------------------------ | ----------- | ---------------------------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`, `invalid_cursor`, `invalid_format`, `missing_idempotency_key`     | `z.errors.Error`                     | 0 credits   | Fix the input field, format, or cursor before retrying.                                              |
+| `401`       | `unauthenticated`, `x_auth_failure`                                                | `z.errors.RefreshAuthError`          | 0 credits   | Check `x-api-key` in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) or reconnect X.       |
+| `402`       | `insufficient_credits`, `no_credits`, `no_subscription`, `payment_failed`          | `z.errors.Error`                     | 0 credits   | Inspect `GET /account`, then add credits in [Xquik billing](https://dashboard.xquik.com/en/billing). |
+| `403`       | `api_key_paused`, `insufficient_scope`, `ip_not_allowed`, `api_key_budget_reached` | `z.errors.Error`                     | 0 credits   | Resume the key, add `requiredScope`, update IPs, or raise the key budget.                            |
+| `404`       | `not_found`, `user_not_found`, `tweet_not_found`, `account_not_found`              | `z.errors.Error`                     | 0 credits   | Verify the resource ID, handle, or connected X account exists.                                       |
+| `409`       | `monitor_already_exists`, `coverage_cursor_unavailable`                            | `z.errors.ThrottledError` or `Error` | 0 credits   | Reuse existing monitors. For busy cursors, wait `Retry-After` and retry once.                        |
+| `410`       | `coverage_cursor_gone`                                                             | `z.errors.Error`                     | 0 credits   | Keep stored rows, restart cursorless, and deduplicate by tweet or user ID.                           |
+| `422`       | `x_reply_not_allowed`, `x_target_not_found`, `x_automation_refused`                | `z.errors.Error`                     | 0 credits   | Change the target or content. Retry `x_automation_refused` with a new key.                           |
+| `424`       | Dependency error on normalized contract                                            | `z.errors.Error`                     | 0 credits   | Halt automatic write retries. Retry reads only when the workflow is safe.                            |
+| `429`       | `rate_limit_exceeded`, `x_rate_limited`, `login_cooldown`, `x_daily_limit`         | `z.errors.ThrottledError`            | 0 credits   | Honor `Retry-After` or `retryAfter`. Halt `x_daily_limit` for 24 hours.                              |
+| `500`       | `internal_error`                                                                   | `z.errors.Error`                     | 0 credits   | Retry idempotent reads up to 3 times. Log `x-request-id` for support.                                |
+| `502`       | `x_api_unavailable`, `x_api_rate_limited`, `pagination_stalled`                    | `z.errors.Error`                     | 0 credits   | Retry reads with bounded backoff. Keep rows and retry `pagination_stalled` once.                     |
+| `503`       | `x_write_ambiguous`, `x_transient_error`                                           | `z.errors.Error`                     | 0 credits   | Poll `statusUrl` on writes. Retry only when `safeToRetry` is `true`.                                 |
+
+</section>
 
 <section>
 
@@ -18,16 +71,48 @@ This guide belongs to the [Zapier Twitter integration](/guides/zapier) build.
 Normalize Xquik responses in one helper. Every action then reports the same remediation.
 
 ```javascript
+function parseXquikError(response) {
+  const data = response.data && typeof response.data === "object" ? response.data : {};
+  const structured = data.error && typeof data.error === "object" ? data.error : null;
+  const code = structured?.code || (typeof data.error === "string" ? data.error : "request_failed");
+  const detail =
+    structured?.message || data.message || (typeof data.error === "string" ? data.error : "");
+  const requestId =
+    response.getHeader?.("x-request-id") || response.headers?.["x-request-id"] || "";
+
+  return { code, data, detail, requestId };
+}
+
+function readRetryAfterSeconds(response, data) {
+  const headerValue =
+    response.getHeader?.("retry-after") || response.headers?.["retry-after"] || "";
+  const headerSeconds = Number.parseInt(String(headerValue), 10);
+  if (Number.isInteger(headerSeconds) && headerSeconds > 0) {
+    return headerSeconds;
+  }
+
+  if (Number.isInteger(data.retryAfter) && data.retryAfter > 0) {
+    return data.retryAfter;
+  }
+
+  if (Number.isFinite(data.retryAfterMs) && data.retryAfterMs > 0) {
+    return Math.max(1, Math.ceil(data.retryAfterMs / 1000));
+  }
+
+  return null;
+}
+
 function throwForXquikError(z, response) {
   if (response.status < 400) {
     return;
   }
 
-  const detail = response.data?.message || response.data?.error;
+  const { code, data, detail, requestId } = parseXquikError(response);
+  const suffix = requestId ? ` (request ${requestId})` : "";
 
   if (response.status === 400) {
     throw new z.errors.Error(
-      detail || "Invalid request. Fix the input fields.",
+      `${detail || "Invalid request. Fix the input fields."}${suffix}`,
       "XquikInvalidRequest",
       400,
     );
@@ -39,40 +124,79 @@ function throwForXquikError(z, response) {
 
   if (response.status === 402) {
     throw new z.errors.Error(
-      "Subscription or credits required. Update billing in Xquik.",
+      `Subscription or credits required. Update billing in Xquik.${suffix}`,
       "XquikBillingRequired",
       402,
     );
   }
 
+  if (response.status === 403) {
+    const scopeNote = data.requiredScope ? ` Missing scope ${data.requiredScope}.` : "";
+    throw new z.errors.Error(
+      `${detail || "Permission or API key limit blocked this request."}${scopeNote}${suffix}`,
+      `XquikForbidden_${code}`,
+      403,
+    );
+  }
+
   if (response.status === 404) {
     throw new z.errors.Error(
-      detail || "Resource not found. Check the supplied ID.",
+      `${detail || "Resource not found. Check the supplied ID."}${suffix}`,
       "XquikResourceMissing",
       404,
     );
   }
 
+  if (response.status === 409 && code === "coverage_cursor_unavailable") {
+    const retryAfter = readRetryAfterSeconds(response, data);
+    if (retryAfter !== null) {
+      throw new z.errors.ThrottledError(
+        "Cursor is temporarily busy. Zapier scheduled a retry.",
+        retryAfter,
+      );
+    }
+  }
+
+  if (response.status === 410) {
+    throw new z.errors.Error(
+      `Cursor expired. Keep stored rows and restart without cursor.${suffix}`,
+      "XquikCursorGone",
+      410,
+    );
+  }
+
+  if (response.status === 422) {
+    throw new z.errors.Error(
+      `${detail || "X write validation failed. Fix the target or content."}${suffix}`,
+      `XquikWriteRejected_${code}`,
+      422,
+    );
+  }
+
   if (response.status === 424) {
     throw new z.errors.Error(
-      detail || "X dependency failed. Retry only when the workflow is safe.",
+      `${detail || "X dependency failed. Retry only when the workflow is safe."}${suffix}`,
       "XquikDependencyFailure",
       424,
     );
   }
 
   if (response.status === 429) {
-    const retryAfter = Number.parseInt(
-      response.getHeader?.("retry-after") || response.headers?.["retry-after"] || "",
-      10,
-    );
+    if (code === "x_daily_limit") {
+      throw new z.errors.Error(
+        `Connected X account hit its daily limit. Wait 24 hours before retrying.${suffix}`,
+        "XquikDailyLimit",
+        429,
+      );
+    }
 
-    if (Number.isInteger(retryAfter) && retryAfter > 0) {
+    const retryAfter = readRetryAfterSeconds(response, data);
+    if (retryAfter !== null) {
       throw new z.errors.ThrottledError("Rate limited. Zapier scheduled a retry.", retryAfter);
     }
 
     throw new z.errors.Error(
-      "Rate limited. Retry after the cooldown period.",
+      `Rate limited. Retry after the cooldown period.${suffix}`,
       "XquikRateLimit",
       429,
     );
@@ -80,14 +204,22 @@ function throwForXquikError(z, response) {
 
   if (response.status === 502) {
     throw new z.errors.Error(
-      detail || "X retrieval failed. Retry with a bounded attempt count.",
+      `${detail || "X retrieval failed. Retry with a bounded attempt count."}${suffix}`,
       "XquikRetrievalFailure",
       502,
     );
   }
 
+  if (response.status === 503) {
+    throw new z.errors.Error(
+      `${detail || "Xquik service busy. Check statusUrl before retrying writes."}${suffix}`,
+      "XquikServiceUnavailable",
+      503,
+    );
+  }
+
   throw new z.errors.Error(
-    detail || "Xquik request failed. Inspect the safe status.",
+    `${detail || "Xquik request failed. Inspect the safe status."}${suffix}`,
     "XquikRequestError",
     response.status,
   );
@@ -108,6 +240,98 @@ async function xquikRequest(z, options) {
 Call `xquikRequest(z, options)` before reading response data. Use each route's
 response widget as the canonical status list.
 
+### Error fields to log safely
+
+Store diagnostic fields in Zapier logs and exclude credentials completely.
+
+| Diagnostic field | Source in response            | Safe logging rule                                               |
+| ---------------- | ----------------------------- | --------------------------------------------------------------- |
+| `x-request-id`   | Response header               | Log for support tickets through `POST /api/v1/support/tickets`. |
+| `error`          | JSON body string or `.code`   | Branch Zapier error classes and alert routing on this value.    |
+| `requiredScope`  | JSON body on `403`            | Show operators which key scope to enable in the dashboard.      |
+| `Retry-After`    | Response header               | Pass whole seconds into `z.errors.ThrottledError`.              |
+| `retryAfterMs`   | JSON body on `login_cooldown` | Round up to whole seconds before scheduling a retry.            |
+| `safeToRetry`    | Durable write action status   | Retry failed writes only when this flag equals `true`.          |
+| `statusUrl`      | `202` write action response   | Poll this route while `terminal` remains `false`.               |
+
+Never write `x-api-key`, OAuth bearer tokens, or webhook signing secrets into Zapier error messages.
+
+</section>
+
+<section>
+
+## Step-by-step error recovery in Zapier
+
+Follow one concrete sequence for each recurring Zapier failure mode.
+
+### Recover 401 and 403 key or scope errors
+
+1. Inspect the logged `error` code and optional `requiredScope` field.
+2. Open [Xquik API keys](https://dashboard.xquik.com/en/api-keys) to check key status.
+3. For `api_key_paused`, resume the key and rerun the paused Zap task.
+4. For `insufficient_scope`, add the named scope to the key.
+5. For `ip_not_allowed`, add Zapier's egress IP or remove the allowlist restriction.
+6. For `api_key_budget_reached`, raise the key's monthly credit budget or wait for UTC reset.
+7. For `x_auth_failure` or `account_needs_reauth`, reconnect the X account in [X accounts](https://dashboard.xquik.com/en/x-accounts).
+
+### Recover 402 credit shortages
+
+1. Call `GET /api/v1/account` or `GET /api/v1/credits` for 0 credits to read `creditInfo.balance`.
+2. Preserve your saved `next_cursor` or extraction job ID before pausing the Zap.
+3. Top up credits in [Xquik billing](https://dashboard.xquik.com/en/billing).
+4. Buy a USD 10 PAYG top-up for 66,666 credits. That equals USD 0.15 per 1,000 results.
+5. Replay the held Zap task from its saved cursor once credits post.
+
+### Recover 429 Twitter rate limit exceeded errors
+
+1. Check `error` before retrying so `x_daily_limit` never triggers rapid loops.
+2. Let `ThrottledError` wait `Retry-After` seconds on `rate_limit_exceeded` and `x_rate_limited`.
+3. Keep `q`, `queryType`, filters, `limit`, and `cursor` unchanged when Zapier replays the step.
+4. Reduce Zap fan-out or batch reads if `RateLimit` headers show `r=0` repeatedly.
+
+### Recover durable X write failures
+
+1. Send a unique `Idempotency-Key` header on every `POST /api/v1/x/tweets` or write step.
+2. When Xquik returns `202`, poll `statusUrl` while `terminal` is `false`.
+3. Never resend an unchanged write after `503 x_write_ambiguous` before checking `statusUrl`.
+4. Send a new `Idempotency-Key` only after the durable action reports `safeToRetry: true`.
+
+### Unit test the shared helper
+
+Verify error mapping locally with `zapier-platform test` before deploying a private integration.
+
+```javascript
+const assert = require("node:assert/strict");
+const zapier = require("zapier-platform-core");
+const { throwForXquikError } = require("./xquik-request");
+
+const mockZ = { errors: zapier.errors };
+
+assert.throws(
+  () => throwForXquikError(mockZ, { status: 401, data: { error: "unauthenticated" } }),
+  zapier.errors.RefreshAuthError,
+);
+
+assert.throws(
+  () =>
+    throwForXquikError(mockZ, {
+      status: 429,
+      headers: { "retry-after": "5" },
+      data: { error: "rate_limit_exceeded", retryAfter: 5 },
+    }),
+  (err) => err instanceof zapier.errors.ThrottledError && err.delay === 5,
+);
+
+assert.throws(
+  () =>
+    throwForXquikError(mockZ, {
+      status: 403,
+      data: { error: "insufficient_scope", requiredScope: "monitors" },
+    }),
+  /Missing scope monitors/,
+);
+```
+
 </section>
 
 <section>
@@ -119,9 +343,26 @@ response widget as the canonical status list.
 The helper retries only `429` responses that send `Retry-After`.
 A `401` throws `RefreshAuthError`. Other statuses, including `5xx`, throw a normal error.
 
+### How do I fix 429 Twitter rate limit exceeded errors in Zapier?
+
+Throw `z.errors.ThrottledError` with the integer `Retry-After` header or `retryAfter` body field.
+Zapier pauses the task and replays it after the cooldown window passes.
+Never throttle `x_daily_limit` because that connected X account needs a 24-hour pause.
+
+### Do failed Xquik API calls in Zapier consume credits?
+
+No. Xquik charges 0 credits for failed `4xx` and `5xx` requests.
+Empty filtered searches and over-budget key refusals also cost 0 credits.
+
+### How should Zapier handle 403 api_key_paused or insufficient_scope errors?
+
+Halt the step and surface `requiredScope` in the Zapier error message.
+Operators can resume the key or update scopes in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
 ### Where are every Xquik error code and recovery step documented?
 
 Check the full status matrix in the [X API error handling guide](/guides/error-handling).
+Review bucket quotas and headers in the [rate limits guide](/guides/rate-limits).
 
 </section>
 
@@ -133,5 +374,8 @@ Check the full status matrix in the [X API error handling guide](/guides/error-h
 - [Zapier result handoff](/guides/zapier-result-handoff)
 - [Monitor event REST hook](/guides/zapier-monitor-rest-hook)
 - [X API error handling](/guides/error-handling)
+- [Rate limits and 429 recovery](/guides/rate-limits)
+- [Xquik API keys](https://dashboard.xquik.com/en/api-keys)
+- [Xquik webhooks](https://dashboard.xquik.com/en/webhooks)
 
 </section>
