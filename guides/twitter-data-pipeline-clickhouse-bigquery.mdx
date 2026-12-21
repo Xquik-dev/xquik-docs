@@ -104,19 +104,19 @@ CREATE TABLE IF NOT EXISTS x_tweets_raw (
   tweet_text String,
   tweet_url String,
   tweet_created_at DateTime64(3, 'UTC'),
-  like_count UInt64,
-  retweet_count UInt64,
-  reply_count UInt64,
-  quote_count UInt64,
-  view_count UInt64,
-  bookmark_count UInt64,
+  like_count Nullable(UInt64),
+  retweet_count Nullable(UInt64),
+  reply_count Nullable(UInt64),
+  quote_count Nullable(UInt64),
+  view_count Nullable(UInt64),
+  bookmark_count Nullable(UInt64),
   source_lane LowCardinality(String),
   extraction_id String,
   stream_event_id String,
   ingested_at DateTime64(3, 'UTC') DEFAULT now64(3)
 )
 ENGINE = ReplacingMergeTree(ingested_at)
-ORDER BY (author_id, tweet_id);
+ORDER BY (author_id, tweet_id, source_lane);
 
 CREATE TABLE IF NOT EXISTS x_webhook_dedupe (
   webhook_id String,
@@ -154,17 +154,27 @@ CREATE TABLE IF NOT EXISTS analytics.x_tweets_silver (
 )
 CLUSTER BY author_id, tweet_id;
 
+CREATE TABLE IF NOT EXISTS analytics.x_tweets_staging
+LIKE analytics.x_tweets_silver;
+
 MERGE analytics.x_tweets_silver AS target
-USING analytics.x_tweets_staging AS src
+USING (
+  SELECT *
+  FROM analytics.x_tweets_staging
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY tweet_id
+    ORDER BY ingested_at DESC
+  ) = 1
+) AS src
 ON target.tweet_id = src.tweet_id
 WHEN MATCHED AND src.ingested_at >= target.ingested_at THEN
   UPDATE SET
-    like_count = src.like_count,
-    retweet_count = src.retweet_count,
-    reply_count = src.reply_count,
-    quote_count = src.quote_count,
-    view_count = src.view_count,
-    bookmark_count = src.bookmark_count,
+    like_count = COALESCE(src.like_count, target.like_count),
+    retweet_count = COALESCE(src.retweet_count, target.retweet_count),
+    reply_count = COALESCE(src.reply_count, target.reply_count),
+    quote_count = COALESCE(src.quote_count, target.quote_count),
+    view_count = COALESCE(src.view_count, target.view_count),
+    bookmark_count = COALESCE(src.bookmark_count, target.bookmark_count),
     ingested_at = src.ingested_at
 WHEN NOT MATCHED THEN
   INSERT ROW;
@@ -198,16 +208,16 @@ MERGE INTO x_tweets_silver AS target
 USING (
   SELECT
     raw_payload:tweet_id::STRING AS tweet_id,
-    raw_payload:x_user_id::STRING AS author_id,
-    raw_payload:x_username::STRING AS author_username,
+    COALESCE(raw_payload:author_id::STRING, raw_payload:x_user_id::STRING) AS author_id,
+    COALESCE(raw_payload:author_username::STRING, raw_payload:x_username::STRING) AS author_username,
     raw_payload:tweet_text::STRING AS tweet_text,
     TRY_TO_TIMESTAMP_TZ(raw_payload:tweet_created_at::STRING) AS tweet_created_at,
-    COALESCE(raw_payload:like_count::NUMBER, 0) AS like_count,
-    COALESCE(raw_payload:retweet_count::NUMBER, 0) AS retweet_count,
-    COALESCE(raw_payload:reply_count::NUMBER, 0) AS reply_count,
-    COALESCE(raw_payload:quote_count::NUMBER, 0) AS quote_count,
-    COALESCE(raw_payload:view_count::NUMBER, 0) AS view_count,
-    COALESCE(raw_payload:bookmark_count::NUMBER, 0) AS bookmark_count,
+    raw_payload:like_count::NUMBER AS like_count,
+    raw_payload:retweet_count::NUMBER AS retweet_count,
+    raw_payload:reply_count::NUMBER AS reply_count,
+    raw_payload:quote_count::NUMBER AS quote_count,
+    raw_payload:view_count::NUMBER AS view_count,
+    raw_payload:bookmark_count::NUMBER AS bookmark_count,
     ingested_at
   FROM x_tweets_bronze
   QUALIFY ROW_NUMBER() OVER (
@@ -216,13 +226,13 @@ USING (
   ) = 1
 ) AS src
 ON target.tweet_id = src.tweet_id
-WHEN MATCHED THEN UPDATE SET
-  target.like_count = src.like_count,
-  target.retweet_count = src.retweet_count,
-  target.reply_count = src.reply_count,
-  target.quote_count = src.quote_count,
-  target.view_count = src.view_count,
-  target.bookmark_count = src.bookmark_count,
+WHEN MATCHED AND src.ingested_at >= target.ingested_at THEN UPDATE SET
+  target.like_count = COALESCE(src.like_count, target.like_count),
+  target.retweet_count = COALESCE(src.retweet_count, target.retweet_count),
+  target.reply_count = COALESCE(src.reply_count, target.reply_count),
+  target.quote_count = COALESCE(src.quote_count, target.quote_count),
+  target.view_count = COALESCE(src.view_count, target.view_count),
+  target.bookmark_count = COALESCE(src.bookmark_count, target.bookmark_count),
   target.ingested_at = src.ingested_at
 WHEN NOT MATCHED THEN INSERT VALUES (
   src.tweet_id, src.author_id, src.author_username, src.tweet_text,
@@ -235,7 +245,8 @@ WHEN NOT MATCHED THEN INSERT VALUES (
 
 {"\n"}
 
-ClickHouse queries deduplicated rows with `FINAL` or `argMax(like_count, ingested_at)` grouped by `tweet_id`.
+ClickHouse queries deduplicated rows with `argMax(like_count, ingested_at)` grouped by `tweet_id`, skipping `NULL` webhook metrics automatically.
+Keep `source_lane` in the ClickHouse `ORDER BY` key so webhook events never overwrite backfilled metric rows.
 BigQuery and Snowflake load NDJSON into staging tables and upsert with `MERGE` so repeated runs stay idempotent.
 
 </section>
@@ -301,7 +312,7 @@ while True:
         timeout=30,
     ).json()
     status = poll["job"]["status"]
-    if status in {"completed", "failed", "cancelled"}:
+    if status in {"completed", "failed", "canceled"}:
         if status != "completed":
             raise RuntimeError(f"Extraction ended with status={status}")
         break
@@ -348,7 +359,11 @@ while True:
         )
     if lines:
         insert_resp = requests.post(
-            f"{CLICKHOUSE_URL}/?query=INSERT%20INTO%20x_tweets_raw%20FORMAT%20JSONEachRow",
+            f"{CLICKHOUSE_URL}/",
+            params={
+                "query": "INSERT INTO x_tweets_raw FORMAT JSONEachRow",
+                "date_time_input_format": "best_effort",
+            },
             data=("\n".join(lines) + "\n").encode("utf-8"),
             headers={"Content-Type": "application/x-ndjson"},
             timeout=60,
@@ -409,9 +424,30 @@ do {
   const page = await fetch(`${apiBase}/extractions/${created.id}?${qs}`, { headers }).then((r) =>
     r.json(),
   );
+  const ingestedAt = new Date().toISOString();
   for (const row of page.results ?? []) {
     ndjsonLines.push(
-      JSON.stringify({ ...row, source_lane: "extraction", extraction_id: created.id }),
+      JSON.stringify({
+        tweet_id: row.tweet_id ?? "",
+        author_id: row.x_user_id ?? "",
+        author_username: row.x_username ?? "",
+        author_display_name: row.x_display_name ?? "",
+        author_followers: row.x_followers_count ?? null,
+        author_verified: Boolean(row.x_verified),
+        tweet_text: row.tweet_text ?? "",
+        tweet_url: row.tweet_url ?? "",
+        tweet_created_at: row.tweet_created_at ?? null,
+        like_count: row.like_count ?? null,
+        retweet_count: row.retweet_count ?? null,
+        reply_count: row.reply_count ?? null,
+        quote_count: row.quote_count ?? null,
+        view_count: row.view_count ?? null,
+        bookmark_count: row.bookmark_count ?? null,
+        source_lane: "extraction",
+        extraction_id: created.id,
+        stream_event_id: "",
+        ingested_at: ingestedAt,
+      }),
     );
   }
   cursor = page.hasMore ? page.nextCursor : undefined;
@@ -422,12 +458,36 @@ process.stdout.write(`Wrote ${ndjsonLines.length} NDJSON rows for BigQuery or Sn
 ```
 
 ```bash cURL
-# Export finished extraction rows for zero credits, or page JSON with limit=10000.
-curl -sS "https://xquik.com/api/v1/extractions/a1b2c3d4-e5f6-7890-abcd-ef1234567890?limit=10000&fieldStyle=snake_case" \
-  -H "x-api-key: xq_your_api_key_here" \
-  | jq -c '.results[]' > x_tweets_page.ndjson
+JOB_ID="a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+INGESTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
-# Load NDJSON straight into BigQuery or ClickHouse.
+# Page stored extraction rows for zero credits and map to the BigQuery staging schema.
+curl -sS "https://xquik.com/api/v1/extractions/${JOB_ID}?limit=10000&fieldStyle=snake_case" \
+  -H "x-api-key: xq_your_api_key_here" \
+  | jq -c --arg job_id "$JOB_ID" --arg ingested_at "$INGESTED_AT" '.results[] | {
+      tweet_id,
+      author_id: .x_user_id,
+      author_username: .x_username,
+      author_display_name: .x_display_name,
+      author_followers: .x_followers_count,
+      author_verified: (.x_verified // false),
+      tweet_text,
+      tweet_url,
+      tweet_created_at,
+      like_count,
+      retweet_count,
+      reply_count,
+      quote_count,
+      view_count,
+      bookmark_count,
+      source_lane: "extraction",
+      extraction_id: $job_id,
+      stream_event_id: "",
+      ingested_at: $ingested_at
+    }' > x_tweets_page.ndjson
+
+# Clear staging and load NDJSON into the pre-created analytics.x_tweets_staging table.
+bq query --use_legacy_sql=false "TRUNCATE TABLE analytics.x_tweets_staging"
 bq load --source_format=NEWLINE_DELIMITED_JSON analytics.x_tweets_staging x_tweets_page.ndjson
 ```
 
@@ -501,16 +561,24 @@ export function normalizeWebhookToWarehouseRow(payload: {
     author_username: String(author["username"] ?? ""),
     tweet_text: String(tweet["text"] ?? ""),
     tweet_created_at: String(tweet["createdAt"] ?? payload.occurredAt ?? ""),
+    like_count: null,
+    retweet_count: null,
+    reply_count: null,
+    quote_count: null,
+    view_count: null,
+    bookmark_count: null,
     source_lane: "webhook",
     extraction_id: "",
     stream_event_id: payload.streamEventId,
     delivery_id: payload.deliveryId ?? "",
     occurred_at: payload.occurredAt ?? "",
+    ingested_at: new Date().toISOString(),
   };
 }
 ```
 
 ```python Python
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
@@ -555,11 +623,18 @@ def to_ndjson_row(raw_body: bytes) -> str | None:
         "author_username": str(author.get("username") or ""),
         "tweet_text": str(data.get("text") or ""),
         "tweet_created_at": data.get("createdAt") or event.get("occurredAt"),
+        "like_count": None,
+        "retweet_count": None,
+        "reply_count": None,
+        "quote_count": None,
+        "view_count": None,
+        "bookmark_count": None,
         "source_lane": "webhook",
         "extraction_id": "",
         "stream_event_id": str(event["streamEventId"]),
         "delivery_id": str(event.get("deliveryId") or ""),
         "occurred_at": event.get("occurredAt"),
+        "ingested_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     })
 ```
 
@@ -598,13 +673,13 @@ Compare three continuous warehouse ingestion volumes across official X API pay-p
 
 | Monthly warehouse workload                         | Monthly credits | Official X API cost | Xquik PAYG value | Optimal Xquik plan                       |
 | -------------------------------------------------- | --------------- | ------------------- | ---------------- | ---------------------------------------- |
-| 100k extracted tweets + 2 active 1-second monitors | 143,200         | USD 500.00+         | USD 21.48        | Starter USD 20 + USD 0.48 PAYG           |
+| 100k extracted tweets + 2 active 1-second monitors | 143,200         | USD 500.00+         | USD 21.48        | PAYG USD 21.48 (or Starter + USD 10 min) |
 | 1M extracted tweets + 10 active 1-second monitors  | 1,216,000       | USD 5,000.00+       | USD 182.40       | Pro USD 99 + USD 66.90 PAYG (USD 165.90) |
 | 5M extracted tweets + 25 active 1-second monitors  | 5,540,000       | Enterprise required | USD 831.00       | Business USD 199 + PAYG top-ups          |
 
 {"\n"}
 
-Create a dedicated pipeline API key with `monthlyBudgetCredits` via `POST /api/v1/api-keys`.
+Create a dedicated pipeline API key with `monthlyBudgetCredits` on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) in the dashboard.
 That cap prevents a runaway backfill script from draining your account balance.
 Check [Twitter API cost calculator](/guides/twitter-api-cost-calculator-guide) for full plan crossover math.
 
@@ -622,8 +697,8 @@ Use `GET /api/v1/x/tweets/search` when an application needs synchronous pages di
 
 ### How does ClickHouse deduplicate Xquik webhook retries and extraction overlaps?
 
-Use `ReplacingMergeTree(ingested_at)` ordered by `(author_id, tweet_id)` for tweet rows and `(webhook_id, delivery_id, stream_event_id)` for delivery logs.
-Query with `FINAL` or `argMax` by `ingested_at` so duplicate rows from backfills and 30-day webhook retries collapse to the latest snapshot.
+Use `ReplacingMergeTree(ingested_at)` ordered by `(author_id, tweet_id, source_lane)` for tweet rows and `(webhook_id, delivery_id, stream_event_id)` for delivery logs.
+Query with `argMax(like_count, ingested_at)` grouped by `tweet_id` so `NULL` webhook metrics never overwrite backfilled counts.
 
 ### Can I stream Xquik monitor events into a warehouse inside a private VPC?
 
