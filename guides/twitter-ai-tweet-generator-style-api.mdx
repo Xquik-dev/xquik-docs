@@ -290,7 +290,7 @@ async function saveJsonAtomically(filePath: string, data: Record<string, string>
   await rename(tmpPath, filePath);
 }
 
-async function loadOrCreateKey(storePath: string, jobId: string): Promise<string> {
+async function readKeyStore(storePath: string): Promise<Record<string, string>> {
   let raw: string | null = null;
   try {
     raw = await readFile(storePath, "utf8");
@@ -311,7 +311,11 @@ async function loadOrCreateKey(storePath: string, jobId: string): Promise<string
       store[key] = value;
     }
   }
+  return store;
+}
 
+async function loadOrCreateKey(storePath: string, jobId: string): Promise<string> {
+  const store = await readKeyStore(storePath);
   const existing = store[jobId];
   if (existing !== undefined) return existing;
 
@@ -319,6 +323,13 @@ async function loadOrCreateKey(storePath: string, jobId: string): Promise<string
   store[jobId] = freshKey;
   await saveJsonAtomically(storePath, store);
   return freshKey;
+}
+
+async function dropKey(storePath: string, jobId: string): Promise<void> {
+  const store = await readKeyStore(storePath);
+  if (store[jobId] === undefined) return;
+  delete store[jobId];
+  await saveJsonAtomically(storePath, store);
 }
 
 async function generateAndSaveDraft(topic: string, styleUsername: string): Promise<SavedDraft> {
@@ -357,33 +368,49 @@ async function publishApprovedPost(
   draft: SavedDraft,
   keyStorePath = "publish-keys.json",
 ): Promise<PublishOutcome> {
-  const idempotencyKey = await loadOrCreateKey(keyStorePath, `${account}:draft:${draft.id}`);
+  const storeKey = `${account}:draft:${draft.id}`;
+  const idempotencyKey = await loadOrCreateKey(keyStorePath, storeKey);
   const res = await fetch("https://xquik.com/api/v1/x/tweets", {
     method: "POST",
     headers: { ...headers, "Idempotency-Key": idempotencyKey },
     body: JSON.stringify({ account, text: draft.text }),
   });
-  if (!res.ok) {
-    const errBody = await res.text();
-    throw new Error(`Publish failed (${res.status}): ${errBody}`);
-  }
-
-  const payload = (await res.json()) as {
-    writeActionId: string;
-    terminal: boolean;
-    status: string;
+  const rawBody = await res.text();
+  let payload: {
+    writeActionId?: string;
+    terminal?: boolean;
+    safeToRetry?: boolean;
+    status?: string;
     error?: string;
     tweetId?: string;
     result?: { id?: string } | null;
-  };
+  } | null = null;
+  try {
+    payload = JSON.parse(rawBody) as typeof payload;
+  } catch {
+    // Keep the saved key when the response is not JSON.
+  }
+
+  if (!res.ok) {
+    if (payload?.terminal === true && payload.safeToRetry === true) {
+      await dropKey(keyStorePath, storeKey);
+    }
+    throw new Error(`Publish failed (${res.status}): ${rawBody}`);
+  }
+  if (!payload) {
+    throw new Error(`Publish returned non-JSON body (${res.status}): ${rawBody}`);
+  }
   if (payload.terminal && payload.status !== "success") {
+    if (payload.safeToRetry === true) {
+      await dropKey(keyStorePath, storeKey);
+    }
     const detail = payload.error ?? "unknown";
     throw new Error(`Publish action ${payload.writeActionId} ${payload.status}: ${detail}`);
   }
   return {
-    writeActionId: payload.writeActionId,
-    status: payload.status,
-    terminal: payload.terminal,
+    writeActionId: payload.writeActionId ?? "",
+    status: payload.status ?? "unknown",
+    terminal: Boolean(payload.terminal),
     tweetId: payload.result?.id ?? payload.tweetId ?? null,
   };
 }
@@ -396,9 +423,11 @@ console.log({ draftId: draft.id, ...published });
 
 </CodeGroup>
 
-Persist each post's UUID v4 `Idempotency-Key` before calling `POST /api/v1/x/tweets`, and reuse that exact key on retries.
+Persist each post's UUID v4 `Idempotency-Key` before calling `POST /api/v1/x/tweets`.
+Keep that key after timeouts, `202` responses, or `safeToRetry: false`.
+Remove the saved key and use a fresh UUID v4 when the API returns `terminal: true` and `safeToRetry: true`.
 Xquik deduplicates write requests by `Idempotency-Key` for 90 days so a timed-out client never double-posts.
-Save unapproved posts in `POST /api/v1/drafts` at 0 credits until human review completes.
+Save unapproved posts in `POST /api/v1/drafts` at 0 credits, and retry with the same saved draft ID.
 If a connected X account needs a fresh sign-in before writing, Xquik bills an extra 10 credits for that sign-in.
 
 </section>

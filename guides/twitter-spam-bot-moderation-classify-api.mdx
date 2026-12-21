@@ -186,9 +186,10 @@ interface ClassifiedRow {
 }
 
 interface WriteActionResponse {
-  writeActionId: string;
-  status: string;
-  terminal: boolean;
+  writeActionId?: string;
+  status?: string;
+  terminal?: boolean;
+  safeToRetry?: boolean;
   error?: string;
 }
 
@@ -198,7 +199,7 @@ async function saveJsonAtomically(filePath: string, data: Record<string, string>
   await rename(tmpPath, filePath);
 }
 
-async function loadOrCreateKey(storePath: string, entryKey: string): Promise<string> {
+async function readKeyStore(storePath: string): Promise<Record<string, string>> {
   let raw: string | null = null;
   try {
     raw = await readFile(storePath, "utf8");
@@ -219,7 +220,11 @@ async function loadOrCreateKey(storePath: string, entryKey: string): Promise<str
       store[key] = value;
     }
   }
+  return store;
+}
 
+async function loadOrCreateKey(storePath: string, entryKey: string): Promise<string> {
+  const store = await readKeyStore(storePath);
   const existing = store[entryKey];
   if (existing !== undefined) return existing;
 
@@ -227,6 +232,13 @@ async function loadOrCreateKey(storePath: string, entryKey: string): Promise<str
   store[entryKey] = freshKey;
   await saveJsonAtomically(storePath, store);
   return freshKey;
+}
+
+async function dropKey(storePath: string, entryKey: string): Promise<void> {
+  const store = await readKeyStore(storePath);
+  if (store[entryKey] === undefined) return;
+  delete store[entryKey];
+  await saveJsonAtomically(storePath, store);
 }
 
 async function moderateReplies(
@@ -275,18 +287,33 @@ async function moderateReplies(
     if (seenAuthors.has(authorId)) continue;
     seenAuthors.add(authorId);
 
-    const idempotencyKey = await loadOrCreateKey(keyStorePath, `${actingAccount}:${authorId}`);
+    const storeKey = `${actingAccount}:${authorId}`;
+    const idempotencyKey = await loadOrCreateKey(keyStorePath, storeKey);
     const blockRes = await fetch(`https://xquik.com/api/v1/x/users/${authorId}/block`, {
       method: "POST",
       headers: { ...headers, "Idempotency-Key": idempotencyKey },
       body: JSON.stringify({ account: actingAccount }),
     });
-    if (!blockRes.ok) {
-      const errBody = await blockRes.text();
-      throw new Error(`Block failed for ${authorId} (${blockRes.status}): ${errBody}`);
+    const rawBody = await blockRes.text();
+    let action: WriteActionResponse | null = null;
+    try {
+      action = JSON.parse(rawBody) as WriteActionResponse;
+    } catch {
+      // Keep the saved key when the response is not JSON.
     }
-    const action = (await blockRes.json()) as WriteActionResponse;
+    if (!blockRes.ok) {
+      if (action?.terminal === true && action.safeToRetry === true) {
+        await dropKey(keyStorePath, storeKey);
+      }
+      throw new Error(`Block failed for ${authorId} (${blockRes.status}): ${rawBody}`);
+    }
+    if (!action) {
+      throw new Error(`Block returned non-JSON body for ${authorId} (${blockRes.status}): ${rawBody}`);
+    }
     if (action.terminal && action.status !== "success") {
+      if (action.safeToRetry === true) {
+        await dropKey(keyStorePath, storeKey);
+      }
       const detail = action.error ?? "unknown";
       throw new Error(`Block action ${action.writeActionId} ${action.status}: ${detail}`);
     }
@@ -333,7 +360,9 @@ print("Hidden replies found", len(hidden_res.json().get("tweets", [])))
 
 Keep your spam thresholds conservative before automating `POST /api/v1/x/users/{id}/block` or `POST /api/v1/x/users/{id}/mute`.
 Send uncertain rows (`scam_probability` between `0.50` and `0.85`) to a human review queue instead of blocking automatically.
-Persist each write's UUID v4 `Idempotency-Key` before sending, and poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`.
+Persist each write's UUID v4 `Idempotency-Key` before sending, and keep it after timeouts, `202` responses, or `safeToRetry: false`.
+Remove the saved key and create a fresh UUID v4 when the API returns `terminal: true` and `safeToRetry: true`.
+Poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`.
 
 </section>
 
