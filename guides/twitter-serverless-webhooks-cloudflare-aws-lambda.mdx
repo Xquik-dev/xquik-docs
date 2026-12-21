@@ -30,7 +30,8 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 Deploy zero-server X (Twitter) webhook receivers and scheduled scrapers on Cloudflare Workers and AWS Lambda.
 You will verify `X-Xquik-Signature` over raw bytes with an explicit empty-secret guard, block replayed nonces, and deduplicate atomically in PostgreSQL or Redis Lua.
 You will also run scheduled serverless extractions and enrich alerts with single-post lookups.
-Public reads and 1-second monitors need only an API key or prepaid guest wallet.
+Public reads need only an API key or a prepaid guest wallet.
+Monitors, webhooks, and extractions require an Xquik account API key, not a guest wallet.
 Connected X accounts serve only posting and write actions.
 
 Xquik is the cheapest X (Twitter) API and scraper per unique, delivered, filter-matching result.
@@ -83,6 +84,7 @@ Official X API bills USD 5.00 per 1,000 posts and USD 10.00 per 1,000 users, ver
 Create API keys and set `monthlyBudgetCredits` caps in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 The `/api/v1/api-keys` routes accept only dashboard sessions (`cookieSession`), never `x-api-key` and never MCP.
 Accountless read workers can use prepaid [guest wallets](/guides/guest-wallets) across all 93 paid-read routes.
+Monitors, webhooks, and extractions require an Xquik account API key.
 Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` covers only the 21 fixed-price GET routes.
 
 </section>
@@ -92,7 +94,7 @@ Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` covers only the 21 fixed
 ## Step 1. Deploy a Cloudflare worker webhook receiver
 
 Cloudflare Workers use Web Crypto `crypto.subtle` and accept unparsed bytes via `request.arrayBuffer()`.
-Guard empty secrets explicitly, verify `<timestamp>.<nonce>.<rawBody>`, and deduplicate `deliveryId` and `streamEventId` atomically in D1 SQLite or Upstash Redis.
+Guard empty secrets explicitly, verify `<timestamp>.<nonce>.<rawBody>`, enqueue alerts before recording `webhook_inbox`, and deduplicate on `streamEventId` in your consumer.
 
 <CodeGroup>
 
@@ -192,7 +194,27 @@ export default {
       return new Response("Missing idempotency fields", { status: 400 });
     }
 
-    const inboxInsert = await env.DB.prepare(
+    const existing = await env.DB.prepare(
+      `SELECT 1 AS found FROM webhook_inbox
+       WHERE (webhook_id = ? AND delivery_id = ?) OR stream_event_id = ?
+       LIMIT 1`,
+    )
+      .bind(env.XQUIK_WEBHOOK_ID, event.deliveryId, event.streamEventId)
+      .first<{ found: number }>();
+
+    if (existing) {
+      return new Response("Duplicate accepted", { status: 200 });
+    }
+
+    await env.ALERT_QUEUE.send({
+      deliveryId: event.deliveryId,
+      streamEventId: event.streamEventId,
+      eventType: event.eventType,
+      occurredAt: event.occurredAt ?? "",
+      tweetId: event.data?.id ?? null,
+    });
+
+    await env.DB.prepare(
       `INSERT INTO webhook_inbox (webhook_id, delivery_id, stream_event_id, event_type, occurred_at)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT DO NOTHING`,
@@ -206,16 +228,6 @@ export default {
       )
       .run();
 
-    if ((inboxInsert.meta.changes ?? 0) === 0) {
-      return new Response("Duplicate accepted", { status: 200 });
-    }
-
-    await env.ALERT_QUEUE.send({
-      deliveryId: event.deliveryId,
-      streamEventId: event.streamEventId,
-      eventType: event.eventType,
-      tweetId: event.data?.id ?? null,
-    });
     return new Response("Accepted", { status: 202 });
   },
 };
@@ -244,6 +256,8 @@ CREATE TABLE IF NOT EXISTS webhook_inbox (
 
 {"\n"}
 
+Enqueue before inserting into `webhook_inbox` so a queue failure never marks an undelivered event as a duplicate.
+Deduplicate on `streamEventId` in the queue consumer because Cloudflare Queues delivers at least once.
 Keep `webhook_inbox` rows for at least 30 days to match Xquik's 30-day delivery retry window.
 Clean expired `webhook_nonces` rows on a Cloudflare Cron Trigger every hour.
 
@@ -267,12 +281,15 @@ const FIVE_MINUTES_MS = 5 * 60 * 1000;
 const NONCE_TTL_SECONDS = 300;
 const THIRTY_DAYS_SECONDS = 30 * 24 * 60 * 60;
 
-const CLAIM_DELIVERY_SCRIPT = `
-if redis.call("EXISTS", KEYS[1]) == 1 then return "duplicate_delivery" end
+const CLAIM_AND_QUEUE_EVENT_SCRIPT = `
+if redis.call("EXISTS", KEYS[1]) == 1 then
+  return "duplicate_delivery"
+end
 if redis.call("EXISTS", KEYS[2]) == 1 then
   redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
   return "duplicate_event"
 end
+redis.call("RPUSH", KEYS[3], ARGV[2])
 redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
 redis.call("SET", KEYS[2], "1", "EX", ARGV[1])
 return "process"
@@ -332,6 +349,8 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     eventType?: string;
     deliveryId?: string;
     streamEventId?: string;
+    occurredAt?: string;
+    data?: Record<string, unknown>;
   };
   if (payload.eventType === "webhook.test") {
     return { statusCode: 200, body: "Test accepted" };
@@ -340,9 +359,13 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     return { statusCode: 400, body: "Missing idempotency fields" };
   }
 
-  const dedupe = await redis.eval(CLAIM_DELIVERY_SCRIPT, {
-    keys: [`webhook:${webhookId}:delivery:${payload.deliveryId}`, `event:${payload.streamEventId}`],
-    arguments: [String(THIRTY_DAYS_SECONDS)],
+  const dedupe = await redis.eval(CLAIM_AND_QUEUE_EVENT_SCRIPT, {
+    keys: [
+      `{webhooks}:${webhookId}:delivery:${payload.deliveryId}`,
+      `{webhooks}:event:${payload.streamEventId}`,
+      "{webhooks}:queue",
+    ],
+    arguments: [String(THIRTY_DAYS_SECONDS), JSON.stringify(payload)],
   });
   if (dedupe !== "process") {
     return { statusCode: 200, body: String(dedupe) };
@@ -369,8 +392,9 @@ RETURNING delivery_id;
 
 {"\n"}
 
-On Redis Cluster, share a hash tag across both keys or store the inbox in PostgreSQL.
-Keep Lambda processing under 10 seconds by offloading tweet enrichment or database writes to SQS.
+The Lua script claims both keys and pushes the event onto `{webhooks}:queue` in one atomic step.
+The fixed `{webhooks}` hash tag keeps all three keys in one Redis Cluster slot without breaking cross-endpoint dedupe.
+Offload tweet enrichment and database writes to a queue consumer so Lambda responds within 10 seconds.
 
 </section>
 
@@ -417,6 +441,11 @@ export async function runScheduledExtraction(query: string, idempotencyKey = ran
       resultsLimit: 1000,
     }),
   });
+  if (!estimateRes.ok) {
+    throw new Error(
+      `Extraction estimate failed with HTTP ${estimateRes.status}: ${await estimateRes.text()}`,
+    );
+  }
   const estimate = (await estimateRes.json()) as { allowed?: boolean };
   if (!estimate.allowed) {
     throw new Error("Insufficient credits for scheduled extraction.");
@@ -435,21 +464,40 @@ export async function runScheduledExtraction(query: string, idempotencyKey = ran
       resultsLimit: 1000,
     }),
   });
-  const started = (await startRes.json()) as { id: string };
+  if (!startRes.ok) {
+    throw new Error(
+      `Extraction start failed with HTTP ${startRes.status}: ${await startRes.text()}`,
+    );
+  }
+  const started = (await startRes.json()) as { id?: string };
+  if (!started.id) {
+    throw new Error("Extraction start response missing job id.");
+  }
 
   for (let attempt = 0; attempt < 60; attempt += 1) {
     const statusRes = await fetch(`${API_BASE}/extractions/${started.id}?limit=1&wait=10`, {
       headers: { "x-api-key": API_KEY },
     });
-    const statusPage = (await statusRes.json()) as { job: { status: string } };
-    if (statusPage.job.status === "completed") {
+    if (!statusRes.ok) {
+      throw new Error(
+        `Extraction status failed with HTTP ${statusRes.status}: ${await statusRes.text()}`,
+      );
+    }
+    const statusPage = (await statusRes.json()) as { job?: { status?: string } };
+    const jobStatus = statusPage.job?.status;
+    if (jobStatus === "completed") {
       const exportRes = await fetch(`${API_BASE}/extractions/${started.id}/export?format=json`, {
         headers: { "x-api-key": API_KEY },
       });
+      if (!exportRes.ok) {
+        throw new Error(
+          `Extraction export failed with HTTP ${exportRes.status}: ${await exportRes.text()}`,
+        );
+      }
       return exportRes.text();
     }
-    if (statusPage.job.status === "failed" || statusPage.job.status === "canceled") {
-      throw new Error(`Extraction ended with status ${statusPage.job.status}`);
+    if (jobStatus === "failed" || jobStatus === "canceled") {
+      throw new Error(`Extraction ended with status ${jobStatus}`);
     }
   }
   throw new Error("Extraction polling timed out.");

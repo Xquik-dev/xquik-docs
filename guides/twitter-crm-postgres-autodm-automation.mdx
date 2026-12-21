@@ -5,7 +5,7 @@ description: "Automate X (Twitter) CRM sync, PostgreSQL event storage, and appro
 keywords:
   [
     "twitter crm",
-    "export twitter ads to postgresql",
+    "export twitter data to postgresql",
     "auto dm twitter",
     "auto dm message twitter",
     "automated twitter messages",
@@ -28,7 +28,8 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 Build an event-driven X (Twitter) CRM pipeline backed by PostgreSQL, signed webhooks, bulk extractions, and approval-gated direct messages.
 You will persist webhook events atomically with `ON CONFLICT DO NOTHING`, sync follower snapshots into PostgreSQL, draft replies with Compose, and send idempotent DMs.
-Public reads, extractions, and 1-second monitors need only an API key or prepaid guest wallet.
+Public reads need only an API key or a prepaid guest wallet.
+Monitors, webhooks, extractions, and Compose require an Xquik account API key, not a guest wallet.
 Connected X accounts serve only posting and write actions.
 
 Xquik is the cheapest X (Twitter) API and scraper per unique, delivered, filter-matching result.
@@ -67,20 +68,22 @@ Every CRM integration stays audit-safe when PostgreSQL holds stable X user IDs, 
 {"\n"}
 
 Compare December 2026 CRM sync costs between Xquik and Official X API pay-per-usage.
-Official X API bills USD 5.00 per 1,000 posts and USD 10.00 per 1,000 user reads, verified on 2026-12-21 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
+Official X API bills USD 5.00 per 1,000 posts, USD 10.00 per 1,000 user reads, and USD 0.015 per DM request.
+Rates were verified on 2026-12-21 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
 
 | Monthly CRM workload      | Official X API pay-per-usage | Xquik PAYG (USD 0.15/1k) | Xquik Business (USD 0.119/1k) |
 | ------------------------- | ---------------------------- | ------------------------ | ----------------------------- |
 | 10,000 follower profiles  | USD 100.00                   | USD 1.50                 | USD 1.19                      |
 | 100,000 follower profiles | USD 1,000.00                 | USD 15.00                | USD 11.92                     |
 | 100,000 mention tweets    | USD 500.00                   | USD 15.00                | USD 11.92                     |
-| 1,000 approved DMs        | Rate-limited X tier          | USD 1.50 (10,000 cr)     | USD 1.19 (10,000 cr)          |
+| 1,000 approved DMs        | USD 15.00                    | USD 1.50 (10,000 cr)     | USD 1.19 (10,000 cr)          |
 
 {"\n"}
 
 Create API keys and set `monthlyBudgetCredits` caps in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 The `/api/v1/api-keys` routes accept only dashboard sessions (`cookieSession`), never `x-api-key` and never MCP.
 Accountless read workers can use prepaid [guest wallets](/guides/guest-wallets) across all 93 eligible paid-read routes.
+Monitors, webhooks, extractions, and Compose require an Xquik account API key.
 Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` covers only the 21 fixed-price GET routes.
 
 </section>
@@ -232,21 +235,28 @@ export async function ingestCrmWebhook(
 
 ```javascript Redis Lua atomic dedupe
 const THIRTY_DAYS_SECONDS = 30 * 24 * 60 * 60;
-const CLAIM_DELIVERY_AND_EVENT = `
-if redis.call("EXISTS", KEYS[1]) == 1 then return "duplicate_delivery" end
+const CLAIM_AND_QUEUE_EVENT_SCRIPT = `
+if redis.call("EXISTS", KEYS[1]) == 1 then
+  return "duplicate_delivery"
+end
 if redis.call("EXISTS", KEYS[2]) == 1 then
   redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
   return "duplicate_event"
 end
+redis.call("RPUSH", KEYS[3], ARGV[2])
 redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
 redis.call("SET", KEYS[2], "1", "EX", ARGV[1])
 return "process"
 `;
 
-export async function claimDeliveryAndEvent(redis, webhookId, deliveryId, streamEventId) {
-  return redis.eval(CLAIM_DELIVERY_AND_EVENT, {
-    keys: [`webhook:${webhookId}:delivery:${deliveryId}`, `event:${streamEventId}`],
-    arguments: [String(THIRTY_DAYS_SECONDS)],
+export async function claimAndQueueEvent(redis, webhookId, event) {
+  return redis.eval(CLAIM_AND_QUEUE_EVENT_SCRIPT, {
+    keys: [
+      `{webhooks}:${webhookId}:delivery:${event.deliveryId}`,
+      `{webhooks}:event:${event.streamEventId}`,
+      "{webhooks}:queue",
+    ],
+    arguments: [String(THIRTY_DAYS_SECONDS), JSON.stringify(event)],
   });
 }
 ```
@@ -302,6 +312,11 @@ export async function syncFollowersToPostgres(
     headers: { "x-api-key": API_KEY, "Content-Type": "application/json" },
     body: JSON.stringify({ toolType: "follower_explorer", targetUsername }),
   });
+  if (!estimateRes.ok) {
+    throw new Error(
+      `Extraction estimate failed with HTTP ${estimateRes.status}: ${await estimateRes.text()}`,
+    );
+  }
   const estimate = (await estimateRes.json()) as { allowed?: boolean };
   if (!estimate.allowed) throw new Error("Insufficient credits for follower extraction.");
 
@@ -314,16 +329,28 @@ export async function syncFollowersToPostgres(
     },
     body: JSON.stringify({ toolType: "follower_explorer", targetUsername }),
   });
-  const started = (await startRes.json()) as { id: string };
+  if (!startRes.ok) {
+    throw new Error(
+      `Extraction start failed with HTTP ${startRes.status}: ${await startRes.text()}`,
+    );
+  }
+  const started = (await startRes.json()) as { id?: string };
+  if (!started.id) throw new Error("Extraction start response missing job id.");
 
   while (true) {
     const statusRes = await fetch(`${API_BASE}/extractions/${started.id}?limit=1&wait=10`, {
       headers: { "x-api-key": API_KEY },
     });
-    const statusPage = (await statusRes.json()) as { job: { status: string } };
-    if (statusPage.job.status === "completed") break;
-    if (statusPage.job.status === "failed" || statusPage.job.status === "canceled") {
-      throw new Error(`Follower extraction ended with status ${statusPage.job.status}`);
+    if (!statusRes.ok) {
+      throw new Error(
+        `Extraction status failed with HTTP ${statusRes.status}: ${await statusRes.text()}`,
+      );
+    }
+    const statusPage = (await statusRes.json()) as { job?: { status?: string } };
+    const jobStatus = statusPage.job?.status;
+    if (jobStatus === "completed") break;
+    if (jobStatus === "failed" || jobStatus === "canceled") {
+      throw new Error(`Follower extraction ended with status ${jobStatus}`);
     }
   }
 
@@ -334,6 +361,11 @@ export async function syncFollowersToPostgres(
     const pageRes = await fetch(`${API_BASE}/extractions/${started.id}?${params.toString()}`, {
       headers: { "x-api-key": API_KEY },
     });
+    if (!pageRes.ok) {
+      throw new Error(
+        `Extraction page read failed with HTTP ${pageRes.status}: ${await pageRes.text()}`,
+      );
+    }
     const page = (await pageRes.json()) as {
       results: Array<{
         xUserId?: string;
@@ -414,6 +446,10 @@ export async function sendApprovedDm(params: {
     }),
   });
 
+  if (!response.ok) {
+    throw new Error(`DM send failed with HTTP ${response.status}: ${await response.text()}`);
+  }
+
   let action = (await response.json()) as {
     id: string;
     status: string;
@@ -423,11 +459,17 @@ export async function sendApprovedDm(params: {
     billing?: { chargedCredits?: string };
   };
 
-  while (!action.terminal && action.statusUrl) {
+  while (!action.terminal) {
+    if (!action.statusUrl) {
+      throw new Error("Pending DM response missing statusUrl.");
+    }
     await new Promise((resolve) => setTimeout(resolve, 2000));
     const pollRes = await fetch(`https://xquik.com${action.statusUrl}`, {
       headers: { "x-api-key": API_KEY },
     });
+    if (!pollRes.ok) {
+      throw new Error(`DM status poll failed with HTTP ${pollRes.status}: ${await pollRes.text()}`);
+    }
     action = (await pollRes.json()) as typeof action;
   }
 
