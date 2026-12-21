@@ -2643,7 +2643,7 @@ const FORBIDDEN_SEARCH_TWEETS_QUERY_PARAM_SNIPPETS = ["/x/tweets/search?query="]
 
 const REQUIRED_RATE_LIMIT_TROUBLESHOOTING_SNIPPETS = [
   "Respect `Retry-After`. Otherwise start at 1 second, add jitter, and stop after 3 retries.",
-  "Requests sent before the fixed window resets keep returning `429` until `Retry-After` elapses.",
+  "Requests sent before the rate limit resets keep returning `429` until `Retry-After` elapses.",
   "Standard read throttles return `Retry-After: 1`. Standard change and X action",
   "Account connection returns the remaining",
   "window. A login cooldown returns its own remaining duration.",
@@ -5911,8 +5911,8 @@ const TWEET_LIST_FILTER_API_PAGES = [
 const REQUIRED_TWEET_LIST_FILTER_SNIPPETS = [
   'import TweetResultFilterParams from "/snippets/tweet-result-filter-params.mdx";',
   "### Tweet result filters",
-  "These optional filters apply to `tweets[]` returned by this route.",
-  "Xquik filters rows after it fetches each page",
+  "These optional filters apply to `tweets[]` returned by this route",
+  "Selective filters can return fewer rows",
   "<TweetResultFilterParams />",
 ] as const;
 
@@ -7810,8 +7810,9 @@ const REQUIRED_WEBHOOK_ARCHITECTURE_SNIPPETS = [
   '<Card title="Event types" icon="radio">',
   '<Card title="Signed delivery" icon="shield-check">',
   "Verify `X-Xquik-Signature`, `X-Xquik-Timestamp`, and",
-  '<Card title="Retry schedule" icon="rotate-ccw">',
-  "Failed deliveries retry for up to 30 days. A failing endpoint gets 1 retry at a time, at least every 15 minutes. A rejected delivery can delay new events by up to 15 minutes. Return `2xx` for events you skip.",
+  '<Card title="Delivery deadline" icon="rotate-ccw">',
+  "Failed deliveries retry until your endpoint returns `2xx` or 30 days pass.",
+  "Return `2xx` for events you skip",
   '<Card title="Receiver timeout" icon="timer">',
   "Webhook receivers should return `2xx` within 10 seconds.",
   '<Card title="Event propagation" icon="activity">',
