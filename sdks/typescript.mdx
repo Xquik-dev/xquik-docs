@@ -84,9 +84,9 @@ const client = new XTwitterScraper({
 Prepaid guest wallets cover `GET /api/v1/x/tweets/search`, user timelines, followers, replies, and eligible paid-read routes without an Xquik account. After the user confirms USD 10 to USD 250, create one with a unique UUID v4 `Idempotency-Key`. Never create a checkout automatically after `401` or `402`.
 
 ```bash
-curl -sS -X POST "https://xquik.com/api/v1/guest-wallets" \
+curl -fsS -X POST "https://xquik.com/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Idempotency-Key: $(uuidgen | tr '[:upper:]' '[:lower:]')" \
   -d '{"amount_minor": 1000, "currency": "usd"}' > guest-wallet.json
 ```
 
@@ -286,6 +286,8 @@ Use this workflow when a TypeScript worker needs every reply under one tweet. Th
 Reuse the polling, JSON Lines pagination, and export structure from the follower workflow. Only the tool type, target field, and filenames change.
 
 ```ts
+import { writeFile } from "node:fs/promises";
+
 const targetTweetId = "2106061652617568263";
 
 const estimate = await client.extractions.estimateCost({
@@ -301,6 +303,16 @@ const job = await client.extractions.run({
   toolType: "reply_extractor",
   targetTweetId,
 });
+
+for (;;) {
+  const check = await client.extractions.retrieve(job.id, { limit: 1 });
+  const status = check.job?.status;
+  if (status === "completed") break;
+  if (status === "failed" || status === "canceled") {
+    throw new Error(`Reply extraction ended with status ${status}.`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+}
 
 const csv = await client.extractions.exportResults(job.id, { format: "csv" });
 await writeFile("xquik-replies.csv", Buffer.from(await csv.arrayBuffer()));
@@ -408,6 +420,95 @@ Tweet search costs 1 credit per tweet returned. Remaining credits may not cover 
 {"\n"}
 
 The client retries connection errors, 408, 409, 429, and 5xx responses by default. Handle `RateLimitError` with backoff. Fix 400, 401, 403, 404, or 422 responses before retrying.
+
+</section>
+
+<section>
+
+## Run idempotent writes and poll status
+
+Every X write action requires a connected X account and a persisted UUID v4 `Idempotency-Key`.
+Generate the key once before sending, store it beside your job record, and reuse it on retries.
+
+```ts
+import { randomUUID } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import XTwitterScraper from "x-twitter-scraper";
+
+async function loadOrCreateKey(path: string): Promise<string> {
+  try {
+    const existing = (await readFile(path, "utf8")).trim();
+    if (existing) return existing;
+  } catch {}
+  const created = randomUUID();
+  await writeFile(path, `${created}\n`, "utf8");
+  return created;
+}
+
+const client = new XTwitterScraper({ maxRetries: 3, timeout: 60_000 });
+const idempotencyKey = await loadOrCreateKey("tweet-publish.idempotency-key");
+
+let action = await client.x.tweets.create({
+  account: "myxhandle",
+  text: "TypeScript worker release verified.",
+  "Idempotency-Key": idempotencyKey,
+  Prefer: "wait=50",
+});
+
+while (action.terminal === false && action.id) {
+  await new Promise((resolve) => setTimeout(resolve, action.pollAfterMs ?? 2_000));
+  action = await client.x.writeActions.retrieve(action.id);
+}
+
+process.stdout.write(
+  `${JSON.stringify({
+    writeActionId: action.id ?? null,
+    status: action.status ?? null,
+    safeToRetry: action.safeToRetry ?? false,
+    chargedCredits: action.billing?.chargedCredits ?? null,
+  })}\n`,
+);
+```
+
+Create a new UUID v4 key only when `terminal` is `true` and `safeToRetry` is `true`.
+
+</section>
+
+<section>
+
+## Configure timeouts, field trimming, and migration
+
+Pass `timeout` and `maxRetries` when constructing the client for worker pools.
+Pass `fields` or `omit` on direct read endpoints to shrink JSON responses without changing per-row pricing.
+
+```ts
+import XTwitterScraper from "x-twitter-scraper";
+
+const client = new XTwitterScraper({
+  timeout: 30_000,
+  maxRetries: 3,
+});
+
+const compactPage = await client.x.tweets.search(
+  {
+    q: "from:nasa -filter:retweets",
+    limit: 20,
+    fields: "id,text,createdAt,author.username,likeCount",
+  },
+  { signal: AbortSignal.timeout(15_000) },
+);
+
+process.stdout.write(`${String(compactPage.tweets.length)}\n`);
+```
+
+Read [Choose response fields](/guides/choose-response-fields) for dot-path selection rules.
+
+### Migrate from TwitterAPI.io in TypeScript
+
+TwitterAPI.io permanently discontinued its API service on 2026-12-19 and now returns HTTP `410` (`service_discontinued`).
+Both APIs authenticate with `x-api-key` and return `has_next_page` and `next_cursor` for pagination.
+Swap raw `https://api.twitterapi.io` calls to `x-twitter-scraper` and rename `query` to `q` on tweet search requests.
+Read the [TwitterAPI.io migration guide](/alternatives/twitterapi-io) for every route mapping.
 
 </section>
 
