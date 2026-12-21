@@ -1,0 +1,476 @@
+---
+title: "Twitter API error handling and idempotency playbook"
+sidebarTitle: "Error handling & idempotency"
+description: "Handle X (Twitter) API HTTP 401, 402 MPP or credits, 403, 404, 424 account_required, 429, 502, and 503 errors with UUID v4 Idempotency-Key at 0-credit safety."
+keywords:
+  [
+    "Twitter API error handling",
+    "Twitter API errors",
+    "Twitter API error codes",
+    "twitter api 401 unauthorized",
+    "401 unauthorized twitter api",
+    "twitter api 403 forbidden",
+    "twitter api 403",
+    "twitter api 429 too many requests",
+    "twitter api 429",
+    "429 too many requests twitter api",
+    "twitter internal server error",
+    "HTTP 402 Twitter API",
+    "424 account_required",
+    "Idempotency-Key",
+    "UUID v4 idempotency",
+    "safeToRetry",
+    "0-credit failed calls",
+    "X API error playbook",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+import XquikCapabilities from "/snippets/xquik-capabilities.mdx";
+
+<LlmsDirective />
+
+Build fault-tolerant X (Twitter) API clients using deterministic HTTP status routing, saved UUID v4 `Idempotency-Key` values, and 0-credit error guarantees.
+Xquik is the cheapest X (Twitter) API option.
+Pay-as-you-go (PAYG) top-ups cost USD 0.00015 per unique, delivered, filter-matching result.
+Business plans lower that rate to USD 0.119 per 1,000 results.
+No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
+Bad input, failed calls, empty filtered searches, rate limits, and duplicate idempotent replays cost 0 credits.
+Public reads need only an API key.
+Write actions and account-scoped routes need a connected X account.
+Manage keys in [API keys](https://dashboard.xquik.com/en/api-keys), add credits in [Xquik billing](https://dashboard.xquik.com/en/billing), and connect accounts in [X accounts](https://dashboard.xquik.com/en/x-accounts).
+
+<Info>
+
+Every error response includes an `x-request-id` correlation header and `X-Xquik-Credits-Charged: 0` on failed reads.
+Send `xquik-api-contract: 2026-04-29` for a structured `error` object instead of a flat legacy string.
+Review the complete public `Error` schema in [openapi.yaml](/openapi.yaml).
+
+</Info>
+
+<section>
+
+## Complete HTTP status playbook
+
+Route every non-2xx response by HTTP status and exact `error` code before deciding whether to retry.
+
+| HTTP status | Common `error` codes                                                                                         | Retry?              | Client recovery action                                                                                 | Credit cost |
+| ----------- | ------------------------------------------------------------------------------------------------------------ | ------------------- | ------------------------------------------------------------------------------------------------------ | ----------- |
+| `400`       | `invalid_input`, `invalid_json`, `unknown_field`, `missing_idempotency_key`, `account_required` (DM)         | Never               | Fix the body, query, path, or header. Send `account` on `GET /api/v1/x/dm/{userId}/history`.           | 0 credits   |
+| `401`       | `unauthenticated`, `x_auth_failure`                                                                          | Never               | Check `x-api-key` or Bearer token, handle guest `WWW-Authenticate: Bearer`, or reconnect X account.    | 0 credits   |
+| `402`       | `insufficient_credits`, `no_credits`, `no_subscription`, `payment_failed`, or MPP `problem+json`             | Only after payment  | Branch between direct MPP `WWW-Authenticate: Payment` and account or guest `payment_options`.          | 0 credits   |
+| `403`       | `api_key_paused`, `api_key_budget_reached`, `insufficient_scope`, `ip_not_allowed`, `x_account_protected`    | Only after fix      | Resume key, raise `monthlyBudgetCredits`, add scope or IP, or target a public X profile.               | 0 credits   |
+| `404`       | `not_found`, `account_not_found`, `user_not_found`, `tweet_not_found`, `list_not_found`, `no_media`          | Never               | Check ID, handle, or `reason` (`not_found` or `suspended`), and mark target unavailable.               | 0 credits   |
+| `409`       | `idempotency_conflict`, `idempotency_in_progress`, `idempotency_key_conflict`, `coverage_cursor_unavailable` | Code-specific       | Use a new UUID v4 on conflict. Wait `Retry-After` on busy cursor or `idempotency_in_progress`.         | 0 credits   |
+| `410`       | `coverage_cursor_gone`, `cursor_account_unavailable`                                                         | Restart cursorless  | Drop `cursor`, start from page one, keep saved rows, and deduplicate by `id`.                          | 0 credits   |
+| `422`       | `x_automation_refused`, `x_dm_not_allowed`, `x_reply_not_allowed`, `x_content_too_long`, `x_rejected`        | Only automation err | Resend immediately with a new UUID v4 on `x_automation_refused`. Fix inputs on all other 422 codes.    | 0 credits   |
+| `424`       | `account_required`, `search_unavailable`, `replies_incomplete`, `bookmark_folders_unavailable`               | Code-specific       | Connect an X account for `account_required`. Fix unsupported search operators. Retry incomplete later. | 0 credits   |
+| `429`       | `rate_limit_exceeded`, `x_api_rate_limited`, `x_rate_limited`, `x_daily_limit`, `login_cooldown`             | Wait first          | Wait `Retry-After` (or `retryAfterMs`) plus jitter. Pause that X account 24 hours on `x_daily_limit`.  | 0 credits   |
+| `502`       | `x_api_unavailable` (`X-Xquik-Cause: x`), `x_api_rate_limited`, `x_write_ambiguous`                          | Bounded or poll     | Wait `Retry-After` on reads with 3-attempt cap. Poll `statusUrl` on writes before any new send.        | 0 credits   |
+| `503`       | `x_api_unavailable` (`X-Xquik-Busy: true`), `service_unavailable`, `pagination_stalled`                      | Wait `Retry-After`  | Check `X-Xquik-Busy-Reason` (`reads` or `admission`), wait `Retry-After`, resend unchanged request.    | 0 credits   |
+
+</section>
+
+<section>
+
+## Handle `401`, `402` MPP versus credits, and `424 account_required`
+
+Three status codes carry distinct sub-flows that generic HTTP handlers often confuse.
+
+### Branch `401` between invalid keys and anonymous guest offers
+
+- **Invalid or revoked credential.** Xquik returns `401 unauthenticated` with `Cache-Control: no-store`. Replace or regenerate the key in [API keys](https://dashboard.xquik.com/en/api-keys).
+- **Anonymous call to a non-MPP paid read.** Calling a route such as `GET /api/v1/x/tweets/search` without credentials returns `401 unauthenticated` with `WWW-Authenticate: Bearer realm="xquik"` and a `payment_options.guest_wallet` offer. That response creates no checkout. Authenticate with a key, or ask the user to confirm USD 10 to USD 250 before calling `POST /api/v1/guest-wallets`.
+- **Expired connected-account session.** `401 x_auth_failure` means the connected X account session ended. Reconnect it at [X accounts](https://dashboard.xquik.com/en/x-accounts).
+
+### Branch `402` between direct MPP and credit top-ups
+
+No `402` response ever creates checkout or charges a card automatically.
+Inspect `Content-Type` and `WWW-Authenticate` first.
+
+| `402` response shape                                                 | Caller type                         | What the payload advertises                                                        | Next step                                                                        |
+| -------------------------------------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `application/problem+json` + `WWW-Authenticate: Payment`             | Anonymous call to 21 MPP GET routes | Tempo USDC `charge` offer (USD 0.00015, or USD 0.00075 for articles) + guest offer | Pay via Tempo USDC and resend with `Authorization: Payment`, or guest            |
+| `application/json` with `payment_options.credits` and `subscription` | Full account API key or OAuth       | `POST /api/v1/credits/topup` and `POST /api/v1/subscribe`                          | Ask user confirmation, create checkout, poll status, resume call                 |
+| `application/json` with `credits_renew_at`                           | Account on an active renewing plan  | Top-up option only plus renewal timestamp                                          | Ask user confirmation for `POST /api/v1/credits/topup`                           |
+| `application/json` with `next_step` only                             | Read-only account API key           | No checkout action; directs user to `/dashboard/account`                           | Ask account owner to top up in [billing](https://dashboard.xquik.com/en/billing) |
+| `application/json` with guest top-up option                          | Guest `paid_reads` API key          | Only `POST /api/v1/guest-wallets/topups`                                           | Ask user confirmation, create guest top-up checkout                              |
+
+Direct MPP `402` covers only the 21 fixed-price GET routes in [MPP overview](/mpp/machine-payments-protocol#eligible-endpoints).
+Direct MPP does not cover `GET /api/v1/x/tweets/search` or timelines.
+After an accepted MPP settlement, Xquik returns `Payment-Receipt` even if the target lookup returns a non-2xx status.
+
+### Handle `424 account_required` on account-scoped routes
+
+Public reads need only an API key.
+Write actions and account-scoped routes need a connected X account.
+Calling account-scoped read routes without a connected X account returns `424 account_required` at 0 credits.
+
+- **Routes returning `424 account_required`.** `GET /api/v1/x/bookmarks`, `GET /api/v1/x/bookmarks/folders`, `GET /api/v1/x/notifications`, `GET /api/v1/x/timeline`, `GET /api/v1/x/users/{id}/likes`, `GET /api/v1/x/tweets/{id}/favoriters`, and `GET /api/v1/x/users/{id}/followers-you-know`.
+- **Guest keys on those routes.** Guest `paid_reads` keys receive `403 forbidden` because guest wallets cover only the 93 public read routes.
+- **Direct messages.** `GET /api/v1/x/dm/{userId}/history` returns `400 account_required` when you omit the `account` parameter.
+- **Other `424` dependency codes.** `424 search_unavailable` flags queries or retired operators X refuses, such as queries over 512 characters or `filter:vine`. `424 bookmark_folders_unavailable` means the connected account lacks X Premium. `424 replies_incomplete` signals an incomplete complete-mode reply scan; check `diagnostic.sourcesEnded` before retrying.
+
+</section>
+
+<section>
+
+## Stable saved UUID v4 `Idempotency-Key` rules
+
+Generate one cryptographically random UUID v4 per intended operation and save it in durable storage before sending the first HTTP request.
+Send that exact saved UUID v4 on every network timeout, `502`, or `503` attempt for that same operation.
+Never generate a fresh UUID inside a retry loop for an ambiguous timeout.
+
+| Endpoint group                                                                                    | `Idempotency-Key` | Identical replay result                                             | In-flight replay result        | Mismatched payload error       |
+| ------------------------------------------------------------------------------------------------- | ----------------- | ------------------------------------------------------------------- | ------------------------------ | ------------------------------ |
+| 25 X write routes (`POST /api/v1/x/tweets`, likes, reposts, follows, DMs, uploads, profile edits) | Required          | Original status, body, `Retry-After`, and `idempotent: true` (0 cr) | `202` with active write action | `409 idempotency_conflict`     |
+| `POST /api/v1/guest-wallets`, `POST /api/v1/guest-wallets/topups`                                 | Required UUID v4  | Original checkout and recovered `api_key` (store key as a secret)   | Same pending checkout          | `409 idempotency_conflict`     |
+| `POST /api/v1/extractions`, `POST /api/v1/draws`                                                  | Optional          | Original job or draw with `Idempotency-Replayed: true` (0 credits)  | `409 idempotency_in_progress`  | `409 idempotency_conflict`     |
+| `POST /api/v1/credits/quick-topup`                                                                | Optional          | Original top-up outcome without double charging                     | `409 idempotency_in_progress`  | `409 idempotency_conflict`     |
+| `POST /api/v1/support/tickets`, `POST /api/v1/support/tickets/{id}/messages`                      | Optional          | Original ticket or reply without duplicate message                  | `409 idempotency_in_progress`  | `409 idempotency_key_conflict` |
+
+Idempotency records for X write actions remain stored for at least 90 days.
+A matching replay sends nothing to X and charges 0 credits.
+If the API key already reached `monthlyBudgetCredits`, even a replay returns `403 api_key_budget_reached`.
+Never log the `Idempotency-Key` used with `POST /api/v1/guest-wallets`, because replaying that key recovers the guest wallet `api_key`.
+
+### Durable write lifecycle and `safeToRetry`
+
+Every X write returns an `x_write_action` object with `id`, `status`, `terminal`, `safeToRetry`, `statusUrl`, and `nextAction`.
+
+<Steps>
+
+  <Step title="Persist the UUID v4 key first">
+
+    Generate one UUID v4 and save it beside the write intent in your database before calling Xquik.
+
+  </Step>
+  <Step title="Replay the same key on transport timeouts">
+
+    If the TCP connection drops or returns `502` or `503` without an action body, resend the exact payload with the same saved UUID v4.
+
+  </Step>
+  <Step title="Poll while terminal is false">
+
+    When the response returns `202` or `terminal: false`, wait `Retry-After` or `pollAfterMs`, then poll `GET /api/v1/x/write-actions/{id}` at 0 credits.
+
+  </Step>
+  <Step title="Mint a new key only when safeToRetry is true">
+
+    Once `terminal` becomes `true`, generate a new UUID v4 only if `safeToRetry` is `true`.
+    If `nextAction.type` is `verify_result`, verify the target state on X before sending again.
+
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+## Zero-credit guarantee on empty and failed calls
+
+Xquik bills credits only for unique, delivered, filter-matching results and settled write actions.
+
+- **0 credits on failed reads.** `400`, `401`, `402`, `403`, `404`, `409`, `410`, `424`, `429`, `502`, and `503` read responses return `X-Xquik-Credits-Charged: 0`.
+- **0 credits on empty filtered searches.** A search or follower page whose filters match zero rows returns `200` and `X-Xquik-Credits-Charged: 0`.
+- **0 credits on failed writes and replays.** Rejected writes (`422`), `expired` unconfirmed writes, `x_post_not_sent`, and identical idempotent replays settle `billing.chargedCredits` at `"0"`.
+- **Separate X sign-in fee rule.** If a write needs a fresh X sign-in, Xquik charges 10 credits (USD 0.0015 PAYG) for the sign-in and refunds it if sign-in fails. A succeeded sign-in keeps its 10-credit fee even if the subsequent write fails.
+
+</section>
+
+<section>
+
+## Production retry and idempotency code
+
+These examples persist one UUID v4 `Idempotency-Key` before calling `POST /api/v1/x/tweets`, reuse that exact key on `429`, `502`, `503`, or timeouts, and poll `GET /api/v1/x/write-actions/{id}` on `202`.
+
+<CodeGroup>
+
+```bash cURL
+# 1. Generate and save one UUID v4 key before the first request
+idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+echo "$idempotency_key" > write-intent.key
+
+# 2. Send the write with the saved UUID v4 key
+curl -sS -D headers.txt -X POST "https://xquik.com/api/v1/x/tweets" \
+  -H "x-api-key: xq_your_api_key_here" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $idempotency_key" \
+  -d '{
+    "account": "@your_connected_handle",
+    "text": "Release v2.4 is live with cursor checkpoints."
+  }' -o write-response.json
+
+# 3. On timeout, 502, or 503, reuse the exact saved key from write-intent.key
+saved_key=$(cat write-intent.key)
+curl -sS -X POST "https://xquik.com/api/v1/x/tweets" \
+  -H "x-api-key: xq_your_api_key_here" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $saved_key" \
+  -d '{
+    "account": "@your_connected_handle",
+    "text": "Release v2.4 is live with cursor checkpoints."
+  }' | jq '{id, status, terminal, idempotent, safeToRetry, billing}'
+```
+
+```ts TypeScript
+import crypto from "node:crypto";
+
+interface WriteIntent {
+  readonly id: string;
+  readonly idempotencyKey: string;
+  readonly account: string;
+  readonly text: string;
+}
+
+interface WriteActionResponse {
+  readonly id?: string;
+  readonly status?: string;
+  readonly terminal?: boolean;
+  readonly safeToRetry?: boolean;
+  readonly pollAfterMs?: number | null;
+  readonly statusUrl?: string;
+  readonly error?: string;
+  readonly message?: string;
+  readonly idempotent?: boolean;
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sendIdempotentTweet(
+  apiKey: string,
+  intent: WriteIntent,
+): Promise<WriteActionResponse> {
+  const payload = JSON.stringify({ account: intent.account, text: intent.text });
+
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    let response: Response;
+    try {
+      response = await fetch("https://xquik.com/api/v1/x/tweets", {
+        method: "POST",
+        headers: {
+          "x-api-key": apiKey,
+          "Content-Type": "application/json",
+          "Idempotency-Key": intent.idempotencyKey,
+        },
+        body: payload,
+      });
+    } catch {
+      if (attempt === 3) throw new Error("Network failure after 3 identical-key attempts");
+      await sleep(1000 * 2 ** attempt);
+      continue;
+    }
+
+    const requestId = response.headers.get("x-request-id") ?? "";
+    const body = (await response.json().catch(() => ({}))) as WriteActionResponse;
+
+    if (response.status === 200 || response.status === 201) {
+      return body;
+    }
+
+    if (response.status === 202 && body.id) {
+      return pollWriteAction(apiKey, body.id, body.pollAfterMs ?? 2000);
+    }
+
+    if (
+      response.status === 401 ||
+      response.status === 402 ||
+      response.status === 403 ||
+      response.status === 404 ||
+      response.status === 424
+    ) {
+      throw new Error(`HTTP ${response.status} ${body.error ?? "error"} (request ${requestId})`);
+    }
+
+    if (response.status === 429 || response.status === 502 || response.status === 503) {
+      if (body.error === "x_daily_limit" || attempt === 3) {
+        throw new Error(
+          `Stopped on HTTP ${response.status} ${body.error ?? "error"} (request ${requestId})`,
+        );
+      }
+      const retrySeconds = Number(response.headers.get("retry-after") ?? "0");
+      const waitMs =
+        (retrySeconds > 0 ? retrySeconds : 2 ** attempt) * 1000 + Math.floor(Math.random() * 250);
+      await sleep(waitMs);
+      continue;
+    }
+
+    throw new Error(`HTTP ${response.status} ${body.error ?? "error"} (request ${requestId})`);
+  }
+
+  throw new Error("Exhausted write attempts");
+}
+
+async function pollWriteAction(
+  apiKey: string,
+  actionId: string,
+  initialDelayMs: number,
+): Promise<WriteActionResponse> {
+  let delayMs = initialDelayMs;
+  for (let poll = 0; poll < 20; poll += 1) {
+    await sleep(delayMs);
+    const resp = await fetch(`https://xquik.com/api/v1/x/write-actions/${actionId}`, {
+      headers: { "x-api-key": apiKey },
+    });
+    const action = (await resp.json()) as WriteActionResponse;
+    if (action.terminal) return action;
+    delayMs = action.pollAfterMs ?? 2000;
+  }
+  throw new Error(`Write action ${actionId} stayed non-terminal`);
+}
+
+// Persist intent.idempotencyKey in your database before calling sendIdempotentTweet.
+const intent: WriteIntent = {
+  id: "launch-post-2026-12-21",
+  idempotencyKey: crypto.randomUUID(),
+  account: "@your_connected_handle",
+  text: "Release v2.4 is live with cursor checkpoints.",
+};
+void intent;
+```
+
+```python Python
+import os
+import random
+import time
+import uuid
+import requests
+
+
+def submit_idempotent_tweet(account: str, text: str, saved_key: str) -> dict:
+    headers = {
+        "x-api-key": os.environ["XQUIK_API_KEY"],
+        "Content-Type": "application/json",
+        "Idempotency-Key": saved_key,
+    }
+    body = {"account": account, "text": text}
+
+    for attempt in range(1, 4):
+        try:
+            resp = requests.post(
+                "https://xquik.com/api/v1/x/tweets",
+                headers=headers,
+                json=body,
+                timeout=30,
+            )
+        except requests.RequestException:
+            if attempt == 3:
+                raise
+            time.sleep(2**attempt)
+            continue
+
+        req_id = resp.headers.get("x-request-id", "")
+        data = resp.json() if resp.content else {}
+
+        if resp.status_code in (200, 201):
+            return data
+
+        if resp.status_code == 202 and data.get("id"):
+            return poll_write_action(data["id"], data.get("pollAfterMs") or 2000)
+
+        if resp.status_code in (429, 502, 503) and data.get("error") != "x_daily_limit" and attempt < 3:
+            retry_after = int(resp.headers.get("Retry-After", "0") or "0")
+            wait = retry_after if retry_after > 0 else 2**attempt
+            time.sleep(wait + random.uniform(0, 0.25))
+            continue
+
+        raise RuntimeError(f"HTTP {resp.status_code} {data.get('error')} (request {req_id})")
+
+    raise RuntimeError("Write attempts exhausted")
+
+
+def poll_write_action(action_id: str, delay_ms: int) -> dict:
+    headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+    for _ in range(20):
+        time.sleep(delay_ms / 1000.0)
+        resp = requests.get(
+            f"https://xquik.com/api/v1/x/write-actions/{action_id}",
+            headers=headers,
+            timeout=30,
+        )
+        action = resp.json()
+        if action.get("terminal"):
+            return action
+        delay_ms = action.get("pollAfterMs") or 2000
+    raise RuntimeError(f"Write action {action_id} stayed non-terminal")
+
+
+# Save this UUID v4 in durable storage before the first call.
+saved_idempotency_key = str(uuid.uuid4())
+```
+
+</CodeGroup>
+
+If a `500`, `502`, or `503` persists, file a ticket through `POST /api/v1/support/tickets` or Remote MCP (`https://xquik.com/mcp`).
+Include the route, HTTP status, `error` code, `x-request-id`, and a redacted response excerpt without API keys or secrets.
+
+<XquikCapabilities />
+
+</section>
+
+<section>
+
+## FAQ
+
+### Should I generate a new `Idempotency-Key` after a network timeout or `503`?
+
+No. Reuse the exact saved UUID v4 `Idempotency-Key` for every transport timeout, `502`, `503`, or `429` attempt of that same request.
+Generate a new UUID v4 only after `GET /api/v1/x/write-actions/{id}` reports `terminal: true` and `safeToRetry: true`.
+
+### Why did my request return `424 account_required`?
+
+You called an account-scoped route such as bookmarks, notifications, home timeline, user likes, tweet favoriters, or mutual followers without a connected X account.
+Public reads need only an API key.
+Connect the owning X account at [X accounts](https://dashboard.xquik.com/en/x-accounts), then send the request again.
+
+### How can my code tell an MPP `402` from a credit-balance `402`?
+
+Check the `Content-Type` and `WWW-Authenticate` headers.
+Direct MPP returns `application/problem+json` with `WWW-Authenticate: Payment` on the 21 eligible fixed-price GET routes.
+Account and guest credit failures return `application/json` with `error: "insufficient_credits"` or `no_credits` and `payment_options`.
+
+### Do failed calls, `424`, `429`, or empty searches consume Xquik credits?
+
+No. Failed calls, invalid parameters, rate limits, `403 api_key_budget_reached`, empty filtered searches, and identical idempotent replays cost 0 credits.
+Verify each read response through the `X-Xquik-Credits-Charged` header.
+
+### How long does Xquik retain write `Idempotency-Key` records?
+
+Xquik keeps write idempotency records for at least 90 days.
+Replaying the original payload and key returns the first answer with `idempotent: true` at 0 credits.
+Reusing that key with a different payload returns `409 idempotency_conflict`.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Pagination and rate limits" icon="arrow-right" href="/guides/twitter-api-pagination-cursors-rate-limits">
+
+    Combine cursor checkpoints, `has_more`, and user or partner rate limits.
+
+  </Card>
+  <Card title="Error codes reference" icon="triangle-alert" href="/guides/error-handling">
+
+    Look up every public Xquik error code across validation, billing, and writes.
+
+  </Card>
+  <Card title="Write action status reference" icon="activity" href="/api-reference/x-write/get-write-action-status">
+
+    Inspect all lifecycle fields on `GET /api/v1/x/write-actions/{id}`.
+
+  </Card>
+  <Card title="Pricing and billing guide" icon="coins" href="/guides/billing">
+
+    Compare PAYG, Starter, Pro, Business, guest wallets, and MPP `402`.
+
+  </Card>
+</CardGroup>
+
+</section>
