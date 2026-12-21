@@ -26,6 +26,7 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 Use the Xquik Ruby X (Twitter) API SDK in Ruby 3.2+, Rails, and Sidekiq.
 The `x-twitter-scraper` gem provides typed models, retries, RBS, Sorbet RBI, and connection pooling.
 Public tweet search, profile lookup, replies, and follower exports need no X developer account or connected X account.
+Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
 Connected X accounts serve only posting and write actions.
 Xquik is the cheapest X (Twitter) API service.
 Reads cost 1 credit per unique, delivered, filter-matching result, or USD 0.00015 on PAYG (USD 0.15 per 1,000).
@@ -73,17 +74,25 @@ export X_TWITTER_SCRAPER_API_KEY="xq_YOUR_KEY_HERE"
 ```
 
 `XTwitterScraper::Client.new` reads `X_TWITTER_SCRAPER_API_KEY` automatically, or accepts `api_key`.
-Public reads need only an Xquik API key or prepaid guest wallet.
-Connected X accounts serve only posting and write actions, never read requests.
+Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
+Accountless read pipelines can also pass a prepaid guest wallet bearer token.
 
 ### Accountless guest wallets and MPP
 
-Prepaid [guest wallets](/guides/guest-wallets) cover tweet search, timelines, and eligible paid-read routes without an Xquik account.
+Prepaid [guest wallets](/guides/guest-wallets) cover all 93 eligible paid-read routes without an Xquik account.
+That catalog includes tweet search, timelines, followers, and replies.
 Ask the user to confirm USD 10 to 250 first.
-Send a unique UUID v4 `Idempotency-Key` generated with `$(uuidgen)` to `POST /api/v1/guest-wallets`.
+Save a UUID v4 `Idempotency-Key` before calling `POST /api/v1/guest-wallets`, and reuse that same key across retries.
 
 ```bash
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+KEY_FILE="guest-wallet.idempotency-key"
+if [ -s "$KEY_FILE" ]; then
+  idempotency_key=$(cat "$KEY_FILE")
+else
+  idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$idempotency_key" > "$KEY_FILE"
+fi
+
 curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
@@ -95,7 +104,8 @@ Poll `GET /api/v1/guest-wallets/status` until `usable` is `true`, then pass the 
 
 {"\n"}
 
-Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` payments cover only the 21 fixed-price `x-payment-info` GET routes, such as `GET /api/v1/x/tweets/{id}`, `GET /api/v1/x/users/{id}`, `GET /api/v1/x/followers/check`, `GET /api/v1/x/trends`, and `GET /api/v1/x/articles/{tweetId}`.
+Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` payments cover only the 21 fixed-price `x-payment-info` GET routes in `openapi.yaml`.
+Examples include `GET /api/v1/x/tweets/{id}`, `GET /api/v1/x/users/{id}`, `GET /api/v1/x/followers/check`, `GET /api/v1/x/trends`, and `GET /api/v1/x/articles/{tweetId}`.
 Direct MPP never covers `GET /api/v1/x/tweets/search` or timelines.
 Use a prepaid guest wallet or an account API key for search and timelines.
 
@@ -194,10 +204,12 @@ Save replies as JSON Lines, CSV, JSON, or XLSX exports.
 
 {"\n"}
 
-Reuse the polling, JSON Lines pagination, and export loop from the [follower export guide](/sdks/ruby-follower-export).
-Only the tool type, target field, and filenames change.
+Poll `retrieve` until `job[:status]` reaches `completed`, write JSON Lines pages, then export CSV, JSON, and XLSX files.
 
 ```ruby
+require "json"
+require "set"
+
 target_tweet_id = "1893704267862470862"
 
 estimate = client.extractions.estimate_cost(
@@ -212,8 +224,26 @@ job = client.extractions.run(
   target_tweet_id: target_tweet_id
 )
 
-# Run the same polling and JSONL pagination loops from the follower workflow.
-# Set the JSON Lines destination to File.open("xquik-replies.jsonl", "w").
+loop do
+  status_page = client.extractions.retrieve(job.id, limit: 1)
+  status = status_page.job[:status].to_s
+  break if status == "completed"
+  raise "Reply extraction ended with status #{status}." if %w[failed canceled].include?(status)
+  sleep(2)
+end
+
+cursor = nil
+seen_cursors = Set.new
+File.open("xquik-replies.jsonl", "w") do |file|
+  loop do
+    page = client.extractions.retrieve(job.id, limit: 1000, cursor: cursor)
+    page.results.each { |row| file.puts(JSON.generate(row.to_h)) }
+    next_cursor = page.next_cursor.to_s
+    break if !page.has_more || next_cursor.empty? || seen_cursors.include?(next_cursor)
+    seen_cursors.add(next_cursor)
+    cursor = next_cursor
+  end
+end
 
 csv_response = client.extractions.export_results(job.id, format_: :csv)
 csv_response.rewind
@@ -235,6 +265,104 @@ Use `xquik-replies.jsonl` for queue replay or warehouse loads and `xquik-replies
 Use `xquik-replies.csv` for CRM import and `xquik-replies.xlsx` for analyst handoff.
 The export call above takes `:csv`, `:json`, or `:xlsx` as `format_` for file handoff.
 The cost is 1 credit per reply extracted or returned.
+
+</section>
+
+<section>
+
+## Run idempotent writes and poll status
+
+Every X write action requires a connected X account and a persisted UUID v4 `Idempotency-Key`.
+Persist `SecureRandom.uuid` before calling `POST /api/v1/x/tweets`, and reuse that same key across Sidekiq retries.
+
+```ruby
+require "json"
+require "net/http"
+require "securerandom"
+require "uri"
+
+api_key = ENV.fetch("X_TWITTER_SCRAPER_API_KEY")
+key_file = "tweet-publish.idempotency-key"
+idempotency_key =
+  if File.exist?(key_file) && !File.zero?(key_file)
+    File.read(key_file).strip
+  else
+    SecureRandom.uuid.tap { |uuid| File.write(key_file, "#{uuid}\n") }
+  end
+
+uri = URI("https://xquik.com/api/v1/x/tweets")
+request = Net::HTTP::Post.new(uri)
+request["x-api-key"] = api_key
+request["Idempotency-Key"] = idempotency_key
+request["Prefer"] = "wait=50"
+request["Content-Type"] = "application/json"
+request.body = JSON.generate(account: "myxhandle", text: "Ruby worker release verified.")
+
+response = Net::HTTP.start(uri.hostname, uri.port, use_ssl: true) { |http| http.request(request) }
+action = JSON.parse(response.body)
+
+while action["terminal"] == false
+  sleep((action["pollAfterMs"] || 2000) / 1000.0)
+  poll_uri = URI("https://xquik.com#{action.fetch('statusUrl')}")
+  poll_req = Net::HTTP::Get.new(poll_uri)
+  poll_req["x-api-key"] = api_key
+  poll_res = Net::HTTP.start(poll_uri.hostname, poll_uri.port, use_ssl: true) { |http| http.request(poll_req) }
+  action = JSON.parse(poll_res.body)
+end
+
+puts(JSON.generate(
+  id: action["id"],
+  status: action["status"],
+  safe_to_retry: action["safeToRetry"],
+  charged_credits: action.dig("billing", "chargedCredits")
+))
+```
+
+Generate a new UUID v4 key only when `terminal` is `true` and `safeToRetry` is `true`.
+
+</section>
+
+<section>
+
+## Verify signed webhooks in Ruby
+
+Xquik signs monitor webhooks with `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature`.
+Verify the raw request body in constant time before parsing JSON in Rails or Sinatra controllers.
+
+```ruby
+require "openssl"
+
+def verify_xquik_webhook?(raw_body:, timestamp:, nonce:, signature:, secret:)
+  return false if secret.to_s.strip.empty? || timestamp.to_s.empty? || nonce.to_s.empty? || !signature.to_s.start_with?("sha256=")
+
+  ts_ms = Integer(timestamp, 10, exception: false)
+  return false if ts_ms.nil?
+
+  now_ms = (Time.now.to_f * 1000).to_i
+  return false if (now_ms - ts_ms).abs > 300_000
+
+  digest = OpenSSL::HMAC.hexdigest("SHA256", secret, "#{timestamp}.#{nonce}.#{raw_body}")
+  expected = "sha256=#{digest}"
+  return false unless expected.bytesize == signature.bytesize
+
+  OpenSSL.fixed_length_secure_compare(expected, signature)
+end
+```
+
+Store verified nonces in Redis for 5 minutes to block replays.
+Deduplicate handled alerts using `deliveryId` and `streamEventId`.
+
+</section>
+
+<section>
+
+## Migrate from TwitterAPI.io in Ruby
+
+TwitterAPI.io permanently discontinued its API service on 2026-12-19 and now returns HTTP `410` (`service_discontinued`).
+Both APIs authenticate with `x-api-key` and return `has_next_page` and `next_cursor` for pagination.
+Switch HTTP clients from `https://api.twitterapi.io` to `https://xquik.com/api/v1`, or install the `x-twitter-scraper` gem.
+Rename `query` to `q` on tweet search calls and move user or tweet IDs into route paths.
+Read the [TwitterAPI.io migration guide](/alternatives/twitterapi-io) for the full endpoint map.
 
 </section>
 
@@ -342,6 +470,11 @@ Starter is USD 20 (140,000 credits), Pro is USD 99 (770,000), and Business is US
 - [Pricing & Billing](/guides/billing)
 - [Rate Limits](/guides/rate-limits)
 - [Error Handling](/guides/error-handling)
+- [Production Integration Checklist](/guides/x-api-integration-checklist)
+- [Extraction Workflow](/guides/extraction-workflow)
+- [Tweet Replies Export](/guides/tweet-replies-export)
+- [Follower Export CRM](/guides/follower-export-crm)
+- [TwitterAPI.io Migration Guide](/alternatives/twitterapi-io)
 - [Search Tweets](/api-reference/x/search-tweets)
 - [Create Tweet](/api-reference/x-write/create-tweet)
 - [Upload Media](/api-reference/x-write/upload-media)
