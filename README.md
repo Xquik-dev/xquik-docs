@@ -189,8 +189,9 @@ Do not file public issues for security findings.
 
 ### Do I need an X (Twitter) developer account?
 
-No. Public reads run on Xquik's own infrastructure and need only an Xquik API key.
-Connected X accounts serve only posting and write actions.
+No. Public reads need only an Xquik API key.
+Write actions & account-scoped X (Twitter) routes need a connected account.
+Without one, account-scoped routes return `account_required`.
 
 ### Is this the official X (Twitter) API documentation?
 
