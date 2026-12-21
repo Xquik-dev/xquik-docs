@@ -6,12 +6,15 @@ keywords:
   [
     "Go webhook signature verification",
     "Twitter webhook Go",
+    "Twitter API Golang",
+    "Go Twitter API",
+    "Golang Twitter API",
+    "Golang Twitter",
     "HMAC-SHA256 Go",
     "X webhook verification",
     "webhook signature verification",
-    "Go webhook",
     "Twitter webhook",
-    "HMAC verification",
+    "X webhook",
     "Golang X API",
     "Twitter webhook API",
     "Twitter alerts",
@@ -22,31 +25,60 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 <LlmsDirective />
 
-Verify X (Twitter) monitor webhook signatures in Go using `crypto/hmac` and `hmac.Equal`. This handler validates each delivery before parsing JSON. See [signature verification](/webhooks/verification) for every header check.
+Verify X (Twitter) monitor webhook signatures in Go using `crypto/hmac` and `hmac.Equal`.
+Read bounded raw request bytes before calling `json.Unmarshal`.
+See [signature verification](/webhooks/verification) for every header check.
+
+Manage endpoints on [Xquik webhooks](https://dashboard.xquik.com/en/webhooks) and keys on [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+<section>
+
+## Go verification rules
+
+| Check            | Standard library call                       | Requirement                                           |
+| ---------------- | ------------------------------------------- | ----------------------------------------------------- |
+| Raw body read    | `http.MaxBytesReader` + `io.ReadAll`        | Cap request size and read raw bytes before JSON parse |
+| Signing input    | `timestamp`, `.`, `nonce`, `.`, `payload`   | Write exact header bytes and raw payload into `mac`   |
+| Constant-time    | `hmac.Equal([]byte(expected), []byte(sig))` | Compare `sha256=<hex>` without timing leaks           |
+| Timestamp window | `strconv.ParseInt(timestamp, 10, 64)`       | Reject `X-Xquik-Timestamp` outside 5 minutes (300 s)  |
+| Nonce replay     | Scoped 5-minute TTL store                   | Claim `X-Xquik-Nonce` only after `hmac.Equal` passes  |
+| Delivery window  | Return `2xx` within 10 seconds              | Failed deliveries retry for up to 30 days             |
+
+</section>
 
 <section>
 
 ## Go implementation
 
-```go
+Copy the `net/http`, Redis, or `go test` handler below.
+
+<CodeGroup>
+
+```go net/http (stdlib)
 package main
 
 import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
 	"time"
 )
 
-const fiveMinutesMs = int64(5 * 60 * 1000)
+const (
+	fiveMinutesMs = int64(5 * 60 * 1000)
+	maxBodyBytes  = int64(1 << 20)
+)
 
 var (
-	seenNonces = sync.Map{}
+	webhookSecret = os.Getenv("XQUIK_WEBHOOK_SECRET")
+	seenNonces    = sync.Map{}
 )
 
 func verifyWebhook(payload []byte, headers http.Header, secret string) bool {
@@ -70,9 +102,12 @@ func verifyWebhook(payload []byte, headers http.Header, secret string) bool {
 		return false
 	}
 
-	signingString := fmt.Sprintf("%s.%s.%s", timestamp, nonce, string(payload))
 	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(signingString))
+	mac.Write([]byte(timestamp))
+	mac.Write([]byte("."))
+	mac.Write([]byte(nonce))
+	mac.Write([]byte("."))
+	mac.Write(payload)
 	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	if !hmac.Equal([]byte(expected), []byte(signature)) {
 		return false
@@ -90,6 +125,7 @@ func verifyWebhook(payload []byte, headers http.Header, secret string) bool {
 }
 
 func webhookHandler(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	payload, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "Bad request", http.StatusBadRequest)
@@ -99,10 +135,147 @@ func webhookHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid signature", http.StatusUnauthorized)
 		return
 	}
-	// Process event...
+
+	var envelope struct {
+		EventType string `json:"eventType"`
+	}
+	if err := json.Unmarshal(payload, &envelope); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+	if envelope.EventType == "webhook.test" {
+		fmt.Fprint(w, "Test accepted")
+		return
+	}
 	fmt.Fprint(w, "OK")
 }
 ```
+
+```go Redis nonce store
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+const nonceTTL = 5 * time.Minute
+
+func verifyWithRedis(
+	ctx context.Context,
+	rdb *redis.Client,
+	webhookID string,
+	payload []byte,
+	headers http.Header,
+	secret string,
+) (bool, error) {
+	timestamp := headers.Get("X-Xquik-Timestamp")
+	nonce := headers.Get("X-Xquik-Nonce")
+	signature := headers.Get("X-Xquik-Signature")
+	if timestamp == "" || nonce == "" || signature == "" {
+		return false, nil
+	}
+
+	ts, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil {
+		return false, nil
+	}
+	diff := time.Now().UnixMilli() - ts
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > nonceTTL.Milliseconds() {
+		return false, nil
+	}
+
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(timestamp))
+	mac.Write([]byte("."))
+	mac.Write([]byte(nonce))
+	mac.Write([]byte("."))
+	mac.Write(payload)
+	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(expected), []byte(signature)) {
+		return false, nil
+	}
+
+	nonceSum := sha256.Sum256([]byte(nonce))
+	key := "webhook:" + webhookID + ":nonce:" + hex.EncodeToString(nonceSum[:])
+	claimed, err := rdb.SetNX(ctx, key, "1", nonceTTL).Result()
+	return claimed, err
+}
+```
+
+```go go test (unit test)
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"strconv"
+	"testing"
+	"time"
+)
+
+func signedHeaders(payload []byte, secret string, tsMs int64, nonce string) http.Header {
+	timestamp := strconv.FormatInt(tsMs, 10)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(timestamp))
+	mac.Write([]byte("."))
+	mac.Write([]byte(nonce))
+	mac.Write([]byte("."))
+	mac.Write(payload)
+
+	headers := make(http.Header)
+	headers.Set("X-Xquik-Timestamp", timestamp)
+	headers.Set("X-Xquik-Nonce", nonce)
+	headers.Set("X-Xquik-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	return headers
+}
+
+func TestVerifyWebhook(t *testing.T) {
+	secret := "test_secret_value"
+	payload := []byte(`{"eventType":"webhook.test"}`)
+	headers := signedHeaders(payload, secret, time.Now().UnixMilli(), "0123456789abcdef0123456789abcdef")
+
+	if !verifyWebhook(payload, headers, secret) {
+		t.Fatal("expected valid signature to pass")
+	}
+	if verifyWebhook(payload, headers, secret) {
+		t.Fatal("expected replayed nonce to fail")
+	}
+
+	stale := signedHeaders(payload, secret, time.Now().Add(-6*time.Minute).UnixMilli(), "fedcba9876543210fedcba9876543210")
+	if verifyWebhook(payload, stale, secret) {
+		t.Fatal("expected stale timestamp to fail")
+	}
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Go verification pitfalls
+
+| Pitfall                                     | Why verification fails or weakens                  | Recommended fix                                            |
+| ------------------------------------------- | -------------------------------------------------- | ---------------------------------------------------------- |
+| Decoding `r.Body` with `json.NewDecoder`    | Drains the stream before raw bytes are verified    | Read raw bytes with `io.ReadAll`, verify, then `Unmarshal` |
+| Comparing signatures with `==`              | Standard string equality is not constant time      | Always compare byte slices with `hmac.Equal`               |
+| Unbounded `io.ReadAll(r.Body)`              | Large requests can exhaust server memory           | Wrap `r.Body` with `http.MaxBytesReader` first             |
+| Process-local `sync.Map` across replicas    | Replicas cannot see nonces verified on other nodes | Store hashed nonces in Redis `SetNX` with a 5-minute TTL   |
+| Recording nonces before `hmac.Equal` passes | Spoofed traffic can fill memory or Redis keys      | Call `LoadOrStore` or `SetNX` only after `hmac.Equal`      |
 
 </section>
 
@@ -110,15 +283,25 @@ func webhookHandler(w http.ResponseWriter, r *http.Request) {
 
 ## FAQ
 
-### Why does the Go handler use hmac.Equal instead of string comparison?
+### Why does the Go handler use `hmac.Equal` instead of string comparison?
 
 `hmac.Equal` compares byte slices in constant time to prevent timing attacks.
 Compute the MAC before recording the nonce so invalid requests never fill memory.
 
+### Why must Go handlers call `io.ReadAll` before `json.Unmarshal`?
+
+Xquik signs exact raw UTF-8 request bytes.
+Decoding and re-marshaling JSON changes whitespace or field ordering and breaks HMAC checks.
+
 ### How should multi-instance Go servers store seen nonces?
 
 Replace the in-memory `sync.Map` with Redis or a database keyed by webhook ID.
-Set a 5-minute TTL on nonces and persist `deliveryId` for retry deduplication.
+Set a 5-minute nonce TTL and persist `deliveryId` for 30 days.
+
+### Should Go handlers accept `webhook.test` and replayed deliveries?
+
+Yes.
+Verify signatures first, return `200` for `webhook.test`, and dedupe monitor events per [webhook idempotency](/webhooks/idempotency).
 
 </section>
 

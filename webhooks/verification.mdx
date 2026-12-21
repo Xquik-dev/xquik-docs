@@ -13,9 +13,13 @@ keywords:
     "HMAC-SHA256",
     "webhook security",
     "Twitter webhook",
+    "Twitter webhooks",
     "Twitter webhook API",
     "X webhook",
+    "X webhooks",
     "Twitter alerts",
+    "Twitter keyword alerts",
+    "Twitter API node",
   ]
 ---
 
@@ -23,9 +27,10 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 <LlmsDirective />
 
-Xquik signs every X (Twitter) webhook delivery with HMAC-SHA256. It signs a string built
-from a timestamp, nonce, and the raw body. Verify the signature and reject stale
-or replayed requests before processing events.
+Xquik signs every X (Twitter) webhook delivery with HMAC-SHA256 over `<timestamp>.<nonce>.<rawBody>`.
+Verify the signature, 5-minute timestamp window, and nonce before parsing JSON or queueing work.
+
+Manage endpoints on [Xquik webhooks](https://dashboard.xquik.com/en/webhooks) and scoped credentials on [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 
 | Verification checkpoint | Exact source           | Reject when                                                  |
 | ----------------------- | ---------------------- | ------------------------------------------------------------ |
@@ -40,9 +45,17 @@ or replayed requests before processing events.
 
 ## Headers sent with every delivery
 
-Read these headers from each webhook `POST` before parsing the JSON body. Trust
-only the signature. Use `Content-Type` and `User-Agent` only for
-handler routing and logs.
+Read these 5 headers from each webhook `POST` before parsing JSON.
+Trust only the verified HMAC signature.
+Use `Content-Type` and `User-Agent` only for routing and logs.
+
+| Header              | Format                                    | Verification rule                                           |
+| ------------------- | ----------------------------------------- | ----------------------------------------------------------- |
+| `X-Xquik-Timestamp` | Unix epoch milliseconds as ASCII digits   | Reject requests older or newer than 5 minutes (300,000 ms)  |
+| `X-Xquik-Nonce`     | 16 random bytes encoded as 32 hex chars   | Reject repeats scoped to the webhook ID for 5 minutes       |
+| `X-Xquik-Signature` | `sha256=<64 lowercase hex chars>`         | Compare in constant time against HMAC-SHA256 over raw body  |
+| `Content-Type`      | `application/json`                        | Read exact UTF-8 bytes before calling any JSON parser       |
+| `User-Agent`        | `xquik-webhooks/1.0 (+https://xquik.com)` | Log for diagnostics only. Never trust it for authentication |
 
 <CardGroup cols={2}>
 
@@ -82,14 +95,187 @@ handler routing and logs.
 
 <section>
 
-## How it works
+## How verification works
 
-1. Xquik computes the signing string `<timestamp>.<nonce>.<rawBody>`.
-2. Xquik computes `sha256=` + HMAC-SHA256(webhook secret, signing string).
-3. Your server recomputes the signature with the same secret over the raw body.
-4. Reject the request if the signature does not match in constant time.
-5. Reject the request if the timestamp is older than 5 minutes (clock-skew tolerant).
-6. Reject the request if the nonce was already seen in the last 5 minutes. This check is replay protection.
+Run these 6 checks in exact order on every `POST` request.
+
+1. Read the unparsed raw request body bytes before any JSON middleware runs.
+2. Require `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature` as single strings.
+3. Parse `X-Xquik-Timestamp` as an integer and reject skew above 300,000 milliseconds.
+4. Build `<timestamp>.<nonce>.<rawBody>` and compute `sha256=` plus lowercase hex HMAC-SHA256.
+5. Compare expected and received signatures in constant time and reject mismatches with `401`.
+6. Claim the nonce in a 5-minute store only after step 5 passes.
+
+{"\n"}
+
+Claiming the nonce after signature verification blocks unauthenticated callers from filling memory.
+Every retry and manual replay generates a fresh timestamp, nonce, and signature.
+
+</section>
+
+<section>
+
+## Implementation
+
+Use the language tabs below for local testing, Express, Redis, and Next.js.
+
+<CodeGroup>
+
+```bash cURL (test)
+TS=$(date +%s)000
+NONCE=$(openssl rand -hex 16)
+BODY='{"eventType":"webhook.test","data":{"message":"Test delivery from Xquik"},"timestamp":"2026-12-21T12:00:00.000Z"}'
+SIG=$(printf "%s.%s.%s" "$TS" "$NONCE" "$BODY" | openssl dgst -sha256 -hmac "your_webhook_secret" | sed 's/.*= /sha256=/')
+curl -i -X POST http://localhost:3000/webhook \
+  -H "Content-Type: application/json" \
+  -H "X-Xquik-Timestamp: $TS" \
+  -H "X-Xquik-Nonce: $NONCE" \
+  -H "X-Xquik-Signature: $SIG" \
+  -d "$BODY"
+```
+
+```javascript Node.js (Express)
+import { createHmac, timingSafeEqual } from "node:crypto";
+import express from "express";
+
+const app = express();
+const WEBHOOK_SECRET = process.env.XQUIK_WEBHOOK_SECRET;
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const seenNonces = new Map();
+
+function singleHeader(value) {
+  return typeof value === "string" && value.length > 0 ? value : "";
+}
+
+function verifyWebhook(req, secret) {
+  if (!Buffer.isBuffer(req.body)) return false;
+
+  const timestamp = singleHeader(req.headers["x-xquik-timestamp"]);
+  const nonce = singleHeader(req.headers["x-xquik-nonce"]);
+  const signature = singleHeader(req.headers["x-xquik-signature"]);
+  if (!timestamp || !nonce || !signature) return false;
+
+  const ts = Number(timestamp);
+  if (!Number.isSafeInteger(ts) || Math.abs(Date.now() - ts) > FIVE_MINUTES_MS) {
+    return false;
+  }
+
+  const rawBody = req.body.toString("utf8");
+  const signingString = `${timestamp}.${nonce}.${rawBody}`;
+  const expected = "sha256=" + createHmac("sha256", secret).update(signingString).digest("hex");
+  const expectedBuffer = Buffer.from(expected, "utf8");
+  const signatureBuffer = Buffer.from(signature, "utf8");
+  if (expectedBuffer.length !== signatureBuffer.length) return false;
+  if (!timingSafeEqual(expectedBuffer, signatureBuffer)) return false;
+
+  const now = Date.now();
+  for (const [storedNonce, expiresAt] of seenNonces) {
+    if (expiresAt <= now) seenNonces.delete(storedNonce);
+  }
+  if (seenNonces.has(nonce)) return false;
+  seenNonces.set(nonce, now + FIVE_MINUTES_MS);
+  return true;
+}
+
+app.post("/webhook", express.raw({ type: "application/json" }), (req, res) => {
+  if (!verifyWebhook(req, WEBHOOK_SECRET)) {
+    return res.status(401).send("Invalid signature");
+  }
+  const event = JSON.parse(req.body.toString("utf8"));
+  res.status(200).send("OK");
+});
+```
+
+```javascript Node.js (Redis nonce store)
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const NONCE_TTL_SECONDS = 300;
+
+export async function verifyWithRedis(rawBytes, headers, secret, webhookId, redis) {
+  const timestamp = headers["x-xquik-timestamp"];
+  const nonce = headers["x-xquik-nonce"];
+  const signature = headers["x-xquik-signature"];
+  if (typeof timestamp !== "string" || typeof nonce !== "string" || typeof signature !== "string") {
+    return false;
+  }
+
+  const ts = Number(timestamp);
+  if (!Number.isSafeInteger(ts) || Math.abs(Date.now() - ts) > FIVE_MINUTES_MS) {
+    return false;
+  }
+
+  const prefix = Buffer.from(`${timestamp}.${nonce}.`, "utf8");
+  const digest = createHmac("sha256", secret).update(prefix).update(rawBytes).digest("hex");
+  const expected = Buffer.from(`sha256=${digest}`, "utf8");
+  const received = Buffer.from(signature, "utf8");
+  if (expected.length !== received.length || !timingSafeEqual(expected, received)) {
+    return false;
+  }
+
+  const nonceHash = createHash("sha256").update(nonce).digest("hex");
+  const key = `webhook:${webhookId}:nonce:${nonceHash}`;
+  const claimed = await redis.set(key, "1", { NX: true, EX: NONCE_TTL_SECONDS });
+  return claimed === "OK";
+}
+```
+
+```typescript Next.js App Router
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+
+export async function POST(request: Request): Promise<Response> {
+  const rawBody = await request.text();
+  const timestamp = request.headers.get("x-xquik-timestamp") ?? "";
+  const nonce = request.headers.get("x-xquik-nonce") ?? "";
+  const signature = request.headers.get("x-xquik-signature") ?? "";
+  const secret = process.env.XQUIK_WEBHOOK_SECRET ?? "";
+
+  const ts = Number(timestamp);
+  if (!timestamp || !nonce || !signature || !Number.isSafeInteger(ts)) {
+    return new Response("Invalid signature", { status: 401 });
+  }
+  if (Math.abs(Date.now() - ts) > FIVE_MINUTES_MS) {
+    return new Response("Stale timestamp", { status: 401 });
+  }
+
+  const expected = Buffer.from(
+    `sha256=${createHmac("sha256", secret).update(`${timestamp}.${nonce}.${rawBody}`).digest("hex")}`,
+    "utf8",
+  );
+  const received = Buffer.from(signature, "utf8");
+  if (expected.length !== received.length || !timingSafeEqual(expected, received)) {
+    return new Response("Invalid signature", { status: 401 });
+  }
+
+  const event = JSON.parse(rawBody) as { eventType: string };
+  if (event.eventType === "webhook.test") {
+    return new Response("Test accepted", { status: 200 });
+  }
+
+  return new Response("Accepted", { status: 202 });
+}
+```
+
+</CodeGroup>
+
+The same check is ready in [Python webhook verification](/webhooks/verification-python) and [Go webhook verification](/webhooks/verification-go).
+
+</section>
+
+<section>
+
+## Common verification failures
+
+| Symptom                            | Root cause                                               | Fix                                                                           |
+| ---------------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Signature fails on valid requests  | Middleware parsed JSON and re-serialized it before HMAC  | Capture raw bytes with `express.raw()`, `request.get_data()`, or `io.ReadAll` |
+| `timingSafeEqual` throws error     | Expected and received buffers differ in byte length      | Check `expectedBuffer.length !== signatureBuffer.length` before comparing     |
+| Valid delivery rejected as stale   | Server clock drifted past 5 minutes from UTC             | Sync server clock with NTP and check `X-Xquik-Timestamp` in milliseconds      |
+| Missing `sha256=` prefix match     | Verifier compared bare hex digest against header value   | Prefix computed lowercase hex digest with `sha256=` before comparing          |
+| Replayed request accepted on pod 2 | Nonces lived in process memory across multiple replicas  | Move nonce storage to Redis or PostgreSQL with a 300-second TTL               |
+| Memory grows under spoofed flood   | Nonce was inserted before constant-time MAC check passed | Claim the nonce only after `timingSafeEqual` succeeds                         |
 
 </section>
 
@@ -97,9 +283,9 @@ handler routing and logs.
 
 ## Receiver hardening handoff
 
-Use this handoff when you promote a webhook receiver. This handoff covers the step from a
-signed test request to production monitor events. It keeps signing, replay
-protection, idempotency, and incident routing visible in one review record.
+Use this handoff when you promote a webhook receiver.
+This handoff covers the step from a signed test request to production monitor events.
+It keeps signing, replay protection, idempotency, and incident routing visible in one review record.
 
 ```json
 {
@@ -165,70 +351,16 @@ protection, idempotency, and incident routing visible in one review record.
 
 <section>
 
-## Implementation
+## Transport and retry deadlines
 
-<CodeGroup>
+Xquik delivers webhooks only over HTTPS with valid public certificates.
+Xquik rejects HTTP URLs and private or loopback addresses such as `localhost` or `10.x.x.x`.
 
-```bash cURL (test)
-# Generate a test signature to verify your implementation
-TS=$(date +%s)000
-NONCE=$(openssl rand -hex 16)
-BODY='{"test":"payload"}'
-SIG=$(printf "%s.%s.%s" "$TS" "$NONCE" "$BODY" | openssl dgst -sha256 -hmac "your_webhook_secret" | sed 's/.*= /sha256=/')
-echo "X-Xquik-Timestamp: $TS"
-echo "X-Xquik-Nonce: $NONCE"
-echo "X-Xquik-Signature: $SIG"
-```
+{"\n"}
 
-```javascript Node.js
-import { createHmac, timingSafeEqual } from "node:crypto";
-
-const FIVE_MINUTES_MS = 5 * 60 * 1000;
-const seenNonces = new Map(); // nonce -> expiresAt
-
-function verifyWebhook(req, secret) {
-  const timestamp = req.headers["x-xquik-timestamp"];
-  const nonce = req.headers["x-xquik-nonce"];
-  const signature = req.headers["x-xquik-signature"];
-  const rawBody = req.body.toString();
-
-  if (!timestamp || !nonce || !signature) return false;
-
-  // Reject stale requests (clock-skew tolerant).
-  const ts = Number(timestamp);
-  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > FIVE_MINUTES_MS) {
-    return false;
-  }
-
-  const signingString = `${timestamp}.${nonce}.${rawBody}`;
-  const expected = "sha256=" + createHmac("sha256", secret).update(signingString).digest("hex");
-  const expectedBuffer = Buffer.from(expected);
-  const signatureBuffer = Buffer.from(signature);
-  if (expectedBuffer.length !== signatureBuffer.length) return false;
-  if (!timingSafeEqual(expectedBuffer, signatureBuffer)) return false;
-
-  // Claim the nonce only after authentication succeeds.
-  const now = Date.now();
-  for (const [n, exp] of seenNonces) if (exp <= now) seenNonces.delete(n);
-  if (seenNonces.has(nonce)) return false;
-  seenNonces.set(nonce, now + FIVE_MINUTES_MS);
-  return true;
-}
-
-// Express example
-app.post("/webhook", express.raw({ type: "application/json" }), (req, res) => {
-  if (!verifyWebhook(req, WEBHOOK_SECRET)) {
-    return res.status(401).send("Invalid signature");
-  }
-  const event = JSON.parse(req.body.toString());
-  // Process event...
-  res.status(200).send("OK");
-});
-```
-
-</CodeGroup>
-
-The same check is ready in [Python webhook verification](/webhooks/verification-python) and [Go webhook verification](/webhooks/verification-go).
+Return a `2xx` status within 10 seconds after verifying and queueing the event.
+Xquik retries failed deliveries for up to 30 days until your endpoint returns `2xx`.
+Verify new endpoints with [Test Webhook](/api-reference/webhooks/test) and recover pauses with [Resume Webhook](/api-reference/webhooks/resume).
 
 </section>
 
@@ -266,7 +398,11 @@ The same check is ready in [Python webhook verification](/webhooks/verification-
 
 ## Idempotency
 
-Xquik retries failed webhook deliveries. Your endpoint may receive the same event more than once. See [webhook idempotency](/webhooks/idempotency) for retry dedupe patterns. Copy [Python webhook verification](/webhooks/verification-python) or [Go webhook verification](/webhooks/verification-go) handlers directly. Test receivers with the [webhook testing guide](/guides/twitter-webhook-testing).
+Xquik retries failed webhook deliveries for up to 30 days.
+Your endpoint may receive the same event more than once.
+See [webhook idempotency](/webhooks/idempotency) for retry dedupe patterns.
+Copy [Python webhook verification](/webhooks/verification-python) or [Go webhook verification](/webhooks/verification-go) handlers directly.
+Test receivers with the [webhook testing guide](/guides/twitter-webhook-testing).
 
 </section>
 
@@ -284,8 +420,19 @@ Re-serializing parsed JSON changes key order or whitespace and breaks signature 
 Reject timestamps outside the 5-minute tolerance window on `X-Xquik-Timestamp`.
 Store each verified `X-Xquik-Nonce` per webhook ID for 5 minutes to block replays.
 
+### Why should I store the nonce after signature verification?
+
+Checking the HMAC first blocks spoofed requests from filling your nonce cache.
+Only authentic signed requests write a 300-second entry to Redis or PostgreSQL.
+
+### How do I rotate a webhook signing secret without downtime?
+
+Create a second webhook on [Xquik webhooks](https://dashboard.xquik.com/en/webhooks) or `POST /api/v1/webhooks` to receive a new secret.
+Configure your receiver to accept both secrets during cutover, then delete the old webhook.
+
 ### Are ready-made verification examples available in Go and Python?
 
-Yes. Copy complete handlers from [Python webhook verification](/webhooks/verification-python) and [Go webhook verification](/webhooks/verification-go).
+Yes.
+Copy complete handlers from [Python webhook verification](/webhooks/verification-python) and [Go webhook verification](/webhooks/verification-go).
 
 </section>
