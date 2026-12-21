@@ -23,7 +23,7 @@ Reach for Xquik in these cases.
 - **Monitoring accounts.** Check specific X accounts every second for supported events.
 - **Setting up webhooks.** Receive monitor events through HMAC-signed HTTPS payloads.
 - **Running giveaway draws.** Run random tweet draws with public result pages.
-- **Composing posts.** Get editorial guidance, Radar research suggestions, and deterministic draft checks.
+- **Composing posts.** Generate verified AI posts, replies, quotes, threads, and hooks, or get free guidance.
 - **Connecting AI agents.** Use Docs MCP for no-auth docs search and page retrieval, and API MCP for authenticated account actions.
 - **Running accountless reads.** Use a prepaid guest `paid_reads` key on the eligible paid-read routes or direct MPP on fixed-price operations.
 - **Analyzing styles.** Analyze tweet styles, compare accounts, track engagement performance, or save drafts.
@@ -75,7 +75,7 @@ when `safeToRetry` is true.
 - **X Data.** User lookups, tweet search, trends, media downloads, threads, replies, quotes, and relationships.
 - **X Write.** Post tweets, like, retweet, follow, DM, update profiles, upload media, and manage communities.
 - **Account and Billing.** Account info, credits, API keys, drafts, styles, and subscriptions.
-- **Compose.** Editorial guidance, source-specific Radar suggestions, and deterministic draft checks.
+- **Compose.** AI posts, replies, quotes, threads, hooks, rewrites, free guidance, and draft checks.
 - **Styles.** Analyze tweet styles, compare accounts, and track performance.
 - **Radar.** Trending topics and news from Xquik's own infrastructure.
 
@@ -157,11 +157,12 @@ Read the [webhooks overview](https://docs.xquik.com/webhooks/overview) for each 
 
 ### Build a post draft
 
-1. Call `POST /api/v1/compose` with `step: "compose"`.
-2. If fresh context helps, call one returned `radarRecommendations` endpoint.
-3. Call `refine` with goal, tone, topic, and selected `additionalContext`.
-4. Score a draft with `step: "score"`.
-5. Revise only the failed editorial checks.
+1. Call the `POST /api/v1/compose` endpoint with `step: "generate"`, `thread`, `hooks`, `reply`, `quote`, or `humanize`.
+2. Pass a saved `styleUsername` to match an analyzed handle or custom style.
+3. Read `drafts`, `humanScore`, `detectorScores`, and `voiceGate`.
+4. Generation costs 1 credit when verified drafts return and 0 if none pass.
+5. Use `compose`, `refine`, and `score` without `generate: true` for free guidance.
+6. Save approved text with `POST /api/v1/drafts`, or publish with `POST /api/v1/x/tweets`.
 
 ### Direct message handoff
 
