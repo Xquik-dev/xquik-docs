@@ -30,6 +30,20 @@ Reach for Xquik in these cases.
 - **Writing to X.** Post tweets, like, retweet, follow, send DMs, upload media, or manage community membership from connected accounts.
 - **Trending data.** Access current X trends across 12 regions plus Radar topics.
 
+## Report issues and share feedback
+
+You can always [contact Xquik support](https://docs.xquik.com/api-reference/support/create) for yourself or your user. Report errors, missing fields, slow responses, confusing steps, or documentation gaps. You can also request features.
+
+Use REST or API MCP with a full account key or write-enabled OAuth. Docs MCP is read-only.
+
+- Open a ticket with `POST /api/v1/support/tickets` and JSON fields `subject` and `body`.
+- Read the latest messages with `GET /api/v1/support/tickets/{id}`.
+- Add details with `POST /api/v1/support/tickets/{id}/messages` and the JSON field `body`.
+
+Describe the user's goal and the steps to reproduce the issue. Name the endpoint, MCP tool, or Apify Actor. Add the UTC time, `x-request-id` response header, and run ID when available. Compare the expected result with the HTTP status, error, and response body. Remove secrets and private data from parameters, responses, and attachments.
+
+Generate a random REST `Idempotency-Key` for each ticket or reply. Reuse it only for identical retries. API MCP supplies the key. If the result is unclear, check the ticket history before sending again.
+
 ## Quick reference
 
 ### Authentication

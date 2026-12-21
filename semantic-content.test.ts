@@ -143,12 +143,12 @@ const REQUIRED_OPERATIONAL_CONTENT = [
   {
     file: "api-reference/x-write/upload-media.mdx",
     snippets: [
-      "Upload media for tweets & DMs, X (Twitter) API docs",
+      "Upload media for tweets and DMs, X (Twitter) API",
       "## Use the X (Twitter) API upload media workflow",
       "The route accepts one local file",
       "Each request uses one connected",
       "| Output | Next request | Rule |",
-      "| `mediaId` | Tweet or reply `media_ids` | Send up to 4 image IDs or 1 video ID within 24 hours. |",
+      "| `mediaId` | Tweet or reply `media_ids` | Send up to 20 image or video IDs within 24 hours. |",
       "| `mediaId` | DM `media_ids` | Send exactly 1 media ID. |",
       "Xquik handles the chunked upload and media category.",
       "OAuth bearer authentication is also supported.",
@@ -650,7 +650,7 @@ const REQUIRED_OVERVIEW_KEYWORDS = [
 ] as const;
 
 const REQUIRED_CHANGELOG_CONTENT = [
-  'title: "Xquik changelog for X (Twitter) API & scraper news"',
+  'title: "Xquik changelog for X (Twitter) API and scraper news"',
   "Xquik documentation updates",
   "Xquik changelog",
   "API keys",

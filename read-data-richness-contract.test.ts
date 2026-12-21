@@ -41,6 +41,7 @@ const TWEET_FIELDS = [
   "contentDisclosure",
   "communityId",
   "communityName",
+  "communityUnavailable",
   "conversationControl",
   "coordinates",
   "geo",
@@ -169,6 +170,7 @@ const PROFILE_FIELDS = [
   "businessProfileState",
   "subscribersCount",
   "verificationReason",
+  "workExperience",
 ] as const;
 
 const MEDIA_FIELDS = [

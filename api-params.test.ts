@@ -279,6 +279,44 @@ function collectFieldFindings(spec: OpenApiDocument): readonly FieldFinding[] {
   return findings;
 }
 
+const STATED_RANGE_PATTERN = /`(\d+)` through `(\d+)`/gu;
+
+function collectStatedRangeFindings(spec: OpenApiDocument): readonly FieldFinding[] {
+  return readApiDocs().flatMap((apiDoc): readonly FieldFinding[] => {
+    const operation = operationAt(spec, apiDoc.path, apiDoc.method);
+    if (operation === undefined) return [];
+    const docs = documentedFields(apiDoc.source).filter((field) => field.kind === "query");
+    return openApiParameters(spec, apiDoc.path, operation, "query").flatMap(
+      (parameter): readonly FieldFinding[] => {
+        const documented = docs.find((field): boolean => field.name === parameter.name);
+        const ranges = [...(documented?.description.matchAll(STATED_RANGE_PATTERN) ?? [])].map(
+          (match): readonly [number, number] => [Number(match[1]), Number(match[2])],
+        );
+        const { maximum, minimum } = parameter.schema ?? {};
+        const finding = (issue: string): FieldFinding => ({
+          field: parameter.name ?? "",
+          file: apiDoc.file,
+          issue,
+          kind: "query",
+          operation: operationKey(apiDoc),
+        });
+        const lowest = ranges
+          .filter(([low]): boolean => minimum !== undefined && low !== minimum)
+          .map(([low]): FieldFinding =>
+            finding(`States ${low} as the lowest value, OpenAPI sets ${minimum}.`),
+          );
+        const highest = Math.max(...ranges.map(([, high]): number => high));
+        return maximum === undefined || ranges.length === 0 || highest === maximum
+          ? lowest
+          : [
+              ...lowest,
+              finding(`States ${highest} as the highest value, OpenAPI sets ${maximum}.`),
+            ];
+      },
+    );
+  });
+}
+
 function collectDocumentedRequestBodyFieldFindings(
   spec: OpenApiDocument,
   expectedFields: readonly DocumentedOperationField[],
@@ -335,6 +373,13 @@ describe("API reference request fields", (): void => {
 
     const spec = parseOpenApi(readFileSync(join(PROJECT_ROOT, "openapi.yaml"), "utf8"));
     expect(collectFieldFindings(spec)).toStrictEqual([]);
+  });
+
+  it("states each query parameter range as OpenAPI bounds it", (): void => {
+    expect.assertions(1);
+
+    const spec = parseOpenApi(readFileSync(join(PROJECT_ROOT, "openapi.yaml"), "utf8"));
+    expect(collectStatedRangeFindings(spec)).toStrictEqual([]);
   });
 });
 
