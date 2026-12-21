@@ -86,7 +86,7 @@ else
   printf '%s\n' "$idempotency_key" > "$KEY_FILE"
 fi
 
-curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+curl -fsS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}'
@@ -187,6 +187,53 @@ Compare dated speed and cost proofs on [Xquik benchmarks](https://xquik.com/en/b
 | [Tweet search](/sdks/php-tweet-search)       | Search tweets, follow cursors & save JSON Lines, CSV, or XLSX files. |
 | [Follower export](/sdks/php-follower-export) | Run a follower extraction & save CSV, JSON, or XLSX files.           |
 | [Media tweets](/sdks/php-media-tweets)       | Upload media, post media tweets & send DM attachments.               |
+
+### Verified PHP SDK endpoint map
+
+Every method below calls its documented Xquik REST endpoint under `https://xquik.com/api/v1`.
+
+| Task                    | PHP SDK method                           | REST endpoint                   | Cost                        |
+| ----------------------- | ---------------------------------------- | ------------------------------- | --------------------------- |
+| Search tweets           | `$client->x->tweets->search()`           | `GET /x/tweets/search`          | 1 credit per tweet          |
+| Lookup profile          | `$client->x->users->retrieve()`          | `GET /x/users/{id}`             | 1 credit per call           |
+| List user tweets        | `$client->x->users->retrieveTweets()`    | `GET /x/users/{id}/tweets`      | 1 credit per tweet          |
+| List followers          | `$client->x->users->retrieveFollowers()` | `GET /x/users/{id}/followers`   | 1 credit per follower       |
+| Run extraction          | `$client->extractions->run()`            | `POST /extractions`             | 1 credit per result         |
+| Create account monitor  | `$client->monitors->create()`            | `POST /monitors`                | 30 credits per monitor-hour |
+| Register signed webhook | `$client->webhooks->create()`            | `POST /webhooks`                | 0 credits                   |
+| Send test webhook       | `$client->webhooks->test()`              | `POST /webhooks/{id}/test`      | 0 credits                   |
+| Inspect delivery log    | `$client->webhooks->listDeliveries()`    | `GET /webhooks/{id}/deliveries` | 0 credits                   |
+| Resume paused webhook   | `$client->webhooks->resume()`            | `POST /webhooks/{id}/resume`    | 0 credits                   |
+| Post tweet or reply     | `$client->x->tweets->create()`           | `POST /x/tweets`                | 30 credits text-only        |
+| Check write status      | `$client->x->writeActions->retrieve()`   | `GET /x/write-actions/{id}`     | 0 credits                   |
+| Undo a repost           | `$client->x->tweets->retweet->delete()`  | `DELETE /x/tweets/{id}/retweet` | 10 credits per call         |
+| Check account & balance | `$client->account->retrieve()`           | `GET /account`                  | 0 credits                   |
+
+### Register a webhook and monitor with the PHP SDK
+
+Create the webhook first, store `$webhook->secret` in your vault, verify delivery with `test()`, then start the monitor.
+
+```php
+<?php
+
+$webhook = $client->webhooks->create(
+  eventTypes: ['tweet.new', 'tweet.reply'],
+  url: 'https://your-server.com/webhook',
+);
+saveWebhookSecret($webhook->id, $webhook->secret);
+
+$probe = $client->webhooks->test($webhook->id);
+if (!$probe->success) {
+  throw new RuntimeException("Webhook test failed with HTTP {$probe->statusCode}");
+}
+
+$monitor = $client->monitors->create(
+  eventTypes: ['tweet.new', 'tweet.reply'],
+  username: 'nasa',
+  name: 'NASA watch',
+);
+echo json_encode(['webhook_id' => $webhook->id, 'monitor_id' => $monitor->id], JSON_THROW_ON_ERROR) . PHP_EOL;
+```
 
 </section>
 
@@ -322,8 +369,14 @@ curl_setopt_array($ch, [
     'text' => 'PHP worker release verified.',
   ], JSON_THROW_ON_ERROR),
 ]);
-$action = json_decode((string) curl_exec($ch), true, 512, JSON_THROW_ON_ERROR);
+$raw = curl_exec($ch);
+$httpStatus = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+$curlErr = curl_error($ch);
 curl_close($ch);
+if ($raw === false || $httpStatus < 200 || $httpStatus >= 300) {
+  throw new RuntimeException("Write failed (HTTP {$httpStatus}): {$curlErr}");
+}
+$action = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
 
 while (($action['terminal'] ?? true) === false) {
   usleep(((int) ($action['pollAfterMs'] ?? 2000)) * 1000);
@@ -332,8 +385,14 @@ while (($action['terminal'] ?? true) === false) {
     CURLOPT_RETURNTRANSFER => true,
     CURLOPT_HTTPHEADER => ["x-api-key: {$apiKey}"],
   ]);
-  $action = json_decode((string) curl_exec($poll), true, 512, JSON_THROW_ON_ERROR);
+  $pollRaw = curl_exec($poll);
+  $pollStatus = (int) curl_getinfo($poll, CURLINFO_HTTP_CODE);
+  $pollErr = curl_error($poll);
   curl_close($poll);
+  if ($pollRaw === false || $pollStatus < 200 || $pollStatus >= 300) {
+    throw new RuntimeException("Poll failed (HTTP {$pollStatus}): {$pollErr}");
+  }
+  $action = json_decode($pollRaw, true, 512, JSON_THROW_ON_ERROR);
 }
 
 echo json_encode([
@@ -444,16 +503,36 @@ Read [error handling](/guides/error-handling) for write idempotency and 402 reco
 ## Pagination
 
 Paginated responses expose `hasNextPage` and `nextCursor`.
-Pass the endpoint cursor parameter when requesting more pages.
+Keep the query and `limit` fixed, guard against repeated cursors, and deduplicate by tweet ID.
 
 ```php
 <?php
 
-$page = $client->x->tweets->search(q: 'xquik', limit: 20);
+$cursor = null;
+$seenCursors = [];
+$seenIds = [];
 
-if ($page->hasNextPage) {
-  fwrite(STDERR, "More results are available\n");
-}
+do {
+  $page = $client->x->tweets->search(
+    q: 'from:nasa -filter:retweets',
+    limit: 20,
+    cursor: $cursor,
+  );
+
+  foreach ($page->tweets as $tweet) {
+    if (!isset($seenIds[$tweet->id])) {
+      $seenIds[$tweet->id] = true;
+      echo $tweet->id . PHP_EOL;
+    }
+  }
+
+  $next = $page->nextCursor ?? '';
+  if (!$page->hasNextPage || $next === '' || isset($seenCursors[$next])) {
+    break;
+  }
+  $seenCursors[$next] = true;
+  $cursor = $next;
+} while (true);
 ```
 
 </section>
