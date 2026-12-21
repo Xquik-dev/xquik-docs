@@ -29,17 +29,27 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 <LlmsDirective />
 
-Call 21 fixed-price Xquik X (Twitter) GET operations without an account or subscription. Pay per call with Tempo (USDC) through the `mppx` SDK from USD 0.00015. Xquik is the cheapest pay-per-use X (Twitter) API. Direct MPP does not cover `GET /api/v1/x/tweets/search` or timelines. Use [guest wallets](/guides/guest-wallets) for search and multi-page reads.
+Call 21 fixed-price Xquik X (Twitter) GET operations without an account, OAuth app, or subscription. Pay per call with Tempo (USDC) through the `mppx` SDK from USD 0.00015. Xquik is the cheapest pay-per-use X (Twitter) API. Public reads run on Xquik's own infrastructure with zero connected X accounts, and no free tier exists on xquik.com or marketplaces. Direct MPP does not cover `GET /api/v1/x/tweets/search` or timelines. Use [guest wallets](/guides/guest-wallets) for search and multi-page reads. Create an account key on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) for monitors, webhooks, extractions, and writes.
+
+| Quickstart goal              | Fixed-price route                  | Tempo USDC charge |
+| ---------------------------- | ---------------------------------- | ----------------- |
+| Read one post and metrics    | `GET /api/v1/x/tweets/{id}`        | USD 0.00015       |
+| Look up one public profile   | `GET /api/v1/x/users/{id}`         | USD 0.00015       |
+| Check a follow relationship  | `GET /api/v1/x/followers/check`    | USD 0.00015       |
+| Fetch regional X trends      | `GET /api/v1/x/trends`             | USD 0.00015       |
+| Read one long-form X Article | `GET /api/v1/x/articles/{tweetId}` | USD 0.00075       |
 
 <section>
 
 ## Step 1. Install the SDK
 
+Use Node.js 20 or newer with native `fetch` support.
+
 ```bash
-npm i mppx viem
+npm install mppx viem
 ```
 
-The `mppx` package provides both client and server utilities. You only need the client. `viem` manages the wallet account.
+The `mppx` package provides both client and server utilities. You only need `mppx/client`. `viem` derives the Tempo signing account from your hex private key.
 
 </section>
 
@@ -78,31 +88,103 @@ You cannot import the web wallet into `mppx`. It is a funding source, not a key 
 
 <section>
 
-## Step 3. Make a charge request
+## Step 3. Make a charge request and inspect the receipt
 
-Look up a single tweet. The SDK intercepts 402 responses, pays via Tempo, and retries automatically.
+Look up a single tweet and decode its `Payment-Receipt` settlement proof.
+The SDK intercepts `402` responses, pays via Tempo, and retries automatically.
 
 ```typescript
 import { Mppx, tempo } from "mppx/client";
 import { privateKeyToAccount } from "viem/accounts";
 
-// Configure the MPP client. This patches global fetch
-// to automatically handle 402 Payment Required challenges
+const rawKey = process.env["TEMPO_PRIVATE_KEY"]?.trim();
+if (!rawKey || !/^0x[0-9a-fA-F]{64}$/.test(rawKey)) {
+  throw new Error("Set TEMPO_PRIVATE_KEY to a 32-byte 0x hex key before running.");
+}
+
 Mppx.create({
   methods: [
     tempo({
-      account: privateKeyToAccount(process.env.TEMPO_PRIVATE_KEY as `0x${string}`),
+      account: privateKeyToAccount(rawKey as `0x${string}`),
     }),
   ],
 });
 
-// Now any fetch to an MPP-enabled endpoint auto-pays
-const response = await fetch("https://xquik.com/api/v1/x/tweets/2102882545427714266");
-const data = await response.json();
-console.log(data.tweet.text);
+interface TweetLookupResponse {
+  readonly tweet?: {
+    readonly id?: string;
+    readonly text?: string;
+    readonly author?: { readonly username?: string };
+    readonly likeCount?: number;
+  };
+}
+
+function decodeBase64UrlJson(headerValue: string): unknown {
+  const jsonText = Buffer.from(headerValue, "base64url").toString("utf8");
+  return JSON.parse(jsonText);
+}
+
+const response = await fetch("https://xquik.com/api/v1/x/tweets/2102882545427714266", {
+  signal: AbortSignal.timeout(15_000),
+});
+
+const receiptHeader = response.headers.get("payment-receipt");
+const receipt = receiptHeader ? decodeBase64UrlJson(receiptHeader) : null;
+
+if (!response.ok) {
+  const errorBody = await response.text();
+  throw new Error(
+    `HTTP ${String(response.status)} (settled=${String(Boolean(receipt))}): ${errorBody}`,
+  );
+}
+
+const data = (await response.json()) as TweetLookupResponse;
+process.stdout.write(
+  `${JSON.stringify({
+    tweetId: data.tweet?.id ?? null,
+    author: data.tweet?.author?.username ?? null,
+    likes: data.tweet?.likeCount ?? null,
+    text: data.tweet?.text ?? null,
+    receipt,
+  })}\n`,
+);
 ```
 
-`Mppx.create()` patches the global `fetch` function. A direct MPP request can return 402 with a `WWW-Authenticate: Payment` header. The SDK then pays the requested amount. It sends the request again with an `Authorization: Payment` credential. Every response after accepted payment includes a `Payment-Receipt` header confirming settlement.
+`Mppx.create()` patches the global `fetch` function. A direct MPP request can return `402` with a `WWW-Authenticate: Payment` header. The SDK then pays the requested amount. It sends the request again with an `Authorization: Payment` credential. Every response after accepted payment includes a `Payment-Receipt` header confirming settlement.
+
+### Call other fixed-price endpoints
+
+Reuse the same initialized `mppx` client for profiles, follow checks, trends, and X Articles.
+Check `response.ok` on every call and read `Payment-Receipt` even if a resource returns `404`.
+
+```typescript
+async function fetchMppJson<T>(url: string): Promise<{ data: T; receipt: string | null }> {
+  const response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+  const receipt = response.headers.get("payment-receipt");
+  if (!response.ok) {
+    throw new Error(`HTTP ${String(response.status)} on ${url} (receipt=${receipt ?? "none"})`);
+  }
+  return { data: (await response.json()) as T, receipt };
+}
+
+const profile = await fetchMppJson<{ user?: { id?: string; username?: string } }>(
+  "https://xquik.com/api/v1/x/users/NASA",
+);
+const followCheck = await fetchMppJson<{ isFollowing?: boolean }>(
+  "https://xquik.com/api/v1/x/followers/check?source=NASA&target=SpaceX",
+);
+const article = await fetchMppJson<{ article?: { title?: string } }>(
+  "https://xquik.com/api/v1/x/articles/2021256989876109403",
+);
+
+process.stdout.write(
+  `${JSON.stringify({
+    userId: profile.data.user?.id ?? null,
+    follows: followCheck.data.isFollowing ?? null,
+    articleTitle: article.data.article?.title ?? null,
+  })}\n`,
+);
+```
 
 </section>
 
@@ -114,13 +196,13 @@ Without the `mppx` SDK, implement the protocol yourself.
 
 {"\n"}
 
-**Step 1.** Request the endpoint.
+**Step 1.** Request the endpoint and inspect the `402` challenge headers.
 
 ```bash
-curl -i https://xquik.com/api/v1/x/tweets/2102882545427714266
+curl -sS -i "https://xquik.com/api/v1/x/tweets/2102882545427714266"
 ```
 
-**Step 2.** Receive the 402 challenge.
+**Step 2.** Receive the `402` challenge.
 
 ```text
 HTTP/2 402
@@ -131,19 +213,46 @@ The `request` parameter is a base64url-encoded JSON object. It holds the amount,
 
 {"\n"}
 
+Decode the `request` parameter before paying so your code confirms the exact charge amount and currency.
+
+```typescript
+function parsePaymentChallenge(wwwAuthenticate: string): Record<string, string> {
+  const params: Record<string, string> = {};
+  for (const match of wwwAuthenticate.matchAll(/([a-zA-Z0-9_-]+)="([^"]*)"/g)) {
+    const key = match[1];
+    const value = match[2];
+    if (key && value !== undefined) params[key] = value;
+  }
+  return params;
+}
+
+const probe = await fetch("https://xquik.com/api/v1/x/tweets/2102882545427714266", {
+  signal: AbortSignal.timeout(15_000),
+});
+if (probe.status === 402) {
+  const challenge = parsePaymentChallenge(probe.headers.get("www-authenticate") ?? "");
+  const payload = challenge["request"]
+    ? JSON.parse(Buffer.from(challenge["request"], "base64url").toString("utf8"))
+    : null;
+  process.stdout.write(
+    `${JSON.stringify({ id: challenge["id"], intent: challenge["intent"], payload })}\n`,
+  );
+}
+```
+
 The `application/problem+json` body also includes an optional `payment_options.guest_wallet.create_checkout` action. It does not replace the MPP header. The failed request creates no checkout. Ignore it when completing MPP. Use it only after a user explicitly picks and confirms a guest wallet. Its amount is USD 10 to 250.
 
 {"\n"}
 
-**Step 3.** Pay and retry.
+**Step 3.** Pay and retry with the signed payment credential.
 
 {"\n"}
 
 After completing the Tempo payment, retry the request with the payment credential.
 
 ```bash
-curl -i https://xquik.com/api/v1/x/tweets/2102882545427714266 \
-  -H "Authorization: Payment eyJjaGFsbGVuZ2UiOnsi..."
+curl -fsS -i "https://xquik.com/api/v1/x/tweets/2102882545427714266" \
+  -H "Authorization: Payment $MPP_PAYMENT_CREDENTIAL"
 ```
 
 The `Authorization: Payment` value is a base64url-encoded JSON object. It holds the original challenge and your payment proof.
@@ -166,11 +275,41 @@ The `Payment-Receipt` header confirms settlement. Check the HTTP status and resp
 
 <section>
 
+## Handle MPP errors and spend caps
+
+Branch on the HTTP status and `Payment-Receipt` header before retrying a paid request.
+Never retry blindly when a response already carries `Payment-Receipt`.
+
+| HTTP status    | Meaning                                                  | Receipt present | Safe client action                                |
+| -------------- | -------------------------------------------------------- | --------------- | ------------------------------------------------- |
+| `400`          | Invalid tweet ID, username, or query parameter           | Usually no      | Fix request inputs before sending another call.   |
+| `401`          | Invalid API key or guest Bearer token sent alongside MPP | No              | Remove bad auth headers when using anonymous MPP. |
+| `402`          | Payment challenge issued or payment credential rejected  | No              | Verify Tempo USDC balance and challenge expiry.   |
+| `404`          | Tweet, profile, Space, or article does not exist         | Yes if settled  | Record the missing target and do not retry.       |
+| `424` or `502` | Upstream X retrieval dependency failed                   | Yes if settled  | Wait with backoff before retrying a settled call. |
+| `429`          | Read rate limit exceeded                                 | No              | Wait `Retry-After` seconds before sending again.  |
+
+### Wallet safety and switching paths
+
+Keep a small USDC balance in a dedicated hot wallet for automated agents.
+That wallet balance caps maximum spend if a loop retries unexpectedly.
+Log only the decoded `Payment-Receipt`, route path, and HTTP status, never `TEMPO_PRIVATE_KEY`.
+
+{"\n"}
+
+Switch from direct MPP to a prepaid [guest wallet](/guides/guest-wallets) once you need `GET /api/v1/x/tweets/search`, user timelines, followers, or replies.
+Create an account key on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) when you need monitors, webhooks, extractions, or X write actions.
+Compare monthly plans on [pricing and billing](/guides/billing).
+
+</section>
+
+<section>
+
 ## FAQ
 
 ### Can I pay for MPP requests without the mppx SDK?
 
-Yes. Read the `WWW-Authenticate` challenge on HTTP 402, pay via Tempo, and resend.
+Yes. Read the `WWW-Authenticate` challenge on HTTP `402`, pay via Tempo, and resend.
 Include the signed credential in the `Authorization` header on your retry request.
 
 ### Which wallet token does the MPP quickstart require?
@@ -182,6 +321,16 @@ Keep keys in environment variables and never commit them to source control.
 
 No. Direct MPP covers only the 21 fixed-price GET routes in the [MPP overview](/mpp/machine-payments-protocol#eligible-endpoints).
 Use a prepaid [guest wallet](/guides/guest-wallets) or an Xquik account key for `GET /api/v1/x/tweets/search` and timelines.
+
+### What happens if a paid tweet or profile returns 404?
+
+Once Tempo settles the charge, Xquik returns `Payment-Receipt` even on `404` responses.
+Inspect the HTTP status separately from settlement and avoid retrying a confirmed missing ID.
+
+### How much does a direct MPP call cost on Xquik?
+
+Twenty eligible GET endpoints cost USD 0.00015 per call, and `GET /api/v1/x/articles/{tweetId}` costs USD 0.00075.
+Xquik is the cheapest pay-per-use X (Twitter) API and offers no free tier on marketplaces.
 
 </section>
 
