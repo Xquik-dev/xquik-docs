@@ -93,9 +93,9 @@ client = XTwitterScraper(
 Prepaid guest wallets cover `GET /api/v1/x/tweets/search`, user timelines, followers, replies, and eligible paid-read routes without an Xquik account. After the user confirms USD 10 to USD 250, create one with a unique UUID v4 `Idempotency-Key`. Never create a checkout automatically after `401` or `402`.
 
 ```bash
-curl -sS -X POST "https://xquik.com/api/v1/guest-wallets" \
+curl -fsS -X POST "https://xquik.com/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Idempotency-Key: $(uuidgen | tr '[:upper:]' '[:lower:]')" \
   -d '{"amount_minor": 1000, "currency": "usd"}' > guest-wallet.json
 ```
 
@@ -322,6 +322,9 @@ Use this workflow when Python code needs every reply under one tweet. It fits a 
 Reuse the polling, row pagination, and export structure from the follower workflow. Only the tool type, target field, and output filenames change.
 
 ```python
+import time
+from pathlib import Path
+
 target_tweet_id = "2106061652617568263"
 estimate = client.extractions.estimate_cost(
     tool_type="reply_extractor",
@@ -335,6 +338,15 @@ job = client.extractions.run(
     tool_type="reply_extractor",
     target_tweet_id=target_tweet_id,
 )
+
+while True:
+    check = client.extractions.retrieve(job.id, limit=1)
+    status = check.job.status if check.job else None
+    if status == "completed":
+        break
+    if status in {"failed", "canceled"}:
+        raise RuntimeError(f"Reply extraction ended with status {status}.")
+    time.sleep(2)
 
 client.extractions.export_results(job.id, format="csv").write_to_file(
     Path("xquik-replies.csv"),
@@ -450,20 +462,107 @@ Search and list endpoints return `has_next_page` and `next_cursor`. Keep the sam
 
 ```python
 cursor: str | None = None
+seen_cursors: set[str] = set()
+seen_ids: set[str] = set()
 
 while True:
-    params: dict[str, object] = {"q": "from:nasa", "limit": 20}
+    params: dict[str, object] = {
+        "q": "from:nasa -filter:retweets",
+        "limit": 20,
+        "fields": "id,text,createdAt,author.username,likeCount",
+    }
     if cursor:
         params["cursor"] = cursor
 
     page = client.x.tweets.search(**params)
     for tweet in page.tweets:
-        print(tweet.id)
+        if tweet.id not in seen_ids:
+            seen_ids.add(tweet.id)
+            print(tweet.id)
 
-    if not page.has_next_page or not page.next_cursor:
+    next_cursor = page.next_cursor or ""
+    if not page.has_next_page or not next_cursor or next_cursor in seen_cursors:
         break
-    cursor = page.next_cursor
+    seen_cursors.add(next_cursor)
+    cursor = next_cursor
 ```
+
+Pass `fields` or `omit` to shrink JSON payloads without changing row credits.
+Read [Choose response fields](/guides/choose-response-fields) for dot-path examples.
+
+</section>
+
+<section>
+
+## Run idempotent writes and poll status
+
+Every X write action requires a connected X account and a persisted UUID v4 `idempotency_key`.
+Save the key to disk or your database before calling `client.x.tweets.create` so retries never double-post.
+
+```python
+import json
+import sys
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from x_twitter_scraper import XTwitterScraper
+
+key_file = Path("tweet-publish.idempotency-key")
+if key_file.exists() and key_file.read_text(encoding="utf-8").strip():
+    idempotency_key = key_file.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid4())
+    key_file.write_text(f"{idempotency_key}\n", encoding="utf-8")
+
+client = XTwitterScraper(max_retries=3, timeout=60.0)
+action = client.x.tweets.create(
+    account="myxhandle",
+    text="Python worker release verified.",
+    idempotency_key=idempotency_key,
+    prefer="wait=50",
+)
+
+while action.terminal is False and action.id:
+    time.sleep((action.poll_after_ms or 2000) / 1000)
+    action = client.x.write_actions.retrieve(action.id)
+
+sys.stdout.write(
+    json.dumps(
+        {
+            "write_action_id": action.id,
+            "status": action.status,
+            "safe_to_retry": action.safe_to_retry,
+            "charged_credits": action.billing.charged_credits if action.billing else None,
+        }
+    )
+    + "\n"
+)
+```
+
+Mint a new UUID v4 key only when `terminal` is `True` and `safe_to_retry` is `True`.
+
+### Async concurrency and TwitterAPI.io migration
+
+Bound concurrent async reads with `asyncio.Semaphore` so workers stay inside read rate limits cleanly.
+
+```python
+import asyncio
+from x_twitter_scraper import AsyncXTwitterScraper
+
+async def fetch_profiles(usernames: list[str]) -> list[dict[str, object]]:
+    semaphore = asyncio.Semaphore(8)
+    async with AsyncXTwitterScraper(timeout=30.0, max_retries=3) as client:
+        async def load(handle: str) -> dict[str, object]:
+            async with semaphore:
+                user = await client.x.users.retrieve(handle)
+                return {"id": user.id, "username": user.username}
+        return await asyncio.gather(*(load(handle) for handle in usernames))
+```
+
+TwitterAPI.io permanently discontinued its API service on 2026-12-19 and now returns HTTP `410` (`service_discontinued`).
+Replace retired `https://api.twitterapi.io` scripts with `x_twitter_scraper` and rename `query` to `q` on tweet search calls.
+Read the [TwitterAPI.io migration guide](/alternatives/twitterapi-io) for every route mapping.
 
 </section>
 

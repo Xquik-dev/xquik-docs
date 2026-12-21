@@ -274,14 +274,14 @@ Status polling creates no payment.
 
 ```bash
 create_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+curl -fsS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $create_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}'
 
 topup_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -sS -X POST https://xquik.com/api/v1/guest-wallets/topups \
-  -H "Authorization: Bearer xq_your_guest_key_here" \
+curl -fsS -X POST https://xquik.com/api/v1/guest-wallets/topups \
+  -H "Authorization: Bearer $XQUIK_GUEST_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $topup_key" \
   -d '{"amount_minor": 2500, "currency": "usd"}'
@@ -326,6 +326,72 @@ async () => {
     })),
     has_more: page.has_more,
     next_cursor: page.next_cursor,
+  };
+};
+```
+
+### Paginate and deduplicate inside one sandbox call
+
+Aggregate multiple pages inside `execute` so large searches return compact, deduplicated rows under 24,000 characters.
+Stop at `maxRows`, when `has_more` is false, or when a cursor repeats.
+
+```javascript
+async () => {
+  const query = "from:NASA -filter:retweets";
+  const maxRows = 100;
+  const maxPages = 4;
+  const seenIds = new Set();
+  const seenCursors = new Set();
+  const rows = [];
+  let cursor = null;
+  let hasMore = true;
+  let stopReason = "limit_reached";
+
+  for (let pageIndex = 0; pageIndex < maxPages && rows.length < maxRows; pageIndex += 1) {
+    const queryParams = { q: query, queryType: "Latest", limit: "50" };
+    if (cursor) queryParams.cursor = cursor;
+
+    const { result: page } = await xquik.request({
+      path: "/api/v1/x/tweets/search",
+      query: queryParams,
+    });
+
+    for (const tweet of page.tweets ?? []) {
+      if (tweet?.id && !seenIds.has(tweet.id)) {
+        seenIds.add(tweet.id);
+        rows.push({
+          tweet_id: tweet.id,
+          author_username: tweet.author?.username ?? null,
+          created: tweet["created"] ?? null,
+          like_count: tweet.like_count ?? null,
+          text: (tweet.text ?? "").slice(0, 80),
+        });
+      }
+    }
+
+    const nextCursor = page.next_cursor ?? null;
+    hasMore = Boolean(page.has_more && nextCursor);
+    if (!hasMore) {
+      stopReason = "complete";
+      cursor = null;
+      break;
+    }
+    if (seenCursors.has(nextCursor)) {
+      stopReason = "cursor_stalled";
+      cursor = nextCursor;
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  return {
+    query,
+    count: rows.length,
+    stop_reason: stopReason,
+    has_more: hasMore,
+    next_cursor: cursor,
+    rows,
   };
 };
 ```
@@ -412,6 +478,33 @@ That lets downstream workers resume without reading chat history.
 Keep API keys, webhook secrets, raw request bodies, raw signatures, and full
 headers out. That covers chat transcripts, shared agent memory, spreadsheets,
 CRM rows, and queue payloads.
+
+</section>
+
+<section>
+
+## Handle MCP errors and sandbox limits
+
+Branch on structured MCP error codes and sandbox limits before retrying a tool call.
+Keep `X-Request-Id` from failed MCP HTTP responses when filing a support ticket.
+
+| Condition or status        | Cause                                                     | Handoff action                                                                                |
+| -------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `401 unauthenticated`      | Missing, revoked, or expired API key or OAuth token       | Refresh OAuth login or rotate the key on [API keys](https://dashboard.xquik.com/en/api-keys). |
+| `402 insufficient_credits` | Account or guest balance covers 0 affordable rows         | Report balance, required credits, and the dashboard billing link.                             |
+| `403 insufficient_scope`   | Guest `paid_reads` key or narrow OAuth token blocked      | Switch to an account key with required scopes or narrow the call.                             |
+| `404 account_not_found`    | Write route called for an X account that is not connected | Connect that X account in the dashboard before retrying writes.                               |
+| `424 account_required`     | Account-scoped route called without a connected X account | Connect an X account in the dashboard before retrying that route.                             |
+| `429 rate_limit_exceeded`  | Request bucket or action cooldown exceeded                | Pause for `Retry-After` seconds and keep the saved cursor.                                    |
+| `cursor_stalled`           | Same `next_cursor` returned on consecutive pages          | Stop paging, save collected rows, and report the partial boundary.                            |
+| `55s` execution timeout    | Too many sequential requests inside one `execute` call    | Reduce pages per call and hand off `next_cursor` to the next turn.                            |
+| Output over 24,000 chars   | Large payload truncated and saved by Xquik                | Project `xquik.result` with `result_id` for 0 credits.                                        |
+
+### Verify identity across multi-agent handoffs
+
+Call `whoami` at the start of both the sending and receiving agent sessions.
+Compare the returned `user:<id>` values before resuming a saved `result_id`, extraction ID, or monitor ID.
+Saved `result_id` projections require the same account and credential scope that created them.
 
 </section>
 
