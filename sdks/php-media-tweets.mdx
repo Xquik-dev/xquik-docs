@@ -1,7 +1,7 @@
 ---
-title: "X (Twitter) API PHP tweet and DM media uploads"
+title: "X (Twitter) API PHP media tweets and DM attachments"
 sidebarTitle: "Media tweets"
-description: "Post X (Twitter) media tweets and DM attachments with the Xquik PHP SDK. Attach public URLs or upload files for DMs in PHP 8.1+. Text posts cost 30 credits."
+description: "Post X (Twitter) media tweets and DM attachments in PHP 8.1+ with Xquik. Send public URLs or uploaded IDs with Idempotency-Key. Text posts cost 30 credits."
 keywords:
   [
     "Twitter media upload PHP",
@@ -15,10 +15,17 @@ keywords:
     "twitter api",
     "x api",
     "twitter media upload",
+    "twitter post image",
+    "twitter post video",
+    "auto post tweets",
+    "create tweets",
     "twitter dm",
     "twitter automation",
+    "post tweets automatically",
     "twitter api pricing",
+    "x api pricing",
     "twitter api php",
+    "php twitter api",
   ]
 ---
 
@@ -27,23 +34,80 @@ import SdkMediaRoutes from "/snippets/sdk-media-routes.mdx";
 
 <LlmsDirective />
 
-This guide builds on the [PHP SDK setup](/sdks/php), which covers install and authentication.
+Post X (Twitter) media tweets and replies in PHP 8.1+ with `$client->x->tweets->create()`.
+Upload media with `$client->x->media->upload()` and attach it in `$client->x->dm->send()`.
+Connect an X account in [X accounts](https://dashboard.xquik.com/en/x-accounts) first.
+Create a key on the [API keys page](https://dashboard.xquik.com/en/api-keys).
+Text-only tweets and replies cost 30 credits.
+Attached media adds 2 credits per started MB.
+Media uploads and DM sends cost 10 credits each.
+PAYG credits cost USD 0.15 per 1,000. Business credits cost USD 0.119 per 1,000.
+Failed writes cost 0 credits.
+Install and authenticate first in [PHP SDK setup](/sdks/php).
+
+<section>
+
+## Live 2026 PHP media write pricing
+
+Compare write credit charges across [Xquik billing](/guides/billing).
+
+| Write action                | PHP SDK method                         | Credit cost                             | PAYG rate (USD 0.00015) | Business rate (USD 0.000119) |
+| --------------------------- | -------------------------------------- | --------------------------------------- | ----------------------- | ---------------------------- |
+| Text-only tweet or reply    | `$client->x->tweets->create()`         | 30 credits                              | USD 0.0045              | USD 0.00357                  |
+| Attached tweet media        | `$client->x->tweets->create()`         | +2 credits per started MB               | +USD 0.0003 per MB      | +USD 0.00024 per MB          |
+| Upload media URL or file    | `$client->x->media->upload()`          | 10 credits                              | USD 0.0015              | USD 0.00119                  |
+| Send direct message         | `$client->x->dm->send()`               | 10 credits                              | USD 0.0015              | USD 0.00119                  |
+| Fresh X sign-in when needed | Automatic on write                     | 10 credits (refunded on failed sign-in) | USD 0.0015              | USD 0.00119                  |
+| Poll status or failed write | `$client->x->writeActions->retrieve()` | 0 credits                               | USD 0.00                | USD 0.00                     |
+
+Active monitors cost 30 credits per monitor-hour.
+
+</section>
 
 <section>
 
 ## Workflow to post media tweets and DM attachments
 
-Use this workflow when a PHP app needs to publish a media tweet. Use it too when the app replies with media. It also covers a direct message with an uploaded local file. `POST /x/tweets` accepts public media URLs through `media`. Mix up to 20 photos, GIFs, and MP4 videos. Keep each video at 100 MB or less. For replies, set `replyToTweetID` to the parent tweet ID. `$client->x->media->upload()` maps to `POST /x/media`. Use its `$media->mediaID` only for the one-item `mediaIDs` array on `$client->x->dm->send()`.
+Use this workflow when a PHP app posts media tweets or replies.
+It also covers uploading media and sending one DM attachment.
+`POST /x/tweets` accepts public HTTPS URLs through `media`.
+Mix up to 20 photos, GIFs, and MP4 videos up to 100 MB each.
+For replies, set `replyToTweetID` to the parent tweet ID.
+Every write requires a unique `idempotencyKey` (`Idempotency-Key` header) so retries never double-post.
+`$client->x->media->upload()` maps to `POST /x/media` and returns `$media->mediaID` for `mediaIDs`.
 
 {"\n"}
 
-Use `$client->x->tweets->raw->create()` to capture the durable write action. Send a unique `Idempotency-Key`. Store `id`, `request.hash`, `billing`, `result`, and `statusUrl`. Poll while `terminal` is false. Retry only when `safeToRetry` is true, using a new key.
+Use `$client->x->tweets->raw->create()` to capture the durable write action.
+Send a unique `Idempotency-Key` in `idempotencyKey`.
+Store `id`, `request.hash`, `billing`, `result`, and `statusUrl`.
+Poll `$client->x->writeActions->retrieve()` while `terminal` is false.
+Retry only when `safeToRetry` is true, using a new key.
 
 ```php
 <?php
 
+declare(strict_types=1);
+
+require __DIR__ . '/vendor/autoload.php';
+
 use XTwitterScraper\Client;
-use XTwitterScraper\Core\FileParam;
+use XTwitterScraper\X\WriteActions\WriteActionGetResponse;
+
+/**
+ * @return WriteActionGetResponse
+ */
+function pollUntilTerminal(Client $client, string $actionID): WriteActionGetResponse
+{
+  while (true) {
+    $status = $client->x->writeActions->retrieve($actionID);
+    if ($status->terminal) {
+      return $status;
+    }
+    $delayMs = max($status->pollAfterMs ?? 2000, 500);
+    usleep($delayMs * 1000);
+  }
+}
 
 /**
  * @param array<string,mixed> $payload
@@ -59,10 +123,9 @@ function createTweetHandoff(Client $client, array $payload): array
     flags: JSON_THROW_ON_ERROR,
   );
   $result = $action['result'] ?? [];
-
-  return [
+  $handoff = [
     'status' => $action['status'],
-    'terminal' => $action['terminal'],
+    'terminal' => (bool) $action['terminal'],
     'safe_to_retry' => $action['safeToRetry'],
     'write_action_id' => $action['id'],
     'request_hash' => $action['request']['hash'],
@@ -71,45 +134,63 @@ function createTweetHandoff(Client $client, array $payload): array
     'charged_credits' => $action['billing']['chargedCredits'],
     'poll' => $action['terminal'] ? null : $action['statusUrl'],
   ];
+
+  if (!$handoff['terminal']) {
+    $final = pollUntilTerminal($client, (string) $handoff['write_action_id']);
+    $handoff['status'] = $final->status;
+    $handoff['terminal'] = $final->terminal;
+    $handoff['safe_to_retry'] = $final->safeToRetry;
+    $handoff['tweet_id'] = $final->result?->id ?? $final->tweetID ?? $handoff['tweet_id'];
+    $handoff['poll'] = null;
+  }
+
+  return $handoff;
 }
 
-$client = new Client(
-  apiKey: getenv('X_TWITTER_SCRAPER_API_KEY') ?: ''
-);
+$apiKey = getenv('X_TWITTER_SCRAPER_API_KEY') ?: '';
+if ('' === $apiKey) {
+  throw new RuntimeException('Set X_TWITTER_SCRAPER_API_KEY before running.');
+}
+
+$client = new Client(apiKey: $apiKey);
 
 $tweetHandoff = createTweetHandoff($client, [
   'account' => '@username',
+  'idempotencyKey' => 'tweet-' . bin2hex(random_bytes(16)),
   'text' => 'Shipping the weekly X API video.',
   'media' => ['https://static.example.com/reports/x-api-export.mp4'],
 ]);
 
 $replyHandoff = createTweetHandoff($client, [
   'account' => '@username',
+  'idempotencyKey' => 'reply-' . bin2hex(random_bytes(16)),
   'text' => 'Here is the chart behind the update.',
   'media' => ['https://static.example.com/reports/reply-chart.png'],
   'replyToTweetID' => $tweetHandoff['tweet_id'] ?? '2106061652617568263',
 ]);
 
-$localFile = fopen('handoff.png', 'rb');
+$media = $client->x->media->upload(
+  account: '@username',
+  url: 'https://static.example.com/reports/handoff.png',
+  idempotencyKey: 'media-' . bin2hex(random_bytes(16)),
+);
 
-if (false === $localFile) {
-  throw new RuntimeException('Could not open handoff.png');
+$mediaID = $media->mediaID;
+if (!$media->terminal) {
+  $finalMedia = pollUntilTerminal($client, $media->id);
+  $mediaID = $finalMedia->mediaID;
 }
 
-try {
-  $media = $client->x->media->upload(
-    account: '@username',
-    file: FileParam::fromResource($localFile),
-  );
-} finally {
-  fclose($localFile);
+if (null === $mediaID || '' === $mediaID) {
+  throw new RuntimeException('Media upload did not return a media ID.');
 }
 
 $dm = $client->x->dm->send(
   '44196397',
   account: '@username',
   text: 'Here is the requested asset.',
-  mediaIDs: [$media->mediaID],
+  idempotencyKey: 'dm-' . bin2hex(random_bytes(16)),
+  mediaIDs: [$mediaID],
 );
 
 $dmHandoff = [
@@ -133,11 +214,70 @@ fwrite(
 );
 ```
 
-Store `write_action_id` and `charged_credits`. Before retrying a pending tweet or reply, poll [Get Write Action Status](/api-reference/x-write/get-write-action-status). Store `tweet_id` on the CMS, queue job, or agent state after confirmed writes. Store `$dm->messageID`, `$media->mediaID`, `account`, `user_id`, and send status. Put them on the support ticket or CRM note. Keep DM body text in private systems. Shared logs, public artifacts, queue status, and agent handoffs should omit full DM bodies. They should store `message_id`, optional `media_id`, `account`, `user_id`, and send status. Leave generated `replyToMessageID` unset even if SDK params expose it. The REST endpoint rejects DM reply threading. Text-only tweet and reply writes cost 30 credits. Tweet media adds 2 credits per started MB across attached files. Uploading media costs 10 credits. Sending the DM costs 10 credits. Do not pass uploaded `$media->mediaID` values to `$client->x->tweets->create()`. That method uses `media` with public media URLs.
+### Upload a local file from disk in PHP
+
+`$client->x->media->upload()` requires `url` for hosted HTTPS assets.
+To upload local binary files up to 95 MB, send `multipart/form-data` with `FileParam::fromResource()`.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use XTwitterScraper\Core\FileParam;
+use XTwitterScraper\X\Media\MediaUploadResponse;
+
+$localFile = fopen('handoff.png', 'rb');
+if (false === $localFile) {
+  throw new RuntimeException('Could not open handoff.png');
+}
+
+try {
+  $uploadResponse = $client->request(
+    method: 'post',
+    path: 'x/media',
+    headers: [
+      'Content-Type' => 'multipart/form-data',
+      'Idempotency-Key' => 'local-media-' . bin2hex(random_bytes(16)),
+    ],
+    body: [
+      'account' => '@username',
+      'file' => FileParam::fromResource($localFile, 'handoff.png', 'image/png'),
+    ],
+    convert: MediaUploadResponse::class,
+  );
+
+  /** @var MediaUploadResponse $uploaded */
+  $uploaded = $uploadResponse->parse();
+  $localMediaID = $uploaded->mediaID;
+} finally {
+  fclose($localFile);
+}
+```
+
+Store `write_action_id` and `charged_credits` after every write call.
+Before retrying a pending tweet or reply, poll [Get Write Action Status](/api-reference/x-write/get-write-action-status).
+Store `tweet_id` on your CMS, queue job, or agent state after confirmed writes.
+Store `$dm->messageID`, `$media->mediaID`, `account`, `user_id`, and send status on tickets.
+
+{"\n"}
+
+Keep DM body text in private systems.
+Shared logs, public artifacts, queue status, and agent handoffs should omit full DM bodies. They should store `message_id`, optional `media_id`, `account`, `user_id`, and send status.
+Leave generated `replyToMessageID` unset even if SDK params expose it. The REST endpoint rejects DM reply threading.
 
 {"\n"}
 
 `$client->x->dm->deleteMessage()` [deletes a DM](/api-reference/x-write/delete-dm).
+
+{"\n"}
+
+Text-only tweet and reply writes cost 30 credits.
+Tweet media adds 2 credits per started MB across attached files.
+Uploading media costs 10 credits, and sending a DM costs 10 credits.
+Do not pass uploaded `$media->mediaID` values to `$client->x->tweets->create()` inside `media`.
+That parameter accepts public media URLs.
+Pass uploaded tweet media IDs in `mediaIDs` within 24 hours, never alongside `media`.
 
 ### REST routes
 
@@ -149,13 +289,24 @@ Store `write_action_id` and `charged_credits`. Before retrying a pending tweet o
 
 ## PHP media tweet and DM FAQ
 
-### PHP rules for tweet media URLs vs DM uploads
+### When do I use public URLs versus uploaded media IDs in PHP?
 
-Pass public image or MP4 URLs straight to `$client->x->tweets->create()`. For DM attachments, upload the local file with `$client->x->media->upload()` before calling `$client->x->dm->send()`.
+Pass public image, GIF, or MP4 URLs in `media` on `$client->x->tweets->create()`.
+Upload hosted URLs with `$client->x->media->upload()` or local files via `FileParam::fromResource()`.
+Pass uploaded IDs in `mediaIDs` for tweets or DMs within 24 hours.
 
-### PHP credit costs for media tweets and DMs
+### How much do PHP media tweets and DMs cost in 2026?
 
-Text-only tweets cost 30 credits, plus 2 credits per started MB of media. Uploading a local file costs 10 credits. Sending a DM costs 10 credits.
+Text-only tweets cost 30 credits, plus 2 credits per started MB of media.
+Media uploads and DM sends each cost 10 credits.
+PAYG credits cost USD 0.15 per 1,000. Business credits cost USD 0.119 per 1,000.
+Failed writes cost 0 credits.
+
+### How do I avoid duplicate tweets on PHP retries?
+
+Send a unique `idempotencyKey` on every intended write.
+Poll `$client->x->writeActions->retrieve()` while `terminal` is false.
+Generate a new key and retry only when `safeToRetry` is true.
 
 </section>
 
@@ -163,8 +314,11 @@ Text-only tweets cost 30 credits, plus 2 credits per started MB of media. Upload
 
 ## Next steps
 
+- [Create an API key](https://dashboard.xquik.com/en/api-keys)
 - [PHP SDK setup](/sdks/php)
 - [Tweet search](/sdks/php-tweet-search)
 - [Follower export](/sdks/php-follower-export)
+- [Media upload workflow](/guides/media-upload-workflow)
+- [Write action status](/api-reference/x-write/get-write-action-status)
 
 </section>
