@@ -11336,18 +11336,14 @@ const REQUIRED_TWSCRAPE_ALTERNATIVE_SNIPPETS = [
 
 const REQUIRED_HYPEFURY_ALTERNATIVE_SNIPPETS = [
   "## Source-backed Hypefury scope",
-  "Starter costs USD 29/month. It schedules up to 1 month for 6 social accounts, including 1 X account",
-  "1 Auto-DM tweet per week with a 100 DMs/day limit",
-  "It includes scheduling up to 3 months and 250 Auto-DMs/day. It covers 30 social accounts with 5 X accounts",
-  "Business is USD 97/month with 60 social accounts, 10 X accounts, and 300 Auto-DMs/day",
-  "Agency is USD 199/month with 90 social accounts, 15 X accounts, and 400 Auto-DMs/day",
-  "Hypefury no longer offers a free plan, but offers a 7-day trial on Starter",
-  "Instagram, Facebook Pages, LinkedIn, Threads, and TikTok",
-  "creating content once, scheduling it, and distributing it to other social channels",
-  "inspiration from 15+ hand-curated niches, 30+ tweet templates, and recurrent posting plans",
-  "DMs run in batches every 30 minutes. It says campaigns last 3 days",
-  "edited tweets can break Auto DM because the tweet ID changes. It says DM recipients must follow the account",
-  "Validate REST, SDK, webhook, and MCP handoff needs before buying.",
+  "Hypefury's pricing page lists 3 paid plans (Flexible, Creator, and Pro).",
+  "Flexible costs USD 6 a month per platform (USD 60 yearly per platform).",
+  "Creator costs USD 19 a month (USD 190 yearly) and includes all 7 platforms.",
+  "Pro costs USD 39 a month (USD 390 yearly) with up to 5 workspaces and up to 2 ghostwriters or managers.",
+  "Hypefury Sonar social listening for 5 keywords across Reddit, YouTube, LinkedIn, and X",
+  "Instagram, Facebook, Threads, LinkedIn, TikTok, Bluesky, and X (Twitter).",
+  "X connects through your own X developer app, where X bills you directly for posting.",
+  "Validate REST, SDK, webhook, and data export handoff needs before buying.",
 ] as const;
 
 const REQUIRED_TWEET_HUNTER_ALTERNATIVE_SNIPPETS = [
@@ -11537,7 +11533,6 @@ const REQUIRED_X_API_ALTERNATIVE_SNIPPETS = [
   '<Card title="Engagement rows" icon="activity">',
   "`GET /api/v1/x/tweets/{id}/quotes`",
   "`GET /api/v1/x/tweets/{id}/retweeters`",
-  "`GET /api/v1/x/tweets/{id}/favoriters`",
   "`GET /api/v1/x/tweets/{id}/replies`",
   '<Card title="Pagination & exports" icon="shuffle">',
   "`meta.next_token`",
