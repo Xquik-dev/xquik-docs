@@ -63,16 +63,16 @@ Legacy Twitter API v1.1 streaming endpoints (`POST /1.1/statuses/filter.json` an
 Official X API v2 Filtered Stream (`GET /2/tweets/search/stream`) requires persistent socket management and bills per delivered post.
 Xquik replaces persistent stream infrastructure with three composable patterns.
 
-| Capability or cost           | Official X API v2 Filtered Stream       | Xquik 1-second monitors + webhooks           | Xquik SSE event stream                    | Xquik bounded search polling                   |
-| ---------------------------- | --------------------------------------- | -------------------------------------------- | ----------------------------------------- | ---------------------------------------------- |
-| Pricing model                | USD 0.005 per post read (3M/month cap)  | 30 credits/monitor-hour flat (USD 0.108/day) | 0 extra credits with active monitors      | 1 credit per matching tweet (USD 0.00015 PAYG) |
-| 5,000 matched tweets per day | USD 25.00/day (USD 750/month)           | USD 0.108/day PAYG (USD 3.24/30 days)        | Included in active monitor rate           | USD 0.75/day PAYG (USD 0.60/day Business)      |
-| 50,000 matched tweets/day    | USD 250.00/day (hits 3M/month cap)      | USD 0.108/day PAYG (USD 3.24/30 days)        | Included in active monitor rate           | USD 7.50/day PAYG (USD 5.96/day Business)      |
-| Public webhook URL required  | No (persistent HTTP stream)             | Yes (or Discord, Slack, Telegram)            | No (outbound `GET /api/v1/events/stream`) | No (outbound `GET /api/v1/x/tweets/search`)    |
-| Delivery latency             | Real-time stream                        | 1-second monitor check interval              | Live push over 1 open HTTPS connection    | Matches your cron interval                     |
-| Disconnect replay window     | Short stream backfill window            | 30-day automatic retries plus manual replay  | 30-day replay with `Last-Event-ID`        | Replay any past window via `sinceTime`         |
-| Profile and follow events    | Separate user polling at USD 0.010/user | 30 account event types included in monitor   | Delivered on the same SSE stream          | Separate profile lookups                       |
-| Empty or quiet period cost   | USD 0 if zero matches, high spike risk  | 30 credits/hour while active, 0 while paused | 0 extra credits                           | 0 credits when zero new tweets match           |
+| Capability or cost           | Official X API v2 Filtered Stream         | Xquik 1-second monitors + webhooks           | Xquik SSE event stream                    | Xquik bounded search polling                   |
+| ---------------------------- | ----------------------------------------- | -------------------------------------------- | ----------------------------------------- | ---------------------------------------------- |
+| Pricing model                | USD 0.005 per post read (3M/month cap)    | 30 credits/monitor-hour flat (USD 0.108/day) | 0 extra credits with active monitors      | 1 credit per matching tweet (USD 0.00015 PAYG) |
+| 5,000 matched tweets per day | USD 25.00/day (USD 750/month)             | USD 0.108/day PAYG (USD 3.24/30 days)        | Included in active monitor rate           | USD 0.75/day PAYG (USD 0.60/day Business)      |
+| 50,000 matched tweets/day    | USD 250.00/day (USD 7,500/mo, 1.5M/month) | USD 0.108/day PAYG (USD 3.24/30 days)        | Included in active monitor rate           | USD 7.50/day PAYG (USD 5.96/day Business)      |
+| Public webhook URL required  | No (persistent HTTP stream)               | Yes (or Discord, Slack, Telegram)            | No (outbound `GET /api/v1/events/stream`) | No (outbound `GET /api/v1/x/tweets/search`)    |
+| Delivery latency             | Real-time stream                          | 1-second monitor check interval              | Live push over 1 open HTTPS connection    | Matches your cron interval                     |
+| Disconnect replay window     | Short stream backfill window              | 30-day automatic retries plus manual replay  | 30-day replay with `Last-Event-ID`        | Replay any past window via `sinceTime`         |
+| Profile and follow events    | Separate user polling at USD 0.010/user   | 30 account event types included in monitor   | Delivered on the same SSE stream          | Separate profile lookups                       |
+| Empty or quiet period cost   | USD 0 if zero matches, high spike risk    | 30 credits/hour while active, 0 while paused | 0 extra credits                           | 0 credits when zero new tweets match           |
 
 ### Break-even rule between monitors and bounded search polling
 
@@ -136,14 +136,16 @@ curl -sS -X POST "https://xquik.com/api/v1/monitors" \
     "eventTypes": ["tweet.new", "tweet.quote", "space.started", "broadcast.started"]
   }' | jq '{id, username, xUserId, isActive, nextBillingAt}'
 
-# 3. Register a signed HTTPS webhook (store secret once in your secret manager)
+# 3. Register a signed HTTPS webhook and store the one-time secret in a protected file
+umask 077
 curl -sS -X POST "https://xquik.com/api/v1/webhooks" \
   -H "x-api-key: xq_your_api_key_here" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://your-server.example.com/xquik-webhook",
     "eventTypes": ["tweet.new", "tweet.quote", "tweet.reply", "space.started", "broadcast.started"]
-  }' | jq '{id, url, eventTypes}'
+  }' > webhook-registration.json
+jq '{id, url, eventTypes, secret}' webhook-registration.json
 ```
 
 ```ts TypeScript
@@ -236,33 +238,37 @@ async function consumeEventStream(
     const headers: Record<string, string> = { "x-api-key": apiKey };
     if (lastId) headers["Last-Event-ID"] = lastId;
 
-    const response = await fetch("https://xquik.com/api/v1/events/stream?lookBack=true", {
-      headers,
-    });
-    if (!response.ok || !response.body) {
-      await new Promise((resolve) => setTimeout(resolve, 3000));
-      continue;
-    }
-
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for await (const chunk of response.body) {
-      buffer += decoder.decode(chunk, { stream: true });
-      const frames = buffer.split("\n\n");
-      buffer = frames.pop() ?? "";
-      for (const frame of frames) {
-        let frameId = "";
-        let frameData = "";
-        for (const line of frame.split("\n")) {
-          if (line.startsWith("id: ")) frameId = line.slice(4);
-          if (line.startsWith("data: ")) frameData = line.slice(6);
-        }
-        if (frameData === "") continue;
-        await onEvent(JSON.parse(frameData) as Record<string, unknown>);
-        if (frameId !== "") await saveLastId(frameId);
+    try {
+      const response = await fetch("https://xquik.com/api/v1/events/stream?lookBack=true", {
+        headers,
+      });
+      if (!response.ok || !response.body) {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        continue;
       }
+
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for await (const chunk of response.body) {
+        buffer += decoder.decode(chunk, { stream: true });
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() ?? "";
+        for (const frame of frames) {
+          let frameId = "";
+          let frameData = "";
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("id: ")) frameId = line.slice(4);
+            if (line.startsWith("data: ")) frameData = line.slice(6);
+          }
+          if (frameData === "") continue;
+          await onEvent(JSON.parse(frameData) as Record<string, unknown>);
+          if (frameId !== "") await saveLastId(frameId);
+        }
+      }
+    } catch (err) {
+      console.error("Stream reconnecting:", err);
     }
-    // Reconnect after the 30-minute connection rotation with the saved Last-Event-ID.
+    // Reconnect after the 30-minute connection rotation or network drop with the saved Last-Event-ID.
     await new Promise((resolve) => setTimeout(resolve, 3000));
   }
 }
