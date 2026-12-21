@@ -63,12 +63,12 @@ Your ingress receiver verifies HMAC signatures, claims the event in Redis, enque
    - Keyword monitor (POST /api/v1/monitors/keywords) watching "@acme_helper_bot" mentions from other accounts
    - Signed delivery sent to your HTTPS webhook receiver URL with Timestamp, Nonce, and Signature headers
 
-2. Ingress verification and atomic dedupe (0 credits)
+2. Ingress verification and atomic dedupe-and-queue (0 credits)
    - Reject missing or empty XQUIK_WEBHOOK_SECRET before computing HMAC-SHA256
    - Verify timestamp window (300,000 ms), constant-time HMAC, and single-use nonce (5 min TTL)
-   - Run atomic Redis Lua script claiming deliveryId and streamEventId (30 day TTL) with an attempt token
-   - Release both keys with a token-guarded Lua script and return 503 if enqueue fails
    - Drop self-authored events (data.author.id === BOT_X_USER_ID) to stop reply loops
+   - Run one atomic Redis Lua script that queues the payload onto {webhooks}:queue and claims deliveryId and streamEventId (30 day TTL)
+   - Return 503 on Redis errors so Xquik retries; consume {webhooks}:queue from your async worker
 
 3. Context hydration and AI safety gate
    - Read conversation history via GET /api/v1/x/tweets/{id}/thread (1 credit per tweet)
@@ -157,42 +157,39 @@ Pass `Last-Event-ID` on reconnect so your worker resumes without gaps.
 
 ## Verify signed webhooks with empty-secret guard and Redis Lua dedupe
 
-Always check that `XQUIK_WEBHOOK_SECRET` is non-empty before computing HMAC-SHA256.
+Check that `XQUIK_WEBHOOK_SECRET` is non-empty before computing HMAC-SHA256.
 An empty secret turns signature verification into a predictable hash anyone can forge.
-Record `X-Xquik-Nonce` for 5 minutes after signature verification, then claim `deliveryId` and `streamEventId` in one atomic Redis Lua script for 30 days.
-If enqueueing fails, release both keys with a token-guarded Lua script and return `503` so Xquik retries safely.
+Record `X-Xquik-Nonce` for 5 minutes after signature verification.
+Then run one atomic Redis Lua script that queues the payload with `RPUSH` and sets both 30-day keys.
+The shared `{webhooks}` hash tag keeps all three keys in one Redis Cluster slot while preserving cross-endpoint dedupe.
+If Redis fails, return `503` so Xquik retries.
+If a reply drops after the script runs, the mention is already queued once and retries return `200`.
 
 <CodeGroup>
 
 ```typescript TypeScript
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type Redis from "ioredis";
 
 const MAX_SKEW_MS = 5 * 60 * 1000;
 const NONCE_TTL_SECONDS = 300;
 const DEDUPE_TTL_SECONDS = 30 * 24 * 60 * 60;
+const DEFAULT_QUEUE_KEY = "{webhooks}:queue";
 
-// Atomic claim: returns 0 if deliveryId or streamEventId already exists, 1 if newly claimed.
-const ATOMIC_CLAIM_LUA = `
-if redis.call("EXISTS", KEYS[1]) == 1 or redis.call("EXISTS", KEYS[2]) == 1 then
+// Atomic claim and queue: returns 0 on duplicate deliveryId or streamEventId, 1 when newly queued.
+const ATOMIC_CLAIM_AND_QUEUE_LUA = `
+if redis.call("EXISTS", KEYS[1]) == 1 then
   return 0
 end
-redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
-redis.call("SET", KEYS[2], ARGV[1], "EX", ARGV[2])
+if redis.call("EXISTS", KEYS[2]) == 1 then
+  redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
+  return 0
+end
+redis.call("RPUSH", KEYS[3], ARGV[2])
+redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
+redis.call("SET", KEYS[2], "1", "EX", ARGV[1])
 return 1
-`;
-
-// Token-guarded release: clears keys only when owned by this failed attempt.
-const ATOMIC_RELEASE_LUA = `
-local deleted = 0
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  deleted = deleted + redis.call("DEL", KEYS[1])
-end
-if redis.call("GET", KEYS[2]) == ARGV[1] then
-  deleted = deleted + redis.call("DEL", KEYS[2])
-end
-return deleted
 `;
 
 export function verifyXquikSignature(
@@ -242,7 +239,7 @@ export async function handleWebhookPost(
   redis: Redis,
   webhookId: string,
   botXUserId: string,
-  enqueueReplyJob: (payload: Record<string, unknown>) => Promise<void>,
+  queueKey = DEFAULT_QUEUE_KEY,
 ): Promise<void> {
   let nonce: string;
   try {
@@ -253,19 +250,31 @@ export async function handleWebhookPost(
   }
 
   const nonceHash = createHash("sha256").update(nonce).digest("hex");
-  const nonceKey = `webhook:${webhookId}:nonce:${nonceHash}`;
-  const nonceStored = await redis.set(nonceKey, "1", "EX", NONCE_TTL_SECONDS, "NX");
+  const nonceKey = `{webhooks}:${webhookId}:nonce:${nonceHash}`;
+  let nonceStored: string | null;
+  try {
+    nonceStored = await redis.set(nonceKey, "1", "EX", NONCE_TTL_SECONDS, "NX");
+  } catch {
+    res.writeHead(503).end("queue_unavailable");
+    return;
+  }
   if (nonceStored !== "OK") {
     res.writeHead(401).end("replayed_nonce");
     return;
   }
 
-  const payload = JSON.parse(rawBody.toString("utf8")) as {
+  let payload: {
     eventType?: string;
     deliveryId?: string;
     streamEventId?: string;
     data?: { id?: string; text?: string; author?: { id?: string } };
   };
+  try {
+    payload = JSON.parse(rawBody.toString("utf8"));
+  } catch {
+    res.writeHead(400).end("invalid_json");
+    return;
+  }
 
   if (payload.eventType === "webhook.test") {
     res.writeHead(200).end("test_accepted");
@@ -280,27 +289,25 @@ export async function handleWebhookPost(
     return;
   }
 
-  const attemptToken = randomBytes(16).toString("hex");
-  const deliveryKey = `webhook:${webhookId}:delivery:${payload.deliveryId}`;
-  const eventKey = `event:${payload.streamEventId}`;
-  const claimed = await redis.eval(
-    ATOMIC_CLAIM_LUA,
-    2,
-    deliveryKey,
-    eventKey,
-    attemptToken,
-    String(DEDUPE_TTL_SECONDS),
-  );
-  if (Number(claimed) !== 1) {
-    res.writeHead(200).end("duplicate");
+  const deliveryKey = `{webhooks}:${webhookId}:delivery:${payload.deliveryId}`;
+  const eventKey = `{webhooks}:event:${payload.streamEventId}`;
+  let queued: unknown;
+  try {
+    queued = await redis.eval(
+      ATOMIC_CLAIM_AND_QUEUE_LUA,
+      3,
+      deliveryKey,
+      eventKey,
+      queueKey,
+      String(DEDUPE_TTL_SECONDS),
+      rawBody.toString("utf8"),
+    );
+  } catch {
+    res.writeHead(503).end("queue_unavailable");
     return;
   }
-
-  try {
-    await enqueueReplyJob(payload);
-  } catch {
-    await redis.eval(ATOMIC_RELEASE_LUA, 2, deliveryKey, eventKey, attemptToken);
-    res.writeHead(503).end("queue_unavailable");
+  if (Number(queued) !== 1) {
+    res.writeHead(200).end("duplicate");
     return;
   }
 
@@ -313,33 +320,26 @@ import hashlib
 import hmac
 import json
 import os
-import secrets
 import time
-from collections.abc import Callable
 import redis
 
 MAX_SKEW_MS = 300_000
 NONCE_TTL_SECONDS = 300
 DEDUPE_TTL_SECONDS = 30 * 24 * 60 * 60
+DEFAULT_QUEUE_KEY = "{webhooks}:queue"
 
-ATOMIC_CLAIM_LUA = """
-if redis.call("EXISTS", KEYS[1]) == 1 or redis.call("EXISTS", KEYS[2]) == 1 then
+ATOMIC_CLAIM_AND_QUEUE_LUA = """
+if redis.call("EXISTS", KEYS[1]) == 1 then
   return 0
 end
-redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
-redis.call("SET", KEYS[2], ARGV[1], "EX", ARGV[2])
+if redis.call("EXISTS", KEYS[2]) == 1 then
+  redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
+  return 0
+end
+redis.call("RPUSH", KEYS[3], ARGV[2])
+redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
+redis.call("SET", KEYS[2], "1", "EX", ARGV[1])
 return 1
-"""
-
-ATOMIC_RELEASE_LUA = """
-local deleted = 0
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  deleted = deleted + redis.call("DEL", KEYS[1])
-end
-if redis.call("GET", KEYS[2]) == ARGV[1] then
-  deleted = deleted + redis.call("DEL", KEYS[2])
-end
-return deleted
 """
 
 
@@ -349,7 +349,7 @@ def handle_webhook_post(
     redis_client: redis.Redis,
     webhook_id: str,
     bot_x_user_id: str,
-    enqueue_reply_job: Callable[[dict], None],
+    queue_key: str = DEFAULT_QUEUE_KEY,
 ) -> tuple[int, str]:
     secret = os.environ.get("XQUIK_WEBHOOK_SECRET", "")
     # Empty-secret HMAC guard: refuse requests when the webhook secret is blank.
@@ -377,10 +377,18 @@ def handle_webhook_post(
         return (401, "unauthorized")
 
     nonce_hash = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
-    if not redis_client.set(f"webhook:{webhook_id}:nonce:{nonce_hash}", "1", ex=NONCE_TTL_SECONDS, nx=True):
+    nonce_key = f"{{webhooks}}:{webhook_id}:nonce:{nonce_hash}"
+    try:
+        stored = redis_client.set(nonce_key, "1", ex=NONCE_TTL_SECONDS, nx=True)
+    except redis.RedisError:
+        return (503, "queue_unavailable")
+    if not stored:
         return (401, "replayed_nonce")
 
-    payload = json.loads(raw_body.decode("utf-8"))
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return (400, "invalid_json")
     if payload.get("eventType") == "webhook.test":
         return (200, "test_accepted")
 
@@ -393,18 +401,18 @@ def handle_webhook_post(
     if author_id == bot_x_user_id:
         return (200, "ignored")
 
-    attempt_token = secrets.token_hex(16)
-    keys = [f"webhook:{webhook_id}:delivery:{delivery_id}", f"event:{stream_event_id}"]
-    claim = redis_client.register_script(ATOMIC_CLAIM_LUA)
-    if int(claim(keys=keys, args=[attempt_token, DEDUPE_TTL_SECONDS])) != 1:
-        return (200, "duplicate")
-
+    keys = [
+        f"{{webhooks}}:{webhook_id}:delivery:{delivery_id}",
+        f"{{webhooks}}:event:{stream_event_id}",
+        queue_key,
+    ]
+    claim_and_queue = redis_client.register_script(ATOMIC_CLAIM_AND_QUEUE_LUA)
     try:
-        enqueue_reply_job(payload)
-    except Exception:
-        release = redis_client.register_script(ATOMIC_RELEASE_LUA)
-        release(keys=keys, args=[attempt_token])
+        queued = int(claim_and_queue(keys=keys, args=[DEDUPE_TTL_SECONDS, raw_body.decode("utf-8")]))
+    except redis.RedisError:
         return (503, "queue_unavailable")
+    if queued != 1:
+        return (200, "duplicate")
 
     return (202, "queued")
 ```
@@ -522,7 +530,9 @@ For private follow-ups, load prior conversation context from [Get DM History](/a
 ## Send idempotent public replies and DM handoffs
 
 Persist one UUID v4 `Idempotency-Key` in your bot database keyed to `streamEventId` before calling Xquik.
-Reuse that exact saved key across retries so timeouts never duplicate a reply or DM.
+Keep that saved key after a timeout, a `202` response, or any `safeToRetry: false` error.
+When a response returns `terminal: true` and `safeToRetry: true`, clear the saved key before throwing.
+A later run after topping up credits then creates a fresh UUID v4 instead of replaying the `402` failure.
 Poll [Get Write Action Status](/api-reference/x-write/get-write-action-status) until `terminal` is `true` at 0 credits.
 
 ```typescript TypeScript
@@ -535,7 +545,7 @@ export async function sendBotResponse(
   target: { tweetId: string; recipientUserId: string },
   text: string,
   savedKey: string | null,
-  saveKey: (key: string) => Promise<void>,
+  saveKey: (key: string | null) => Promise<void>,
 ): Promise<{ resultId: string; chargedCredits: string }> {
   const idempotencyKey = savedKey ?? randomUUID();
   if (!savedKey) {
@@ -561,10 +571,11 @@ export async function sendBotResponse(
     },
     body: JSON.stringify(body),
   });
-  let action = (await res.json()) as {
-    id: string;
-    status: string;
-    terminal: boolean;
+  let action = (await res.json().catch(() => ({}))) as {
+    id?: string;
+    status?: string;
+    terminal?: boolean;
+    safeToRetry?: boolean;
     pollAfterMs?: number | null;
     error?: string;
     tweetId?: string;
@@ -574,11 +585,17 @@ export async function sendBotResponse(
   };
 
   if (mode === "dm" && res.status === 422 && action.error === "x_dm_not_allowed") {
+    if (action.terminal === true && action.safeToRetry === true) {
+      await saveKey(null);
+    }
     throw new Error(
       "Recipient blocks DMs from this account. Escalate to an approved public reply.",
     );
   }
   if (!res.ok && res.status !== 202) {
+    if (action.terminal === true && action.safeToRetry === true) {
+      await saveKey(null);
+    }
     throw new Error(`write rejected (${res.status}): ${action.error ?? "unknown_error"}`);
   }
 
@@ -592,6 +609,9 @@ export async function sendBotResponse(
   }
 
   if (action.status !== "success") {
+    if (action.terminal === true && action.safeToRetry === true) {
+      await saveKey(null);
+    }
     throw new Error(`write failed: ${action.error ?? action.status}`);
   }
 
@@ -628,8 +648,8 @@ On official X API, 1,000 replies with help-center URLs cost USD 200.00 before AI
 ### Why does the webhook receiver need both an empty-secret guard and Redis Lua dedupe?
 
 An empty `XQUIK_WEBHOOK_SECRET` lets attackers forge valid HMAC-SHA256 signatures against an empty key.
-An atomic Redis Lua script claims `deliveryId` and `streamEventId` in one command for 30 days.
-If enqueueing fails, a token-guarded Lua script releases both keys and answers `503` so Xquik retries cleanly.
+One atomic Redis Lua script pushes the mention onto `{webhooks}:queue` and claims `deliveryId` and `streamEventId` for 30 days.
+Because queueing and claiming run together, a dropped reply, crash, or timeout never leaves a dedupe key without a queued job.
 
 ### How do I prevent my X (Twitter) chatbot from replying to itself?
 

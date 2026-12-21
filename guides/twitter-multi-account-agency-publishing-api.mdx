@@ -346,8 +346,11 @@ See [Twitter drafts and scheduling API](/guides/twitter-drafts-scheduling-api) f
 
 Every scheduled post needs duplicate protection across worker crashes, timeouts, and retries.
 Generate one UUID v4 `Idempotency-Key` when you lock a scheduled post for dispatch.
-Save that UUID to your database row before calling Xquik, and reuse that exact key on every retry.
-Never generate a new `Idempotency-Key` inside a retry loop.
+Save that UUID to your database row before calling Xquik.
+Reuse that saved key after a timeout, a `202` response, or any `safeToRetry: false` error.
+Xquik caches a write's first response under that key for at least 90 days.
+When a response returns `terminal: true` and `safeToRetry: true`, such as `402 insufficient_credits`, clear the saved key before throwing.
+The next run after topping up or fixing the cause then creates a fresh UUID v4.
 
 {"\n"}
 
@@ -377,6 +380,7 @@ interface WriteActionResponse {
   id: string;
   status: "accepted" | "dispatching" | "pending_confirmation" | "success" | "failed" | "expired";
   terminal: boolean;
+  safeToRetry?: boolean;
   pollAfterMs: number | null;
   tweetId?: string;
   result?: { id?: string } | null;
@@ -423,8 +427,11 @@ export async function publishScheduledPost(
       await new Promise((r) => setTimeout(r, 1500 * 2 ** attempt));
       continue;
     }
-    action = (await res.json()) as WriteActionResponse;
+    action = (await res.json().catch(() => ({}))) as WriteActionResponse;
     if (!res.ok && res.status !== 202) {
+      if (action.terminal === true && action.safeToRetry === true) {
+        await saveRow({ idempotencyKey: null, writeActionId: null });
+      }
       throw new Error(`publish failed (${res.status}): ${action.error ?? action.message}`);
     }
     break;
@@ -445,6 +452,9 @@ export async function publishScheduledPost(
   }
 
   if (action.status !== "success") {
+    if (action.terminal === true && action.safeToRetry === true) {
+      await saveRow({ idempotencyKey: null, writeActionId: null });
+    }
     throw new Error(`write failed: ${action.error ?? action.status}`);
   }
 
@@ -498,8 +508,15 @@ def publish_scheduled_post(api_key: str, row: dict, persist_row) -> dict:
             if response.status_code >= 500 and attempt < 2:
                 time.sleep(1.5 * (2**attempt))
                 continue
-            action = response.json()
+            try:
+                action = response.json()
+            except ValueError:
+                action = {}
             if response.status_code not in (200, 201, 202):
+                if action.get("terminal") is True and action.get("safeToRetry") is True:
+                    row["idempotency_key"] = None
+                    row["write_action_id"] = None
+                    persist_row(row)
                 raise RuntimeError(f"publish failed ({response.status_code}): {action}")
             break
         except (requests.Timeout, requests.ConnectionError):
@@ -522,6 +539,10 @@ def publish_scheduled_post(api_key: str, row: dict, persist_row) -> dict:
         action = poll.json()
 
     if action["status"] != "success":
+        if action.get("terminal") is True and action.get("safeToRetry") is True:
+            row["idempotency_key"] = None
+            row["write_action_id"] = None
+            persist_row(row)
         raise RuntimeError(f"write terminal failure: {action.get('error') or action['status']}")
 
     tweet_id = (action.get("result") or {}).get("id") or action.get("tweetId")
@@ -614,7 +635,8 @@ Open [Xquik API keys](https://dashboard.xquik.com/en/api-keys) to create keys, s
 
 Network timeouts can happen after X accepts a post but before your worker reads the HTTP response.
 Saving one UUID v4 `Idempotency-Key` before the first request guarantees retries replay the same write action.
-Generating a fresh UUID on retry risks posting duplicate tweets to a client account.
+Keep that key after timeouts, `202` responses, or `safeToRetry: false` errors.
+Clear the key only when a response returns `terminal: true` and `safeToRetry: true`, such as `402 insufficient_credits`.
 
 ### How much does it cost to publish posts with links for agency clients?
 
