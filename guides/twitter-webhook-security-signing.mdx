@@ -281,14 +281,31 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 const (
 	maxWebhookBytes = int64(1 << 20)
 	replayWindowMs  = int64(5 * 60 * 1000)
+	nonceTTL        = 5 * time.Minute
+	deliveryTTL     = 30 * 24 * time.Hour
 )
 
+func parseWebhookSecrets(raw string) []string {
+	var secrets []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			secrets = append(secrets, trimmed)
+		}
+	}
+	return secrets
+}
+
 func verifyAnySecret(payload []byte, headers http.Header, secrets []string) bool {
+	if len(secrets) == 0 {
+		return false
+	}
 	timestamp := headers.Get("X-Xquik-Timestamp")
 	nonce := headers.Get("X-Xquik-Nonce")
 	signature := headers.Get("X-Xquik-Signature")
@@ -307,7 +324,11 @@ func verifyAnySecret(payload []byte, headers http.Header, secrets []string) bool
 		return false
 	}
 	for _, secret := range secrets {
-		mac := hmac.New(sha256.New, []byte(secret))
+		trimmed := strings.TrimSpace(secret)
+		if trimmed == "" {
+			continue
+		}
+		mac := hmac.New(sha256.New, []byte(trimmed))
 		mac.Write([]byte(timestamp))
 		mac.Write([]byte("."))
 		mac.Write([]byte(nonce))
@@ -321,36 +342,78 @@ func verifyAnySecret(payload []byte, headers http.Header, secrets []string) bool
 	return false
 }
 
-func webhookHandler(w http.ResponseWriter, r *http.Request) {
-	secrets := strings.Split(os.Getenv("XQUIK_WEBHOOK_SECRETS"), ",")
-	r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBytes)
-	payload, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, "Bad request", http.StatusBadRequest)
-		return
+func newWebhookHandler(rdb *redis.Client) http.HandlerFunc {
+	secrets := parseWebhookSecrets(os.Getenv("XQUIK_WEBHOOK_SECRETS"))
+	return func(w http.ResponseWriter, r *http.Request) {
+		if len(secrets) == 0 {
+			http.Error(w, "Webhook secrets not configured", http.StatusUnauthorized)
+			return
+		}
+		webhookID := r.PathValue("webhookId")
+		if webhookID == "" {
+			http.Error(w, "Missing webhook ID", http.StatusBadRequest)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBytes)
+		payload, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "Bad request", http.StatusBadRequest)
+			return
+		}
+		if !verifyAnySecret(payload, r.Header, secrets) {
+			http.Error(w, "Invalid signature", http.StatusUnauthorized)
+			return
+		}
+		nonceSum := sha256.Sum256([]byte(r.Header.Get("X-Xquik-Nonce")))
+		nonceKey := "wh:" + webhookID + ":nonce:" + hex.EncodeToString(nonceSum[:])
+		claimedNonce, err := rdb.SetNX(r.Context(), nonceKey, "1", nonceTTL).Result()
+		if err != nil {
+			http.Error(w, "Replay store unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !claimedNonce {
+			http.Error(w, "Replayed nonce", http.StatusUnauthorized)
+			return
+		}
+		var body struct {
+			EventType     string `json:"eventType"`
+			DeliveryID    string `json:"deliveryId"`
+			StreamEventID string `json:"streamEventId"`
+		}
+		if err := json.Unmarshal(payload, &body); err != nil {
+			http.Error(w, "Bad JSON", http.StatusBadRequest)
+			return
+		}
+		if body.EventType == "webhook.test" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if body.DeliveryID == "" || body.StreamEventID == "" {
+			http.Error(w, "Missing IDs", http.StatusBadRequest)
+			return
+		}
+		deliveryKey := "wh:" + webhookID + ":delivery:" + body.DeliveryID
+		claimedDelivery, err := rdb.SetNX(r.Context(), deliveryKey, "1", deliveryTTL).Result()
+		if err != nil {
+			http.Error(w, "Deduplication store unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !claimedDelivery {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		eventKey := "xquik:event:" + body.StreamEventID
+		claimedEvent, err := rdb.SetNX(r.Context(), eventKey, "1", deliveryTTL).Result()
+		if err != nil {
+			http.Error(w, "Deduplication store unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !claimedEvent {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
 	}
-	if !verifyAnySecret(payload, r.Header, secrets) {
-		http.Error(w, "Invalid signature", http.StatusUnauthorized)
-		return
-	}
-	var body struct {
-		EventType     string `json:"eventType"`
-		DeliveryID    string `json:"deliveryId"`
-		StreamEventID string `json:"streamEventId"`
-	}
-	if err := json.Unmarshal(payload, &body); err != nil {
-		http.Error(w, "Bad JSON", http.StatusBadRequest)
-		return
-	}
-	if body.EventType == "webhook.test" {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	if body.DeliveryID == "" || body.StreamEventID == "" {
-		http.Error(w, "Missing IDs", http.StatusBadRequest)
-		return
-	}
-	w.WriteHeader(http.StatusAccepted)
 }
 ```
 
