@@ -157,7 +157,7 @@ Read the [webhooks overview](https://docs.xquik.com/webhooks/overview) for each 
 
 ### Build a post draft
 
-1. Call `POST /api/v1/compose` with `step: "generate"`, `thread`, `hooks`, `reply`, `quote`, or `humanize`.
+1. Call the `POST /api/v1/compose` endpoint with `step: "generate"`, `thread`, `hooks`, `reply`, `quote`, or `humanize`.
 2. Pass a saved `styleUsername` to match an analyzed handle or custom style.
 3. Read `drafts`, `humanScore`, `detectorScores`, and `voiceGate`.
 4. Generation costs 1 credit when verified drafts return and 0 if none pass.
