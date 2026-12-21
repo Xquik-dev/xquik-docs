@@ -56,17 +56,18 @@ Xquik charges 30 credits (USD 0.0045 PAYG) for replies with or without URLs.
 ## Chatbot pipeline architecture and per-interaction cost
 
 Split your X (Twitter) AI chatbot into a fast webhook ingress receiver and an async responder worker.
-Your ingress receiver verifies HMAC signatures, claims the event in Redis, enqueues work, and answers `200` within 10 seconds.
+Your ingress receiver verifies HMAC signatures, claims the event in Redis, enqueues work, and answers `202` within 10 seconds.
 
 ```text
 1. 1-second trigger (API key only, no connected X account needed)
-   - Account monitor (POST /api/v1/monitors) or keyword monitor (POST /api/v1/monitors/keywords)
+   - Keyword monitor (POST /api/v1/monitors/keywords) watching "@acme_helper_bot" mentions from other accounts
    - Signed delivery sent to your HTTPS webhook receiver URL with Timestamp, Nonce, and Signature headers
 
 2. Ingress verification and atomic dedupe (0 credits)
    - Reject missing or empty XQUIK_WEBHOOK_SECRET before computing HMAC-SHA256
-   - Verify timestamp window (300,000 ms) and constant-time HMAC over <timestamp>.<nonce>.<rawBody>
-   - Run atomic Redis Lua script claiming nonce (5 min TTL) and streamEventId (7 day TTL)
+   - Verify timestamp window (300,000 ms), constant-time HMAC, and single-use nonce (5 min TTL)
+   - Run atomic Redis Lua script claiming deliveryId and streamEventId (30 day TTL) with an attempt token
+   - Release both keys with a token-guarded Lua script and return 503 if enqueue fails
    - Drop self-authored events (data.author.id === BOT_X_USER_ID) to stop reply loops
 
 3. Context hydration and AI safety gate
@@ -86,7 +87,7 @@ Compare the per-step cost of one automated mention-to-reply interaction on Xquik
 
 | Chatbot pipeline step       | Xquik endpoint                      | Xquik credits                       | Xquik PAYG cost | Connected account |
 | --------------------------- | ----------------------------------- | ----------------------------------- | --------------- | ----------------- |
-| 1-second mention monitor    | `POST /api/v1/monitors`             | 30 credits per active monitor-hour  | USD 0.108 a day | No                |
+| 1-second mention monitor    | `POST /api/v1/monitors/keywords`    | 30 credits per active monitor-hour  | USD 0.108 a day | No                |
 | Signed webhook delivery     | `POST /api/v1/webhooks`             | 0 credits (30-day retries included) | USD 0.00        | No                |
 | Hydrate thread context      | `GET /api/v1/x/tweets/{id}/thread`  | 1 credit per returned tweet         | USD 0.00015     | No                |
 | Read private DM history     | `GET /api/v1/x/dm/{userId}/history` | 1 credit per returned message       | USD 0.00015     | Yes               |
@@ -115,43 +116,34 @@ Create and scope keys in [Xquik API keys](https://dashboard.xquik.com/en/api-key
 
 ## Listen for mentions and keywords every 1 second
 
-Create an account monitor for `@your_bot_handle` mentions or a keyword monitor for trigger phrases.
+Create a keyword monitor with `POST /api/v1/monitors/keywords` for `"@acme_helper_bot"` so Xquik catches mentions from other accounts.
+Account monitors watch only posts authored by the monitored handle, not incoming mentions from other users.
 Then register a webhook endpoint and store the returned `secret` immediately, because Xquik shows it once.
 Send a signed test delivery with [Test Webhook](/api-reference/webhooks/test) at 0 credits before enabling replies.
 
 ```bash
-# 1. Monitor mentions and replies to your bot handle every 1 second (30 credits/hour)
-curl -sS -X POST "https://xquik.com/api/v1/monitors" \
-  -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "username": "acme_helper_bot",
-    "name": "Acme helper mentions",
-    "eventTypes": ["tweet.mention", "tweet.reply"]
-  }' | jq '{id, username, xUserId, isActive, nextBillingAt}'
-
-# 2. Optional: monitor a trigger keyword query every 1 second (30 credits/hour)
+# 1. Monitor mentions and replies targeting your bot every 1 second (30 credits/hour)
 curl -sS -X POST "https://xquik.com/api/v1/monitors/keywords" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "query": "\"@acme_helper_bot\" -filter:nativeretweets",
-    "name": "Direct bot questions",
-    "eventTypes": ["tweet.new", "tweet.reply"]
+    "name": "Acme helper mentions",
+    "eventTypes": ["tweet.new", "tweet.reply", "tweet.mention"]
   }' | jq '{id, query, isActive, nextBillingAt}'
 
-# 3. Create the signed webhook receiver (0 credits). Save .secret in a secret store.
+# 2. Create the signed webhook receiver (0 credits). Save .secret in a secret store.
 WEBHOOK=$(curl -sS -X POST "https://xquik.com/api/v1/webhooks" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://bot.acme.example/webhooks/xquik",
-    "eventTypes": ["tweet.mention", "tweet.reply", "tweet.new"]
+    "eventTypes": ["tweet.new", "tweet.reply", "tweet.mention"]
   }')
 WEBHOOK_ID=$(jq -r '.id' <<<"$WEBHOOK")
 jq '{id, url, eventTypes, createdAt}' <<<"$WEBHOOK"
 
-# 4. Send a signed test event (0 credits)
+# 3. Send a signed test event (0 credits)
 curl -sS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/test" \
   -H "x-api-key: $XQUIK_API_KEY" | jq
 ```
@@ -167,31 +159,40 @@ Pass `Last-Event-ID` on reconnect so your worker resumes without gaps.
 
 Always check that `XQUIK_WEBHOOK_SECRET` is non-empty before computing HMAC-SHA256.
 An empty secret turns signature verification into a predictable hash anyone can forge.
-Claim both `X-Xquik-Nonce` and `streamEventId` inside one atomic Redis Lua script after signature verification succeeds.
-That guarantees two concurrent worker instances never double-reply to the same mention.
+Record `X-Xquik-Nonce` for 5 minutes after signature verification, then claim `deliveryId` and `streamEventId` in one atomic Redis Lua script for 30 days.
+If enqueueing fails, release both keys with a token-guarded Lua script and return `503` so Xquik retries safely.
 
 <CodeGroup>
 
 ```typescript TypeScript
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type Redis from "ioredis";
 
 const MAX_SKEW_MS = 5 * 60 * 1000;
 const NONCE_TTL_SECONDS = 300;
-const EVENT_TTL_SECONDS = 7 * 24 * 60 * 60;
+const DEDUPE_TTL_SECONDS = 30 * 24 * 60 * 60;
 
-// Atomic claim: returns 0 if nonce or streamEventId already exists, 1 if newly claimed.
+// Atomic claim: returns 0 if deliveryId or streamEventId already exists, 1 if newly claimed.
 const ATOMIC_CLAIM_LUA = `
-if redis.call("EXISTS", KEYS[1]) == 1 then
+if redis.call("EXISTS", KEYS[1]) == 1 or redis.call("EXISTS", KEYS[2]) == 1 then
   return 0
 end
-if redis.call("EXISTS", KEYS[2]) == 1 then
-  return 0
-end
-redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
-redis.call("SET", KEYS[2], "1", "EX", ARGV[2])
+redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
+redis.call("SET", KEYS[2], ARGV[1], "EX", ARGV[2])
 return 1
+`;
+
+// Token-guarded release: clears keys only when owned by this failed attempt.
+const ATOMIC_RELEASE_LUA = `
+local deleted = 0
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  deleted = deleted + redis.call("DEL", KEYS[1])
+end
+if redis.call("GET", KEYS[2]) == ARGV[1] then
+  deleted = deleted + redis.call("DEL", KEYS[2])
+end
+return deleted
 `;
 
 export function verifyXquikSignature(
@@ -251,35 +252,59 @@ export async function handleWebhookPost(
     return;
   }
 
+  const nonceHash = createHash("sha256").update(nonce).digest("hex");
+  const nonceKey = `webhook:${webhookId}:nonce:${nonceHash}`;
+  const nonceStored = await redis.set(nonceKey, "1", "EX", NONCE_TTL_SECONDS, "NX");
+  if (nonceStored !== "OK") {
+    res.writeHead(401).end("replayed_nonce");
+    return;
+  }
+
   const payload = JSON.parse(rawBody.toString("utf8")) as {
     eventType?: string;
+    deliveryId?: string;
     streamEventId?: string;
     data?: { id?: string; text?: string; author?: { id?: string } };
   };
 
-  // Acknowledge test events and ignore the bot's own posts to stop reply loops.
-  if (!payload.streamEventId || payload.data?.author?.id === botXUserId) {
+  if (payload.eventType === "webhook.test") {
+    res.writeHead(200).end("test_accepted");
+    return;
+  }
+  if (!payload.deliveryId || !payload.streamEventId) {
+    res.writeHead(400).end("missing_idempotency_fields");
+    return;
+  }
+  if (payload.data?.author?.id === botXUserId) {
     res.writeHead(200).end("ignored");
     return;
   }
 
-  const nonceKey = `xquik:nonce:${webhookId}:${nonce}`;
-  const eventKey = `xquik:event:${payload.streamEventId}`;
+  const attemptToken = randomBytes(16).toString("hex");
+  const deliveryKey = `webhook:${webhookId}:delivery:${payload.deliveryId}`;
+  const eventKey = `event:${payload.streamEventId}`;
   const claimed = await redis.eval(
     ATOMIC_CLAIM_LUA,
     2,
-    nonceKey,
+    deliveryKey,
     eventKey,
-    String(NONCE_TTL_SECONDS),
-    String(EVENT_TTL_SECONDS),
+    attemptToken,
+    String(DEDUPE_TTL_SECONDS),
   );
   if (Number(claimed) !== 1) {
     res.writeHead(200).end("duplicate");
     return;
   }
 
-  await enqueueReplyJob(payload);
-  res.writeHead(200).end("queued");
+  try {
+    await enqueueReplyJob(payload);
+  } catch {
+    await redis.eval(ATOMIC_RELEASE_LUA, 2, deliveryKey, eventKey, attemptToken);
+    res.writeHead(503).end("queue_unavailable");
+    return;
+  }
+
+  res.writeHead(202).end("queued");
 }
 ```
 
@@ -288,59 +313,100 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
+from collections.abc import Callable
 import redis
 
 MAX_SKEW_MS = 300_000
+NONCE_TTL_SECONDS = 300
+DEDUPE_TTL_SECONDS = 30 * 24 * 60 * 60
+
 ATOMIC_CLAIM_LUA = """
-if redis.call("EXISTS", KEYS[1]) == 1 then return 0 end
-if redis.call("EXISTS", KEYS[2]) == 1 then return 0 end
-redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
-redis.call("SET", KEYS[2], "1", "EX", ARGV[2])
+if redis.call("EXISTS", KEYS[1]) == 1 or redis.call("EXISTS", KEYS[2]) == 1 then
+  return 0
+end
+redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
+redis.call("SET", KEYS[2], ARGV[1], "EX", ARGV[2])
 return 1
 """
 
+ATOMIC_RELEASE_LUA = """
+local deleted = 0
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  deleted = deleted + redis.call("DEL", KEYS[1])
+end
+if redis.call("GET", KEYS[2]) == ARGV[1] then
+  deleted = deleted + redis.call("DEL", KEYS[2])
+end
+return deleted
+"""
 
-def verify_and_claim(
+
+def handle_webhook_post(
     raw_body: bytes,
     headers: dict[str, str],
     redis_client: redis.Redis,
     webhook_id: str,
     bot_x_user_id: str,
-) -> dict | None:
+    enqueue_reply_job: Callable[[dict], None],
+) -> tuple[int, str]:
     secret = os.environ.get("XQUIK_WEBHOOK_SECRET", "")
     # Empty-secret HMAC guard: refuse requests when the webhook secret is blank.
     if not secret.strip():
-        raise RuntimeError("XQUIK_WEBHOOK_SECRET is missing or empty.")
+        return (401, "unauthorized")
 
     ts = headers.get("x-xquik-timestamp", "")
     nonce = headers.get("x-xquik-nonce", "")
     sig = headers.get("x-xquik-signature", "")
     if not ts or not nonce or not sig:
-        raise ValueError("Missing required signature headers.")
+        return (401, "unauthorized")
 
-    if abs(int(time.time() * 1000) - int(ts)) > MAX_SKEW_MS:
-        raise ValueError("Timestamp outside 5-minute window.")
+    try:
+        timestamp_ms = int(ts)
+    except ValueError:
+        return (401, "unauthorized")
+    if abs(int(time.time() * 1000) - timestamp_ms) > MAX_SKEW_MS:
+        return (401, "unauthorized")
 
     mac = hmac.new(secret.encode("utf-8"), digestmod=hashlib.sha256)
     mac.update(f"{ts}.{nonce}.".encode("utf-8"))
     mac.update(raw_body)
     expected = f"sha256={mac.hexdigest()}"
     if not hmac.compare_digest(expected, sig):
-        raise ValueError("Invalid HMAC signature.")
+        return (401, "unauthorized")
+
+    nonce_hash = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+    if not redis_client.set(f"webhook:{webhook_id}:nonce:{nonce_hash}", "1", ex=NONCE_TTL_SECONDS, nx=True):
+        return (401, "replayed_nonce")
 
     payload = json.loads(raw_body.decode("utf-8"))
-    stream_event_id = payload.get("streamEventId")
-    author_id = ((payload.get("data") or {}).get("author") or {}).get("id")
-    if not stream_event_id or author_id == bot_x_user_id:
-        return None
+    if payload.get("eventType") == "webhook.test":
+        return (200, "test_accepted")
 
+    delivery_id = payload.get("deliveryId")
+    stream_event_id = payload.get("streamEventId")
+    if not delivery_id or not stream_event_id:
+        return (400, "missing_idempotency_fields")
+
+    author_id = ((payload.get("data") or {}).get("author") or {}).get("id")
+    if author_id == bot_x_user_id:
+        return (200, "ignored")
+
+    attempt_token = secrets.token_hex(16)
+    keys = [f"webhook:{webhook_id}:delivery:{delivery_id}", f"event:{stream_event_id}"]
     claim = redis_client.register_script(ATOMIC_CLAIM_LUA)
-    claimed = claim(
-        keys=[f"xquik:nonce:{webhook_id}:{nonce}", f"xquik:event:{stream_event_id}"],
-        args=[300, 604800],
-    )
-    return payload if int(claimed) == 1 else None
+    if int(claim(keys=keys, args=[attempt_token, DEDUPE_TTL_SECONDS])) != 1:
+        return (200, "duplicate")
+
+    try:
+        enqueue_reply_job(payload)
+    except Exception:
+        release = redis_client.register_script(ATOMIC_RELEASE_LUA)
+        release(keys=keys, args=[attempt_token])
+        return (503, "queue_unavailable")
+
+    return (202, "queued")
 ```
 
 </CodeGroup>
@@ -562,8 +628,8 @@ On official X API, 1,000 replies with help-center URLs cost USD 200.00 before AI
 ### Why does the webhook receiver need both an empty-secret guard and Redis Lua dedupe?
 
 An empty `XQUIK_WEBHOOK_SECRET` lets attackers forge valid HMAC-SHA256 signatures against an empty key.
-An atomic Redis Lua script checks and sets both `X-Xquik-Nonce` and `streamEventId` in one command.
-That prevents concurrent worker pods from racing and sending two replies to one mention.
+An atomic Redis Lua script claims `deliveryId` and `streamEventId` in one command for 30 days.
+If enqueueing fails, a token-guarded Lua script releases both keys and answers `503` so Xquik retries cleanly.
 
 ### How do I prevent my X (Twitter) chatbot from replying to itself?
 
@@ -574,7 +640,7 @@ Add a per-user cooldown key in Redis so one thread cannot trigger unbounded repl
 ### Which chatbot routes require a connected X account?
 
 Only `POST /api/v1/x/tweets`, `POST /api/v1/x/dm/{userId}`, `GET /api/v1/x/dm/{userId}/history`, and other write or account-scoped routes need a connected X account.
-1-second account monitors, keyword monitors, webhooks, thread lookups, AI classify, and AI compose need only an API key.
+1-second keyword monitors, webhooks, thread lookups, AI classify, and AI compose need only an API key.
 
 ### Can my chatbot send a reply containing documentation links without extra fees?
 
