@@ -50,6 +50,11 @@ No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
 Public reads need only an API key.
 Write actions and account-scoped routes need a connected X account.
 Without one, account-scoped routes return an `account_required` error.
+Extractions require a full account API key or OAuth token.
+Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` payments cover only the 21 fixed-price GET lookup routes in `openapi.yaml`.
+Prepaid [guest wallets](/guides/guest-wallets) cover all 93 public paid-read routes, such as live search and follower pages, not extraction jobs.
+TwitterAPI.io permanently discontinued its API service on 2026-12-19 and now returns HTTP `410` (`service_discontinued`).
+Use `POST /extractions` or follow the [TwitterAPI.io migration guide](/alternatives/twitterapi-io) to replace retired bulk scraping jobs.
 
 <section>
 
@@ -291,11 +296,19 @@ The estimate reports these fields.
 ## Step 3. Run the extraction
 
 Submit the job with the same parameters you used for the estimate.
+Save one UUID v4 `Idempotency-Key` before calling `POST /extractions`, and reuse that same key across retries.
 
 <CodeGroup>
 
 ```bash cURL
-IDEMPOTENCY_KEY=$(uuidgen)
+KEY_FILE="reply-extraction.idempotency-key"
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+else
+  IDEMPOTENCY_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+fi
+
 curl -X POST https://xquik.com/api/v1/extractions \
   -H "x-api-key: xq_YOUR_KEY_HERE" \
   -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
@@ -307,11 +320,23 @@ curl -X POST https://xquik.com/api/v1/extractions \
 ```
 
 ```javascript Node.js
-const idempotencyKey = crypto.randomUUID();
+import { readFile, writeFile } from "node:fs/promises";
+
+async function loadOrCreateKey(path) {
+  try {
+    const saved = (await readFile(path, "utf8")).trim();
+    if (saved) return saved;
+  } catch {}
+  const fresh = crypto.randomUUID();
+  await writeFile(path, `${fresh}\n`, "utf8");
+  return fresh;
+}
+
+const idempotencyKey = await loadOrCreateKey("reply-extraction.idempotency-key");
 const extraction = await fetch("https://xquik.com/api/v1/extractions", {
   method: "POST",
   headers: {
-    "x-api-key": "xq_YOUR_KEY_HERE",
+    "x-api-key": process.env.XQUIK_API_KEY,
     "Idempotency-Key": idempotencyKey,
     "Content-Type": "application/json",
   },
@@ -325,15 +350,29 @@ console.log(`Job ${extraction.id}: ${extraction.status}`);
 ```
 
 ```python Python
+import os
+from pathlib import Path
 from uuid import uuid4
+import requests
+
+key_path = Path("reply-extraction.idempotency-key")
+if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+    idempotency_key = key_path.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid4())
+    key_path.write_text(f"{idempotency_key}\n", encoding="utf-8")
 
 extraction = requests.post(
     "https://xquik.com/api/v1/extractions",
-    headers={"x-api-key": "xq_YOUR_KEY_HERE", "Idempotency-Key": str(uuid4())},
+    headers={
+        "x-api-key": os.environ["XQUIK_API_KEY"],
+        "Idempotency-Key": idempotency_key,
+    },
     json={
         "toolType": "reply_extractor",
         "targetTweetId": "2106061652617568263",
     },
+    timeout=30,
 ).json()
 
 print(f"Job {extraction['id']}: {extraction['status']}")
@@ -365,7 +404,101 @@ terminal replay sets `pollAfterMs` to `0` and omits `Retry-After`.
 
 ## Step 4. Retrieve results
 
-Follow `waitUrl` until terminal. Save row count, cursor, and format before result loading.
+Follow `waitUrl` until `job.status` reaches `completed`, then paginate rows with `nextCursor` or download a file export at 0 credits.
+
+<CodeGroup>
+
+```bash cURL
+JOB_ID="a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+STATUS="running"
+while [ "$STATUS" = "pending" ] || [ "$STATUS" = "running" ]; do
+  STATUS=$(curl -sS "https://xquik.com/api/v1/extractions/$JOB_ID?wait=10&limit=1&outputMode=compact" \
+    -H "x-api-key: $XQUIK_API_KEY" | jq -r '.job.status')
+done
+
+curl -sS "https://xquik.com/api/v1/extractions/$JOB_ID/export?format=csv" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -o "extraction-$JOB_ID.csv"
+```
+
+```typescript TypeScript
+import { writeFile } from "node:fs/promises";
+
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+const jobId = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+let cursor = "";
+const seen = new Set<string>();
+
+while (true) {
+  const params = new URLSearchParams({ limit: "1000", wait: "10", outputPreset: "flat" });
+  if (cursor) params.set("cursor", cursor);
+  const res = await fetch(`https://xquik.com/api/v1/extractions/${jobId}?${params}`, {
+    headers: { "x-api-key": apiKey },
+  });
+  const payload = await res.json();
+  if (payload.job.status === "pending" || payload.job.status === "running") continue;
+  if (payload.job.status !== "completed") throw new Error(`Job ${payload.job.status}`);
+  for (const row of payload.results ?? []) process.stdout.write(`${JSON.stringify(row)}\n`);
+  if (!payload.hasMore || !payload.nextCursor || seen.has(payload.nextCursor)) break;
+  seen.add(payload.nextCursor);
+  cursor = payload.nextCursor;
+}
+
+const csvRes = await fetch(`https://xquik.com/api/v1/extractions/${jobId}/export?format=csv`, {
+  headers: { "x-api-key": apiKey },
+});
+await writeFile(`extraction-${jobId}.csv`, Buffer.from(await csvRes.arrayBuffer()));
+```
+
+```python Python
+import json
+import os
+from pathlib import Path
+import requests
+
+api_key = os.environ["XQUIK_API_KEY"]
+job_id = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+cursor = ""
+seen: set[str] = set()
+
+while True:
+    params = {"limit": "1000", "wait": "10", "outputPreset": "flat"}
+    if cursor:
+        params["cursor"] = cursor
+    res = requests.get(
+        f"https://xquik.com/api/v1/extractions/{job_id}",
+        params=params,
+        headers={"x-api-key": api_key},
+        timeout=30,
+    )
+    res.raise_for_status()
+    payload = res.json()
+    status = payload["job"]["status"]
+    if status in ("pending", "running"):
+        continue
+    if status != "completed":
+        raise RuntimeError(f"Extraction ended with status {status}")
+    for row in payload["results"]:
+        print(json.dumps(row, separators=(",", ":")))
+    nxt = payload.get("nextCursor") or ""
+    if not payload.get("hasMore") or not nxt or nxt in seen:
+        break
+    seen.add(nxt)
+    cursor = nxt
+
+export = requests.get(
+    f"https://xquik.com/api/v1/extractions/{job_id}/export",
+    params={"format": "csv"},
+    headers={"x-api-key": api_key},
+    timeout=60,
+)
+export.raise_for_status()
+Path(f"extraction-{job_id}.csv").write_bytes(export.content)
+```
+
+</CodeGroup>
+
+Save row count, cursor, and format before result loading.
 
 </section>
 
@@ -609,9 +742,17 @@ Use `advancedQuery` only for a known X (Twitter) search operator string.
 **Example.** Search for popular English tweets with images from the last week.
 
 ```bash cURL
+KEY_FILE="ai-images-export.idempotency-key"
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+else
+  IDEMPOTENCY_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+fi
+
 curl -X POST https://xquik.com/api/v1/extractions \
   -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "toolType": "tweet_search_extractor",
@@ -796,7 +937,29 @@ File export (`GET /extractions/{id}/export`) is only available via the REST API.
     Pricing, credits, and usage scenarios.
 
   </Card>
+  <Card title="Follower export CRM" icon="users" href="/guides/follower-export-crm">
+
+    Export follower lists with HubSpot and Salesforce field mapping.
+
+  </Card>
+  <Card title="Tweet replies export" icon="message-circle" href="/guides/tweet-replies-export">
+
+    Extract nested reply threads to CSV, JSON, XLSX, and JSON Lines.
+
+  </Card>
+  <Card title="Tweet search CSV export" icon="search" href="/guides/tweet-scraper-csv-export">
+
+    Schedule filtered tweet search jobs and validate completeness.
+
+  </Card>
+  <Card title="Integration checklist" icon="shield-check" href="/guides/x-api-integration-checklist">
+
+    Verify rate limits, cursors, retries, and webhook security before launch.
+
+  </Card>
 </CardGroup>
+
+Migrating from a discontinued provider? Read the [TwitterAPI.io migration guide](/alternatives/twitterapi-io).
 
 See [actor filtering evidence](/guides/actor-filtering-evidence) for empty runs. Open [target audience discovery](/guides/target-audience-discovery-workflow) or [Twitter data for research](/guides/twitter-data-for-research) next.
 
