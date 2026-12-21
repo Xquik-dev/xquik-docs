@@ -122,10 +122,11 @@ function collectMetadataFindings(): readonly MetadataFinding[] {
         });
       }
 
-      if (renderedTitle.length > MAX_RENDERED_TITLE_LENGTH) {
+      const encodedTitle = Bun.escapeHTML(renderedTitle);
+      if (encodedTitle.length > MAX_RENDERED_TITLE_LENGTH) {
         findings.push({
           file,
-          issue: `Rendered title is ${renderedTitle.length} characters; maximum is ${MAX_RENDERED_TITLE_LENGTH}.`,
+          issue: `Encoded title has ${encodedTitle.length} characters. The limit is ${MAX_RENDERED_TITLE_LENGTH}.`,
         });
       }
 
@@ -162,10 +163,11 @@ function collectMetadataFindings(): readonly MetadataFinding[] {
       });
     }
 
-    if (description.length > MAX_DESCRIPTION_LENGTH) {
+    const encodedDescription = Bun.escapeHTML(description);
+    if (encodedDescription.length > MAX_DESCRIPTION_LENGTH) {
       findings.push({
         file,
-        issue: `Description is ${description.length} characters; maximum is ${MAX_DESCRIPTION_LENGTH}.`,
+        issue: `Encoded description has ${encodedDescription.length} characters. The limit is ${MAX_DESCRIPTION_LENGTH}.`,
       });
     }
 
@@ -255,7 +257,7 @@ describe("SEO metadata", (): void => {
     ["sdks/php.mdx", "PHP X (Twitter) API SDK"],
     ["sdks/cli.mdx", "Twitter CLI & X CLI"],
     ["mcp/overview.mdx", "Twitter MCP server & X MCP server"],
-    ["guides/billing.mdx", "Twitter API pricing"],
+    ["guides/billing.mdx", "X (Twitter) API pricing"],
     ["x-api-quickstart.mdx", "Twitter API quickstart"],
   ])("opens the title of %s with the searched phrase", (file, phrase): void => {
     expect.assertions(1);
