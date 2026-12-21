@@ -147,13 +147,15 @@ Pass `from_user`, `since_time`, `until_time`, and `min_faves` so Xquik drops non
 {"\n"}
 
 Keep `q`, filters, `query_type`, `limit`, and `since_id` identical whenever you pass `page.next_cursor` back as `cursor`.
-The service persists `cursor`, `since_id`, and seen IDs to `tmp/xquik-search-checkpoint.json` after each page and appends rows without truncating files.
-Restarts resume from the saved cursor or stop at `since_id` so earlier pages are never read or billed twice.
+The service hashes your query and filters into a per-search checkpoint path and stores the search key inside the file.
+When a custom checkpoint path holds another query or filter, the service starts fresh with no cursor or `since_id`.
+Restarts for the same query resume from the saved cursor or stop at `since_id` to avoid duplicate reads.
 
 ```ruby app/services/xquik/tweet_search_service.rb
 # frozen_string_literal: true
 
 require "csv"
+require "digest"
 require "fileutils"
 require "json"
 require "set"
@@ -185,20 +187,36 @@ module Xquik
       until_time: nil,
       min_faves: nil,
       max_pages: 5,
-      checkpoint_path: Rails.root.join("tmp", "xquik-search-checkpoint.json")
+      checkpoint_path: nil
     )
-      FileUtils.mkdir_p(File.dirname(checkpoint_path))
-      state = load_checkpoint(checkpoint_path)
+      search_key = JSON.generate(
+        query: query,
+        from_user: from_user,
+        since_time: since_time,
+        until_time: until_time,
+        min_faves: min_faves
+      )
+      key_hash = Digest::SHA256.hexdigest(search_key)[0, 12]
+      resolved_checkpoint_path =
+        if checkpoint_path.to_s.empty?
+          Rails.root.join("tmp", "xquik-search-checkpoint-#{key_hash}.json")
+        else
+          checkpoint_path
+        end
+
+      FileUtils.mkdir_p(File.dirname(resolved_checkpoint_path))
+      state = load_checkpoint(resolved_checkpoint_path, search_key)
       cursor = state["cursor"]
       active_since_id = cursor ? state["active_since_id"] : state["since_id"]
       pending_newest_id = state["pending_newest_id"]
       seen_cursors = Set.new
       seen_cursors.add(cursor) if cursor && !cursor.empty?
-      seen_tweet_ids = Set.new(state["seen_ids"])
+      seen_tweet_ids = Set.new(Array(state["seen_ids"]))
       written = 0
 
       jsonl_path = Rails.root.join("tmp", "xquik-search.jsonl")
       csv_path = Rails.root.join("tmp", "xquik-search.csv")
+      FileUtils.mkdir_p(File.dirname(jsonl_path))
       write_headers = !File.exist?(csv_path) || File.zero?(csv_path)
 
       CSV.open(csv_path, "a", write_headers: write_headers, headers: HEADERS) do |csv|
@@ -262,7 +280,8 @@ module Xquik
 
             if reached_known_id || next_cursor.nil? || seen_cursors.include?(next_cursor)
               save_checkpoint(
-                checkpoint_path,
+                resolved_checkpoint_path,
+                "search_key" => search_key,
                 "cursor" => nil,
                 "active_since_id" => nil,
                 "since_id" => pending_newest_id || state["since_id"],
@@ -275,7 +294,8 @@ module Xquik
             seen_cursors.add(next_cursor)
             cursor = next_cursor
             save_checkpoint(
-              checkpoint_path,
+              resolved_checkpoint_path,
+              "search_key" => search_key,
               "cursor" => cursor,
               "active_since_id" => active_since_id,
               "since_id" => state["since_id"],
@@ -296,10 +316,21 @@ module Xquik
       length_diff.zero? ? left <=> right : length_diff
     end
 
-    def load_checkpoint(path)
-      return { "cursor" => nil, "active_since_id" => nil, "since_id" => nil, "pending_newest_id" => nil, "seen_ids" => [] } unless File.exist?(path)
+    def load_checkpoint(path, search_key)
+      fresh = {
+        "search_key" => search_key,
+        "cursor" => nil,
+        "active_since_id" => nil,
+        "since_id" => nil,
+        "pending_newest_id" => nil,
+        "seen_ids" => []
+      }
+      return fresh unless File.exist?(path)
 
-      JSON.parse(File.read(path))
+      saved = JSON.parse(File.read(path))
+      return fresh unless saved["search_key"] == search_key
+
+      saved
     end
 
     def save_checkpoint(path, payload)
