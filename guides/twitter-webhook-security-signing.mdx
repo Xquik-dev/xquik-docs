@@ -110,9 +110,11 @@ Rotate a signing secret with zero missed alerts in four steps.
 
 ## Production verifiers with dual-secret rotation and durable dedupe
 
-Copy a hardened verifier for TypeScript, Python, or Go, then inspect and recover deliveries with cURL.
-Each handler reads exact raw bytes, verifies against active rotation secrets in constant time, claims nonces for 5 minutes, and deduplicates `deliveryId` and `streamEventId`.
-A single Redis Lua script claims both deduplication keys atomically so a store outage cannot drop a retried event.
+Copy a verifier for TypeScript, Python, or Go, then inspect and recover deliveries with cURL.
+Each handler verifies raw bytes against active rotation secrets in constant time and claims nonces for 5 minutes.
+One Redis Lua script claims `deliveryId` and `streamEventId` and appends the raw payload to a stream with `XADD`.
+Because claiming and queueing run atomically, a dropped Redis reply or client retry cannot lose an event.
+The shared `{webhooks}` hash tag keeps all three keys in one Redis Cluster slot while preserving cross-endpoint deduplication.
 
 <CodeGroup>
 
@@ -123,13 +125,16 @@ import express from "express";
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
 const NONCE_TTL_SECONDS = 300;
 const DELIVERY_TTL_SECONDS = 30 * 24 * 60 * 60;
-const CLAIM_DEDUPE_LUA = `
+const WEBHOOK_STREAM_KEY = "{webhooks}:events";
+const CLAIM_AND_QUEUE_LUA = `
 if redis.call("EXISTS", KEYS[1]) == 1 then
   return 2
 end
 if redis.call("EXISTS", KEYS[2]) == 1 then
+  redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
   return 3
 end
+redis.call("XADD", KEYS[3], "*", "body", ARGV[2])
 redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
 redis.call("SET", KEYS[2], "1", "EX", ARGV[1])
 return 1
@@ -187,7 +192,7 @@ export function createWebhookRouter(redis: {
     const nonceHash = createHash("sha256").update(nonce).digest("hex");
     let claimedNonce: string | null;
     try {
-      claimedNonce = await redis.set(`wh:${req.params.webhookId}:nonce:${nonceHash}`, "1", {
+      claimedNonce = await redis.set(`{webhooks}:${req.params.webhookId}:nonce:${nonceHash}`, "1", {
         NX: true,
         EX: NONCE_TTL_SECONDS,
       });
@@ -196,9 +201,10 @@ export function createWebhookRouter(redis: {
     }
     if (claimedNonce !== "OK") return res.status(401).send("Replayed nonce");
 
+    const rawBodyText = req.body.toString("utf8");
     let parsed: unknown;
     try {
-      parsed = JSON.parse(req.body.toString("utf8"));
+      parsed = JSON.parse(rawBodyText);
     } catch {
       return res.status(400).send("Bad JSON");
     }
@@ -211,12 +217,13 @@ export function createWebhookRouter(redis: {
 
     let claimResult: unknown;
     try {
-      claimResult = await redis.eval(CLAIM_DEDUPE_LUA, {
+      claimResult = await redis.eval(CLAIM_AND_QUEUE_LUA, {
         keys: [
-          `wh:${req.params.webhookId}:delivery:${event.deliveryId}`,
-          `xquik:event:${event.streamEventId}`,
+          `{webhooks}:${req.params.webhookId}:delivery:${event.deliveryId}`,
+          `{webhooks}:event:${event.streamEventId}`,
+          WEBHOOK_STREAM_KEY,
         ],
-        arguments: [String(DELIVERY_TTL_SECONDS)],
+        arguments: [String(DELIVERY_TTL_SECONDS), rawBodyText],
       });
     } catch {
       return res.status(503).send("Deduplication store unavailable");
@@ -245,13 +252,16 @@ import redis
 FIVE_MINUTES_MS = 5 * 60 * 1000
 NONCE_TTL_SECONDS = 300
 DELIVERY_TTL_SECONDS = 30 * 24 * 60 * 60
-CLAIM_DEDUPE_LUA = """
+WEBHOOK_STREAM_KEY = "{webhooks}:events"
+CLAIM_AND_QUEUE_LUA = """
 if redis.call("EXISTS", KEYS[1]) == 1 then
   return 2
 end
 if redis.call("EXISTS", KEYS[2]) == 1 then
+  redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
   return 3
 end
+redis.call("XADD", KEYS[3], "*", "body", ARGV[2])
 redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
 redis.call("SET", KEYS[2], "1", "EX", ARGV[1])
 return 1
@@ -259,7 +269,7 @@ return 1
 
 SECRETS = [s.strip() for s in os.environ.get("XQUIK_WEBHOOK_SECRETS", "").split(",") if s.strip()]
 rdb = redis.Redis.from_url(os.environ.get("REDIS_URL", "redis://localhost:6379/0"))
-claim_dedupe = rdb.register_script(CLAIM_DEDUPE_LUA)
+claim_and_queue = rdb.register_script(CLAIM_AND_QUEUE_LUA)
 app = FastAPI()
 
 def verify_any_secret(signing_bytes: bytes, signature: str) -> bool:
@@ -295,7 +305,7 @@ async def receive_webhook(webhook_id: str, request: Request):
     nonce_hash = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
     try:
         claimed_nonce = rdb.set(
-            f"wh:{webhook_id}:nonce:{nonce_hash}", "1", nx=True, ex=NONCE_TTL_SECONDS
+            f"{{webhooks}}:{webhook_id}:nonce:{nonce_hash}", "1", nx=True, ex=NONCE_TTL_SECONDS
         )
     except redis.RedisError as exc:
         raise HTTPException(status_code=503, detail="Replay store unavailable") from exc
@@ -303,7 +313,8 @@ async def receive_webhook(webhook_id: str, request: Request):
         raise HTTPException(status_code=401, detail="Replayed nonce")
 
     try:
-        event = json.loads(raw_body.decode("utf-8"))
+        raw_text = raw_body.decode("utf-8")
+        event = json.loads(raw_text)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail="Bad JSON") from exc
     if not isinstance(event, dict):
@@ -322,9 +333,13 @@ async def receive_webhook(webhook_id: str, request: Request):
         raise HTTPException(status_code=400, detail="Missing idempotency fields")
 
     try:
-        claim_result = claim_dedupe(
-            keys=[f"wh:{webhook_id}:delivery:{delivery_id}", f"xquik:event:{stream_event_id}"],
-            args=[DELIVERY_TTL_SECONDS],
+        claim_result = claim_and_queue(
+            keys=[
+                f"{{webhooks}}:{webhook_id}:delivery:{delivery_id}",
+                f"{{webhooks}}:event:{stream_event_id}",
+                WEBHOOK_STREAM_KEY,
+            ],
+            args=[DELIVERY_TTL_SECONDS, raw_text],
             client=rdb,
         )
     except redis.RedisError as exc:
@@ -361,23 +376,26 @@ import (
 )
 
 const (
-	maxWebhookBytes = int64(1 << 20)
-	replayWindowMs  = int64(5 * 60 * 1000)
-	nonceTTL        = 5 * time.Minute
-	deliveryTTL     = 30 * 24 * time.Hour
+	maxWebhookBytes  = int64(1 << 20)
+	replayWindowMs   = int64(5 * 60 * 1000)
+	nonceTTL         = 5 * time.Minute
+	deliveryTTL      = 30 * 24 * time.Hour
+	webhookStreamKey = "{webhooks}:events"
 
 	dedupeClaimed           = 1
 	dedupeDuplicateDelivery = 2
 	dedupeDuplicateEvent    = 3
 )
 
-var claimDedupeScript = redis.NewScript(`
+var claimAndQueueScript = redis.NewScript(`
 if redis.call("EXISTS", KEYS[1]) == 1 then
 	return 2
 end
 if redis.call("EXISTS", KEYS[2]) == 1 then
+	redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
 	return 3
 end
+redis.call("XADD", KEYS[3], "*", "body", ARGV[2])
 redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
 redis.call("SET", KEYS[2], "1", "EX", ARGV[1])
 return 1
@@ -456,7 +474,7 @@ func newWebhookHandler(rdb *redis.Client) http.HandlerFunc {
 			return
 		}
 		nonceSum := sha256.Sum256([]byte(r.Header.Get("X-Xquik-Nonce")))
-		nonceKey := "wh:" + webhookID + ":nonce:" + hex.EncodeToString(nonceSum[:])
+		nonceKey := "{webhooks}:" + webhookID + ":nonce:" + hex.EncodeToString(nonceSum[:])
 		claimedNonce, err := rdb.SetNX(r.Context(), nonceKey, "1", nonceTTL).Result()
 		if err != nil {
 			http.Error(w, "Replay store unavailable", http.StatusServiceUnavailable)
@@ -483,13 +501,14 @@ func newWebhookHandler(rdb *redis.Client) http.HandlerFunc {
 			http.Error(w, "Missing IDs", http.StatusBadRequest)
 			return
 		}
-		deliveryKey := "wh:" + webhookID + ":delivery:" + body.DeliveryID
-		eventKey := "xquik:event:" + body.StreamEventID
-		status, err := claimDedupeScript.Run(
+		deliveryKey := "{webhooks}:" + webhookID + ":delivery:" + body.DeliveryID
+		eventKey := "{webhooks}:event:" + body.StreamEventID
+		status, err := claimAndQueueScript.Run(
 			r.Context(),
 			rdb,
-			[]string{deliveryKey, eventKey},
+			[]string{deliveryKey, eventKey, webhookStreamKey},
 			int64(deliveryTTL/time.Second),
+			string(payload),
 		).Int()
 		if err != nil {
 			http.Error(w, "Deduplication store unavailable", http.StatusServiceUnavailable)
