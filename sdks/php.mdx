@@ -29,6 +29,7 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 Use the Xquik PHP X (Twitter) API SDK on PHP 8.1+ with Composer.
 It fits Laravel queues, Symfony workers, and CLI scripts.
 Public tweet search, profile lookups, replies, and follower exports need no X developer account or connected X account.
+Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
 Connected X accounts serve only posting and write actions.
 Xquik is the cheapest X (Twitter) API service.
 Reads cost 1 credit per unique, delivered, filter-matching result, or USD 0.00015 on PAYG (USD 0.15 per 1,000).
@@ -66,17 +67,25 @@ export X_TWITTER_SCRAPER_API_KEY="xq_YOUR_KEY_HERE"
 ```
 
 `new Client()` reads `X_TWITTER_SCRAPER_API_KEY` automatically, or accepts an `apiKey` named argument.
-Public reads need no OAuth app approval or connected X account.
-Connected X accounts serve only posting and write actions, never read requests.
+Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
+Public reads require no OAuth app approval.
 
 ### Accountless guest wallets and MPP
 
-Prepaid [guest wallets](/guides/guest-wallets) cover tweet search, timelines, and eligible paid-read routes without an Xquik account.
+Prepaid [guest wallets](/guides/guest-wallets) cover all 93 eligible paid-read routes without an Xquik account.
+That catalog includes tweet search, timelines, followers, and replies.
 Ask the user to confirm USD 10 to 250 first.
-Send a unique UUID v4 `Idempotency-Key` generated with `$(uuidgen)` to `POST /api/v1/guest-wallets`.
+Save a UUID v4 `Idempotency-Key` before calling `POST /api/v1/guest-wallets`, and reuse that same key across retries.
 
 ```bash
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+KEY_FILE="guest-wallet.idempotency-key"
+if [ -s "$KEY_FILE" ]; then
+  idempotency_key=$(cat "$KEY_FILE")
+else
+  idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$idempotency_key" > "$KEY_FILE"
+fi
+
 curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
@@ -88,7 +97,8 @@ Poll `GET /api/v1/guest-wallets/status` until `usable` is `true`, then pass the 
 
 {"\n"}
 
-Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` payments cover only the 21 fixed-price `x-payment-info` GET routes, such as `GET /api/v1/x/tweets/{id}`, `GET /api/v1/x/users/{id}`, `GET /api/v1/x/followers/check`, `GET /api/v1/x/trends`, and `GET /api/v1/x/articles/{tweetId}`.
+Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` payments cover only the 21 fixed-price `x-payment-info` GET routes in `openapi.yaml`.
+Examples include `GET /api/v1/x/tweets/{id}`, `GET /api/v1/x/users/{id}`, `GET /api/v1/x/followers/check`, `GET /api/v1/x/trends`, and `GET /api/v1/x/articles/{tweetId}`.
 Direct MPP never covers `GET /api/v1/x/tweets/search` or timelines.
 Use a prepaid guest wallet or an account API key for search and timelines.
 
@@ -197,8 +207,7 @@ For tweet replies, use `ToolType::REPLY_EXTRACTOR`.
 
 {"\n"}
 
-Reuse the polling, JSON Lines pagination, and export loop from the [follower export guide](/sdks/php-follower-export).
-Only the tool type, target field, and filenames change.
+Poll `retrieve()` until `job['status']` reaches `completed`, stream JSON Lines pages, then export CSV, JSON, and XLSX files.
 
 ```php
 use XTwitterScraper\Extractions\ExtractionEstimateCostParams\ToolType as EstimateToolType;
@@ -220,8 +229,35 @@ $job = $client->extractions->run(
   targetTweetID: $targetTweetID,
 );
 
-// Run the same polling loop and JSONL pagination loop from the follower workflow.
-// Set the JSON Lines destination to fopen('xquik-replies.jsonl', 'wb').
+do {
+  $statusPage = $client->extractions->retrieve($job->id, limit: 1);
+  $status = $statusPage->job['status'] ?? null;
+  if ($status === 'failed' || $status === 'canceled') {
+    throw new RuntimeException("Reply extraction ended with status {$status}.");
+  }
+  if ($status !== 'completed') {
+    sleep(2);
+  }
+} while ($status !== 'completed');
+
+$jsonl = fopen('xquik-replies.jsonl', 'wb');
+$cursor = null;
+$seenCursors = [];
+
+do {
+  $page = $client->extractions->retrieve($job->id, limit: 1000, cursor: $cursor);
+  foreach ($page->results as $row) {
+    fwrite($jsonl, json_encode($row, JSON_THROW_ON_ERROR) . PHP_EOL);
+  }
+  $next = $page->nextCursor ?? '';
+  if (!$page->hasMore || $next === '' || isset($seenCursors[$next])) {
+    break;
+  }
+  $seenCursors[$next] = true;
+  $cursor = $next;
+} while (true);
+
+fclose($jsonl);
 
 file_put_contents(
   'xquik-replies.csv',
@@ -243,6 +279,127 @@ With that ID, another worker can resume with `$client->extractions->retrieve()`.
 Keep `$page->nextCursor` as the checkpoint and pass it back as `cursor`.
 Use `xquik-replies.jsonl` for queue replay or warehouse loads and `xquik-replies.json` for app ingestion.
 Use `xquik-replies.csv` for CRM import and `xquik-replies.xlsx` for analyst handoff.
+
+</section>
+
+<section>
+
+## Run idempotent writes and poll status
+
+Every X write action requires a connected X account and a persisted UUID v4 `Idempotency-Key`.
+Generate the key once, save it beside your job record, and reuse that same key across retries.
+
+```php
+<?php
+
+function loadOrCreateUuidV4(string $path): string {
+  if (is_file($path) && filesize($path) > 0) {
+    return trim((string) file_get_contents($path));
+  }
+  $bytes = random_bytes(16);
+  $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40);
+  $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
+  $uuid = vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
+  file_put_contents($path, $uuid . PHP_EOL);
+  return $uuid;
+}
+
+$apiKey = getenv('X_TWITTER_SCRAPER_API_KEY') ?: '';
+$idempotencyKey = loadOrCreateUuidV4('tweet-publish.idempotency-key');
+
+$ch = curl_init('https://xquik.com/api/v1/x/tweets');
+curl_setopt_array($ch, [
+  CURLOPT_POST => true,
+  CURLOPT_RETURNTRANSFER => true,
+  CURLOPT_HTTPHEADER => [
+    "x-api-key: {$apiKey}",
+    "Idempotency-Key: {$idempotencyKey}",
+    'Prefer: wait=50',
+    'Content-Type: application/json',
+  ],
+  CURLOPT_POSTFIELDS => json_encode([
+    'account' => 'myxhandle',
+    'text' => 'PHP worker release verified.',
+  ], JSON_THROW_ON_ERROR),
+]);
+$action = json_decode((string) curl_exec($ch), true, 512, JSON_THROW_ON_ERROR);
+curl_close($ch);
+
+while (($action['terminal'] ?? true) === false) {
+  usleep(((int) ($action['pollAfterMs'] ?? 2000)) * 1000);
+  $poll = curl_init('https://xquik.com' . $action['statusUrl']);
+  curl_setopt_array($poll, [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_HTTPHEADER => ["x-api-key: {$apiKey}"],
+  ]);
+  $action = json_decode((string) curl_exec($poll), true, 512, JSON_THROW_ON_ERROR);
+  curl_close($poll);
+}
+
+echo json_encode([
+  'id' => $action['id'] ?? null,
+  'status' => $action['status'] ?? null,
+  'safeToRetry' => $action['safeToRetry'] ?? false,
+  'chargedCredits' => $action['billing']['chargedCredits'] ?? null,
+], JSON_THROW_ON_ERROR) . PHP_EOL;
+```
+
+Mint a new UUID v4 key only when `terminal` is `true` and `safeToRetry` is `true`.
+
+</section>
+
+<section>
+
+## Verify signed webhooks in PHP
+
+Xquik signs monitor webhooks with `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature`.
+Verify the raw HTTP body in constant time before decoding JSON in Laravel or Symfony controllers.
+
+```php
+<?php
+
+function verifyXquikWebhook(
+  string $rawBody,
+  string $timestamp,
+  string $nonce,
+  string $signature,
+  string $secret,
+): bool {
+  if (
+    trim($secret) === '' ||
+    $timestamp === '' ||
+    $nonce === '' ||
+    !str_starts_with($signature, 'sha256=')
+  ) {
+    return false;
+  }
+  $tsMs = filter_var($timestamp, FILTER_VALIDATE_INT);
+  if ($tsMs === false) {
+    return false;
+  }
+  $nowMs = (int) floor(microtime(true) * 1000);
+  if (abs($nowMs - $tsMs) > 300_000) {
+    return false;
+  }
+  $expected = 'sha256=' . hash_hmac('sha256', "{$timestamp}.{$nonce}.{$rawBody}", $secret);
+  return hash_equals($expected, $signature);
+}
+```
+
+Reject replayed nonces inside Redis or your cache store for 5 minutes after signature verification succeeds.
+Deduplicate handled monitor alerts using `deliveryId` and `streamEventId`.
+
+</section>
+
+<section>
+
+## Migrate from TwitterAPI.io in PHP
+
+TwitterAPI.io permanently discontinued its API service on 2026-12-19 and now returns HTTP `410` (`service_discontinued`).
+Both APIs accept `x-api-key` and return `has_next_page` and `next_cursor` for cursor pagination.
+Point HTTP clients from `https://api.twitterapi.io` to `https://xquik.com/api/v1`, or install `xquik/x-twitter-scraper`.
+Rename `query` to `q` on tweet search calls and move user or tweet IDs into route paths.
+Check the [TwitterAPI.io migration guide](/alternatives/twitterapi-io) for every route mapping.
 
 </section>
 
@@ -338,6 +495,11 @@ Starter is USD 20 (140,000 credits), Pro is USD 99 (770,000), and Business is US
 - [Pricing & Billing](/guides/billing)
 - [Rate Limits](/guides/rate-limits)
 - [Error Handling](/guides/error-handling)
+- [Production Integration Checklist](/guides/x-api-integration-checklist)
+- [Extraction Workflow](/guides/extraction-workflow)
+- [Tweet Replies Export](/guides/tweet-replies-export)
+- [Follower Export CRM](/guides/follower-export-crm)
+- [TwitterAPI.io Migration Guide](/alternatives/twitterapi-io)
 - [Search Tweets](/api-reference/x/search-tweets)
 - [Create Tweet](/api-reference/x-write/create-tweet)
 - [Upload Media](/api-reference/x-write/upload-media)
