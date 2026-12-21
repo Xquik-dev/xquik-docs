@@ -1,7 +1,7 @@
 ---
-title: "X (Twitter) API Ruby tweet and DM media uploads"
+title: "X (Twitter) API Ruby media tweets and DM attachments"
 sidebarTitle: "Media tweets"
-description: "Post X (Twitter) media tweets and DM attachments with the Xquik Ruby SDK. Attach public URLs to tweets or upload files for DMs. Text-only posts cost 30 credits."
+description: "Post X (Twitter) media tweets and DM attachments in Ruby 3.2+ with Xquik. Send public URLs or uploaded files with Idempotency-Key. Text posts cost 30 credits."
 keywords:
   [
     "Twitter media upload Ruby",
@@ -12,6 +12,21 @@ keywords:
     "media tweets",
     "DM attachments",
     "X write API",
+    "twitter api",
+    "x api",
+    "twitter media upload",
+    "twitter post image",
+    "twitter post video",
+    "auto post tweets",
+    "create tweets",
+    "twitter dm",
+    "twitter automation",
+    "post tweets automatically",
+    "twitter api pricing",
+    "x api pricing",
+    "twitter api ruby",
+    "ruby twitter",
+    "twitter ruby",
   ]
 ---
 
@@ -20,32 +35,90 @@ import SdkMediaRoutes from "/snippets/sdk-media-routes.mdx";
 
 <LlmsDirective />
 
-This guide builds on the [Ruby SDK setup](/sdks/ruby), which covers install and authentication.
+Post X (Twitter) media tweets and replies in Ruby 3.2+ with `client.x.tweets.create`.
+Upload local files with `client.x.media.upload` and attach them in `client.x.dm.send_`.
+Connect an X account in [X accounts](https://dashboard.xquik.com/en/x-accounts) first.
+Create a key on the [API keys page](https://dashboard.xquik.com/en/api-keys).
+Text-only tweets and replies cost 30 credits.
+Attached media adds 2 credits per started MB.
+Media uploads and DM sends cost 10 credits each.
+PAYG credits cost USD 0.15 per 1,000. Business credits cost USD 0.119 per 1,000.
+Failed writes cost 0 credits.
+Install and authenticate first in [Ruby SDK setup](/sdks/ruby).
+
+<section>
+
+## Ruby media write pricing in 2026
+
+Compare write credit charges across [Xquik billing](/guides/billing).
+
+| Write action                | Ruby SDK method                   | Credit cost                             | PAYG rate (USD 0.00015) | Business rate (USD 0.000119) |
+| --------------------------- | --------------------------------- | --------------------------------------- | ----------------------- | ---------------------------- |
+| Text-only tweet or reply    | `client.x.tweets.create`          | 30 credits                              | USD 0.0045              | USD 0.00357                  |
+| Attached tweet media        | `client.x.tweets.create`          | +2 credits per started MB               | +USD 0.0003 per MB      | +USD 0.00024 per MB          |
+| Upload local file or URL    | `client.x.media.upload`           | 10 credits                              | USD 0.0015              | USD 0.00119                  |
+| Send direct message         | `client.x.dm.send_`               | 10 credits                              | USD 0.0015              | USD 0.00119                  |
+| Fresh X sign-in when needed | Automatic on write                | 10 credits (refunded on failed sign-in) | USD 0.0015              | USD 0.00119                  |
+| Poll status or failed write | `client.x.write_actions.retrieve` | 0 credits                               | USD 0.00                | USD 0.00                     |
+
+Active monitors cost 30 credits per monitor-hour.
+
+</section>
 
 <section>
 
 ## Workflow to post media tweets and DM attachments
 
-Use this workflow when Ruby code needs to post a media-backed tweet. That code can be a Ruby app, Rails job, Sidekiq worker, or agent service. Use it too when the code replies with media. It also covers sending one uploaded media item in a DM.
+Use this workflow when Ruby apps, Rails jobs, or Sidekiq workers post media tweets.
+It also covers image replies and uploading local files for DM attachments.
 
 {"\n"}
 
-Tweet and reply media posts use public media URLs directly on `POST /x/tweets`. Mix up to 20 photos, GIFs, and MP4 videos. Keep each video at 100 MB or less. Do not upload first when the media URL is already public.
+Tweet and reply media posts accept public HTTPS URLs directly on `POST /x/tweets`.
+Mix up to 20 photos, GIFs, and MP4 videos up to 100 MB each.
+Skip `client.x.media.upload` when the tweet media URL is already public.
+Every write requires a unique `Idempotency-Key` so retries never double-post.
 
 {"\n"}
 
-Use `client.request` to capture the durable write action. Send a unique `Idempotency-Key`. Store `id`, `request.hash`, `billing`, `result`, and `statusUrl`. Poll while `terminal` is false. Retry only when `safeToRetry` is true, using a new key.
+Use `client.request` to capture the durable write action.
+Send a unique `Idempotency-Key` in `headers` or `idempotency_key:`.
+Store `id`, `request.hash`, `billing`, `result`, and `statusUrl`.
+Poll `client.x.write_actions.retrieve` while `terminal` is false.
+Retry only when `safeToRetry` is true, using a new key.
 
 ```ruby
+require "json"
+require "securerandom"
+require "x_twitter_scraper"
+
+api_key = ENV["X_TWITTER_SCRAPER_API_KEY"].to_s
+raise "Set X_TWITTER_SCRAPER_API_KEY before running." if api_key.empty?
+
+client = XTwitterScraper::Client.new(api_key: api_key)
+
+def poll_until_terminal(client, action_id)
+  loop do
+    status = client.x.write_actions.retrieve(action_id)
+    return status if status.terminal
+
+    delay_ms = [status.poll_after_ms.to_i, 500].max
+    sleep(delay_ms / 1000.0)
+  end
+end
+
 def create_tweet_handoff(client, payload)
+  idempotency_key = payload[:idempotency_key] || SecureRandom.uuid
+  body = payload.reject { |key, _| key == :idempotency_key }
   response = client.request(
     method: :post,
     path: "x/tweets",
-    body: payload
+    headers: {"idempotency-key" => idempotency_key},
+    body: body
   )
 
   result = response.fetch(:result, {}) || {}
-  {
+  handoff = {
     "status" => response.fetch(:status),
     "terminal" => response.fetch(:terminal),
     "safe_to_retry" => response.fetch(:safeToRetry),
@@ -56,12 +129,24 @@ def create_tweet_handoff(client, payload)
     "charged_credits" => response.dig(:billing, :chargedCredits),
     "poll" => response.fetch(:terminal) ? nil : response.fetch(:statusUrl)
   }
+
+  unless handoff["terminal"]
+    final_state = poll_until_terminal(client, handoff["write_action_id"])
+    handoff["status"] = final_state.status.to_s
+    handoff["terminal"] = final_state.terminal
+    handoff["safe_to_retry"] = final_state.safe_to_retry
+    handoff["tweet_id"] = final_state.result&.id || final_state.tweet_id
+    handoff["poll"] = nil
+  end
+
+  handoff
 end
 
 tweet_handoff = create_tweet_handoff(
   client,
   {
     account: "@username",
+    idempotency_key: "tweet-#{SecureRandom.uuid}",
     text: "New demo video is live.",
     media: ["https://example.com/product-demo.mp4"]
   }
@@ -70,13 +155,16 @@ tweet_handoff = create_tweet_handoff(
 puts(JSON.generate(tweet_handoff))
 ```
 
-To post an image reply, add `reply_to_tweet_id`.
+### Post an image reply in a thread
+
+To post an image reply, add `reply_to_tweet_id` with a fresh `idempotency_key`.
 
 ```ruby
 reply_handoff = create_tweet_handoff(
   client,
   {
     account: "@username",
+    idempotency_key: "reply-#{SecureRandom.uuid}",
     text: "Here is the requested screenshot.",
     reply_to_tweet_id: "2106061652617568263",
     media: ["https://example.com/export-preview.png"]
@@ -86,20 +174,33 @@ reply_handoff = create_tweet_handoff(
 puts(JSON.generate(reply_handoff))
 ```
 
-For DM attachments, upload the local file first. Then pass the returned `media.media_id` as the only `media_ids` item.
+### Upload a local file and send a DM attachment
+
+For local files up to 95 MB, upload first with `client.x.media.upload`.
+Pass `media.media_id` as the only item in `media_ids` on `client.x.dm.send_`.
+You can also pass `url:` instead of `file:` for hosted HTTPS assets.
 
 ```ruby
 File.open("./handoff.png", "rb") do |file|
   media = client.x.media.upload(
     account: "@username",
-    file: file
+    file: file,
+    idempotency_key: "media-#{SecureRandom.uuid}"
   )
+
+  media_id = media.media_id
+  unless media.terminal
+    final_upload = poll_until_terminal(client, media.id)
+    media_id = final_upload.media_id
+  end
+  raise "Media upload did not return a media ID." if media_id.to_s.empty?
 
   dm = client.x.dm.send_(
     "44196397",
     account: "@username",
     text: "Here is the asset.",
-    media_ids: [media.media_id]
+    media_ids: [media_id],
+    idempotency_key: "dm-#{SecureRandom.uuid}"
   )
 
   dm_handoff = {
@@ -114,15 +215,30 @@ File.open("./handoff.png", "rb") do |file|
 end
 ```
 
-Store `write_action_id` and `charged_credits`. Before retrying a pending tweet or reply, poll [Get Write Action Status](/api-reference/x-write/get-write-action-status). `client.x.tweets.create` returns `tweet.tweet_id` for confirmed-only flows. `client.x.media.upload` returns `media.media_id` for DM attachments. `client.x.dm.send_` returns `dm.message_id` for support tickets, CRM records, queue jobs, or agent memory. Keep DM body text in private systems. Shared logs, public artifacts, queue status, and agent handoffs should omit full DM bodies. They should store `message_id`, optional `media_id`, `account`, `user_id`, and send status. Leave generated `reply_to_message_id` unset even if SDK params expose it. The REST endpoint rejects DM reply threading.
+Store `write_action_id` and `charged_credits` after every write call.
+Before retrying a pending tweet or reply, poll [Get Write Action Status](/api-reference/x-write/get-write-action-status).
+`client.x.tweets.create` also returns typed `TweetCreateResponse` fields when you pass `idempotency_key:`.
+`client.x.media.upload` returns `media.media_id` and `media.media_url`.
+`client.x.dm.send_` returns `dm.message_id` for support tickets, CRM records, or queue jobs.
 
 {"\n"}
 
-`client.x.dm.delete_message` [deletes a DM](/api-reference/x-write/delete-dm).
+Keep DM body text in private systems.
+Shared logs, public artifacts, queue status, and agent handoffs should omit full DM bodies. They should store `message_id`, optional `media_id`, `account`, `user_id`, and send status.
+Leave generated `reply_to_message_id` unset even if SDK params expose it. The REST endpoint rejects DM reply threading.
 
 {"\n"}
 
-Text-only tweet and reply writes cost 30 credits. Tweet media adds 2 credits per started MB across attached files. Uploading media costs 10 credits. Sending the DM costs 10 credits. Do not pass uploaded `media.media_id` values to `client.x.tweets.create`. That method uses `media` with public media URLs.
+`client.x.dm.delete_message` [deletes a DM](/api-reference/x-write/delete-dm) when called with `user_id:`, `account:`, and `idempotency_key:`.
+
+{"\n"}
+
+Text-only tweet and reply writes cost 30 credits.
+Tweet media adds 2 credits per started MB across attached files.
+Uploading media costs 10 credits, and sending a DM costs 10 credits.
+Do not pass uploaded `media.media_id` values to `client.x.tweets.create` inside `media`.
+That field uses `media` with public media URLs.
+Pass uploaded tweet media IDs in `media_ids` within 24 hours, never alongside `media`.
 
 ### REST routes
 
@@ -136,11 +252,22 @@ Text-only tweet and reply writes cost 30 credits. Tweet media adds 2 credits per
 
 ### Ruby rules for tweet media URLs vs DM uploads
 
-Pass public image or MP4 URLs straight to `client.x.tweets.create`. For DM attachments, upload the local file with `client.x.media.upload` before calling `client.x.dm.send_`.
+Pass public image, GIF, or MP4 URLs in `media` on `client.x.tweets.create`.
+Upload local files with `client.x.media.upload` first, then pass `media_ids` to tweets or DMs.
+Send either `media` or `media_ids` on a tweet, never both.
 
 ### Ruby credit costs for media tweets and DMs
 
-Text-only tweets cost 30 credits, plus 2 credits per started MB of media. Uploading a local file costs 10 credits. Sending a DM costs 10 credits.
+Text-only tweets cost 30 credits, plus 2 credits per started MB of media.
+Media uploads and DM sends each cost 10 credits.
+PAYG credits cost USD 0.15 per 1,000. Business credits cost USD 0.119 per 1,000.
+Failed writes cost 0 credits.
+
+### How do I avoid duplicate tweets on retries?
+
+Send a unique `idempotency_key` on every intended write.
+Poll `client.x.write_actions.retrieve` while `terminal` is false.
+Generate a new key and retry only when `safe_to_retry` is true.
 
 </section>
 
@@ -148,8 +275,11 @@ Text-only tweets cost 30 credits, plus 2 credits per started MB of media. Upload
 
 ## Next steps
 
+- [Create an API key](https://dashboard.xquik.com/en/api-keys)
 - [Ruby SDK setup](/sdks/ruby)
 - [Tweet search](/sdks/ruby-tweet-search)
 - [Follower export](/sdks/ruby-follower-export)
+- [Media upload workflow](/guides/media-upload-workflow)
+- [Write action status](/api-reference/x-write/get-write-action-status)
 
 </section>

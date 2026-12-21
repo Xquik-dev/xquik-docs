@@ -59,7 +59,7 @@ describe("automatic maximum coverage contract", (): void => {
     expect(followers).toContain("Automatic pages accept `1` through `10000`.");
     expect(search).toContain("every returned page");
     expect(search).toContain("The start is inclusive. The end is exclusive.");
-    expect(search).toContain("continues past rejected rows");
+    expect(search).toContain("matching tweets within the window");
     expect(search).toContain("`since_time:`");
     expect(search).toContain("`until_time:`");
   });

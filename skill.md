@@ -13,7 +13,7 @@ metadata:
 
 ## Product summary
 
-Xquik is an X data platform with a documented REST API, webhooks, Docs MCP, and API MCP. Full account credentials cover account workflows. Accountless guest keys cover the prepaid GET reads. Fixed-price operations also accept direct MPP. The REST base URL is `https://xquik.com/api/v1`. Read the [primary docs](https://docs.xquik.com).
+Xquik is an X data platform with a documented REST API, webhooks, Docs MCP, and API MCP. Full account credentials cover account workflows. Accountless guest keys cover eligible paid-read GET routes and 6 POST analysis routes. Fixed-price operations also accept direct MPP. The REST base URL is `https://xquik.com/api/v1`. Read the [primary docs](https://docs.xquik.com).
 
 ## When to use
 
@@ -23,7 +23,7 @@ Reach for Xquik in these cases.
 - **Monitoring accounts.** Check specific X accounts every second for supported events.
 - **Setting up webhooks.** Receive monitor events through HMAC-signed HTTPS payloads.
 - **Running giveaway draws.** Run random tweet draws with public result pages.
-- **Composing posts.** Get editorial guidance, Radar research suggestions, and deterministic draft checks.
+- **Composing posts.** Generate verified AI posts, replies, quotes, threads, and hooks, or get free guidance.
 - **Connecting AI agents.** Use Docs MCP for no-auth docs search and page retrieval, and API MCP for authenticated account actions.
 - **Running accountless reads.** Use a prepaid guest `paid_reads` key on the eligible paid-read routes or direct MPP on fixed-price operations.
 - **Analyzing styles.** Analyze tweet styles, compare accounts, track engagement performance, or save drafts.
@@ -70,16 +70,16 @@ when `safeToRetry` is true.
 ### API endpoints
 
 - **Monitors and Events.** Create account, keyword, and post monitors, retrieve events, and manage webhooks.
-- **Extractions.** 23 tools for bulk data extraction.
+- **Extractions.** 24 tools for bulk data extraction.
 - **Draws.** Run giveaway draws with transparent results.
 - **X Data.** User lookups, tweet search, trends, media downloads, threads, replies, quotes, and relationships.
 - **X Write.** Post tweets, like, retweet, follow, DM, update profiles, upload media, and manage communities.
 - **Account and Billing.** Account info, credits, API keys, drafts, styles, and subscriptions.
-- **Compose.** Editorial guidance, source-specific Radar suggestions, and deterministic draft checks.
+- **Compose.** AI posts, replies, quotes, threads, hooks, rewrites, free guidance, and draft checks.
 - **Styles.** Analyze tweet styles, compare accounts, and track performance.
 - **Radar.** Trending topics and news from Xquik's own infrastructure.
 
-### Extraction tool types (23 total)
+### Extraction tool types (24 total)
 
 **Tweet-based.** `reply_extractor`, `repost_extractor`, `quote_extractor`, `favoriters`, `thread_extractor`, `article_extractor`
 
@@ -157,11 +157,12 @@ Read the [webhooks overview](https://docs.xquik.com/webhooks/overview) for each 
 
 ### Build a post draft
 
-1. Call `POST /api/v1/compose` with `step: "compose"`.
-2. If fresh context helps, call one returned `radarRecommendations` endpoint.
-3. Call `refine` with goal, tone, topic, and selected `additionalContext`.
-4. Score a draft with `step: "score"`.
-5. Revise only the failed editorial checks.
+1. Call the `POST /api/v1/compose` endpoint with `step: "generate"`, `thread`, `hooks`, `reply`, `quote`, or `humanize`.
+2. Pass a saved `styleUsername` to match an analyzed handle or custom style.
+3. Read `drafts`, `humanScore`, `detectorScores`, and `voiceGate`.
+4. Generation costs 1 credit when verified drafts return and 0 if none pass.
+5. Use `compose`, `refine`, and `score` without `generate: true` for free guidance.
+6. Save approved text with `POST /api/v1/drafts`, or publish with `POST /api/v1/x/tweets`.
 
 ### Direct message handoff
 
@@ -210,7 +211,7 @@ Docs MCP at `https://docs.xquik.com/mcp` needs no authentication.
 2. Call `POST /api/v1/guest-wallets` through direct REST with the confirmed amount and a random UUID v4 `Idempotency-Key`.
 3. Store `api_key` and the idempotency key before sharing `checkout_url`.
 4. The user completes the hosted checkout. Poll status every `poll_after_seconds` until `latest_purchase.status` is no longer `pending`.
-5. Use the key only when `usable` is `true`. It can call exactly the eligible paid-read GET routes.
+5. Use the key only when `usable` is `true`. It can call eligible paid-read GET routes and 6 POST analysis routes.
 
 The creation request does not charge the user. The key stays inactive until payment is verified. Use `POST /api/v1/guest-wallets/topups` only after another explicit confirmation. Never execute guest credential routes through MCP.
 

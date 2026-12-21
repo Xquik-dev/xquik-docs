@@ -59,10 +59,10 @@ Next, read the [Quickstart](https://docs.xquik.com/x-api-quickstart), the [Webho
 [![X (Twitter) API package downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fxquik.com%2Fbadges%2Fdownloads.json)](https://xquik.com/en/benchmarks#downloads)
 
 - 24.2 s p99 REST server read time over 7 days, failures included ([source](https://xquik.com/en/benchmarks#speed)) <!-- trust:rest-p99 24197 -->
-- 5,000+ accounts on xquik.com ([source](https://xquik.com/en/benchmarks#accounts)) <!-- trust:accounts 5087 -->
-- 80,000+ downloads of Xquik's X (Twitter) API packages across 6 registries ([source](https://xquik.com/en/benchmarks#downloads)) <!-- trust:downloads 80718 -->
+- 5,300+ accounts on xquik.com ([source](https://xquik.com/en/benchmarks#accounts)) <!-- trust:accounts 5343 -->
+- 84,000+ downloads of Xquik's X (Twitter) API packages across 6 registries ([source](https://xquik.com/en/benchmarks#downloads)) <!-- trust:downloads 84739 -->
 
-Checked on 2026-12-14. See each number with its date & source on [xquik.com/en/benchmarks](https://xquik.com/en/benchmarks) or as [JSON](https://xquik.com/trust.json).
+Checked on 2026-12-21. See each number with its date & source on [xquik.com/en/benchmarks](https://xquik.com/en/benchmarks) or as [JSON](https://xquik.com/trust.json).
 
 <!-- trust:end -->
 
@@ -91,6 +91,8 @@ SDK clients and X (Twitter) automation guides sit beside them.
 - [Follower export](https://docs.xquik.com/guides/follower-export-crm). Export X (Twitter) followers to CRM or warehouse.
 - [Direct message workflow](https://docs.xquik.com/guides/direct-message-workflow). Send DMs and store returned message IDs.
 - [Prefect](https://docs.xquik.com/guides/prefect). Schedule tweet, user, timeline, and trend reads in Prefect flows.
+- [n8n](https://docs.xquik.com/guides/n8n). Run X (Twitter) search, trends, webhooks, and MCP tools in n8n.
+- [Haystack](https://docs.xquik.com/guides/haystack). Build Python RAG pipelines over tweet search and user timelines.
 - [Supabase](https://docs.xquik.com/guides/supabase). Call Xquik from Edge Functions, SQL & pg_cron, and store webhook events.
 - [Convex](https://docs.xquik.com/guides/convex). Call each Xquik operation as a typed Convex action.
 - [Webhooks](https://docs.xquik.com/webhooks/overview). Verify HMAC signatures and receive monitor events.
@@ -126,7 +128,7 @@ SDK clients and X (Twitter) automation guides sit beside them.
 | How do I send DMs with returned message IDs? | [Direct Message Workflow](https://docs.xquik.com/guides/direct-message-workflow)  |
 | How do I run Apify dataset workflows?        | [Xquik on Apify](https://apify.com/xquik)                                         |
 | How does Xquik compare with the X API?       | [X API Alternative Guide](https://docs.xquik.com/alternatives/x-api)              |
-| How can an AI agent use Xquik?               | [MCP Server Guide](https://docs.xquik.com/mcp)                                    |
+| How can an AI agent use Xquik?               | [MCP Server Guide](https://docs.xquik.com/mcp/overview)                           |
 
 ## Repository layout
 
@@ -202,6 +204,9 @@ These docs cover that API, not the official X API.
 - X (Twitter) API SDKs for [Java](https://github.com/Xquik-dev/x-twitter-scraper-java), [Kotlin](https://github.com/Xquik-dev/x-twitter-scraper-kotlin), [C#](https://github.com/Xquik-dev/x-twitter-scraper-csharp) & [PHP](https://github.com/Xquik-dev/x-twitter-scraper-php).
 - [Twitter CLI & X CLI](https://github.com/Xquik-dev/x-twitter-scraper-cli) for terminal workflows.
 - Twitter agent plugins for [OpenClaw](https://github.com/Xquik-dev/tweetclaw) & [Hermes Agent](https://github.com/Xquik-dev/hermes-tweet).
+- X (Twitter) integrations for [n8n](https://github.com/Xquik-dev/n8n-nodes-xquik), [Prefect](https://github.com/Xquik-dev/prefect-xquik), [Haystack](https://github.com/Xquik-dev/xquik-haystack) & [Paperclip](https://github.com/Xquik-dev/paperclip-plugin-xquik).
+- X (Twitter) integrations for [Terraform](https://github.com/Xquik-dev/terraform-provider-x-twitter-scraper), [Convex](https://github.com/Xquik-dev/xquik-convex), [Supabase](https://github.com/Xquik-dev/xquik-supabase) & [Strapi](https://github.com/Xquik-dev/strapi-plugin-xquik).
+- X (Twitter) MCP and editor tools for [AI agents](https://github.com/Xquik-dev/xquik-mcp), [VS Code](https://github.com/Xquik-dev/xquik-vscode) & [Raycast](https://github.com/Xquik-dev/xquik-raycast).
 - [Twitter advanced search operators](https://github.com/Xquik-dev/x-twitter-advanced-search) with tested examples.
 - [Xquik X API & Twitter scraper](https://xquik.com/en) and its [main dashboard](https://dashboard.xquik.com/en/login).
 
