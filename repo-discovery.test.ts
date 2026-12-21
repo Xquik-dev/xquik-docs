@@ -11381,7 +11381,7 @@ const REQUIRED_HOOTSUITE_ALTERNATIVE_SNIPPETS = [
   "Standard starts at USD 99 per user/month billed annually with 10 social accounts.",
   "Professional starts at USD 199 per user/month billed annually with unlimited social accounts.",
   "Enterprise uses contact pricing with a customized plan, custom user access permissions, support, and services.",
-  "Hootsuite lists social scheduling, AI content help, recommended posting times, and bulk scheduling. They cover calendar and list views, approval workflows, inboxes, saved replies, and automated responses. They also list automated routing, analytics exports, competitor benchmarks, listening, and SSO. Advanced inbox, compliance integration, chatbot, and Salesforce integration appear too.",
+  "Hootsuite lists social scheduling, AI content help, recommended posting times, and bulk scheduling. It covers calendar and list views, approval workflows, inboxes, saved replies, and automated responses. It also lists automated routing, analytics exports, competitor benchmarks, listening, and SSO. Advanced inbox, compliance integration, chatbot, and Salesforce integration appear too.",
   "tweet IDs, and author IDs. Also compare timestamps, post results, and CSV, JSON & XLSX exports. Check webhook signatures and error handling.",
   "Hootsuite seats, social accounts, analytics, approvals, listening, and Enterprise add-ons",
   "Official Hootsuite platform",
