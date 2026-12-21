@@ -263,14 +263,65 @@ curl -s -X POST "https://xquik.com/api/v1/compose" \
 
 ```typescript Save generated draft and publish
 import { randomUUID } from "node:crypto";
+import { readFile, rename, writeFile } from "node:fs/promises";
 
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
 const headers = {
   "x-api-key": API_KEY,
   "Content-Type": "application/json",
 };
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-async function generateAndSaveDraft(topic: string, styleUsername: string): Promise<string> {
+interface SavedDraft {
+  id: string;
+  text: string;
+}
+
+interface PublishOutcome {
+  writeActionId: string;
+  status: string;
+  terminal: boolean;
+  tweetId: string | null;
+}
+
+async function saveJsonAtomically(filePath: string, data: Record<string, string>): Promise<void> {
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  await writeFile(tmpPath, JSON.stringify(data, null, 2), "utf8");
+  await rename(tmpPath, filePath);
+}
+
+async function loadOrCreateKey(storePath: string, jobId: string): Promise<string> {
+  let raw: string | null = null;
+  try {
+    raw = await readFile(storePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  const store: Record<string, string> = Object.create(null) as Record<string, string>;
+  if (raw !== null) {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error(`Invalid idempotency key store in ${storePath}`);
+    }
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value !== "string" || !UUID_V4.test(value)) {
+        throw new Error(`Invalid UUID v4 for ${key} in ${storePath}`);
+      }
+      store[key] = value;
+    }
+  }
+
+  const existing = store[jobId];
+  if (existing !== undefined) return existing;
+
+  const freshKey = randomUUID();
+  store[jobId] = freshKey;
+  await saveJsonAtomically(storePath, store);
+  return freshKey;
+}
+
+async function generateAndSaveDraft(topic: string, styleUsername: string): Promise<SavedDraft> {
   const composeRes = await fetch("https://xquik.com/api/v1/compose", {
     method: "POST",
     headers,
@@ -296,31 +347,51 @@ async function generateAndSaveDraft(topic: string, styleUsername: string): Promi
     body: JSON.stringify({ text: topDraft.text, topic, goal: "authority" }),
   });
   if (!draftRes.ok) throw new Error(`Draft save failed ${draftRes.status}`);
-  return topDraft.text;
+
+  const saved = (await draftRes.json()) as { id: string; text: string };
+  return { id: saved.id, text: saved.text };
 }
 
-async function publishApprovedPost(account: string, text: string): Promise<string> {
-  const idempotencyKey = randomUUID();
+async function publishApprovedPost(
+  account: string,
+  draft: SavedDraft,
+  keyStorePath = "publish-keys.json",
+): Promise<PublishOutcome> {
+  const idempotencyKey = await loadOrCreateKey(keyStorePath, `${account}:draft:${draft.id}`);
   const res = await fetch("https://xquik.com/api/v1/x/tweets", {
     method: "POST",
     headers: { ...headers, "Idempotency-Key": idempotencyKey },
-    body: JSON.stringify({ account, text }),
+    body: JSON.stringify({ account, text: draft.text }),
   });
+  if (!res.ok) {
+    const errBody = await res.text();
+    throw new Error(`Publish failed (${res.status}): ${errBody}`);
+  }
+
   const payload = (await res.json()) as {
     writeActionId: string;
     terminal: boolean;
     status: string;
+    error?: string;
     tweetId?: string;
     result?: { id?: string } | null;
   };
-  if (payload.terminal && payload.status === "success") {
-    return payload.result?.id ?? payload.tweetId ?? "";
+  if (payload.terminal && payload.status !== "success") {
+    const detail = payload.error ?? "unknown";
+    throw new Error(`Publish action ${payload.writeActionId} ${payload.status}: ${detail}`);
   }
-  return payload.writeActionId;
+  return {
+    writeActionId: payload.writeActionId,
+    status: payload.status,
+    terminal: payload.terminal,
+    tweetId: payload.result?.id ?? payload.tweetId ?? null,
+  };
 }
 
-const text = await generateAndSaveDraft("Zero-downtime Postgres migrations", "product-changelog");
-console.log({ savedLength: text.length, publishFn: typeof publishApprovedPost });
+const draft = await generateAndSaveDraft("Zero-downtime Postgres migrations", "product-changelog");
+// Run publishApprovedPost after approval; retries with the same draft reuse the saved key
+const published = await publishApprovedPost("brand_account", draft);
+console.log({ draftId: draft.id, ...published });
 ```
 
 </CodeGroup>

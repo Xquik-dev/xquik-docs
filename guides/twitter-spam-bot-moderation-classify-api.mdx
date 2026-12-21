@@ -168,22 +168,72 @@ curl -s -X POST "https://xquik.com/api/v1/x/analysis/classify" \
 
 ```typescript TypeScript triage and block
 import { randomUUID } from "node:crypto";
+import { readFile, rename, writeFile } from "node:fs/promises";
 
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
 const headers = {
   "x-api-key": API_KEY,
   "Content-Type": "application/json",
 };
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 interface ClassifiedRow {
   tweet?: { id: string; text: string; author?: { id: string; username: string } };
   answers?: {
-    abuse_type?: { value?: string };
-    scam_probability?: { value?: number };
+    abuse_type?: string;
+    scam_probability?: number;
   };
 }
 
-async function moderateReplies(tweetId: string, actingAccount: string): Promise<void> {
+interface WriteActionResponse {
+  writeActionId: string;
+  status: string;
+  terminal: boolean;
+  error?: string;
+}
+
+async function saveJsonAtomically(filePath: string, data: Record<string, string>): Promise<void> {
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  await writeFile(tmpPath, JSON.stringify(data, null, 2), "utf8");
+  await rename(tmpPath, filePath);
+}
+
+async function loadOrCreateKey(storePath: string, entryKey: string): Promise<string> {
+  let raw: string | null = null;
+  try {
+    raw = await readFile(storePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  const store: Record<string, string> = Object.create(null) as Record<string, string>;
+  if (raw !== null) {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error(`Invalid idempotency key store in ${storePath}`);
+    }
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value !== "string" || !UUID_V4.test(value)) {
+        throw new Error(`Invalid UUID v4 for ${key} in ${storePath}`);
+      }
+      store[key] = value;
+    }
+  }
+
+  const existing = store[entryKey];
+  if (existing !== undefined) return existing;
+
+  const freshKey = randomUUID();
+  store[entryKey] = freshKey;
+  await saveJsonAtomically(storePath, store);
+  return freshKey;
+}
+
+async function moderateReplies(
+  tweetId: string,
+  actingAccount: string,
+  keyStorePath = "block-keys.json",
+): Promise<void> {
   const res = await fetch("https://xquik.com/api/v1/x/analysis/classify", {
     method: "POST",
     headers,
@@ -216,20 +266,36 @@ async function moderateReplies(tweetId: string, actingAccount: string): Promise<
   if (!res.ok) throw new Error(`Classify failed ${res.status}`);
 
   const data = (await res.json()) as { results: ClassifiedRow[] };
+  const seenAuthors = new Set<string>();
   for (const row of data.results) {
-    const label = row.answers?.abuse_type?.value;
-    const prob = row.answers?.scam_probability?.value ?? 0;
+    const label = row.answers?.abuse_type;
+    const prob = row.answers?.scam_probability ?? 0;
     const authorId = row.tweet?.author?.id;
     if (label !== "phishing_scam" || prob < 0.85 || !authorId) continue;
+    if (seenAuthors.has(authorId)) continue;
+    seenAuthors.add(authorId);
 
-    // Persist idempotencyKey before calling POST /block and reuse it only on retries
-    const idempotencyKey = randomUUID();
+    const idempotencyKey = await loadOrCreateKey(keyStorePath, `${actingAccount}:${authorId}`);
     const blockRes = await fetch(`https://xquik.com/api/v1/x/users/${authorId}/block`, {
       method: "POST",
       headers: { ...headers, "Idempotency-Key": idempotencyKey },
       body: JSON.stringify({ account: actingAccount }),
     });
-    console.log({ blockedUserId: authorId, status: blockRes.status });
+    if (!blockRes.ok) {
+      const errBody = await blockRes.text();
+      throw new Error(`Block failed for ${authorId} (${blockRes.status}): ${errBody}`);
+    }
+    const action = (await blockRes.json()) as WriteActionResponse;
+    if (action.terminal && action.status !== "success") {
+      const detail = action.error ?? "unknown";
+      throw new Error(`Block action ${action.writeActionId} ${action.status}: ${detail}`);
+    }
+    console.log({
+      userId: authorId,
+      writeActionId: action.writeActionId,
+      status: action.status,
+      terminal: action.terminal,
+    });
   }
 }
 
