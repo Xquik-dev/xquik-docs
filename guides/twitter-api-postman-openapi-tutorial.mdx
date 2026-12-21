@@ -104,9 +104,18 @@ if (body.author && body.author.username) {
 ### Chain `next_cursor` across paginated search requests
 
 For `GET /api/v1/x/tweets/search`, keep `q` and `limit` identical between pages and bind `cursor` to `{{searchCursor}}`.
-Add this Postman post-response script to store `next_cursor` and stop collection runs automatically once `has_next_page` turns `false`.
+Add a pre-request script to initialize `searchCursor` to an empty string on the first request.
+Otherwise Postman sends the literal text `{{searchCursor}}` as the cursor.
 
-```js
+```js Pre-request script (Search tweets page)
+if (!pm.environment.get("searchCursor")) {
+  pm.environment.set("searchCursor", "");
+}
+```
+
+Add this post-response script to store `next_cursor` and stop once `has_next_page` turns `false`.
+
+```js Post-response script (Search tweets page)
 const body = pm.response.json();
 
 pm.test("Search page returned tweets array", () => {
@@ -135,10 +144,12 @@ if (body.has_next_page && body.next_cursor && pageCount < 3) {
 
 Bulk exports run asynchronously in the background.
 Call `POST /api/v1/extractions/estimate` first to confirm `allowed` is `true`, then start the job with `POST /api/v1/extractions` and save `id` into `{{extractionJobId}}`.
-Never call `GET /api/v1/extractions/{id}/export` before polling `GET /api/v1/extractions/{id}` until `job.status` equals `"completed"`.
-Stop the runner immediately if `job.status` is `"failed"` or `"canceled"` (one `l`).
+Poll `GET /api/v1/extractions/{{extractionJobId}}?wait=10&limit=1` until `job.status` equals `"completed"` before calling `/export`.
+Passing `wait=10` holds each poll for up to 10 seconds instead of spinning tight requests.
+Stop immediately if `job.status` is `"failed"` or `"canceled"` (one `l`).
+Reset `pollAttempts` when the loop finishes, and fail the test if attempts run out so Newman exits non-zero.
 
-```js
+```js Post-response script (Poll extraction job)
 const body = pm.response.json();
 const status = body.job && body.job.status ? body.job.status : "";
 
@@ -148,18 +159,24 @@ pm.test("Extraction status is recognized", () => {
 });
 
 if (status === "completed") {
+  pm.environment.unset("pollAttempts");
   pm.execution.setNextRequest("Export extraction CSV");
 } else if (status === "failed" || status === "canceled") {
+  pm.environment.unset("pollAttempts");
   pm.test("Extraction completed without error", () => {
     pm.expect.fail(`Extraction ended with status ${status}`);
   });
   pm.execution.setNextRequest(null);
 } else {
   const attempts = Number(pm.environment.get("pollAttempts") || "0") + 1;
-  pm.environment.set("pollAttempts", String(attempts));
   if (attempts >= 15) {
+    pm.environment.unset("pollAttempts");
+    pm.test("Extraction finished within poll limit", () => {
+      pm.expect.fail(`Extraction did not complete after ${attempts} polls`);
+    });
     pm.execution.setNextRequest(null);
   } else {
+    pm.environment.set("pollAttempts", String(attempts));
     pm.execution.setNextRequest("Poll extraction job");
   }
 }
@@ -180,13 +197,14 @@ Run exported Postman collections in CI with Newman and pass secrets through envi
 export X_TWITTER_SCRAPER_API_KEY="xq_your_api_key_here"
 
 npx --yes newman run https://xquik.com/xquik.postman_collection.json \
-  --folder "Account" \
+  --folder "Get account info" \
   --env-var "apiKey=${X_TWITTER_SCRAPER_API_KEY}" \
   --timeout-request 30000 \
   --bail
 ```
 
-Use `--folder "Account"` for 0-credit smoke checks (`GET /api/v1/account`) on every commit.
+Use `--folder "Get account info"` to run only the 0-credit `GET /api/v1/account` smoke check on every commit.
+Do not pass `--folder "Account"`, because that folder also sends `PATCH /api/v1/account` and `PUT /api/v1/account/x-identity`.
 Keep paid read tests behind an explicit CI workflow flag so pull requests never burn credits unexpectedly.
 
 </section>
@@ -326,9 +344,10 @@ Open the returned `url` in a browser tab.
 {"\n"}
 
 Attach this pre-request script to `POST /api/v1/x/tweets` so Postman persists the key across timeout retries.
-Clear the key only after a stored `429`, `502`, or `503` response or when `GET /api/v1/x/write-actions/{id}` returns `safeToRetry`.
+Clear the key only when the JSON body has `terminal: true` with `success` or `safeToRetry` set to `true`.
+Apply the same rule after polling `GET /api/v1/x/write-actions/{id}`, and keep the key on empty gateway errors.
 
-```js
+```js Pre-request script (POST /api/v1/x/tweets)
 let idemKey = pm.environment.get("pendingWriteKey");
 if (!idemKey) {
   idemKey = pm.variables.replaceIn("{{$guid}}").toLowerCase();
@@ -337,18 +356,27 @@ if (!idemKey) {
 pm.request.headers.upsert({ key: "Idempotency-Key", value: idemKey });
 ```
 
-Add this post-response script on `POST /api/v1/x/tweets` to clear `pendingWriteKey` after transient errors or terminal states.
-It also saves `writeActionId` so you can poll `GET /api/v1/x/write-actions/{id}`.
+Attach this post-response script to `POST /api/v1/x/tweets` and to your `GET /api/v1/x/write-actions/{{writeActionId}}` poll request.
+It inspects the JSON body regardless of HTTP status, keeps the key on non-JSON gateway errors, and polls until `terminal` is `true`.
 
-```js
-const status = pm.response.code;
-if (status === 429 || status === 502 || status === 503) {
-  pm.environment.unset("pendingWriteKey");
-} else if (status >= 200 && status < 300) {
-  const action = pm.response.json();
-  pm.environment.set("writeActionId", action.writeActionId || action.id);
-  if (action.terminal && (action.success || action.safeToRetry)) {
+```js Post-response script (create write and Get write action status)
+let action = null;
+try {
+  action = pm.response.json();
+} catch {
+  // Non-JSON gateway error (for example 502 or 503 HTML): keep pendingWriteKey.
+}
+
+if (action && typeof action === "object") {
+  const actionId = action.writeActionId || action.id;
+  if (actionId) {
+    pm.environment.set("writeActionId", actionId);
+  }
+  if (action.terminal === true && (action.success === true || action.safeToRetry === true)) {
     pm.environment.unset("pendingWriteKey");
+    pm.execution.setNextRequest(null);
+  } else if (action.terminal === false && actionId) {
+    pm.execution.setNextRequest("Get write action status");
   }
 }
 ```
@@ -429,7 +457,7 @@ Stop if status is `"failed"` or `"canceled"` (one `l`), and download `GET /api/v
   </Card>
   <Card title="Swift and iOS tutorial" icon="smartphone" href="/guides/twitter-api-swift-ios-tutorial">
 
-    Build typed Swift clients, iOS widget backends, and CryptoKit webhooks.
+    Build typed Swift clients, iOS widget backends, and Swift Crypto webhooks.
 
   </Card>
   <Card title="Pricing and billing" icon="coins" href="/guides/billing">

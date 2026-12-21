@@ -144,8 +144,10 @@ xquik_request <- function(path) {
       max_tries = 3,
       is_transient = function(resp) resp_status(resp) %in% c(429L, 502L, 503L),
       after = function(resp) {
-        retry_after <- suppressWarnings(as.numeric(resp_header(resp, "Retry-After")))
-        if (!is.na(retry_after) && retry_after > 0) retry_after else 2
+        raw_after <- resp_header(resp, "Retry-After")
+        if (is.null(raw_after)) return(NA)
+        retry_after <- suppressWarnings(as.numeric(raw_after))
+        if (length(retry_after) == 1L && !is.na(retry_after) && retry_after > 0) retry_after else NA
       }
     )
 }
@@ -207,7 +209,7 @@ print(batch_res$profiles)
 
 `GET /api/v1/x/tweets/search` supports X search operators, date filters, and cursor pagination.
 Keep `q` and `limit` identical across pages.
-Save `next_cursor` to disk after each page so restarts resume without re-reading earlier rows.
+Append each page to the CSV before saving `next_cursor` so restarts keep paid rows and skip duplicate IDs.
 
 ```r
 library(httr2)
@@ -230,8 +232,10 @@ xquik_get <- function(path, query = list()) {
       max_tries = 4,
       is_transient = function(resp) resp_status(resp) %in% c(429L, 502L, 503L),
       after = function(resp) {
-        retry_after <- suppressWarnings(as.numeric(resp_header(resp, "Retry-After")))
-        if (!is.na(retry_after) && retry_after > 0) retry_after else 3
+        raw_after <- resp_header(resp, "Retry-After")
+        if (is.null(raw_after)) return(NA)
+        retry_after <- suppressWarnings(as.numeric(raw_after))
+        if (length(retry_after) == 1L && !is.na(retry_after) && retry_after > 0) retry_after else NA
       }
     )
 
@@ -249,8 +253,39 @@ search_tweets_to_csv <- function(
   out_csv = "r-tweets.csv",
   checkpoint_file = "r-search-cursor.txt"
 ) {
-  cursor <- if (file.exists(checkpoint_file)) trimws(readLines(checkpoint_file, warn = FALSE)[1]) else ""
-  all_pages <- list()
+  empty_tweets <- tibble(
+    tweet_id = character(),
+    created_at = character(),
+    author_username = character(),
+    text = character(),
+    like_count = integer(),
+    retweet_count = integer(),
+    reply_count = integer(),
+    view_count = numeric()
+  )
+  csv_cols <- cols(
+    tweet_id = col_character(),
+    created_at = col_character(),
+    author_username = col_character(),
+    text = col_character(),
+    like_count = col_integer(),
+    retweet_count = col_integer(),
+    reply_count = col_integer(),
+    view_count = col_double()
+  )
+
+  seen_ids <- if (file.exists(out_csv) && isTRUE(file.info(out_csv)$size > 0)) {
+    existing <- read_csv(out_csv, col_types = csv_cols, show_col_types = FALSE)
+    unique(existing$tweet_id[!is.na(existing$tweet_id)])
+  } else {
+    character()
+  }
+
+  cursor <- ""
+  if (file.exists(checkpoint_file)) {
+    lines <- readLines(checkpoint_file, warn = FALSE)
+    if (length(lines) > 0L) cursor <- trimws(lines[1])
+  }
 
   for (page_num in seq_len(max_pages)) {
     params <- list(q = query_text, queryType = "Latest", limit = page_limit)
@@ -261,20 +296,27 @@ search_tweets_to_csv <- function(
     body <- xquik_get("/x/tweets/search", params)
     tweets <- body$tweets %||% list()
 
-    if (length(tweets) > 0) {
+    if (length(tweets) > 0L) {
       page_tbl <- bind_rows(lapply(tweets, function(t) {
         tibble(
-          tweet_id = t$id %||% NA_character_,
-          created_at = t$createdAt %||% NA_character_,
-          author_username = if (!is.null(t$author)) t$author$username %||% NA_character_ else NA_character_,
-          text = t$text %||% NA_character_,
+          tweet_id = as.character(t$id %||% NA_character_),
+          created_at = as.character(t$createdAt %||% NA_character_),
+          author_username = if (!is.null(t$author)) as.character(t$author$username %||% NA_character_) else NA_character_,
+          text = as.character(t$text %||% NA_character_),
           like_count = as.integer(t$likeCount %||% 0L),
           retweet_count = as.integer(t$retweetCount %||% 0L),
           reply_count = as.integer(t$replyCount %||% 0L),
           view_count = as.numeric(t$viewCount %||% 0)
         )
-      }))
-      all_pages[[page_num]] <- page_tbl
+      })) |>
+        distinct(tweet_id, .keep_all = TRUE) |>
+        filter(!is.na(tweet_id), !(tweet_id %in% seen_ids))
+
+      if (nrow(page_tbl) > 0L) {
+        has_csv <- file.exists(out_csv) && isTRUE(file.info(out_csv)$size > 0)
+        write_csv(page_tbl, out_csv, append = has_csv)
+        seen_ids <- c(seen_ids, page_tbl$tweet_id)
+      }
     }
 
     next_cursor <- body$next_cursor %||% ""
@@ -287,9 +329,12 @@ search_tweets_to_csv <- function(
     writeLines(cursor, checkpoint_file)
   }
 
-  combined <- distinct(bind_rows(all_pages), tweet_id, .keep_all = TRUE)
-  write_csv(combined, out_csv)
-  combined
+  if (file.exists(out_csv) && isTRUE(file.info(out_csv)$size > 0)) {
+    read_csv(out_csv, col_types = csv_cols, show_col_types = FALSE)
+  } else {
+    write_csv(empty_tweets, out_csv)
+    empty_tweets
+  }
 }
 
 tweets_df <- search_tweets_to_csv(
@@ -433,21 +478,38 @@ analyze_sentiment_r <- function(query_text, limit = 20L) {
 
   body <- resp_body_json(resp, simplifyVector = FALSE)
 
-  rows <- bind_rows(lapply(body$results %||% list(), function(item) {
-    answers <- item$analysis$answers %||% list()
-    tibble(
-      tweet_id = item$tweet$id %||% NA_character_,
-      text = item$tweet$text %||% NA_character_,
-      sentiment = as.character(extract_answer(answers, "sentiment", "value") %||% NA_character_),
-      confidence = as.numeric(extract_answer(answers, "sentiment", "confidence") %||% NA_real_),
-      intensity = as.numeric(extract_answer(answers, "intensity", "value") %||% NA_real_),
-      sarcasm_prob = as.numeric(extract_answer(answers, "sarcasm", "probability") %||% NA_real_)
-    )
-  }))
+  empty_sentiment <- tibble(
+    tweet_id = character(),
+    text = character(),
+    sentiment = character(),
+    confidence = numeric(),
+    intensity = numeric(),
+    sarcasm_prob = numeric()
+  )
+  items <- body$results %||% list()
+  rows <- if (length(items) == 0L) {
+    empty_sentiment
+  } else {
+    bind_rows(lapply(items, function(item) {
+      answers <- item$analysis$answers %||% list()
+      tibble(
+        tweet_id = as.character(item$tweet$id %||% NA_character_),
+        text = as.character(item$tweet$text %||% NA_character_),
+        sentiment = as.character(extract_answer(answers, "sentiment", "value") %||% NA_character_),
+        confidence = as.numeric(extract_answer(answers, "sentiment", "confidence") %||% NA_real_),
+        intensity = as.numeric(extract_answer(answers, "intensity", "value") %||% NA_real_),
+        sarcasm_prob = as.numeric(extract_answer(answers, "sarcasm", "probability") %||% NA_real_)
+      )
+    }))
+  }
 
-  summary_tbl <- rows |>
-    count(sentiment, sort = TRUE) |>
-    mutate(share = round(n / sum(n), 3))
+  summary_tbl <- if (nrow(rows) == 0L) {
+    tibble(sentiment = character(), n = integer(), share = numeric())
+  } else {
+    rows |>
+      count(sentiment, sort = TRUE) |>
+      mutate(share = round(n / sum(n), 3))
+  }
 
   list(
     rows = rows,
@@ -467,8 +529,10 @@ print(sentiment_out$summary)
 ## Stream real-time alerts with monitors and a plumber webhook
 
 Xquik monitors poll every 1 second for 30 credits per active monitor hour, with events and webhook deliveries included.
-Create account monitors with `POST /api/v1/monitors`, keyword or mention monitors with `POST /api/v1/monitors/keywords`, and post monitors with `POST /api/v1/monitors/posts` using the `post` field.
-Register your HTTPS endpoint via `POST /api/v1/webhooks` and store the one-time `secret` immediately.
+Register your webhook first, load its one-time `secret` into your `plumber` receiver, then test delivery before creating billing monitors.
+Otherwise `POST /api/v1/webhooks/{id}/test` returns `401` while monitors are already active and billing.
+
+### Step 1: Register the webhook and save its secret
 
 ```r
 library(httr2)
@@ -489,24 +553,6 @@ xquik_post <- function(path, payload) {
     resp_body_json(simplifyVector = FALSE)
 }
 
-account_mon <- xquik_post("/monitors", list(
-  username = "NASA",
-  name = "nasa-account-watch",
-  eventTypes = list("tweet.new", "tweet.reply")
-))
-
-keyword_mon <- xquik_post("/monitors/keywords", list(
-  query = "#rstats OR tidyverse -is:retweet",
-  name = "rstats-keyword-watch",
-  eventTypes = list("tweet.new", "tweet.quote")
-))
-
-post_mon <- xquik_post("/monitors/posts", list(
-  post = "https://x.com/NASA/status/2102882545427714266",
-  name = "nasa-launch-post",
-  eventTypes = list("post.reply.new", "post.quote.new", "post.edited", "post.deleted")
-))
-
 webhook <- xquik_post("/webhooks", list(
   url = Sys.getenv("XQUIK_WEBHOOK_URL"),
   eventTypes = list("tweet.new", "tweet.reply", "tweet.quote")
@@ -518,14 +564,10 @@ write_json(
   path = "xquik-webhook-secret.json",
   auto_unbox = TRUE
 )
-
-probe <- xquik_post(paste0("/webhooks/", webhook$id, "/test"), list())
-if (!isTRUE(probe$success)) {
-  stop("Webhook test delivery failed.")
-}
+message("Load secret into XQUIK_WEBHOOK_SECRET on your plumber receiver, then run Step 3.")
 ```
 
-### Verify HMAC-SHA256 signatures in plumber
+### Step 2: Verify HMAC-SHA256 signatures in plumber
 
 Reject blank or empty webhook secrets before computing any HMAC digest.
 Verify `X-Xquik-Signature` in constant time over the exact raw request bytes before recording nonces or parsing JSON.
@@ -635,6 +677,55 @@ function(req, res) {
 }
 ```
 
+### Step 3: Test the webhook, then create the monitors
+
+After the `plumber` receiver runs with `XQUIK_WEBHOOK_SECRET` set, run `POST /api/v1/webhooks/{id}/test` first.
+Only create account (`POST /api/v1/monitors`), keyword (`POST /api/v1/monitors/keywords`), and post (`POST /api/v1/monitors/posts` with `post`) monitors after the probe succeeds.
+
+```r
+library(httr2)
+library(jsonlite)
+
+xquik_post <- function(path, payload) {
+  api_key <- trimws(Sys.getenv("X_TWITTER_SCRAPER_API_KEY"))
+  if (!nzchar(api_key)) {
+    stop("Set X_TWITTER_SCRAPER_API_KEY before calling Xquik.")
+  }
+
+  request(paste0("https://xquik.com/api/v1", path)) |>
+    req_method("POST") |>
+    req_headers("x-api-key" = api_key, "Accept" = "application/json") |>
+    req_body_json(payload, auto_unbox = TRUE) |>
+    req_timeout(30) |>
+    req_perform() |>
+    resp_body_json(simplifyVector = FALSE)
+}
+
+saved <- read_json("xquik-webhook-secret.json", simplifyVector = TRUE)
+probe <- xquik_post(paste0("/webhooks/", saved$webhook_id, "/test"), list())
+if (!isTRUE(probe$success)) {
+  stop("Webhook test delivery failed. Check XQUIK_WEBHOOK_SECRET before creating monitors.")
+}
+
+account_mon <- xquik_post("/monitors", list(
+  username = "NASA",
+  name = "nasa-account-watch",
+  eventTypes = list("tweet.new", "tweet.reply")
+))
+
+keyword_mon <- xquik_post("/monitors/keywords", list(
+  query = "#rstats OR tidyverse -is:retweet",
+  name = "rstats-keyword-watch",
+  eventTypes = list("tweet.new", "tweet.quote")
+))
+
+post_mon <- xquik_post("/monitors/posts", list(
+  post = "https://x.com/NASA/status/2102882545427714266",
+  name = "nasa-launch-post",
+  eventTypes = list("post.reply.new", "post.quote.new", "post.edited", "post.deleted")
+))
+```
+
 </section>
 
 <section>
@@ -643,7 +734,8 @@ function(req, res) {
 
 Write endpoints require a connected X account and a lowercase UUID v4 `Idempotency-Key` header.
 Persist the key before sending `POST /api/v1/x/tweets`, and reuse that exact key if a timeout or network drop hides the response.
-Generate a fresh UUID v4 key only after a stored `429`, `502`, or `503` response or when `GET /api/v1/x/write-actions/{id}` returns `safeToRetry = TRUE`.
+Clear the saved key only when the JSON body has `terminal = TRUE` with `success = TRUE` or `safeToRetry = TRUE`.
+Apply the same rule after polling `GET /api/v1/x/write-actions/{id}`, and keep the key on empty gateway errors.
 
 ```r
 library(httr2)
@@ -677,12 +769,19 @@ publish_tweet_idempotent <- function(account, text, key_file = "xquik-write-key.
     req_perform()
 
   status_code <- resp_status(create_resp)
-  action <- resp_body_json(create_resp, simplifyVector = FALSE)
+  action <- tryCatch(
+    resp_body_json(create_resp, simplifyVector = FALSE),
+    error = function(e) NULL
+  )
 
-  if (status_code %in% c(429L, 502L, 503L)) {
-    if (file.exists(key_file)) file.remove(key_file)
-    stop(sprintf("Transient error %d. Generate a fresh UUID v4 key before retrying.", status_code))
+  if (is.null(action)) {
+    stop(sprintf("Gateway error HTTP %d with no JSON body. Keep %s and retry.", status_code, key_file))
   }
+
+  if (isTRUE(action$terminal) && (isTRUE(action$success) || isTRUE(action$safeToRetry))) {
+    if (file.exists(key_file)) file.remove(key_file)
+  }
+
   if (status_code >= 400L) {
     stop(sprintf("Write failed with HTTP %d: %s", status_code, action$error %||% "unknown"))
   }
@@ -698,7 +797,7 @@ publish_tweet_idempotent <- function(account, text, key_file = "xquik-write-key.
     action <- resp_body_json(poll_resp, simplifyVector = FALSE)
   }
 
-  if (isTRUE(action$success) || isTRUE(action$safeToRetry)) {
+  if (isTRUE(action$terminal) && (isTRUE(action$success) || isTRUE(action$safeToRetry))) {
     if (file.exists(key_file)) file.remove(key_file)
   }
   action
@@ -784,7 +883,7 @@ Verify `X-Xquik-Signature` in constant time over raw bytes, check the 5-minute t
   </Card>
   <Card title="Swift and iOS tutorial" icon="smartphone" href="/guides/twitter-api-swift-ios-tutorial">
 
-    Build typed Swift clients, iOS widget backends, and CryptoKit webhooks.
+    Build typed Swift clients, iOS widget backends, and Swift Crypto webhooks.
 
   </Card>
   <Card title="Pricing and billing" icon="coins" href="/guides/billing">
