@@ -37,7 +37,8 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 Build a reproducible X (Twitter) dataset for academic or data-science research with Xquik.
 Xquik is the cheapest X (Twitter) API for historical search and bulk datasets.
 Access public historical tweets back to March 2006 without developer application review.
-Public reads run on Xquik's own infrastructure without a connected X account, and connected X accounts serve only posting and write actions.
+Public reads need only an API key and no connected X account.
+Write actions and account-scoped routes require a connected X account, and account-scoped routes return `account_required` without one.
 
 Xquik bills 1 credit per unique, delivered, filter-matching tweet, profile, or follower row.
 Pay-as-you-go (PAYG) top-ups cost USD 0.00015 per result (USD 0.15 per 1,000).
@@ -80,14 +81,18 @@ For accountless pilot datasets without an Xquik account, fund a prepaid [guest w
 Direct HTTP 402 [MPP](/mpp/machine-payments-protocol) covers only the 21 fixed-price GET lookup routes in `openapi.yaml` and never covers tweet search or timelines.
 
 ```bash
-IDEMPOTENCY_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -sS -X POST "https://xquik.com/api/v1/guest-wallets" \
+idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+response=$(curl -sS -X POST "https://xquik.com/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
-  -d '{"amount_minor": 1000, "currency": "usd"}' | jq '{checkout_url, status_url}'
+  -H "Idempotency-Key: $idempotency_key" \
+  -d '{"amount_minor": 1000, "currency": "usd"}')
+api_key=$(jq -r '.api_key' <<<"$response")
+checkout_url=$(jq -r '.checkout_url' <<<"$response")
+status_url=$(jq -r '.status_url' <<<"$response")
+# Store $api_key and $idempotency_key as secrets. Give only $checkout_url to the user.
 ```
 
-Store the returned guest key and `IDEMPOTENCY_KEY` in a secret manager, and never print them to shared logs.
+Store the returned guest `api_key` and `idempotency_key` in a secret manager, and never print them to shared logs.
 
 {"\n"}
 
@@ -199,7 +204,8 @@ Extractions store results server-side and let you re-export multiple formats for
   <Step title="Start an extraction job">
 
     [Create an extraction](/api-reference/extractions/create) with `toolType` set to `tweet_search_extractor`.
-    Send an `Idempotency-Key` header, `searchQuery`, date fields, and `resultsLimit`.
+    Generate one `Idempotency-Key` per job, save it with the job record, and reuse it on every retry.
+    Send `searchQuery`, date fields, and `resultsLimit`.
     Keep the combined query and structured filters within X's 512-character limit.
 
   </Step>
@@ -221,9 +227,17 @@ Extractions store results server-side and let you re-export multiple formats for
 <CodeGroup>
 
 ```bash cURL bulk export
-curl -X POST "https://xquik.com/api/v1/extractions" \
+KEY_FILE="study-heatwave-2026-07.idempotency-key"
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+else
+  IDEMPOTENCY_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+fi
+
+curl --retry 3 -X POST "https://xquik.com/api/v1/extractions" \
   -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "toolType": "tweet_search_extractor",
@@ -241,6 +255,7 @@ curl --fail --remote-header-name --remote-name \
 ```
 
 ```python Python bulk export
+import json
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -266,13 +281,37 @@ estimate = requests.post(
 if not estimate["allowed"]:
     raise RuntimeError("Insufficient credits for planned dataset.")
 
-created = requests.post(
-    "https://xquik.com/api/v1/extractions",
-    headers={**headers, "Idempotency-Key": str(uuid4())},
-    json=payload,
-    timeout=30,
-).json()
+record_path = Path("study-heatwave-2026-07.json")
+if record_path.exists():
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+else:
+    record = {"idempotency_key": str(uuid4()), "payload": payload}
+    record_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+
+create_headers = {**headers, "Idempotency-Key": record["idempotency_key"]}
+created = None
+for attempt in range(3):
+    try:
+        response = requests.post(
+            "https://xquik.com/api/v1/extractions",
+            headers=create_headers,
+            json=payload,
+            timeout=30,
+        )
+        if response.status_code >= 500 and attempt < 2:
+            time.sleep(2**attempt)
+            continue
+        response.raise_for_status()
+        created = response.json()
+        break
+    except (requests.Timeout, requests.ConnectionError):
+        if attempt == 2:
+            raise
+        time.sleep(2**attempt)
+
 job_id = created["id"]
+record["job_id"] = job_id
+record_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
 
 while True:
     status = requests.get(
