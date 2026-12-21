@@ -31,7 +31,7 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 Use the Xquik Terraform provider to manage X (Twitter) automation as code.
 Platform teams declare monitors, signed webhooks, drafts, guest wallets, and durable write actions in reviewed plans.
 Xquik is the cheapest X (Twitter) API service.
-Public reads and monitors need no connected X account, and connected X accounts serve only posting and write actions.
+Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
 Active monitors cost 30 credits per monitor-hour (USD 0.0045 PAYG), and webhooks cost 0 credits.
 Create a key in the [API keys dashboard](https://dashboard.xquik.com/en/api-keys) to start.
 
@@ -56,6 +56,10 @@ terraform {
     x-twitter-scraper = {
       source  = "Xquik-dev/x-twitter-scraper"
       version = "~> 0.9.0"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.8"
     }
   }
 }
@@ -84,17 +88,25 @@ export X_TWITTER_SCRAPER_BEARER_TOKEN="YOUR_OAUTH_TOKEN"
 Prefer environment variables so credentials stay out of `.tfvars` files.
 If you pass credentials through Terraform variables, mark them `sensitive = true`.
 Always pair sensitive Terraform inputs with an encrypted remote state backend.
-Connected X accounts serve only posting and write actions, never read requests.
+Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
 
 ### Accountless guest wallets and MPP
 
-Prepaid [guest wallets](/guides/guest-wallets) cover tweet search, timelines, and eligible paid-read routes without an Xquik account.
+Prepaid [guest wallets](/guides/guest-wallets) cover all 93 eligible paid-read routes without an Xquik account.
+That catalog includes tweet search, timelines, followers, and replies.
 Ask the user to confirm USD 10 to 250 first.
-Send a unique UUID v4 `Idempotency-Key` generated with `$(uuidgen)` to `POST /api/v1/guest-wallets`.
-Or declare `x-twitter-scraper_guest_wallet` with `amount_minor`, `currency = "usd"`, and a sensitive UUID v4 `idempotency_key`.
+Save a UUID v4 `Idempotency-Key` before calling `POST /api/v1/guest-wallets`, and reuse that same key across retries.
+Or declare `x-twitter-scraper_guest_wallet` with `amount_minor`, `currency = "usd"`, and a persisted `random_uuid4` `idempotency_key`.
 
 ```bash
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+KEY_FILE="guest-wallet.idempotency-key"
+if [ -s "$KEY_FILE" ]; then
+  idempotency_key=$(cat "$KEY_FILE")
+else
+  idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$idempotency_key" > "$KEY_FILE"
+fi
+
 curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
@@ -105,7 +117,8 @@ Store `api_key` and `Idempotency-Key` securely, share only `checkout_url`, and p
 
 {"\n"}
 
-Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` payments cover only the 21 fixed-price `x-payment-info` GET routes, such as `GET /api/v1/x/tweets/{id}`, `GET /api/v1/x/users/{id}`, `GET /api/v1/x/followers/check`, `GET /api/v1/x/trends`, and `GET /api/v1/x/articles/{tweetId}`.
+Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` payments cover only the 21 fixed-price `x-payment-info` GET routes in `openapi.yaml`.
+Examples include `GET /api/v1/x/tweets/{id}`, `GET /api/v1/x/users/{id}`, `GET /api/v1/x/followers/check`, `GET /api/v1/x/trends`, and `GET /api/v1/x/articles/{tweetId}`.
 Direct MPP never covers `GET /api/v1/x/tweets/search` or timelines.
 Use a prepaid guest wallet or an account API key for search and timelines.
 
@@ -316,6 +329,82 @@ Use them too when short-lived DM attachments should stay out of Terraform state.
 
 <section>
 
+## Declare keyword monitors and guest wallets
+
+Pair `data.x-twitter-scraper_account` with `x-twitter-scraper_monitor_keyword` and `random_uuid4` to keep UUID v4 idempotency keys stable across applies.
+This pattern verifies credit headroom before enabling continuous 1-second keyword tracking.
+
+```hcl
+data "x-twitter-scraper_account" "current" {}
+
+resource "x-twitter-scraper_monitor_keyword" "brand_mentions" {
+  query       = "\"Xquik\" OR @nasa -filter:retweets"
+  event_types = ["tweet.new", "tweet.reply"]
+  is_active   = true
+
+  lifecycle {
+    precondition {
+      condition     = tonumber(data.x-twitter-scraper_account.current.credit_info.balance) >= 720
+      error_message = "Keep at least 720 credits (24 active monitor-hours) before enabling a keyword monitor."
+    }
+  }
+}
+
+resource "random_uuid4" "read_wallet_key" {}
+
+resource "x-twitter-scraper_guest_wallet" "read_only_worker" {
+  amount_minor    = 1000
+  currency        = "usd"
+  idempotency_key = random_uuid4.read_wallet_key.result
+}
+
+output "keyword_monitor_id" {
+  value = x-twitter-scraper_monitor_keyword.brand_mentions.id
+}
+
+output "guest_wallet_checkout_url" {
+  value = x-twitter-scraper_guest_wallet.read_only_worker.checkout_url
+}
+
+output "guest_wallet_api_key" {
+  value     = x-twitter-scraper_guest_wallet.read_only_worker.api_key
+  sensitive = true
+}
+```
+
+Share only `guest_wallet_checkout_url` for payment confirmation, and store `guest_wallet_api_key` in your secret manager.
+
+</section>
+
+<section>
+
+## Manage drift, imports, and encrypted state
+
+Apply these operational guardrails when running Terraform plans in CI/CD pipelines.
+
+| Operational concern        | Terraform practice                                                         | Reason                                                               |
+| -------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Webhook secret exposure    | Store state in encrypted S3, GCS, or Terraform Cloud with strict IAM.      | `x-twitter-scraper_webhook` writes the one-time `secret` into state. |
+| Guest wallet key recovery  | Persist `random_uuid4` state alongside the wallet resource.                | The UUID v4 `idempotency_key` recovers the `paid_reads` API key.     |
+| Accidental monitor delete  | Add `lifecycle { prevent_destroy = true }` on critical alert monitors.     | Prevents unintended gaps in stored 30-day event history.             |
+| Existing dashboard objects | Run `terraform import` before applying changes to live monitors.           | Avoids `409 monitor_already_exists` collisions during adoption.      |
+| Tweet write idempotency    | Bind `x-twitter-scraper_x_tweet.idempotency_key` to a `random_uuid4` item. | Guarantees retries replay the same write instead of double-posting.  |
+
+</section>
+
+<section>
+
+## Migrate from TwitterAPI.io to declarative monitors
+
+TwitterAPI.io permanently discontinued its API service on 2026-12-19 and now returns HTTP `410` (`service_discontinued`).
+Replace retired TwitterAPI.io polling jobs or webhook rules with declarative `x-twitter-scraper_monitor`, `x-twitter-scraper_monitor_keyword`, and `x-twitter-scraper_webhook` blocks.
+Both APIs authenticate with `x-api-key`, so switching CI secrets to `X_TWITTER_SCRAPER_API_KEY` restores automation without custom scrapers.
+Review the [TwitterAPI.io migration guide](/alternatives/twitterapi-io) for every discontinued route mapping.
+
+</section>
+
+<section>
+
 ## Error handling
 
 Terraform prints provider errors directly during `terraform plan` and `terraform apply`.
@@ -376,6 +465,10 @@ Run tweet search, follower, or reply exports through REST, CLI, MCP, or SDKs.
 - [Pricing & Billing](/guides/billing)
 - [Rate Limits](/guides/rate-limits)
 - [Error Handling](/guides/error-handling)
+- [Production Integration Checklist](/guides/x-api-integration-checklist)
+- [Brand Monitoring Workflow](/guides/brand-monitoring-workflow)
+- [No-Code Workflow Handoff](/guides/no-code-workflow-handoff)
+- [TwitterAPI.io Migration Guide](/alternatives/twitterapi-io)
 - [REST API Overview](/api-reference/overview)
 - [API Authentication](/api-reference/authentication)
 - [Webhook Overview](/webhooks/overview)
