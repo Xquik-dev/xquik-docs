@@ -11314,7 +11314,7 @@ const REQUIRED_ZERNIO_ALTERNATIVE_SNIPPETS = [
   "Bearer authentication, profile creation, scheduled posts, and immediate posts. They also cover cross-posting to multiple accounts",
   "Accounts 3-10 cost USD 6/account/month, and accounts 11-100 cost USD 3/account/month. Accounts 101-2,000 cost USD 1/account/month",
   "lists what each connected account includes. Each account includes analytics, comments, DMs, ads, webhooks, and MCP server. It also includes CLI, SDKs, dashboard, and team members",
-  "Zernio bills X/Twitter usage separately at USD 0.005/read, USD 0.010/write, and USD 0.015/DM",
+  "Zernio bills X/Twitter usage separately at USD 0.005/read, USD 0.015/post, and USD 0.015/DM",
   "X (Twitter) limitations for DMs and cached reply search",
   "account connection, post scheduling, and media upload. The areas also include analytics, ads, messages, comments, reviews, webhooks, and account settings",
 ] as const;
