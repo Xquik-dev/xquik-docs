@@ -50,7 +50,7 @@ Connect coding agents over Remote MCP at `https://xquik.com/mcp` or review live 
 ## What you build and December 2026 cost math
 
 You build four TypeScript modules in Node.js 20 or Bun with zero headless browsers or proxy management.
-Every step persists progress atomically so a process crash never duplicates rows or wastes credits.
+Each step saves atomic checkpoints and deduplicates exports so restarts recover cleanly without duplicate CSV rows.
 
 | Node.js scraper step      | REST endpoint                         | TypeScript SDK call                 | Credit cost (PAYG)          |
 | ------------------------- | ------------------------------------- | ----------------------------------- | --------------------------- |
@@ -93,6 +93,7 @@ Create a scoped API key in [Xquik API keys](https://dashboard.xquik.com/en/api-k
 ```bash Shell
 mkdir xquik-ts-scraper && cd xquik-ts-scraper
 npm init -y
+npm pkg set type=module
 npm install x-twitter-scraper
 npm install -D typescript tsx @types/node
 export X_TWITTER_SCRAPER_API_KEY="xq_your_api_key_here"
@@ -113,7 +114,7 @@ process.stdout.write(
   `${JSON.stringify({
     plan: account.plan,
     balance: account.creditInfo?.balance ?? "0",
-    activeHourlyBurn: account.monitorBilling?.activeHourlyBurn ?? 0,
+    activeHourlyBurn: account.monitorBilling?.activeHourlyBurn ?? "0",
   })}\n`,
 );
 ```
@@ -182,6 +183,29 @@ async function loadCheckpoint(): Promise<Checkpoint> {
   }
 }
 
+async function loadSeenIdsFromJsonl(jsonlPath: string): Promise<string[]> {
+  try {
+    const raw = await readFile(jsonlPath, "utf8");
+    const ids: string[] = [];
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) {
+        continue;
+      }
+      try {
+        const row = JSON.parse(line) as Partial<TweetRow>;
+        if (typeof row.tweet_id === "string" && row.tweet_id.length > 0) {
+          ids.push(row.tweet_id);
+        }
+      } catch {
+        // Ignore a truncated trailing line left by an interrupted write.
+      }
+    }
+    return ids;
+  } catch {
+    return [];
+  }
+}
+
 async function exportAtomicCsv(jsonlPath: string, csvPath: string): Promise<number> {
   const lines = (await readFile(jsonlPath, "utf8")).split("\n").filter(Boolean);
   const header = [
@@ -195,28 +219,44 @@ async function exportAtomicCsv(jsonlPath: string, csvPath: string): Promise<numb
     "quote_count",
     "view_count",
   ].join(",");
-  const body = lines.map((line) => {
-    const row = JSON.parse(line) as TweetRow;
-    return [
-      escapeCsv(row.tweet_id),
-      escapeCsv(row.created_at),
-      escapeCsv(row.author_username),
-      escapeCsv(row.text),
-      escapeCsv(row.like_count),
-      escapeCsv(row.retweet_count),
-      escapeCsv(row.reply_count),
-      escapeCsv(row.quote_count),
-      escapeCsv(row.view_count),
-    ].join(",");
-  });
+  const exportedIds = new Set<string>();
+  const body: string[] = [];
+  for (const line of lines) {
+    let row: TweetRow;
+    try {
+      row = JSON.parse(line) as TweetRow;
+    } catch {
+      continue;
+    }
+    if (!row.tweet_id || exportedIds.has(row.tweet_id)) {
+      continue;
+    }
+    exportedIds.add(row.tweet_id);
+    body.push(
+      [
+        escapeCsv(row.tweet_id),
+        escapeCsv(row.created_at),
+        escapeCsv(row.author_username),
+        escapeCsv(row.text),
+        escapeCsv(row.like_count),
+        escapeCsv(row.retweet_count),
+        escapeCsv(row.reply_count),
+        escapeCsv(row.quote_count),
+        escapeCsv(row.view_count),
+      ].join(","),
+    );
+  }
   await writeAtomic(csvPath, `${[header, ...body].join("\n")}\n`);
-  return lines.length;
+  return body.length;
 }
 
 async function main(): Promise<void> {
   const client = new XTwitterScraper();
   const state = await loadCheckpoint();
-  const seenIds = new Set<string>(state.seenIds);
+  const seenIds = new Set<string>([
+    ...state.seenIds,
+    ...(await loadSeenIdsFromJsonl(JSONL_PATH)),
+  ]);
   const seenCursors = new Set<string>();
   let cursor = state.cursor;
 
@@ -349,38 +389,77 @@ Use bulk extraction jobs when you need full follower lists or tweet reply datase
 `client.extractions.run` returns a queued `202 Accepted` receipt with `id` and `status: "running"`, so always poll `client.extractions.retrieve` until `status === "completed"` before calling `client.extractions.exportResults`.
 
 ```ts export-followers.ts
-import { rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { readFile, rename, writeFile } from "node:fs/promises";
 import XTwitterScraper from "x-twitter-scraper";
 
-async function writeAtomic(targetPath: string, content: Buffer): Promise<void> {
+interface ExportState {
+  idempotencyKey: string;
+  jobId?: string;
+}
+
+const STATE_PATH = "follower-export-state.json";
+
+async function writeAtomic(targetPath: string, content: string | Buffer): Promise<void> {
   const tempPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
   await writeFile(tempPath, content);
   await rename(tempPath, targetPath);
 }
 
+async function loadOrInitState(): Promise<ExportState> {
+  try {
+    const raw = await readFile(STATE_PATH, "utf8");
+    const parsed = JSON.parse(raw) as Partial<ExportState>;
+    if (typeof parsed.idempotencyKey === "string" && parsed.idempotencyKey.length > 0) {
+      return {
+        idempotencyKey: parsed.idempotencyKey,
+        ...(typeof parsed.jobId === "string" && parsed.jobId.length > 0
+          ? { jobId: parsed.jobId }
+          : {}),
+      };
+    }
+  } catch {
+    // No saved state yet.
+  }
+
+  const state: ExportState = { idempotencyKey: randomUUID() };
+  await writeAtomic(STATE_PATH, `${JSON.stringify(state, null, 2)}\n`);
+  return state;
+}
+
 async function runFollowerExport(targetUsername: string): Promise<void> {
   const client = new XTwitterScraper();
+  const state = await loadOrInitState();
+  let jobId = state.jobId;
 
-  const estimate = await client.extractions.estimateCost({
-    toolType: "follower_explorer",
-    targetUsername,
-  });
-  if (!estimate.allowed) {
-    throw new Error(
-      `Need ${String(estimate.creditsRequired)} credits, have ${String(estimate.creditsAvailable)}.`,
+  if (!jobId) {
+    const estimate = await client.extractions.estimateCost({
+      toolType: "follower_explorer",
+      targetUsername,
+    });
+    if (!estimate.allowed) {
+      throw new Error(
+        `Need ${String(estimate.creditsRequired)} credits, have ${String(estimate.creditsAvailable)}.`,
+      );
+    }
+
+    const receipt = await client.extractions.run({
+      toolType: "follower_explorer",
+      targetUsername,
+      "Idempotency-Key": state.idempotencyKey,
+    });
+    if (!("id" in receipt)) {
+      throw new Error("Expected a queued extraction receipt with an ID.");
+    }
+    jobId = receipt.id;
+    await writeAtomic(
+      STATE_PATH,
+      `${JSON.stringify({ idempotencyKey: state.idempotencyKey, jobId }, null, 2)}\n`,
     );
   }
 
-  const receipt = await client.extractions.run({
-    toolType: "follower_explorer",
-    targetUsername,
-  });
-  if (!("id" in receipt)) {
-    throw new Error("Expected a queued extraction receipt with an ID.");
-  }
-
   while (true) {
-    const statusPage = await client.extractions.retrieve(receipt.id, {
+    const statusPage = await client.extractions.retrieve(jobId, {
       limit: 1,
       wait: 10,
     });
@@ -390,11 +469,11 @@ async function runFollowerExport(targetUsername: string): Promise<void> {
       break;
     }
     if (status === "failed" || status === "canceled") {
-      throw new Error(`Extraction ${receipt.id} stopped with status ${status}.`);
+      throw new Error(`Extraction ${jobId} stopped with status ${status}.`);
     }
   }
 
-  const csvResponse = await client.extractions.exportResults(receipt.id, {
+  const csvResponse = await client.extractions.exportResults(jobId, {
     format: "csv",
     minFollowers: 500,
     hideFake: true,
@@ -402,17 +481,19 @@ async function runFollowerExport(targetUsername: string): Promise<void> {
   });
   await writeAtomic("followers-qualified.csv", Buffer.from(await csvResponse.arrayBuffer()));
 
-  const xlsxResponse = await client.extractions.exportResults(receipt.id, {
+  const xlsxResponse = await client.extractions.exportResults(jobId, {
     format: "xlsx",
   });
   await writeAtomic("followers-all.xlsx", Buffer.from(await xlsxResponse.arrayBuffer()));
 
-  process.stdout.write(`Saved exports for job ${receipt.id}\n`);
+  process.stdout.write(`Saved exports for job ${jobId}\n`);
 }
 
 await runFollowerExport("nasa");
 ```
 
+Save the `Idempotency-Key` and `jobId` to disk before polling.
+Restarts then resume the same job instead of starting a second paid extraction.
 Handle both `"failed"` and `"canceled"` terminal states so polling loops exit cleanly on canceled jobs.
 Export filters such as `minFollowers`, `hideFake`, and `hideInactive` slice saved rows at 0 extra credits.
 
