@@ -13,7 +13,7 @@ metadata:
 
 ## Product summary
 
-Xquik is an X data platform with a documented REST API, webhooks, Docs MCP, and API MCP. Full account credentials cover account workflows. Accountless guest keys cover the prepaid GET reads. Fixed-price operations also accept direct MPP. The REST base URL is `https://xquik.com/api/v1`. Read the [primary docs](https://docs.xquik.com).
+Xquik is an X data platform with a documented REST API, webhooks, Docs MCP, and API MCP. Full account credentials cover account workflows. Accountless guest keys cover eligible paid-read GET routes and 6 POST analysis routes. Fixed-price operations also accept direct MPP. The REST base URL is `https://xquik.com/api/v1`. Read the [primary docs](https://docs.xquik.com).
 
 ## When to use
 
@@ -70,7 +70,7 @@ when `safeToRetry` is true.
 ### API endpoints
 
 - **Monitors and Events.** Create account, keyword, and post monitors, retrieve events, and manage webhooks.
-- **Extractions.** 23 tools for bulk data extraction.
+- **Extractions.** 24 tools for bulk data extraction.
 - **Draws.** Run giveaway draws with transparent results.
 - **X Data.** User lookups, tweet search, trends, media downloads, threads, replies, quotes, and relationships.
 - **X Write.** Post tweets, like, retweet, follow, DM, update profiles, upload media, and manage communities.
@@ -79,7 +79,7 @@ when `safeToRetry` is true.
 - **Styles.** Analyze tweet styles, compare accounts, and track performance.
 - **Radar.** Trending topics and news from Xquik's own infrastructure.
 
-### Extraction tool types (23 total)
+### Extraction tool types (24 total)
 
 **Tweet-based.** `reply_extractor`, `repost_extractor`, `quote_extractor`, `favoriters`, `thread_extractor`, `article_extractor`
 
@@ -211,7 +211,7 @@ Docs MCP at `https://docs.xquik.com/mcp` needs no authentication.
 2. Call `POST /api/v1/guest-wallets` through direct REST with the confirmed amount and a random UUID v4 `Idempotency-Key`.
 3. Store `api_key` and the idempotency key before sharing `checkout_url`.
 4. The user completes the hosted checkout. Poll status every `poll_after_seconds` until `latest_purchase.status` is no longer `pending`.
-5. Use the key only when `usable` is `true`. It can call exactly the eligible paid-read GET routes.
+5. Use the key only when `usable` is `true`. It can call eligible paid-read GET routes and 6 POST analysis routes.
 
 The creation request does not charge the user. The key stays inactive until payment is verified. Use `POST /api/v1/guest-wallets/topups` only after another explicit confirmation. Never execute guest credential routes through MCP.
 
