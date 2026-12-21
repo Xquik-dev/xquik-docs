@@ -186,6 +186,10 @@ async function loadCheckpoint(): Promise<Checkpoint> {
 async function loadSeenIdsFromJsonl(jsonlPath: string): Promise<string[]> {
   try {
     const raw = await readFile(jsonlPath, "utf8");
+    if (raw.length > 0 && !raw.endsWith("\n")) {
+      // Terminate a partial trailing line before appending new JSONL rows.
+      await appendFile(jsonlPath, "\n", "utf8");
+    }
     const ids: string[] = [];
     for (const line of raw.split("\n")) {
       if (!line.trim()) {
@@ -387,15 +391,23 @@ Use bulk extraction jobs when you need full follower lists or tweet reply datase
 
 ```ts export-followers.ts
 import { randomUUID } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import XTwitterScraper from "x-twitter-scraper";
 
 interface ExportState {
+  targetUsername: string;
   idempotencyKey: string;
   jobId?: string;
 }
 
-const STATE_PATH = "follower-export-state.json";
+function normalizeTarget(targetUsername: string): string {
+  return targetUsername.trim().replace(/^@/u, "").toLowerCase();
+}
+
+function statePathForTarget(normalizedTarget: string): string {
+  const safeTarget = normalizedTarget.replace(/[^a-z0-9_-]/gu, "_");
+  return `follower-export-state-${safeTarget}.json`;
+}
 
 async function writeAtomic(targetPath: string, content: string | Buffer): Promise<void> {
   const tempPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
@@ -403,12 +415,17 @@ async function writeAtomic(targetPath: string, content: string | Buffer): Promis
   await rename(tempPath, targetPath);
 }
 
-async function loadOrInitState(): Promise<ExportState> {
+async function loadOrInitState(statePath: string, normalizedTarget: string): Promise<ExportState> {
   try {
-    const raw = await readFile(STATE_PATH, "utf8");
+    const raw = await readFile(statePath, "utf8");
     const parsed = JSON.parse(raw) as Partial<ExportState>;
-    if (typeof parsed.idempotencyKey === "string" && parsed.idempotencyKey.length > 0) {
+    if (
+      parsed.targetUsername === normalizedTarget &&
+      typeof parsed.idempotencyKey === "string" &&
+      parsed.idempotencyKey.length > 0
+    ) {
       return {
+        targetUsername: parsed.targetUsername,
         idempotencyKey: parsed.idempotencyKey,
         ...(typeof parsed.jobId === "string" && parsed.jobId.length > 0
           ? { jobId: parsed.jobId }
@@ -419,14 +436,19 @@ async function loadOrInitState(): Promise<ExportState> {
     // No saved state yet.
   }
 
-  const state: ExportState = { idempotencyKey: randomUUID() };
-  await writeAtomic(STATE_PATH, `${JSON.stringify(state, null, 2)}\n`);
+  const state: ExportState = {
+    targetUsername: normalizedTarget,
+    idempotencyKey: randomUUID(),
+  };
+  await writeAtomic(statePath, `${JSON.stringify(state, null, 2)}\n`);
   return state;
 }
 
 async function runFollowerExport(targetUsername: string): Promise<void> {
   const client = new XTwitterScraper();
-  const state = await loadOrInitState();
+  const normalizedTarget = normalizeTarget(targetUsername);
+  const statePath = statePathForTarget(normalizedTarget);
+  const state = await loadOrInitState(statePath, normalizedTarget);
   let jobId = state.jobId;
 
   if (!jobId) {
@@ -450,8 +472,16 @@ async function runFollowerExport(targetUsername: string): Promise<void> {
     }
     jobId = receipt.id;
     await writeAtomic(
-      STATE_PATH,
-      `${JSON.stringify({ idempotencyKey: state.idempotencyKey, jobId }, null, 2)}\n`,
+      statePath,
+      `${JSON.stringify(
+        {
+          targetUsername: normalizedTarget,
+          idempotencyKey: state.idempotencyKey,
+          jobId,
+        },
+        null,
+        2,
+      )}\n`,
     );
   }
 
@@ -466,6 +496,7 @@ async function runFollowerExport(targetUsername: string): Promise<void> {
       break;
     }
     if (status === "failed" || status === "canceled") {
+      await rm(statePath, { force: true });
       throw new Error(`Extraction ${jobId} stopped with status ${status}.`);
     }
   }
@@ -489,9 +520,9 @@ async function runFollowerExport(targetUsername: string): Promise<void> {
 await runFollowerExport("nasa");
 ```
 
-Save the `Idempotency-Key` and `jobId` to disk before polling.
-Restarts then resume the same job instead of starting a second paid extraction.
-Handle both `"failed"` and `"canceled"` terminal states so polling loops exit cleanly on canceled jobs.
+Save `targetUsername`, `idempotencyKey`, and `jobId` in a per-account state file before polling.
+Restarts resume the matching account's job instead of starting a second paid extraction, while a different target starts its own job.
+Clear the state file when a job ends in `"failed"` or `"canceled"` so the next run starts fresh.
 Export filters such as `minFollowers`, `hideFake`, and `hideInactive` slice saved rows at 0 extra credits.
 
 </section>
@@ -513,8 +544,8 @@ Inspect SDK exceptions before retrying so you back off on rate limits without lo
 | `5xx`       | `InternalServerError`      | Retry idempotent reads with exponential backoff            |
 
 When you add 1-second monitors and signed webhooks in Node.js, guard against an empty webhook secret before computing HMAC-SHA256.
-For multi-instance receivers, claim `deliveryId` and `streamEventId` in one atomic Redis Lua script instead of two `SET` calls.
-A single atomic script prevents partial failures from dropping a 30-day retry.
+For multi-instance receivers, queue the payload with `RPUSH` and claim `deliveryId` and `streamEventId` in one atomic Redis Lua script.
+Queueing and claiming in one command prevents a dropped reply, crash, or timeout from losing a 30-day retry.
 
 <CodeGroup>
 

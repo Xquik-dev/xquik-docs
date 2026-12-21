@@ -530,10 +530,11 @@ Reject empty secrets immediately before computing any MAC so a missing environme
 
 {"\n"}
 
-Never deduplicate `deliveryId` and `streamEventId` with two separate Redis `SET NX` calls.
-If the first `SET` succeeds and downstream queueing fails, a later retry sees `deliveryId` as already processed and drops the event permanently.
-Run one atomic Redis Lua script that claims both keys with a unique attempt token.
-If durable queueing fails before returning `202`, run a compensating Lua release script so Xquik retries cleanly.
+Never separate Redis deduplication from queueing or split `deliveryId` and `streamEventId` across two `SET NX` calls.
+If queueing runs after the claim, a dropped reply, crash, or timeout can leave a 30-day dedupe key without a queued job.
+Run one atomic Redis Lua script to queue the payload with `RPUSH` and set both 30-day keys.
+The `{webhooks}` hash tag puts all three keys in one Redis Cluster slot while keeping cross-endpoint dedupe active.
+Let a background worker consume `{webhooks}:queue` with `BLMOVE`.
 
 ```go webhook_server.go
 package main
@@ -541,7 +542,6 @@ package main
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -559,26 +559,21 @@ const (
 	maxWebhookBytes = int64(1 << 20)
 	dedupeTTLSec    = 30 * 24 * 60 * 60
 	nonceTTL        = 5 * time.Minute
+	defaultQueueKey = "{webhooks}:queue"
 )
 
-var claimDeliveryScript = redis.NewScript(`
-if redis.call("EXISTS", KEYS[1]) == 1 or redis.call("EXISTS", KEYS[2]) == 1 then
+var claimAndQueueScript = redis.NewScript(`
+if redis.call("EXISTS", KEYS[1]) == 1 then
 	return 0
 end
-redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
-redis.call("SET", KEYS[2], ARGV[1], "EX", ARGV[2])
+if redis.call("EXISTS", KEYS[2]) == 1 then
+	redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
+	return 0
+end
+redis.call("RPUSH", KEYS[3], ARGV[2])
+redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
+redis.call("SET", KEYS[2], "1", "EX", ARGV[1])
 return 1
-`)
-
-var releaseDeliveryScript = redis.NewScript(`
-local deleted = 0
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-	deleted = deleted + redis.call("DEL", KEYS[1])
-end
-if redis.call("GET", KEYS[2]) == ARGV[1] then
-	deleted = deleted + redis.call("DEL", KEYS[2])
-end
-return deleted
 `)
 
 type WebhookEvent struct {
@@ -594,15 +589,7 @@ type WebhookHandler struct {
 	rdb       *redis.Client
 	webhookID string
 	secret    string
-	enqueue   func(context.Context, WebhookEvent) error
-}
-
-func randomToken() (string, error) {
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(buf), nil
+	queueKey  string
 }
 
 func (h *WebhookHandler) verifyRequest(
@@ -645,7 +632,7 @@ func (h *WebhookHandler) verifyRequest(
 	}
 
 	nonceSum := sha256.Sum256([]byte(nonce))
-	nonceKey := "webhook:" + h.webhookID + ":nonce:" + hex.EncodeToString(nonceSum[:])
+	nonceKey := "{webhooks}:" + h.webhookID + ":nonce:" + hex.EncodeToString(nonceSum[:])
 	claimed, err := h.rdb.SetNX(ctx, nonceKey, "1", nonceTTL).Result()
 	return claimed, err
 }
@@ -655,6 +642,11 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBytes)
 	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -683,34 +675,23 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, err := randomToken()
-	if err != nil {
-		http.Error(w, "token error", http.StatusServiceUnavailable)
-		return
+	queueKey := h.queueKey
+	if queueKey == "" {
+		queueKey = defaultQueueKey
 	}
 	keys := []string{
-		"webhook:" + h.webhookID + ":delivery:" + event.DeliveryID,
-		"event:" + event.StreamEventID,
+		"{webhooks}:" + h.webhookID + ":delivery:" + event.DeliveryID,
+		"{webhooks}:event:" + event.StreamEventID,
+		queueKey,
 	}
 
-	claimed, err := claimDeliveryScript.Run(ctx, h.rdb, keys, token, dedupeTTLSec).Int()
+	queued, err := claimAndQueueScript.Run(ctx, h.rdb, keys, dedupeTTLSec, string(rawBody)).Int()
 	if err != nil {
-		http.Error(w, "dedupe store error", http.StatusServiceUnavailable)
+		http.Error(w, "dedupe queue error", http.StatusServiceUnavailable)
 		return
 	}
-	if claimed == 0 {
+	if queued == 0 {
 		w.WriteHeader(http.StatusOK)
-		return
-	}
-
-	if err := h.enqueue(ctx, event); err != nil {
-		_, _ = releaseDeliveryScript.Run(ctx, h.rdb, keys, token).Result()
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
-			return
-		}
-		http.Error(w, "enqueue failed", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -718,7 +699,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 ```
 
-Return `202 Accepted` within 10 seconds after persisting to your durable queue, and process slow enrichment asynchronously.
+Return `202 Accepted` within 10 seconds after the atomic Lua script queues the event, and process slow enrichment asynchronously from `{webhooks}:queue`.
 Register the webhook and 1-second monitor using `client.Webhooks.New`, `client.Webhooks.Test`, and `client.Monitors.New` as shown on the [Go SDK overview](/sdks/go).
 
 </section>
@@ -787,8 +768,8 @@ Ask the user to confirm USD 10 to USD 250 before creating a prepaid guest wallet
 
 ### Why use a Redis Lua script instead of two `SetNX` calls for webhooks?
 
-Two separate `SetNX` calls create a partial-claim race when the process crashes or downstream queueing fails.
-One Lua script claims `deliveryId` and `streamEventId` atomically, and a release script frees both keys if enqueueing fails so Xquik retries safely for 30 days.
+Separate `SetNX` and queue calls can leave a 30-day dedupe key without a queued job after a crash, dropped reply, or timeout.
+One Lua script queues the payload with `RPUSH` and sets both 30-day keys atomically, so events are never lost.
 
 ### Why does the Go verifier reject an empty webhook secret?
 

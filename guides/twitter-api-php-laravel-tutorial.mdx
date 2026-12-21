@@ -444,9 +444,10 @@ Reject an empty webhook secret before calling `hash_hmac` so an unconfigured env
 
 {"\n"}
 
-Claim `deliveryId` and `streamEventId` together in one atomic Redis Lua script instead of two separate `SET NX` calls.
-If queue dispatch throws before returning `202`, release both keys with a compensating Lua script.
-Return `503` so Xquik retries the delivery safely for up to 30 days.
+Claim `deliveryId` and `streamEventId` and queue the payload in one atomic Redis Lua script instead of claiming before dispatch.
+Separating the claim from queueing lets a dropped reply, crash, or timeout leave a 30-day dedupe key without a queued job.
+The `{webhooks}` hash tag keeps all three keys in one Redis Cluster slot while preserving cross-endpoint dedupe.
+If Redis fails before the script completes, return `503` so Xquik retries safely for up to 30 days.
 
 ```php app/Http/Controllers/XquikWebhookController.php
 <?php
@@ -455,7 +456,6 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers;
 
-use App\Jobs\ProcessXquikEventJob;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Redis;
@@ -464,25 +464,20 @@ final class XquikWebhookController
 {
   private const REPLAY_WINDOW_MS = 300_000;
   private const DEDUPE_TTL_SECONDS = 2_592_000;
+  private const QUEUE_KEY = '{webhooks}:queue';
 
-  private const CLAIM_LUA = <<<'LUA'
-if redis.call("EXISTS", KEYS[1]) == 1 or redis.call("EXISTS", KEYS[2]) == 1 then
+  private const CLAIM_AND_QUEUE_LUA = <<<'LUA'
+if redis.call("EXISTS", KEYS[1]) == 1 then
   return 0
 end
-redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
-redis.call("SET", KEYS[2], ARGV[1], "EX", ARGV[2])
+if redis.call("EXISTS", KEYS[2]) == 1 then
+  redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
+  return 0
+end
+redis.call("RPUSH", KEYS[3], ARGV[2])
+redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
+redis.call("SET", KEYS[2], "1", "EX", ARGV[1])
 return 1
-LUA;
-
-  private const RELEASE_LUA = <<<'LUA'
-local deleted = 0
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  deleted = deleted + redis.call("DEL", KEYS[1])
-end
-if redis.call("GET", KEYS[2]) == ARGV[1] then
-  deleted = deleted + redis.call("DEL", KEYS[2])
-end
-return deleted
 LUA;
 
   public function __invoke(Request $request): JsonResponse
@@ -491,8 +486,20 @@ LUA;
     $webhookId = (string) config('services.xquik.webhook_id', '');
     $rawBody = $request->getContent();
 
-    if (!$this->verifySignature($request, $rawBody, $secret, $webhookId)) {
+    $nonce = $this->verifySignature($request, $rawBody, $secret, $webhookId);
+    if (null === $nonce) {
       return response()->json(['error' => 'invalid_signature'], 401);
+    }
+
+    $nonceHash = hash('sha256', $nonce);
+    $nonceKey = "{webhooks}:{$webhookId}:nonce:{$nonceHash}";
+    try {
+      $stored = Redis::set($nonceKey, '1', 'EX', 300, 'NX');
+    } catch (\Throwable) {
+      return response()->json(['error' => 'queue_unavailable'], 503);
+    }
+    if (true !== $stored && 'OK' !== (string) $stored) {
+      return response()->json(['error' => 'replayed_nonce'], 401);
     }
 
     $event = json_decode($rawBody, true);
@@ -509,27 +516,24 @@ LUA;
       return response()->json(['error' => 'missing_idempotency_fields'], 400);
     }
 
-    $attemptToken = bin2hex(random_bytes(16));
-    $deliveryKey = "webhook:{$webhookId}:delivery:{$deliveryId}";
-    $eventKey = "event:{$streamEventId}";
-
-    $claimed = (int) Redis::eval(
-      self::CLAIM_LUA,
-      2,
-      $deliveryKey,
-      $eventKey,
-      $attemptToken,
-      self::DEDUPE_TTL_SECONDS,
-    );
-    if (0 === $claimed) {
-      return response()->json(['duplicate' => true], 200);
-    }
+    $deliveryKey = "{webhooks}:{$webhookId}:delivery:{$deliveryId}";
+    $eventKey = "{webhooks}:event:{$streamEventId}";
 
     try {
-      ProcessXquikEventJob::dispatch($event);
+      $queued = (int) Redis::eval(
+        self::CLAIM_AND_QUEUE_LUA,
+        3,
+        $deliveryKey,
+        $eventKey,
+        self::QUEUE_KEY,
+        self::DEDUPE_TTL_SECONDS,
+        $rawBody,
+      );
     } catch (\Throwable) {
-      Redis::eval(self::RELEASE_LUA, 2, $deliveryKey, $eventKey, $attemptToken);
       return response()->json(['error' => 'queue_unavailable'], 503);
+    }
+    if (0 === $queued) {
+      return response()->json(['duplicate' => true], 200);
     }
 
     return response()->json(['accepted' => true], 202);
@@ -540,37 +544,35 @@ LUA;
     string $rawBody,
     string $secret,
     string $webhookId,
-  ): bool {
+  ): ?string {
     if ('' === $secret || '' === $webhookId) {
-      return false;
+      return null;
     }
 
     $timestamp = (string) $request->header('X-Xquik-Timestamp', '');
     $nonce = (string) $request->header('X-Xquik-Nonce', '');
     $signature = (string) $request->header('X-Xquik-Signature', '');
     if ('' === $timestamp || '' === $nonce || '' === $signature || !ctype_digit($timestamp)) {
-      return false;
+      return null;
     }
 
     $nowMs = (int) floor(microtime(true) * 1000);
     if (abs($nowMs - (int) $timestamp) > self::REPLAY_WINDOW_MS) {
-      return false;
+      return null;
     }
 
     $expected = 'sha256=' . hash_hmac('sha256', "{$timestamp}.{$nonce}.{$rawBody}", $secret);
     if (!hash_equals($expected, $signature)) {
-      return false;
+      return null;
     }
 
-    $nonceHash = hash('sha256', $nonce);
-    $nonceKey = "webhook:{$webhookId}:nonce:{$nonceHash}";
-    $stored = Redis::set($nonceKey, '1', 'EX', 300, 'NX');
-    return true === $stored || 'OK' === (string) $stored;
+    return $nonce;
   }
 }
 ```
 
-Exclude your webhook path from Laravel CSRF middleware, return `202` within 10 seconds, and handle slow processing inside `ProcessXquikEventJob`.
+Exclude your webhook path from Laravel CSRF middleware and return `202` within 10 seconds.
+Consume queued JSON payloads from `{webhooks}:queue` in a background Artisan worker using `BLMOVE`.
 Register 1-second monitors with `POST /api/v1/monitors` and signed endpoints with `POST /api/v1/webhooks`.
 
 </section>
@@ -608,8 +610,8 @@ Write actions and account-scoped routes need a connected X account.
 
 ### Why should Laravel webhook controllers claim both IDs in a single Lua script?
 
-Two separate Redis `SET` calls leave a window where a failed queue dispatch leaves `deliveryId` marked as processed.
-Atomic Lua claiming plus token-guarded release guarantees Xquik retries every failed delivery safely for up to 30 days.
+Separating Redis dedupe keys from queueing lets a crash, dropped reply, or timeout leave a 30-day claim without a queued job.
+Running `RPUSH` and both 30-day `SET` calls in one Lua script ensures every claimed event is queued once.
 
 ### Can Laravel workers rotate keys through `/api/v1/api-keys`?
 
