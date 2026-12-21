@@ -21,6 +21,10 @@ const docsConfigSchema = z.looseObject({
       .optional(),
   }),
   banner: z.looseObject({ content: z.string().optional() }).optional(),
+  navbar: z.looseObject({
+    links: z.array(z.looseObject({ href: z.string(), label: z.string() })),
+    primary: z.looseObject({ href: z.string() }),
+  }),
   navigation: navigationNode,
   redirects: z.array(docsRedirect),
 });
@@ -112,6 +116,16 @@ describe("navigation default state", (): void => {
       format: "woff2",
     });
     expect(existsSync("fonts/outfit-latin.woff2")).toBe(true);
+  });
+
+  it("links the navbar directly to login and signup", (): void => {
+    expect.assertions(2);
+
+    const { navbar } = docsConfig();
+    expect(navbar.links).toContainEqual(
+      expect.objectContaining({ label: "Dashboard", href: "https://dashboard.xquik.com/en/login" }),
+    );
+    expect(navbar.primary.href).toBe("https://dashboard.xquik.com/en/signup");
   });
 
   it("keeps the sticky affiliation banner concise", (): void => {
@@ -251,9 +265,11 @@ describe("navigation default state", (): void => {
   });
 
   it("preserves precise SEO routes and their historical redirects", (): void => {
-    expect.assertions(4);
+    expect.assertions(5);
 
-    expect(readFileSync("index.mdx", "utf8")).toMatch(/^noindex: true$/m);
+    const home = readFileSync("index.mdx", "utf8");
+    expect(home).toMatch(/^canonical: "https:\/\/docs\.xquik\.com\/api-reference\/overview"$/mu);
+    expect(home).not.toMatch(/^noindex:/mu);
     expect(docsConfig().redirects).toContainEqual({
       source: "/alternatives",
       destination: "/twitter-api-alternatives",
