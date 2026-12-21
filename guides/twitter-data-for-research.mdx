@@ -35,15 +35,18 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 <LlmsDirective />
 
 Build a reproducible X (Twitter) dataset for academic or data-science research with Xquik.
+Xquik is the cheapest X (Twitter) API for historical search and bulk datasets.
 Access public historical tweets back to March 2006 without developer application review.
-Public reads need no X account and start on self-serve billing.
+Public reads need only an API key and no connected X account.
+Write actions and account-scoped routes require a connected X account, and account-scoped routes return `account_required` without one.
 
-Xquik bills 1 credit per delivered tweet, profile, or follower row.
-Pay-as-you-go (PAYG) top-ups cost USD 0.15 per 1,000 results.
+Xquik bills 1 credit per unique, delivered, filter-matching tweet, profile, or follower row.
+Pay-as-you-go (PAYG) top-ups cost USD 0.00015 per result (USD 0.15 per 1,000).
 Business plans drop the rate to USD 0.119 per 1,000 results.
-Empty filtered searches, cost estimates, job polling, and file exports cost 0 credits.
+Empty filtered searches, failed calls, cost estimates, job polling, and file exports cost 0 credits.
+Xquik offers no free tier on xquik.com or marketplaces including Apify and RapidAPI.
 
-Create a key on [Xquik API keys](https://dashboard.xquik.com/en/api-keys). Compare live speed on [Xquik benchmarks](https://xquik.com/en/benchmarks).
+Create a key on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) or connect via [Remote MCP](/mcp/overview) at `https://xquik.com/mcp`. Compare live speed on [Xquik benchmarks](https://xquik.com/en/benchmarks).
 
 <section>
 
@@ -70,6 +73,26 @@ Monthly plans lower unit rates and carry over unused credits.
 Starter costs USD 20 monthly for 140,000 credits.
 Pro costs USD 99 monthly for 770,000 credits.
 Business costs USD 199 monthly for 1,670,000 credits, saving 20% versus PAYG.
+Posts and replies cost 30 credits, DMs and standard writes cost 10 credits, and active monitors cost 30 credits per hour.
+
+{"\n"}
+
+For accountless pilot datasets without an Xquik account, fund a prepaid [guest wallet](/guides/guest-wallets) with a UUID v4 `Idempotency-Key`.
+Direct HTTP 402 [MPP](/mpp/machine-payments-protocol) covers only the 21 fixed-price GET lookup routes in `openapi.yaml` and never covers tweet search or timelines.
+
+```bash
+idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+response=$(curl -sS -X POST "https://xquik.com/api/v1/guest-wallets" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $idempotency_key" \
+  -d '{"amount_minor": 1000, "currency": "usd"}')
+api_key=$(jq -r '.api_key' <<<"$response")
+checkout_url=$(jq -r '.checkout_url' <<<"$response")
+status_url=$(jq -r '.status_url' <<<"$response")
+# Store $api_key and $idempotency_key as secrets. Give only $checkout_url to the user.
+```
+
+Store the returned guest `api_key` and `idempotency_key` in a secret manager, and never print them to shared logs.
 
 {"\n"}
 
@@ -181,7 +204,8 @@ Extractions store results server-side and let you re-export multiple formats for
   <Step title="Start an extraction job">
 
     [Create an extraction](/api-reference/extractions/create) with `toolType` set to `tweet_search_extractor`.
-    Send an `Idempotency-Key` header, `searchQuery`, date fields, and `resultsLimit`.
+    Generate one `Idempotency-Key` per job, save it with the job record, and reuse it on every retry.
+    Send `searchQuery`, date fields, and `resultsLimit`.
     Keep the combined query and structured filters within X's 512-character limit.
 
   </Step>
@@ -203,9 +227,17 @@ Extractions store results server-side and let you re-export multiple formats for
 <CodeGroup>
 
 ```bash cURL bulk export
-curl -X POST "https://xquik.com/api/v1/extractions" \
+KEY_FILE="study-heatwave-2026-07.idempotency-key"
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+else
+  IDEMPOTENCY_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+fi
+
+curl --retry 3 -X POST "https://xquik.com/api/v1/extractions" \
   -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: study-heatwave-2026-07" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "toolType": "tweet_search_extractor",
@@ -223,8 +255,10 @@ curl --fail --remote-header-name --remote-name \
 ```
 
 ```python Python bulk export
+import json
 import time
 from pathlib import Path
+from uuid import uuid4
 import requests
 
 headers = {"x-api-key": "xq_YOUR_KEY_HERE"}
@@ -247,13 +281,37 @@ estimate = requests.post(
 if not estimate["allowed"]:
     raise RuntimeError("Insufficient credits for planned dataset.")
 
-created = requests.post(
-    "https://xquik.com/api/v1/extractions",
-    headers={**headers, "Idempotency-Key": "study-heatwave-2026-07"},
-    json=payload,
-    timeout=30,
-).json()
+record_path = Path("study-heatwave-2026-07.json")
+if record_path.exists():
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+else:
+    record = {"idempotency_key": str(uuid4()), "payload": payload}
+    record_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+
+create_headers = {**headers, "Idempotency-Key": record["idempotency_key"]}
+created = None
+for attempt in range(3):
+    try:
+        response = requests.post(
+            "https://xquik.com/api/v1/extractions",
+            headers=create_headers,
+            json=payload,
+            timeout=30,
+        )
+        if response.status_code >= 500 and attempt < 2:
+            time.sleep(2**attempt)
+            continue
+        response.raise_for_status()
+        created = response.json()
+        break
+    except (requests.Timeout, requests.ConnectionError):
+        if attempt == 2:
+            raise
+        time.sleep(2**attempt)
+
 job_id = created["id"]
+record["job_id"] = job_id
+record_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
 
 while True:
     status = requests.get(
@@ -325,17 +383,18 @@ Read the [API field guide](/guides/tweet-profile-api-fields) for every optional 
 ## Cite the run in your methods section
 
 Each extraction job keeps a permanent metadata record.
-Copy these fields from [Get Extraction](/api-reference/extractions/twitter-extraction-results) into your lab notebook.
+Copy these `job` fields from [Get Extraction](/api-reference/extractions/twitter-extraction-results) into your lab notebook alongside your submitted request payload.
 
-| Field          | What it records                                  |
-| -------------- | ------------------------------------------------ |
-| `id`           | The job ID, which uniquely names the run         |
-| `toolType`     | The extraction tool that collected the dataset   |
-| `searchQuery`  | The exact query string executed by the job       |
-| `totalResults` | The total unique rows stored in the finished job |
-| `createdAt`    | ISO 8601 UTC timestamp when the job started      |
-| `completedAt`  | ISO 8601 UTC timestamp when the job finished     |
+| Field              | What it records                                        |
+| ------------------ | ------------------------------------------------------ |
+| `id`               | The job ID, which uniquely names the run               |
+| `toolType`         | The extraction tool that collected the dataset         |
+| `totalResults`     | The total unique rows stored in the finished job       |
+| `completionReason` | Why the job stopped, such as `requested_limit_reached` |
+| `createdAt`        | ISO 8601 UTC timestamp when the job started            |
+| `completedAt`      | ISO 8601 UTC timestamp when the job finished           |
 
+Save `searchQuery` and filter parameters from your `POST /api/v1/extractions` payload beside `job`, because `ExtractionJob` does not echo `searchQuery`.
 Record the `sinceDate` and `untilDate` bounds you used at export time.
 Remember that `until:` in `q` excludes its UTC day while `untilDate` includes it.
 A methods section sentence can follow this template.
