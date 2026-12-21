@@ -1,0 +1,480 @@
+---
+title: "Twitter webhook security, signing, and retries"
+sidebarTitle: "Webhook security"
+description: "Secure X (Twitter) webhooks with HMAC-SHA256 raw-body signing, 5-minute replay defense, delivery log triage, 30-day retry recovery, and safe secret rotation."
+keywords:
+  [
+    "twitter webhook security",
+    "twitter webhook signing",
+    "twitter webhook",
+    "twitter webhooks",
+    "x webhook",
+    "x webhooks",
+    "x api webhook",
+    "twitter webhook api",
+    "twitter api webhooks",
+    "twitter keyword alerts",
+    "twitter alerts for keywords",
+    "tweet alerts",
+    "tweet notifications",
+    "webhooks twitter integration",
+    "hmac-sha256 webhook verification",
+    "webhook replay protection",
+    "webhook secret rotation",
+    "webhook delivery inspection",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+import XquikCapabilities from "/snippets/xquik-capabilities.mdx";
+
+<LlmsDirective />
+
+Harden your X (Twitter) monitor webhook receiver against spoofed requests, replay attacks, duplicate retries, and endpoint outages.
+Xquik signs every delivery over exact raw bytes with HMAC-SHA256, checks active 1-second monitors continuously, and retries failed deliveries for 30 days.
+Xquik is the cheapest X (Twitter) real-time monitoring and webhook API.
+Webhook endpoints, signed test deliveries, delivery logs, resume probes, and replays all cost 0 credits.
+Active account, keyword, and post monitors cost 30 credits per monitor-hour (720 credits or USD 0.108 a day PAYG, USD 0.086 Business).
+That rate includes stored events and signed webhook delivery.
+Official X API pay-per-usage charges USD 0.005 per `post.create` webhook event without a unified 30-day replay and delivery log API.
+Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
+Public monitors and signed webhook deliveries run on Xquik's infrastructure without connecting any X account.
+
+<section>
+
+## Five webhook headers and the HMAC-SHA256 signing string
+
+Verify every incoming HTTPS `POST` request before parsing JSON, touching your database, or enqueueing background work.
+Xquik computes `X-Xquik-Signature` as `sha256=` plus the lowercase hex HMAC-SHA256 of `<timestamp>.<nonce>.<rawBody>` keyed with your endpoint `secret`.
+
+| Header              | Format                                    | Security requirement                                                 |
+| ------------------- | ----------------------------------------- | -------------------------------------------------------------------- |
+| `X-Xquik-Timestamp` | Unix epoch milliseconds as ASCII digits   | Parse as integer and reject clock skew above 300,000 ms (5 minutes)  |
+| `X-Xquik-Nonce`     | 16 random bytes encoded as 32 hex chars   | Claim per webhook ID for 300 seconds only after HMAC check passes    |
+| `X-Xquik-Signature` | `sha256=<64 lowercase hex chars>`         | Compare raw bytes in constant time against expected HMAC-SHA256      |
+| `Content-Type`      | `application/json`                        | Read unparsed UTF-8 bytes before any JSON parser touches the stream  |
+| `User-Agent`        | `xquik-webhooks/1.0 (+https://xquik.com)` | Record in access logs only. Never accept it as authentication proof  |
+
+{"\n"}
+
+Run the verification pipeline in strict order so unauthenticated traffic cannot fill your replay store or trigger JSON parsing bugs.
+
+1. Cap request body size and read exact raw bytes before calling any JSON middleware.
+2. Require non-empty single string values for `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature`.
+3. Parse `X-Xquik-Timestamp` and reject requests older or newer than 5 minutes (300,000 ms) with `401`.
+4. Compute `sha256=` plus hex HMAC-SHA256 over `<timestamp>.<nonce>.<rawBody>` against each active secret.
+5. Compare byte buffers using `timingSafeEqual`, `hmac.compare_digest`, or `hmac.Equal`, rejecting mismatches with `401`.
+6. Claim `X-Xquik-Nonce` in Redis or PostgreSQL with a 300-second TTL only after step 5 succeeds.
+
+{"\n"}
+
+Transport security enforces HTTPS with a valid public CA certificate.
+Xquik rejects HTTP URLs, self-signed certificates, and private or loopback hosts including `localhost`, `10.x.x.x`, `172.16-31.x.x`, `192.168.x.x`, and `169.254.x.x`.
+
+</section>
+
+<section>
+
+## Three layers of replay defense and zero-downtime secret rotation
+
+Combine short-window nonce locking with durable 30-day deduplication so replays, retries, and manual backfills stay safe.
+
+| Defense layer      | Key and scope                  | Retention | Behavior on duplicate                                   |
+| ------------------ | ------------------------------ | --------- | ------------------------------------------------------- |
+| Transport replay   | `X-Xquik-Nonce` per webhook ID | 5 minutes | Reject with `401` so captured requests cannot replay    |
+| Delivery retry     | `deliveryId` per webhook ID    | 30 days   | Return `200` and skip work after signature check passes |
+| Global event once  | `streamEventId` globally       | 30 days   | Return `200` and skip work across endpoint migrations   |
+| Manual replay flag | `replay: true` in JSON body    | 30 days   | Verify fresh HMAC headers, then apply standard dedupe   |
+
+{"\n"}
+
+Every automatic retry and manual replay sends the original `deliveryId` and `streamEventId` with a fresh `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature`.
+Deliveries can arrive out of order during retries, so sort downstream state transitions by `occurredAt` and then `streamEventId`.
+Signed `webhook.test` probes include `eventType`, `data.message`, and `timestamp` without `deliveryId` or `streamEventId`.
+Verify `webhook.test` signatures and return `200` while skipping production inbox writes.
+
+{"\n"}
+
+`POST /api/v1/webhooks` returns `secret` once at creation time, and neither `PATCH /api/v1/webhooks/{id}` nor `POST /api/v1/webhooks/{id}/resume` rotates or reveals it.
+Rotate a signing secret with zero missed alerts in four steps.
+
+1. Call `POST /api/v1/webhooks` with the same HTTPS URL and `eventTypes` to receive a new signing secret.
+2. Deploy your receiver accepting both `[newSecret, oldSecret]` in constant time and deduping by `streamEventId`.
+3. Call `POST /api/v1/webhooks/{id}/test` on the new webhook ID and confirm `success: true` with a `2xx` status.
+4. Delete the old webhook ID through `DELETE /api/v1/webhooks/{id}` and remove `oldSecret` after active traffic shifts.
+
+</section>
+
+<section>
+
+## Production verifiers with dual-secret rotation and durable dedupe
+
+Copy a hardened verifier for TypeScript, Python, or Go, then inspect and recover deliveries with cURL.
+Each handler reads exact raw bytes, verifies against active rotation secrets in constant time, claims nonces for 5 minutes, and deduplicates `deliveryId` and `streamEventId`.
+
+<CodeGroup>
+
+```ts TypeScript
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import express from "express";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const NONCE_TTL_SECONDS = 300;
+const DELIVERY_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+const secrets = (process.env.XQUIK_WEBHOOK_SECRETS ?? "")
+  .split(",")
+  .map((value) => value.trim())
+  .filter(Boolean);
+
+function matchesAnySecret(signingInput: Buffer, signatureHeader: string): boolean {
+  const received = Buffer.from(signatureHeader, "utf8");
+  return secrets.some((secret) => {
+    const digest = createHmac("sha256", secret).update(signingInput).digest("hex");
+    const expected = Buffer.from(`sha256=${digest}`, "utf8");
+    return expected.length === received.length && timingSafeEqual(expected, received);
+  });
+}
+
+export function createWebhookRouter(redis: {
+  set(key: string, value: string, opts: { NX: true; EX: number }): Promise<string | null>;
+}) {
+  const app = express();
+
+  const rawJson = express.raw({ type: "application/json", limit: "1mb" });
+  app.post("/webhook/:webhookId", rawJson, async (req, res) => {
+    if (!Buffer.isBuffer(req.body)) return res.status(400).send("Raw body required");
+
+    const timestamp = req.header("x-xquik-timestamp") ?? "";
+    const nonce = req.header("x-xquik-nonce") ?? "";
+    const signature = req.header("x-xquik-signature") ?? "";
+    const ts = Number(timestamp);
+
+    if (!timestamp || !nonce || !signature || !Number.isSafeInteger(ts)) {
+      return res.status(401).send("Missing signing headers");
+    }
+    if (Math.abs(Date.now() - ts) > FIVE_MINUTES_MS) {
+      return res.status(401).send("Stale timestamp");
+    }
+
+    const prefix = Buffer.from(`${timestamp}.${nonce}.`, "utf8");
+    const signingInput = Buffer.concat([prefix, req.body]);
+    if (!matchesAnySecret(signingInput, signature)) {
+      return res.status(401).send("Invalid signature");
+    }
+
+    const nonceHash = createHash("sha256").update(nonce).digest("hex");
+    const claimedNonce = await redis.set(`wh:${req.params.webhookId}:nonce:${nonceHash}`, "1", {
+      NX: true,
+      EX: NONCE_TTL_SECONDS,
+    });
+    if (claimedNonce !== "OK") return res.status(401).send("Replayed nonce");
+
+    const event = JSON.parse(req.body.toString("utf8")) as {
+      eventType?: string;
+      deliveryId?: string;
+      streamEventId?: string;
+    };
+    if (event.eventType === "webhook.test") return res.status(200).send("Test accepted");
+    if (!event.deliveryId || !event.streamEventId) return res.status(400).send("Missing IDs");
+
+    const claimedDelivery = await redis.set(
+      `wh:${req.params.webhookId}:delivery:${event.deliveryId}`,
+      "1",
+      { NX: true, EX: DELIVERY_TTL_SECONDS },
+    );
+    if (claimedDelivery !== "OK") return res.status(200).send("Duplicate delivery");
+
+    const claimedEvent = await redis.set(`xquik:event:${event.streamEventId}`, "1", {
+      NX: true,
+      EX: DELIVERY_TTL_SECONDS,
+    });
+    if (claimedEvent !== "OK") return res.status(200).send("Duplicate event");
+
+    return res.status(202).send("Accepted");
+  });
+
+  return app;
+}
+```
+
+```python Python
+import hashlib
+import hmac
+import json
+import os
+import time
+from fastapi import FastAPI, HTTPException, Request
+import redis
+
+FIVE_MINUTES_MS = 5 * 60 * 1000
+NONCE_TTL_SECONDS = 300
+DELIVERY_TTL_SECONDS = 30 * 24 * 60 * 60
+
+SECRETS = [s.strip() for s in os.environ.get("XQUIK_WEBHOOK_SECRETS", "").split(",") if s.strip()]
+rdb = redis.Redis.from_url(os.environ.get("REDIS_URL", "redis://localhost:6379/0"))
+app = FastAPI()
+
+def verify_any_secret(signing_bytes: bytes, signature: str) -> bool:
+    for secret in SECRETS:
+        expected = "sha256=" + hmac.new(
+            secret.encode("utf-8"), signing_bytes, hashlib.sha256
+        ).hexdigest()
+        if hmac.compare_digest(expected, signature):
+            return True
+    return False
+
+@app.post("/webhook/{webhook_id}")
+async def receive_webhook(webhook_id: str, request: Request):
+    raw_body = await request.body()
+    timestamp = request.headers.get("x-xquik-timestamp", "")
+    nonce = request.headers.get("x-xquik-nonce", "")
+    signature = request.headers.get("x-xquik-signature", "")
+
+    if not (timestamp and nonce and signature):
+        raise HTTPException(status_code=401, detail="Missing signing headers")
+    try:
+        ts = int(timestamp)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail="Invalid timestamp") from exc
+
+    if abs(int(time.time() * 1000) - ts) > FIVE_MINUTES_MS:
+        raise HTTPException(status_code=401, detail="Stale timestamp")
+
+    signing_bytes = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    if not verify_any_secret(signing_bytes, signature):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+    nonce_hash = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+    if not rdb.set(f"wh:{webhook_id}:nonce:{nonce_hash}", "1", nx=True, ex=NONCE_TTL_SECONDS):
+        raise HTTPException(status_code=401, detail="Replayed nonce")
+
+    event = json.loads(raw_body.decode("utf-8"))
+    if event.get("eventType") == "webhook.test":
+        return {"status": "test_accepted"}
+
+    delivery_id = event.get("deliveryId")
+    stream_event_id = event.get("streamEventId")
+    if not isinstance(delivery_id, str) or not isinstance(stream_event_id, str):
+        raise HTTPException(status_code=400, detail="Missing idempotency fields")
+
+    if not rdb.set(f"wh:{webhook_id}:delivery:{delivery_id}", "1", nx=True, ex=DELIVERY_TTL_SECONDS):
+        return {"status": "duplicate_delivery"}
+    if not rdb.set(f"xquik:event:{stream_event_id}", "1", nx=True, ex=DELIVERY_TTL_SECONDS):
+        return {"status": "duplicate_event"}
+
+    return {"status": "accepted", "streamEventId": stream_event_id}
+```
+
+```go Go
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	maxWebhookBytes = int64(1 << 20)
+	replayWindowMs  = int64(5 * 60 * 1000)
+)
+
+func verifyAnySecret(payload []byte, headers http.Header, secrets []string) bool {
+	timestamp := headers.Get("X-Xquik-Timestamp")
+	nonce := headers.Get("X-Xquik-Nonce")
+	signature := headers.Get("X-Xquik-Signature")
+	if timestamp == "" || nonce == "" || signature == "" {
+		return false
+	}
+	ts, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil {
+		return false
+	}
+	diff := time.Now().UnixMilli() - ts
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > replayWindowMs {
+		return false
+	}
+	for _, secret := range secrets {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(timestamp))
+		mac.Write([]byte("."))
+		mac.Write([]byte(nonce))
+		mac.Write([]byte("."))
+		mac.Write(payload)
+		expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if hmac.Equal([]byte(expected), []byte(signature)) {
+			return true
+		}
+	}
+	return false
+}
+
+func webhookHandler(w http.ResponseWriter, r *http.Request) {
+	secrets := strings.Split(os.Getenv("XQUIK_WEBHOOK_SECRETS"), ",")
+	r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBytes)
+	payload, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+	if !verifyAnySecret(payload, r.Header, secrets) {
+		http.Error(w, "Invalid signature", http.StatusUnauthorized)
+		return
+	}
+	var body struct {
+		EventType     string `json:"eventType"`
+		DeliveryID    string `json:"deliveryId"`
+		StreamEventID string `json:"streamEventId"`
+	}
+	if err := json.Unmarshal(payload, &body); err != nil {
+		http.Error(w, "Bad JSON", http.StatusBadRequest)
+		return
+	}
+	if body.EventType == "webhook.test" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if body.DeliveryID == "" || body.StreamEventID == "" {
+		http.Error(w, "Missing IDs", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+```
+
+```bash cURL
+curl -sS "https://xquik.com/api/v1/webhooks/15/deliveries?limit=100" \
+  -H "x-api-key: xq_your_api_key_here" \
+  | jq '[.deliveries[] | select(.status != "delivered") | {id, streamEventId, status, attempts, lastStatusCode, lastError, createdAt}]'
+
+curl -sS "https://xquik.com/api/v1/events/9002" \
+  -H "x-api-key: xq_your_api_key_here" \
+  | jq '{id, type, monitorType, occurredAt}'
+
+curl -sS -X POST "https://xquik.com/api/v1/webhooks/15/test" \
+  -H "x-api-key: xq_your_api_key_here" | jq
+
+curl -sS -X POST "https://xquik.com/api/v1/webhooks/15/resume" \
+  -H "x-api-key: xq_your_api_key_here" \
+  | jq '{success, statusCode, deliveryStatus: .webhook.deliveryStatus, consecutiveFailures: .webhook.consecutiveFailures}'
+
+curl -sS -X POST "https://xquik.com/api/v1/webhooks/15/replay" \
+  -H "x-api-key: xq_your_api_key_here" \
+  -H "Content-Type: application/json" \
+  -d '{"from":"2026-12-20T00:00:00Z","to":"2026-12-21T00:00:00Z","status":"exhausted","eventTypes":["tweet.new"]}' | jq
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Retry policy, delivery inspection, resume, and replay
+
+Return a `2xx` status within 10 seconds for every valid delivery, including events your handler intentionally skips.
+Any non-`2xx` status, redirect (`3xx`), timeout, network error, or `410 Gone` counts as a failed attempt.
+
+| Delivery status | Meaning                                                  | Operator action                                      |
+| --------------- | -------------------------------------------------------- | ---------------------------------------------------- |
+| `pending`       | Queued and waiting while the receiver recovers           | Wait for delivery or call `resume` after a fix       |
+| `delivered`     | Receiver returned `2xx` within 10 seconds                | No action required                                   |
+| `failed`        | Last attempt failed. Retrying with backoff up to 30 days | Inspect `lastStatusCode` and `lastError`, fix server |
+| `exhausted`     | 30 days passed without a `2xx` response                  | Record as missed and check stored events             |
+
+{"\n"}
+
+Xquik retries each failed delivery with exponential backoff for up to 30 days from when Xquik queued it.
+While your receiver fails, Xquik probes one waiting delivery at a time at least every 15 minutes and holds newer deliveries as `pending`.
+Xquik never pauses or turns off a webhook automatically.
+After 200 consecutive failures (`failureHardCap`), `deliveryStatus` changes from `active` to `needs_attention` while retries continue for the full 30-day window.
+Events expire 30 days after Xquik creates them.
+
+{"\n"}
+
+Inspect delivery logs for free through `GET /api/v1/webhooks/{id}/deliveries` with `limit` from `1` to `10,000` (default `100`) and cursor pagination via `nextCursor`.
+Never expect a `nextRetryAt` field because deliveries report `status`, `attempts`, `lastStatusCode`, `lastError`, `createdAt`, and `deliveredAt`.
+Join `streamEventId` to `GET /api/v1/events/{id}` to inspect the monitor event payload behind any failure.
+After repairing your endpoint, verify signatures with `POST /api/v1/webhooks/{id}/test` and flush queued deliveries immediately with `POST /api/v1/webhooks/{id}/resume`.
+`POST /api/v1/webhooks/{id}/resume` sends a signed `webhook.test` probe first, resets `consecutiveFailures` to `0`, and resumes waiting deliveries after a `2xx` response.
+Call `POST /api/v1/webhooks/{id}/replay` to redeliver stored events from the past 30 days.
+Pass `from`, `to`, `status` (`exhausted`, `delivered`, or `all`), and optional `eventTypes`.
+
+<XquikCapabilities />
+
+</section>
+
+<section>
+
+## FAQ
+
+### Why do valid Xquik webhook signatures fail behind middleware or proxies?
+
+Xquik signs exact raw UTF-8 payload bytes in `<timestamp>.<nonce>.<rawBody>`.
+Middleware that parses JSON and re-serializes it changes whitespace or key order and breaks the HMAC digest.
+Capture raw bytes with `express.raw()`, `await request.body()`, `request.get_data()`, or `io.ReadAll(r.Body)` before parsing.
+
+### Why should my receiver claim `X-Xquik-Nonce` only after HMAC verification?
+
+Claiming nonces before verifying the signature lets unauthenticated attackers flood Redis or memory with random strings.
+Run constant-time HMAC verification first, then insert the hashed nonce with a 300-second TTL.
+
+### Does Xquik disable my webhook after repeated failures?
+
+No. Xquik never pauses or disables a webhook automatically.
+After 200 consecutive failures, `deliveryStatus` becomes `needs_attention`, and Xquik keeps retrying failed deliveries for up to 30 days.
+Call `POST /api/v1/webhooks/{id}/resume` once your endpoint recovers to flush waiting deliveries immediately.
+
+### How do I rotate a webhook secret without losing X alerts?
+
+Create a second webhook on `POST /api/v1/webhooks` for the same HTTPS endpoint to receive a new signing secret.
+Accept both old and new secrets in constant time while deduping by `streamEventId`, verify with `POST /api/v1/webhooks/{id}/test`, and delete the old webhook.
+
+### Do webhook delivery logs, tests, resumes, or replays consume credits?
+
+No. Every webhook management route, delivery inspection, test probe, resume call, and replay costs 0 credits.
+Only active monitors bill at 30 credits per monitor-hour.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Signature verification" icon="shield-check" href="/webhooks/verification">
+
+    Header specification, Express and Next.js handlers, and troubleshooting table.
+
+  </Card>
+  <Card title="Webhook idempotency" icon="copy-check" href="/webhooks/idempotency">
+
+    PostgreSQL inbox tables and Redis 30-day deduplication recipes.
+
+  </Card>
+  <Card title="List deliveries reference" icon="truck" href="/api-reference/webhooks/deliveries">
+
+    Query up to 10,000 delivery attempts, HTTP statuses, and failure reasons.
+
+  </Card>
+  <Card title="Replay events reference" icon="rotate-ccw" href="/api-reference/webhooks/replay">
+
+    Redeliver stored monitor events from any window within the past 30 days.
+
+  </Card>
+</CardGroup>
+
+</section>
