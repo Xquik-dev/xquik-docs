@@ -260,8 +260,9 @@ Pause monitors outside earnings or macro windows via `PATCH /api/v1/monitors/{id
 ## Verify HMAC signatures and deduplicate events atomically in Redis
 
 Xquik signs every webhook delivery over `<timestamp>.<nonce>.<rawBody>` and retries failed deliveries for up to 30 days.
-A quant execution worker must reject empty secrets, validate the 5-minute timestamp window, and claim nonce, `deliveryId`, and `streamEventId` in one atomic Redis Lua script.
-Checking three separate Redis commands across multiple pods creates race conditions during volatility bursts where two workers execute on the same tweet.
+Reject empty secrets, validate the 5-minute timestamp window, and claim keys plus enqueue via `XADD` in one Redis Lua script.
+Running `XADD` inside Lua prevents lost retries when Redis drops between key claiming and queueing.
+For `post.edited` events, read top-level `postId` before falling back to `data.id`.
 
 <CodeGroup>
 
@@ -284,6 +285,19 @@ if KEYS[2] ~= "" and redis.call("SET", KEYS[2], "1", "EX", ARGV[2], "NX") == fal
 end
 if KEYS[3] ~= "" and redis.call("SET", KEYS[3], "1", "EX", ARGV[2], "NX") == false then
   return "duplicate_event"
+end
+if KEYS[4] ~= "" then
+  redis.call(
+    "XADD",
+    KEYS[4],
+    "*",
+    "streamEventId",
+    ARGV[3],
+    "tweetId",
+    ARGV[4],
+    "eventType",
+    ARGV[5]
+  )
 end
 return "claimed"
 `;
@@ -329,6 +343,7 @@ app.post("/webhooks/xquik", express.raw({ type: "application/json" }), async (re
     eventType?: string;
     deliveryId?: string;
     streamEventId?: string;
+    postId?: string;
     data?: { id?: string; text?: string };
   };
 
@@ -341,15 +356,21 @@ app.post("/webhooks/xquik", express.raw({ type: "application/json" }), async (re
 
   const deliveryKey = isTest ? "" : `xquik:wh:${webhookId}:delivery:${payload.deliveryId}`;
   const eventKey = isTest ? "" : `xquik:event:${payload.streamEventId}`;
+  const streamKey = isTest ? "" : "quant:xquik:signals";
+  const tweetId = payload.postId ?? payload.data?.id ?? "";
 
   const outcome = await redis.eval(
     ATOMIC_CLAIM_LUA,
-    3,
+    4,
     nonceKey,
     deliveryKey,
     eventKey,
+    streamKey,
     String(NONCE_TTL_SECONDS),
     String(EVENT_TTL_SECONDS),
+    payload.streamEventId ?? "",
+    tweetId,
+    payload.eventType ?? "",
   );
 
   if (outcome === "replay_nonce") return res.status(401).send("Replayed nonce");
@@ -358,16 +379,6 @@ app.post("/webhooks/xquik", express.raw({ type: "application/json" }), async (re
   }
   if (isTest) return res.status(200).send("Test accepted");
 
-  await redis.xadd(
-    "quant:xquik:signals",
-    "*",
-    "streamEventId",
-    payload.streamEventId ?? "",
-    "tweetId",
-    payload.data?.id ?? "",
-    "eventType",
-    payload.eventType ?? "",
-  );
   return res.status(202).send("Queued");
 });
 ```
@@ -395,6 +406,19 @@ if KEYS[2] ~= "" and redis.call("SET", KEYS[2], "1", "EX", ARGV[2], "NX") == fal
 end
 if KEYS[3] ~= "" and redis.call("SET", KEYS[3], "1", "EX", ARGV[2], "NX") == false then
   return "duplicate_event"
+end
+if KEYS[4] ~= "" then
+  redis.call(
+    "XADD",
+    KEYS[4],
+    "*",
+    "streamEventId",
+    ARGV[3],
+    "tweetId",
+    ARGV[4],
+    "eventType",
+    ARGV[5]
+  )
 end
 return "claimed"
 """
@@ -441,13 +465,23 @@ def receive_signal():
         return ("Missing idempotency fields", 400)
 
     nonce_hash = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+    data = payload.get("data")
+    data_id = data.get("id") if isinstance(data, dict) else None
+    tweet_id = str(payload.get("postId") or data_id or "")
     outcome = claim_script(
         keys=[
             f"xquik:wh:{WEBHOOK_ID}:nonce:{nonce_hash}",
             "" if is_test else f"xquik:wh:{WEBHOOK_ID}:delivery:{delivery_id}",
             "" if is_test else f"xquik:event:{stream_event_id}",
+            "" if is_test else "quant:xquik:signals",
         ],
-        args=[NONCE_TTL_SECONDS, EVENT_TTL_SECONDS],
+        args=[
+            NONCE_TTL_SECONDS,
+            EVENT_TTL_SECONDS,
+            "" if is_test else stream_event_id,
+            tweet_id,
+            str(payload.get("eventType", "")),
+        ],
     )
     if outcome == "replay_nonce":
         return ("Replayed nonce", 401)
@@ -456,14 +490,6 @@ def receive_signal():
     if is_test:
         return ("Test accepted", 200)
 
-    rdb.xadd(
-        "quant:xquik:signals",
-        {
-            "streamEventId": stream_event_id,
-            "tweetId": str(payload.get("data", {}).get("id", "")),
-            "eventType": str(payload.get("eventType", "")),
-        },
-    )
     return ("Queued", 202)
 ```
 
@@ -520,7 +546,7 @@ Active billing includes unlimited matched events, 30-day event retention, SSE st
 ### Why run one atomic Redis Lua script for webhook event deduplication?
 
 Separate `EXISTS` and `SET` calls leave a concurrency window between multiple receiver pods.
-One Redis Lua script checks the 5-minute nonce and claims both `deliveryId` and `streamEventId` for 30 days atomically.
+One Redis Lua script checks the 5-minute nonce, claims `deliveryId` and `streamEventId` for 30 days, and runs `XADD` atomically.
 Duplicate retries then return `200` without emitting duplicate trading events.
 
 ### Does Xquik Radar consume credits for macro monitoring?

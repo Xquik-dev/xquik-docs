@@ -91,6 +91,7 @@ Every route below reads public X data without connecting an X account.
 | Connect instant Telegram alert chat | `POST /api/v1/webhooks/telegram`                        | 0 credits                   | `x-api-key` or OAuth bearer token                 |
 | List NFL and NCAAFB game IDs        | `GET /api/v1/x/sports/{league}/games`                   | 1 credit per call           | `x-api-key`, OAuth, guest `paid_reads`, MPP `402` |
 | Read live scoreboard and game clock | `GET /api/v1/x/sports/{league}/games/{id}`              | 1 credit per call           | `x-api-key`, OAuth, guest `paid_reads`, MPP `402` |
+| Read team and player box scores     | `GET /api/v1/x/sports/{league}/games/{id}/box-score`    | 1 credit per call           | `x-api-key`, OAuth, guest `paid_reads`, MPP `402` |
 | Read drive play-by-play with posts  | `GET /api/v1/x/sports/{league}/games/{id}/plays`        | 1 credit per call           | `x-api-key`, OAuth, guest `paid_reads`, MPP `402` |
 | Map NFL players to X usernames      | `GET /api/v1/x/sports/{league}/games/{id}/roster`       | 1 credit per call           | `x-api-key`, OAuth, guest `paid_reads`, MPP `402` |
 | Poll NFL player props and odds      | `GET /api/v1/x/sports/{league}/games/{id}/player-props` | 1 credit per call           | `x-api-key`, OAuth, guest `paid_reads`, MPP `402` |
@@ -286,7 +287,8 @@ For pre-kickoff NFL tracking, pause beat-reporter monitors after games finish us
 
 When a star player is ruled out 30 minutes before tip-off, multiple beat reporters post within seconds and retries can overlap across pods.
 Verify the raw-body HMAC signature with an empty-secret guard first.
-Then execute one atomic Redis Lua script to claim the 5-minute nonce and 30-day `deliveryId` and `streamEventId`.
+Then run one atomic Redis Lua script to claim the 5-minute nonce plus 30-day `deliveryId` and `streamEventId`.
+Running `XADD` inside that script stops retries from losing events if queueing fails.
 
 ```ts TypeScript
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
@@ -307,6 +309,21 @@ if KEYS[2] ~= "" and redis.call("SET", KEYS[2], "1", "EX", ARGV[2], "NX") == fal
 end
 if KEYS[3] ~= "" and redis.call("SET", KEYS[3], "1", "EX", ARGV[2], "NX") == false then
   return "duplicate_event"
+end
+if KEYS[4] ~= "" then
+  redis.call(
+    "XADD",
+    KEYS[4],
+    "*",
+    "streamEventId",
+    ARGV[3],
+    "occurredAt",
+    ARGV[4],
+    "tweetId",
+    ARGV[5],
+    "text",
+    ARGV[6]
+  )
 end
 return "claimed"
 `;
@@ -350,6 +367,7 @@ app.post("/webhooks/sports", express.raw({ type: "application/json" }), async (r
     deliveryId?: string;
     streamEventId?: string;
     occurredAt?: string;
+    postId?: string;
     data?: { id?: string; text?: string };
   };
   const isTest = event.eventType === "webhook.test";
@@ -360,12 +378,17 @@ app.post("/webhooks/sports", express.raw({ type: "application/json" }), async (r
   const nonceHash = createHash("sha256").update(nonce).digest("hex");
   const status = await redis.eval(
     CLAIM_WEBHOOK_LUA,
-    3,
+    4,
     `sports:wh:${webhookId}:nonce:${nonceHash}`,
     isTest ? "" : `sports:wh:${webhookId}:delivery:${event.deliveryId}`,
     isTest ? "" : `sports:event:${event.streamEventId}`,
+    isTest ? "" : "sports:injury:alerts",
     String(NONCE_TTL_SECONDS),
     String(EVENT_TTL_SECONDS),
+    event.streamEventId ?? "",
+    event.occurredAt ?? "",
+    event.postId ?? event.data?.id ?? "",
+    event.data?.text ?? "",
   );
 
   if (status === "replay_nonce") return res.status(401).send("Replayed nonce");
@@ -374,18 +397,6 @@ app.post("/webhooks/sports", express.raw({ type: "application/json" }), async (r
   }
   if (isTest) return res.status(200).send("Test accepted");
 
-  await redis.xadd(
-    "sports:injury:alerts",
-    "*",
-    "streamEventId",
-    event.streamEventId ?? "",
-    "occurredAt",
-    event.occurredAt ?? "",
-    "tweetId",
-    event.data?.id ?? "",
-    "text",
-    event.data?.text ?? "",
-  );
   return res.status(202).send("Queued");
 });
 ```
@@ -447,7 +458,7 @@ For paginated `/posts` or beat-reporter search without an account, fund an accou
 ### How do I avoid duplicate odds triggers during webhook retries?
 
 Verify `X-Xquik-Signature` with a non-empty secret guard first.
-Run one atomic Redis Lua script that claims `X-Xquik-Nonce` for 5 minutes and `deliveryId` and `streamEventId` for 30 days.
+Run one atomic Redis Lua script to claim `X-Xquik-Nonce`, `deliveryId`, and `streamEventId` and execute `XADD` together.
 Return `200` on duplicate deliveries so Xquik marks the delivery complete without re-triggering your pricing model.
 
 ### Do sports endpoints and beat-reporter monitors need a connected X account?
