@@ -1,0 +1,511 @@
+---
+title: "Twitter CRM, PostgreSQL, and webhook automation"
+sidebarTitle: "CRM & PostgreSQL"
+description: "Automate X (Twitter) CRM sync, PostgreSQL event storage, and approved DM workflows with Xquik webhooks, extractions, and compose at USD 0.15 per 1,000."
+keywords:
+  [
+    "twitter crm",
+    "export twitter ads to postgresql",
+    "auto dm twitter",
+    "auto dm message twitter",
+    "automated twitter messages",
+    "twitter automation",
+    "twitter automation software",
+    "twitter webhook",
+    "postgresql twitter scraper",
+    "hubspot twitter integration",
+    "salesforce twitter integration",
+    "twitter follower crm sync",
+    "twitter direct message api",
+    "twitter compose api",
+    "X API CRM automation",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build an event-driven X (Twitter) CRM pipeline backed by PostgreSQL, signed webhooks, bulk extractions, and approval-gated direct messages.
+You will persist webhook events atomically with `ON CONFLICT DO NOTHING`, sync follower snapshots into PostgreSQL, draft replies with Compose, and send idempotent DMs.
+Public reads, extractions, and 1-second monitors need only an API key or prepaid guest wallet.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) API and scraper per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups cost USD 0.00015 per credit, or USD 0.15 per 1,000 standard reads.
+PAYG top-ups start at USD 10 for 66,666 credits that never expire.
+Starter costs USD 20 a month for 140,000 credits (USD 0.143 per 1,000).
+Pro costs USD 99 for 770,000 credits (USD 0.129 per 1,000), and Business costs USD 199 for 1,670,000 (USD 0.119 per 1,000).
+Unused subscription credits carry over between billing periods.
+Analyzed posts cost 2 credits (USD 0.00030 PAYG), and X Articles cost 5 credits (USD 0.00075 PAYG).
+Compose draft generation on `POST /api/v1/compose` costs 1 credit per call when verified drafts return, and 0 credits when 0 drafts return.
+Compose planning and scoring cost 0 credits.
+Direct messages and standard write actions cost 10 credits per call (USD 0.0015 PAYG).
+Text-only tweets and replies cost 30 credits plus 2 credits per started MB of attached media.
+Active 1-second monitors and [unfollower tracking](/guides/twitter-unfollowers-tracker-api) monitors cost 30 credits per active monitor hour (720 credits per day).
+Invalid inputs, failed calls, empty filtered searches, cost estimates, polling, file exports, and webhook retries cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Create an API key in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and compare live speed on [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+<section>
+
+## CRM workflow architecture and December 2026 cost math
+
+Every CRM integration stays audit-safe when PostgreSQL holds stable X user IDs, webhook delivery keys, approval states, and write idempotency keys.
+
+| CRM workflow stage                | Xquik REST endpoint                   | PostgreSQL table or action      | Credit cost (PAYG)                |
+| --------------------------------- | ------------------------------------- | ------------------------------- | --------------------------------- |
+| Check credit balance and monitors | `GET /api/v1/account`                 | Preflight budget guard          | 0 credits                         |
+| Receive 1-second monitor event    | `POST /api/v1/webhooks`               | `webhook_inbox` atomic insert   | 30 credits/hr active monitor      |
+| Hydrate single tweet and author   | `GET /api/v1/x/tweets/{id}`           | Returns `{ tweet, author }`     | 1 credit per call                 |
+| Export qualified follower diff    | `POST /api/v1/extractions`            | Upsert `crm_x_contacts` on ID   | 1 credit per extracted follower   |
+| Filter and download CRM CSV       | `GET /api/v1/extractions/{id}/export` | `hasEmail`, `hideFake`, diffing | 0 credits                         |
+| Plan and score response draft     | `POST /api/v1/compose`                | Planning and scoring pass       | 0 credits                         |
+| Generate verified response draft  | `POST /api/v1/compose`                | Human approval queue            | 1 credit if drafts return, else 0 |
+| Send approved direct message      | `POST /api/v1/x/dm/{userId}`          | Persisted UUID v4 key           | 10 credits per call               |
+
+{"\n"}
+
+Compare December 2026 CRM sync costs between Xquik and Official X API pay-per-usage.
+Official X API bills USD 5.00 per 1,000 posts and USD 10.00 per 1,000 user reads, verified on 2026-12-21 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
+
+| Monthly CRM workload      | Official X API pay-per-usage | Xquik PAYG (USD 0.15/1k) | Xquik Business (USD 0.119/1k) |
+| ------------------------- | ---------------------------- | ------------------------ | ----------------------------- |
+| 10,000 follower profiles  | USD 100.00                   | USD 1.50                 | USD 1.19                      |
+| 100,000 follower profiles | USD 1,000.00                 | USD 15.00                | USD 11.92                     |
+| 100,000 mention tweets    | USD 500.00                   | USD 15.00                | USD 11.92                     |
+| 1,000 approved DMs        | Rate-limited X tier          | USD 1.50 (10,000 cr)     | USD 1.19 (10,000 cr)          |
+
+{"\n"}
+
+Create API keys and set `monthlyBudgetCredits` caps in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+The `/api/v1/api-keys` routes accept only dashboard sessions (`cookieSession`), never `x-api-key` and never MCP.
+Accountless read workers can use prepaid [guest wallets](/guides/guest-wallets) across all 93 eligible paid-read routes.
+Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` covers only the 21 fixed-price GET routes.
+
+</section>
+
+<section>
+
+## Step 1. Create PostgreSQL CRM and webhook tables
+
+Key contacts on X's immutable numeric `x_user_id` because usernames change.
+Store webhook `delivery_id` and `stream_event_id` with unique constraints so 30-day retries never create duplicate CRM records or duplicate messages.
+
+```sql schema.sql
+CREATE TABLE webhook_nonces (
+  webhook_id TEXT NOT NULL,
+  nonce_sha256 TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (webhook_id, nonce_sha256)
+);
+
+CREATE TABLE webhook_inbox (
+  webhook_id TEXT NOT NULL,
+  delivery_id TEXT NOT NULL,
+  stream_event_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  occurred_at TIMESTAMPTZ NOT NULL,
+  received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (webhook_id, delivery_id),
+  UNIQUE (stream_event_id)
+);
+
+CREATE TABLE crm_x_contacts (
+  x_user_id TEXT PRIMARY KEY,
+  username TEXT NOT NULL,
+  display_name TEXT,
+  followers_count BIGINT NOT NULL DEFAULT 0,
+  verified BOOLEAN NOT NULL DEFAULT false,
+  public_email TEXT,
+  last_synced_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE crm_outbound_messages (
+  id BIGSERIAL PRIMARY KEY,
+  recipient_x_user_id TEXT NOT NULL REFERENCES crm_x_contacts (x_user_id),
+  idempotency_key UUID NOT NULL UNIQUE,
+  draft_text TEXT NOT NULL,
+  approval_status TEXT NOT NULL CHECK (approval_status IN ('pending', 'approved', 'sent', 'failed')),
+  xquik_action_id TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+{"\n"}
+
+Index `crm_outbound_messages` by `approval_status` so workers pick up only rows a human reviewer approved.
+
+</section>
+
+<section>
+
+## Step 2. Verify webhooks and deduplicate atomically
+
+Verify `X-Xquik-Signature` over raw request bytes with an explicit empty-secret guard before writing to PostgreSQL or Redis.
+Claim `X-Xquik-Nonce` only after constant-time HMAC passes, handle `webhook.test` separately, and insert into `webhook_inbox` with `ON CONFLICT DO NOTHING`.
+
+<CodeGroup>
+
+```typescript postgres-webhook-receiver.ts
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import type { Pool } from "pg";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+
+export function verifyWebhookSignature(
+  rawBody: Buffer,
+  timestamp: string,
+  nonce: string,
+  signature: string,
+  secret: string,
+): boolean {
+  if (!secret || secret.trim() === "") return false;
+  if (!timestamp || !nonce || !signature.startsWith("sha256=")) return false;
+
+  const tsMs = Number(timestamp);
+  if (!Number.isSafeInteger(tsMs) || Math.abs(Date.now() - tsMs) > FIVE_MINUTES_MS) {
+    return false;
+  }
+
+  const prefix = Buffer.from(`${timestamp}.${nonce}.`, "utf8");
+  const digest = createHmac("sha256", secret).update(prefix).update(rawBody).digest("hex");
+  const expected = Buffer.from(`sha256=${digest}`, "utf8");
+  const received = Buffer.from(signature, "utf8");
+  return expected.length === received.length && timingSafeEqual(expected, received);
+}
+
+export async function ingestCrmWebhook(
+  pool: Pool,
+  webhookId: string,
+  secret: string,
+  rawBody: Buffer,
+  headers: Record<string, string | undefined>,
+): Promise<{ status: number; body: string }> {
+  const timestamp = headers["x-xquik-timestamp"] ?? "";
+  const nonce = headers["x-xquik-nonce"] ?? "";
+  const signature = headers["x-xquik-signature"] ?? "";
+
+  if (!verifyWebhookSignature(rawBody, timestamp, nonce, signature, secret)) {
+    return { status: 401, body: "Invalid signature" };
+  }
+
+  const nonceHash = createHash("sha256").update(nonce).digest("hex");
+  const nonceResult = await pool.query(
+    `INSERT INTO webhook_nonces (webhook_id, nonce_sha256, expires_at)
+     VALUES ($1, $2, now() + interval '5 minutes')
+     ON CONFLICT DO NOTHING
+     RETURNING nonce_sha256`,
+    [webhookId, nonceHash],
+  );
+  if (nonceResult.rowCount === 0) {
+    return { status: 401, body: "Replayed nonce" };
+  }
+
+  const event = JSON.parse(rawBody.toString("utf8")) as {
+    eventType?: string;
+    deliveryId?: string;
+    streamEventId?: string;
+    occurredAt?: string;
+  };
+  if (event.eventType === "webhook.test") {
+    return { status: 200, body: "Test accepted" };
+  }
+  if (!event.deliveryId || !event.streamEventId || !event.occurredAt) {
+    return { status: 400, body: "Missing idempotency fields" };
+  }
+
+  const inboxResult = await pool.query(
+    `INSERT INTO webhook_inbox (webhook_id, delivery_id, stream_event_id, event_type, occurred_at)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT DO NOTHING
+     RETURNING delivery_id`,
+    [webhookId, event.deliveryId, event.streamEventId, event.eventType ?? "", event.occurredAt],
+  );
+  if (inboxResult.rowCount === 0) {
+    return { status: 200, body: "Duplicate accepted" };
+  }
+
+  return { status: 202, body: "Queued for CRM enrichment" };
+}
+```
+
+```javascript Redis Lua atomic dedupe
+const THIRTY_DAYS_SECONDS = 30 * 24 * 60 * 60;
+const CLAIM_DELIVERY_AND_EVENT = `
+if redis.call("EXISTS", KEYS[1]) == 1 then return "duplicate_delivery" end
+if redis.call("EXISTS", KEYS[2]) == 1 then
+  redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
+  return "duplicate_event"
+end
+redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
+redis.call("SET", KEYS[2], "1", "EX", ARGV[1])
+return "process"
+`;
+
+export async function claimDeliveryAndEvent(redis, webhookId, deliveryId, streamEventId) {
+  return redis.eval(CLAIM_DELIVERY_AND_EVENT, {
+    keys: [`webhook:${webhookId}:delivery:${deliveryId}`, `event:${streamEventId}`],
+    arguments: [String(THIRTY_DAYS_SECONDS)],
+  });
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Return `200` or `202` within 10 seconds so Xquik marks the delivery accepted.
+Xquik retries failed deliveries for up to 30 days.
+
+</section>
+
+<section>
+
+## Step 3. Sync follower extractions and hydrate tweets
+
+Run `follower_explorer` extractions with `POST /api/v1/extractions` to upsert qualified contacts into PostgreSQL and export filtered CSVs for HubSpot or Salesforce.
+Always poll `GET /api/v1/extractions/{id}` for `"completed"`, `"failed"`, and `"canceled"`, and fetch up to `10000` rows per page.
+
+```typescript sync-crm-contacts.ts
+import { randomUUID } from "node:crypto";
+import type { Pool } from "pg";
+
+const API_BASE = "https://xquik.com/api/v1";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+
+export async function hydrateTweetAuthor(tweetId: string) {
+  const response = await fetch(`${API_BASE}/x/tweets/${encodeURIComponent(tweetId)}`, {
+    headers: { "x-api-key": API_KEY },
+  });
+  if (!response.ok) throw new Error(`Tweet lookup failed with HTTP ${response.status}`);
+  const { tweet, author } = (await response.json()) as {
+    tweet: { id: string; text: string };
+    author?: {
+      id: string;
+      username: string;
+      name?: string;
+      followers?: number;
+      verified?: boolean;
+    };
+  };
+  return { tweet, author };
+}
+
+export async function syncFollowersToPostgres(
+  pool: Pool,
+  targetUsername: string,
+  idempotencyKey = randomUUID(),
+) {
+  const estimateRes = await fetch(`${API_BASE}/extractions/estimate`, {
+    method: "POST",
+    headers: { "x-api-key": API_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ toolType: "follower_explorer", targetUsername }),
+  });
+  const estimate = (await estimateRes.json()) as { allowed?: boolean };
+  if (!estimate.allowed) throw new Error("Insufficient credits for follower extraction.");
+
+  const startRes = await fetch(`${API_BASE}/extractions`, {
+    method: "POST",
+    headers: {
+      "x-api-key": API_KEY,
+      "Idempotency-Key": idempotencyKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ toolType: "follower_explorer", targetUsername }),
+  });
+  const started = (await startRes.json()) as { id: string };
+
+  while (true) {
+    const statusRes = await fetch(`${API_BASE}/extractions/${started.id}?limit=1&wait=10`, {
+      headers: { "x-api-key": API_KEY },
+    });
+    const statusPage = (await statusRes.json()) as { job: { status: string } };
+    if (statusPage.job.status === "completed") break;
+    if (statusPage.job.status === "failed" || statusPage.job.status === "canceled") {
+      throw new Error(`Follower extraction ended with status ${statusPage.job.status}`);
+    }
+  }
+
+  let cursor: string | undefined;
+  do {
+    const params = new URLSearchParams({ limit: "10000" });
+    if (cursor) params.set("cursor", cursor);
+    const pageRes = await fetch(`${API_BASE}/extractions/${started.id}?${params.toString()}`, {
+      headers: { "x-api-key": API_KEY },
+    });
+    const page = (await pageRes.json()) as {
+      results: Array<{
+        xUserId?: string;
+        xUsername?: string;
+        xDisplayName?: string;
+        xFollowersCount?: number;
+        xVerified?: boolean;
+      }>;
+      hasMore?: boolean;
+      nextCursor?: string;
+    };
+
+    for (const row of page.results) {
+      if (!row.xUserId || !row.xUsername) continue;
+      await pool.query(
+        `INSERT INTO crm_x_contacts (x_user_id, username, display_name, followers_count, verified, last_synced_at)
+         VALUES ($1, $2, $3, $4, $5, now())
+         ON CONFLICT (x_user_id) DO UPDATE SET
+           username = EXCLUDED.username,
+           display_name = EXCLUDED.display_name,
+           followers_count = EXCLUDED.followers_count,
+           verified = EXCLUDED.verified,
+           last_synced_at = now()`,
+        [
+          row.xUserId,
+          row.xUsername,
+          row.xDisplayName ?? null,
+          row.xFollowersCount ?? 0,
+          row.xVerified ?? false,
+        ],
+      );
+    }
+    cursor = page.hasMore ? page.nextCursor : undefined;
+  } while (cursor);
+
+  return started.id;
+}
+```
+
+{"\n"}
+
+Download server-filtered CRM files via `GET /api/v1/extractions/{id}/export` with `format=csv`, `minFollowers=500`, `hasEmail=true`, `hideInactive=true`, and `hideFake=true` at 0 extra credits.
+Pass `compare` and `change=added` or `change=removed` to export only follower changes between runs.
+
+</section>
+
+<section>
+
+## Step 4. Draft replies and send approval-gated DMs
+
+Keep outbound messages under explicit human approval.
+Draft replies with `POST /api/v1/compose`.
+Compose draft generation costs 1 credit when verified drafts return and 0 credits when 0 drafts return.
+Compose planning and scoring cost 0 credits.
+Once a reviewer marks a row `approved` in `crm_outbound_messages`, send `POST /api/v1/x/dm/{userId}` with the persisted UUID v4 `Idempotency-Key`.
+
+```typescript send-approved-dm.ts
+const API_BASE = "https://xquik.com/api/v1";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+
+export async function sendApprovedDm(params: {
+  account: string;
+  recipientUserId: string;
+  text: string;
+  idempotencyKey: string;
+}) {
+  const response = await fetch(`${API_BASE}/x/dm/${encodeURIComponent(params.recipientUserId)}`, {
+    method: "POST",
+    headers: {
+      "x-api-key": API_KEY,
+      "Idempotency-Key": params.idempotencyKey,
+      Prefer: "wait=50",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      account: params.account,
+      text: params.text,
+    }),
+  });
+
+  let action = (await response.json()) as {
+    id: string;
+    status: string;
+    terminal: boolean;
+    safeToRetry?: boolean;
+    statusUrl?: string;
+    billing?: { chargedCredits?: string };
+  };
+
+  while (!action.terminal && action.statusUrl) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const pollRes = await fetch(`https://xquik.com${action.statusUrl}`, {
+      headers: { "x-api-key": API_KEY },
+    });
+    action = (await pollRes.json()) as typeof action;
+  }
+
+  return {
+    actionId: action.id,
+    status: action.status,
+    safeToRetry: action.safeToRetry ?? false,
+    chargedCredits: action.billing?.chargedCredits ?? "0",
+  };
+}
+```
+
+{"\n"}
+
+Generate a new UUID v4 key only when `terminal` is `true` and `safeToRetry` is `true`.
+Read [Direct message workflow](/guides/direct-message-workflow) for DM media attachment rules and `422 x_dm_not_allowed` handling.
+
+</section>
+
+<section>
+
+## Frequently asked questions
+
+### Why should CRM tables key X accounts on `x_user_id`?
+
+X usernames can change at any time while numeric `x_user_id` values stay permanent.
+Upserting on `x_user_id` keeps HubSpot, Salesforce, and PostgreSQL contact histories intact across handle renames.
+
+### Do CRM follower syncs and monitors need a connected X account?
+
+No. Public reads, follower extractions, and 1-second monitors need only an Xquik API key.
+Connected X accounts serve only posting and write actions such as sending approved DMs or replies.
+
+### How much do compose drafts, DMs, and unfollower tracking cost?
+
+Compose draft generation on `POST /api/v1/compose` costs 1 credit per call when verified drafts return, and 0 credits when 0 drafts return.
+Compose planning and scoring cost 0 credits.
+Direct messages cost 10 credits per call (USD 0.0015 PAYG).
+Active 1-second monitors and unfollower tracking monitors cost 30 credits per active monitor hour.
+
+### How can I enforce spend caps on CRM automation keys?
+
+Set `monthlyBudgetCredits` per key in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+The `/api/v1/api-keys` routes require a dashboard session (`cookieSession`), never `x-api-key` and never MCP.
+
+### Is there a free tier for Xquik CRM automation?
+
+No. Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+PAYG top-ups start at USD 10 for 66,666 credits that never expire, and invalid or empty calls cost 0 credits.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Follower export CRM" icon="users" href="/guides/follower-export-crm">
+
+    Review every CRM column mapping and server-side follower export filter.
+
+  </Card>
+  <Card title="Direct message workflow" icon="mail" href="/guides/direct-message-workflow">
+
+    Check DM media uploads, error codes, and approval patterns.
+
+  </Card>
+  <Card title="Webhook idempotency" icon="fingerprint" href="/webhooks/idempotency">
+
+    Verify 30-day retry deduplication with PostgreSQL and Redis Lua.
+
+  </Card>
+  <Card title="Pricing and billing" icon="coins" href="/guides/billing">
+
+    Compare PAYG top-ups, monthly plans, and per-operation credit rates.
+
+  </Card>
+</CardGroup>
+
+</section>
