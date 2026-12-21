@@ -924,14 +924,22 @@ Xquik offers no free tier on Apify, RapidAPI, or direct API plans.
 Writes return settled spend in `billing.chargedCredits` as a string.
 Undo-repost (`DELETE /api/v1/x/tweets/{id}/retweet`) targets the original post ID from `retweeted_tweet.id`.
 Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` covers only the 21 `x-payment-info` `GET` routes in OpenAPI, never `GET /api/v1/x/tweets/search` or timelines.
-Prepaid [guest wallets](/guides/guest-wallets) cover search, timelines, and eligible paid-read routes without an account.
+Prepaid [guest wallets](/guides/guest-wallets) cover all 93 public paid-read routes without an account, including search and timelines.
 Guest wallets cannot run writes.
-Guest wallet creation and top-ups require a unique UUID v4 `Idempotency-Key`.
+Save one UUID v4 `Idempotency-Key` before calling `POST /api/v1/guest-wallets`, and reuse that same key across retries.
 Store both `api_key` and `idempotency_key` as secrets because the idempotency key recovers the wallet API key.
 Standard write routes accept 1 to 255 visible ASCII characters without spaces.
 
 ```bash
-idempotency_key=$(uuidgen)
+KEY_FILE="prefect-guest-wallet.idempotency-key"
+if [ -s "$KEY_FILE" ]; then
+  idempotency_key=$(cat "$KEY_FILE")
+else
+  raw_uuid=$(uuidgen)
+  idempotency_key="${raw_uuid,,}"
+  printf '%s\n' "$idempotency_key" > "$KEY_FILE"
+fi
+
 response=$(curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
@@ -939,6 +947,82 @@ response=$(curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
 api_key=$(jq -r '.api_key' <<<"$response")
 checkout_url=$(jq -r '.checkout_url' <<<"$response")
 ```
+
+### Run idempotent extraction jobs inside Prefect tasks
+
+When a Prefect flow needs CSV, JSON, or XLSX follower or reply exports, persist a UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions`.
+Prefect task retries then replay the original job instead of starting duplicate runs.
+
+```python
+import asyncio
+import os
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+import httpx
+from prefect import flow, task
+
+
+@task(retries=3, retry_delay_seconds=10)
+async def create_extraction_job(
+    tool_type: str,
+    target_username: str,
+    results_limit: int,
+    key_path: Path,
+) -> dict[str, Any]:
+    if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+        idempotency_key = key_path.read_text(encoding="utf-8").strip()
+    else:
+        idempotency_key = str(uuid4())
+        key_path.write_text(f"{idempotency_key}\n", encoding="utf-8")
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(
+            "https://xquik.com/api/v1/extractions",
+            headers={
+                "x-api-key": os.environ["XQUIK_API_KEY"],
+                "Idempotency-Key": idempotency_key,
+            },
+            json={
+                "toolType": tool_type,
+                "targetUsername": target_username,
+                "resultsLimit": results_limit,
+            },
+        )
+        response.raise_for_status()
+        return response.json()
+
+
+@flow(name="Xquik Follower Export")
+async def export_followers_flow(target_username: str) -> str:
+    job = await create_extraction_job(
+        "follower_explorer",
+        target_username,
+        5000,
+        Path(f"{target_username}-export.idempotency-key"),
+    )
+    job_id = str(job["id"])
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        while True:
+            poll = await client.get(
+                f"https://xquik.com/api/v1/extractions/{job_id}",
+                params={"wait": "10", "limit": "1", "outputMode": "compact"},
+                headers={"x-api-key": os.environ["XQUIK_API_KEY"]},
+            )
+            poll.raise_for_status()
+            status = poll.json()["job"]["status"]
+            if status == "completed":
+                return job_id
+            if status in ("failed", "canceled"):
+                raise RuntimeError(f"Extraction {job_id} ended with status {status}")
+            await asyncio.sleep(2)
+```
+
+### Migrate Prefect flows from TwitterAPI.io
+
+TwitterAPI.io permanently discontinued its API service on 2026-12-19 and now returns HTTP `410` (`service_discontinued`).
+Replace retired TwitterAPI.io Python tasks with `prefect-xquik` or switch `httpx` base URLs to `https://xquik.com/api/v1` and rename `query` to `q`.
+Read the [TwitterAPI.io migration guide](/alternatives/twitterapi-io) for every route change.
 
 {"\n"}
 
@@ -1038,6 +1122,11 @@ Create it on the [API keys page](https://dashboard.xquik.com/en/api-keys) and st
 - [User Timeline API](/api-reference/x/user-tweets)
 - [Rate Limits](/guides/rate-limits)
 - [Error Handling](/guides/error-handling)
+- [Production Integration Checklist](/guides/x-api-integration-checklist)
+- [Extraction Workflow](/guides/extraction-workflow)
+- [Follower Export CRM](/guides/follower-export-crm)
+- [Tweet Replies Export](/guides/tweet-replies-export)
+- [TwitterAPI.io Migration Guide](/alternatives/twitterapi-io)
 - [Supabase X API guide](/guides/supabase)
 - [Convex X API guide](/guides/convex)
 - [Haystack RAG pipeline](/guides/haystack)

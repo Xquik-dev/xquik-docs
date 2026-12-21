@@ -114,12 +114,20 @@ Public reads need only an API key, while write actions and account-scoped routes
 Xquik offers no free tier on Apify, RapidAPI, or direct API plans.
 Writes report settled spend in `billing.chargedCredits` as a string.
 Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` covers only the 21 `x-payment-info` `GET` routes in OpenAPI, never `GET /api/v1/x/tweets/search` or timelines.
-Prepaid [guest wallets](/guides/guest-wallets) cover search, timelines, and eligible paid-read routes without an account. Guest wallets cannot run writes.
-Create a guest wallet with a UUID v4 `Idempotency-Key`.
+Prepaid [guest wallets](/guides/guest-wallets) cover all 93 paid-read routes without an account, including search and timelines.
+Guest wallets cannot run writes.
+Save a UUID v4 `Idempotency-Key` before calling `POST /api/v1/guest-wallets`, and reuse that same key across retries.
 Store both `api_key` and `idempotency_key` as secrets because the idempotency key recovers the wallet API key.
 
 ```bash
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+KEY_FILE="guest-wallet.idempotency-key"
+if [ -s "$KEY_FILE" ]; then
+  idempotency_key=$(cat "$KEY_FILE")
+else
+  idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$idempotency_key" > "$KEY_FILE"
+fi
+
 response=$(curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
@@ -127,6 +135,9 @@ response=$(curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
 api_key=$(jq -r '.api_key' <<<"$response")
 checkout_url=$(jq -r '.checkout_url' <<<"$response")
 ```
+
+Teams migrating from TwitterAPI.io should note it permanently discontinued its API on 2026-12-19 and now returns HTTP `410` (`service_discontinued`).
+See the [TwitterAPI.io migration guide](/alternatives/twitterapi-io) to swap `x-api-key` search and profile clients directly to Xquik.
 
 Check current plan terms in [Xquik billing](https://dashboard.xquik.com/en/billing) and [pricing docs](/guides/billing). Read endpoints allow 500 requests per second per account. Resource changes allow 6,000 requests per minute. Connected X actions allow 120 requests per minute.
 
@@ -678,21 +689,128 @@ Do not run Composio and Xquik mutations in parallel. That can duplicate tweets, 
 </Steps>
 
 Never claim success from an accepted request alone. Confirm the documented terminal response.
-Send a distinct `Idempotency-Key` of 1 to 255 visible ASCII characters without spaces on each write.
+Save a UUID v4 `Idempotency-Key` before each write, and reuse that same saved key across retries.
 
-```bash
+<CodeGroup>
+
+```bash cURL
+POST_KEY_FILE="cutover-post.idempotency-key"
+if [ -s "$POST_KEY_FILE" ]; then
+  POST_KEY=$(cat "$POST_KEY_FILE")
+else
+  POST_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$POST_KEY" > "$POST_KEY_FILE"
+fi
+
 curl -sS -X POST https://xquik.com/api/v1/x/tweets \
   -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Idempotency-Key: $POST_KEY" \
+  -H "Prefer: wait=50" \
   -H "Content-Type: application/json" \
   -d '{"account": "myxhandle", "text": "Cutover smoke post"}' | jq
 
+UNDO_KEY_FILE="cutover-undo-repost.idempotency-key"
+if [ -s "$UNDO_KEY_FILE" ]; then
+  UNDO_KEY=$(cat "$UNDO_KEY_FILE")
+else
+  UNDO_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$UNDO_KEY" > "$UNDO_KEY_FILE"
+fi
+
 curl -sS -X DELETE https://xquik.com/api/v1/x/tweets/1895432178065391234/retweet \
   -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Idempotency-Key: $UNDO_KEY" \
+  -H "Prefer: wait=50" \
   -H "Content-Type: application/json" \
   -d '{"account": "myxhandle"}' | jq
 ```
+
+```typescript TypeScript
+import { readFile, writeFile } from "node:fs/promises";
+
+async function loadOrSaveKey(path: string): Promise<string> {
+  try {
+    const saved = (await readFile(path, "utf8")).trim();
+    if (saved) return saved;
+  } catch {}
+  const fresh = crypto.randomUUID();
+  await writeFile(path, `${fresh}\n`, "utf8");
+  return fresh;
+}
+
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+const idempotencyKey = await loadOrSaveKey("cutover-post.idempotency-key");
+const submit = await fetch("https://xquik.com/api/v1/x/tweets", {
+  method: "POST",
+  headers: {
+    "x-api-key": apiKey,
+    "Idempotency-Key": idempotencyKey,
+    Prefer: "wait=50",
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({ account: "myxhandle", text: "Cutover smoke post" }),
+});
+
+let action = (await submit.json()) as {
+  id: string;
+  status: string;
+  terminal: boolean;
+  safeToRetry: boolean;
+  statusUrl?: string;
+  pollAfterMs?: number;
+  billing?: { chargedCredits: string };
+};
+
+while (!action.terminal && action.statusUrl) {
+  await new Promise((r) => setTimeout(r, action.pollAfterMs ?? 2000));
+  const poll = await fetch(`https://xquik.com${action.statusUrl}`, {
+    headers: { "x-api-key": apiKey },
+  });
+  action = await poll.json();
+}
+
+if (action.status !== "success" && action.safeToRetry) {
+  throw new Error("Safe to retry cutover write with a brand-new UUID v4 key.");
+}
+```
+
+```python Python
+import os
+import time
+from pathlib import Path
+from uuid import uuid4
+import httpx
+
+key_path = Path("cutover-post.idempotency-key")
+if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+    idempotency_key = key_path.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid4())
+    key_path.write_text(f"{idempotency_key}\n", encoding="utf-8")
+
+api_key = os.environ["XQUIK_API_KEY"]
+response = httpx.post(
+    "https://xquik.com/api/v1/x/tweets",
+    headers={
+        "x-api-key": api_key,
+        "Idempotency-Key": idempotency_key,
+        "Prefer": "wait=50",
+    },
+    json={"account": "myxhandle", "text": "Cutover smoke post"},
+    timeout=90.0,
+)
+action = response.json()
+
+while not action.get("terminal", True):
+    time.sleep((action.get("pollAfterMs") or 2000) / 1000)
+    action = httpx.get(
+        f"https://xquik.com{action['statusUrl']}",
+        headers={"x-api-key": api_key},
+        timeout=30.0,
+    ).json()
+```
+
+</CodeGroup>
 
 </section>
 
@@ -863,8 +981,14 @@ Disable Composio writes. Run one approved Xquik write, then confirm it.
 - [Xquik Tweet Search API](/api-reference/x/search-tweets)
 - [Xquik Followers API](/api-reference/x/followers)
 - [Xquik Error Handling](/guides/error-handling)
+- [Xquik Production Integration Checklist](/guides/x-api-integration-checklist)
+- [TwitterAPI.io Migration Guide](/alternatives/twitterapi-io)
 - [Twitter MCP servers compared](/alternatives/twitter-mcp-servers)
 - [Coding-agent MCP setup](/mcp/coding-agents)
+- [CrewAI Twitter MCP guide](/guides/crewai)
+- [LangChain and LangGraph guide](/guides/langchain)
+- [Pydantic AI Twitter guide](/guides/pydantic-ai)
+- [Microsoft Agent Framework guide](/guides/microsoft-agent-framework)
 - [Supabase X API guide](/guides/supabase)
 - [Convex X API guide](/guides/convex)
 - [Prefect pipeline guide](/guides/prefect)

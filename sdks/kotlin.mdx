@@ -29,7 +29,7 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 Use the Xquik Kotlin SDK for typed JVM models, builders, and async calls.
 It fits Ktor services, Spring workers, queue consumers, and scheduled tasks.
 Public tweet search, user lookups, replies, and follower exports need no X developer account or connected X account.
-Connected X accounts serve only posting and write actions.
+Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
 Xquik is the cheapest X (Twitter) API service.
 Reads cost 1 credit per unique, delivered, filter-matching result, or USD 0.00015 on PAYG (USD 0.15 per 1,000).
 Empty, failed, and filtered calls cost 0 credits.
@@ -115,17 +115,25 @@ val client = XTwitterScraperOkHttpClient.fromEnv()
 ```
 
 `fromEnv()` reads `X_TWITTER_SCRAPER_API_KEY`, `X_TWITTER_SCRAPER_BEARER_TOKEN`, and `X_TWITTER_SCRAPER_BASE_URL`.
-Public reads need only an Xquik API key or prepaid guest wallet.
-Connected X accounts serve only posting and write actions, never read requests.
+Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
+Accountless read pipelines can also pass a prepaid guest wallet bearer token.
 
 ### Accountless guest wallets and MPP
 
-Prepaid [guest wallets](/guides/guest-wallets) cover tweet search, timelines, and eligible paid-read routes without an Xquik account.
+Prepaid [guest wallets](/guides/guest-wallets) cover all 93 eligible paid-read routes without an Xquik account.
+That catalog includes tweet search, timelines, followers, and replies.
 Ask the user to confirm USD 10 to 250 first.
-Send a unique UUID v4 `Idempotency-Key` generated with `$(uuidgen)` to `POST /api/v1/guest-wallets`.
+Save a UUID v4 `Idempotency-Key` before calling `POST /api/v1/guest-wallets`, and reuse that same key across retries.
 
 ```bash
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+KEY_FILE="guest-wallet.idempotency-key"
+if [ -s "$KEY_FILE" ]; then
+  idempotency_key=$(cat "$KEY_FILE")
+else
+  idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$idempotency_key" > "$KEY_FILE"
+fi
+
 curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
@@ -137,7 +145,8 @@ Poll `GET /api/v1/guest-wallets/status` until `usable` is `true`, then pass the 
 
 {"\n"}
 
-Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` payments cover only the 21 fixed-price `x-payment-info` GET routes, such as `GET /api/v1/x/tweets/{id}`, `GET /api/v1/x/users/{id}`, `GET /api/v1/x/followers/check`, `GET /api/v1/x/trends`, and `GET /api/v1/x/articles/{tweetId}`.
+Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` payments cover only the 21 fixed-price `x-payment-info` GET routes in `openapi.yaml`.
+Examples include `GET /api/v1/x/tweets/{id}`, `GET /api/v1/x/users/{id}`, `GET /api/v1/x/followers/check`, `GET /api/v1/x/trends`, and `GET /api/v1/x/articles/{tweetId}`.
 Direct MPP never covers `GET /api/v1/x/tweets/search` or timelines.
 Use a prepaid guest wallet or an account API key for search and timelines.
 
@@ -328,6 +337,132 @@ The cost is 1 credit per reply extracted or returned.
 
 <section>
 
+## Run idempotent writes and poll status
+
+Every X write action requires a connected X account and a saved UUID v4 `Idempotency-Key`.
+Persist the key before sending `POST /api/v1/x/tweets`, and reuse that same key across network retries.
+Poll `GET /api/v1/x/write-actions/{id}` while `terminal` is `false`.
+
+```kotlin
+import com.fasterxml.jackson.databind.ObjectMapper
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.UUID
+
+val apiKey = System.getenv("X_TWITTER_SCRAPER_API_KEY") ?: error("Missing X_TWITTER_SCRAPER_API_KEY")
+val keyFile = Path.of("tweet-publish.idempotency-key")
+val idempotencyKey =
+    if (Files.exists(keyFile) && Files.size(keyFile) > 0) {
+        Files.readString(keyFile).trim()
+    } else {
+        UUID.randomUUID().toString().also { Files.writeString(keyFile, it) }
+    }
+
+val http = HttpClient.newHttpClient()
+val mapper = ObjectMapper()
+val payload = mapper.writeValueAsString(
+    mapOf("account" to "myxhandle", "text" to "Kotlin SDK release verified.")
+)
+
+val submit = HttpRequest.newBuilder(URI.create("https://xquik.com/api/v1/x/tweets"))
+    .header("x-api-key", apiKey)
+    .header("Idempotency-Key", idempotencyKey)
+    .header("Prefer", "wait=50")
+    .header("Content-Type", "application/json")
+    .POST(HttpRequest.BodyPublishers.ofString(payload))
+    .build()
+
+var action = mapper.readTree(http.send(submit, HttpResponse.BodyHandlers.ofString()).body())
+while (action.path("terminal").asBoolean(true).not()) {
+    Thread.sleep(action.path("pollAfterMs").asLong(2000L))
+    val pollReq = HttpRequest.newBuilder(URI.create("https://xquik.com${action.path("statusUrl").asText()}"))
+        .header("x-api-key", apiKey)
+        .GET()
+        .build()
+    action = mapper.readTree(http.send(pollReq, HttpResponse.BodyHandlers.ofString()).body())
+}
+
+println(
+    mapper.writeValueAsString(
+        mapOf(
+            "id" to action.path("id").asText(),
+            "status" to action.path("status").asText(),
+            "safeToRetry" to action.path("safeToRetry").asBoolean(false),
+            "chargedCredits" to action.path("billing").path("chargedCredits").asText(),
+        )
+    )
+)
+```
+
+Create a brand-new UUID v4 key only when `terminal` is `true` and `safeToRetry` is `true`.
+
+</section>
+
+<section>
+
+## Verify signed webhooks in Kotlin
+
+Xquik signs monitor deliveries with `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature`.
+Verify the raw request body with HMAC-SHA256 before parsing JSON or deduplicating `deliveryId` and `streamEventId`.
+
+```kotlin
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+import kotlin.math.abs
+
+private const val REPLAY_WINDOW_MS = 300_000L
+private val seenNonces = ConcurrentHashMap<String, Long>()
+
+fun verifyXquikWebhook(
+    rawBody: ByteArray,
+    timestampHeader: String,
+    nonce: String,
+    signatureHeader: String,
+    secret: String,
+): Boolean {
+    val ts = timestampHeader.toLongOrNull() ?: return false
+    val now = System.currentTimeMillis()
+    if (nonce.isBlank() || abs(now - ts) > REPLAY_WINDOW_MS) return false
+    if (!signatureHeader.startsWith("sha256=")) return false
+
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256"))
+    mac.update("$timestampHeader.$nonce.".toByteArray(StandardCharsets.UTF_8))
+    val expectedHex = mac.doFinal(rawBody).joinToString("") { "%02x".format(it) }
+    val expectedBytes = "sha256=$expectedHex".toByteArray(StandardCharsets.UTF_8)
+    val actualBytes = signatureHeader.toByteArray(StandardCharsets.UTF_8)
+    if (!MessageDigest.isEqual(expectedBytes, actualBytes)) return false
+
+    seenNonces.entries.removeIf { it.value <= now }
+    return seenNonces.putIfAbsent(nonce, now + REPLAY_WINDOW_MS) == null
+}
+```
+
+Persist nonces, `deliveryId`, and `streamEventId` in Redis or Postgres across multi-instance JVM deployments.
+
+</section>
+
+<section>
+
+## Migrate from TwitterAPI.io in Kotlin
+
+TwitterAPI.io permanently discontinued its API service on 2026-12-19 and now returns HTTP `410` (`service_discontinued`).
+Both APIs authenticate with `x-api-key` and paginate through `has_next_page`, `next_cursor`, and `cursor`.
+Swap the host from `https://api.twitterapi.io` to `https://xquik.com/api/v1`, or adopt the typed Kotlin SDK directly.
+Rename search parameter `query` to `q` (`TweetSearchParams.builder().q(...)`) and move user or tweet IDs into path parameters.
+Read the [TwitterAPI.io migration guide](/alternatives/twitterapi-io) for the complete endpoint table.
+
+</section>
+
+<section>
+
 ## Error handling
 
 The Kotlin SDK shares the Java SDK exception hierarchy under `XTwitterScraperException`.
@@ -400,6 +535,11 @@ Starter is USD 20 (140,000 credits), Pro is USD 99 (770,000), and Business is US
 - [Pricing & Billing](/guides/billing)
 - [Rate Limits](/guides/rate-limits)
 - [Error Handling](/guides/error-handling)
+- [Production Integration Checklist](/guides/x-api-integration-checklist)
+- [Extraction Workflow](/guides/extraction-workflow)
+- [Tweet Replies Export](/guides/tweet-replies-export)
+- [Brand Monitoring Workflow](/guides/brand-monitoring-workflow)
+- [TwitterAPI.io Migration Guide](/alternatives/twitterapi-io)
 - [Search Tweets](/api-reference/x/search-tweets)
 - [Create Tweet](/api-reference/x-write/create-tweet)
 - [Get Write Action Status](/api-reference/x-write/get-write-action-status)
