@@ -71,7 +71,7 @@ function isStub(period: Period): boolean {
 
 function archivePage(period: Period): string {
   const title = `Xquik changelog for ${period.label} X (Twitter) API`;
-  const description = `What changed in Xquik in ${period.label}, across the X (Twitter) REST API, MCP server, SDKs, tweet search, follower exports, monitors, webhooks & extractions.`;
+  const description = `What changed in Xquik in ${period.label} across the X (Twitter) REST API, MCP server, SDKs, tweet search, follower exports, monitors, webhooks and extractions.`;
   return [
     "---",
     `title: "${title}"`,
