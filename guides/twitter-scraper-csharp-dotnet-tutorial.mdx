@@ -96,7 +96,6 @@ Register `XTwitterScraperClient` as a singleton in `Program.cs` so all workers r
 Check your balance with `client.Account.Retrieve()` at 0 credits during startup verification.
 
 ```csharp Program.cs
-using System.Text.Json;
 using XTwitterScraper;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
@@ -125,9 +124,13 @@ app.MapGet("/health/xquik", async (XTwitterScraperClient client, CancellationTok
         hourlyBurn = account.MonitorBilling.ActiveHourlyBurn,
     });
 });
+
+app.MapXquikWebhook();
+app.Run();
 ```
 
 Calling `/health/xquik` prints your current `plan`, `balance`, `monitorsUsed`, and `hourlyBurn` JSON fields without spending credits.
+`app.MapXquikWebhook()` registers the signed receiver from Step 5 before `app.Run()` starts the server.
 
 </section>
 
@@ -140,8 +143,10 @@ Pass `FromUser`, `SinceTime`, `UntilTime`, and `MinFaves` so Xquik filters out l
 
 {"\n"}
 
-Keep `Q`, filters, `QueryType`, and `Limit` unchanged whenever you pass `page.NextCursor` back as `Cursor`.
-In `XTwitterScraper` `0.6.2+`, engagement counts such as `LikeCount`, `ReplyCount`, and `ViewCount` are non-nullable `long` properties.
+Keep `Q`, filters, `QueryType`, `Limit`, and `sinceId` unchanged whenever you pass `page.NextCursor` back as `Cursor`.
+The exporter persists `cursor`, `sinceId`, and seen IDs after each page to `xquik-search.checkpoint.json` and appends rows without truncating files.
+Restarts resume from the saved cursor or stop at `sinceId` so earlier pages are never read or billed twice.
+In `XTwitterScraper` `0.6.2`, `LikeCount`, `ReplyCount`, and `ViewCount` are non-nullable `long` properties.
 
 ```csharp TweetSearchExporter.cs
 using System.Text.Json;
@@ -166,6 +171,14 @@ public sealed class TweetSearchExporter(XTwitterScraperClient client)
         "next_cursor",
     ];
 
+    private sealed record SearchCheckpoint(
+        string? Cursor,
+        string? ActiveSinceId,
+        string? SinceId,
+        string? PendingNewestId,
+        List<string> SeenIds
+    );
+
     public async Task<int> ExportAsync(
         string query,
         string? fromUser,
@@ -173,45 +186,88 @@ public sealed class TweetSearchExporter(XTwitterScraperClient client)
         string? untilTime,
         long? minFaves,
         int maxPages,
+        string checkpointPath = "xquik-search.checkpoint.json",
         CancellationToken ct = default
     )
     {
-        string? cursor = null;
+        SearchCheckpoint state = await LoadCheckpointAsync(checkpointPath, ct);
+        string? cursor = state.Cursor;
+        string? activeSinceId = cursor is not null ? state.ActiveSinceId : state.SinceId;
+        string? pendingNewestId = state.PendingNewestId;
         HashSet<string> seenCursors = new(StringComparer.Ordinal);
-        HashSet<string> seenTweetIds = new(StringComparer.Ordinal);
+        if (!string.IsNullOrEmpty(cursor))
+        {
+            seenCursors.Add(cursor);
+        }
+        HashSet<string> seenTweetIds = new(state.SeenIds, StringComparer.Ordinal);
         int written = 0;
 
-        using StreamWriter jsonlWriter = File.CreateText("xquik-search.jsonl");
-        using StreamWriter csvWriter = File.CreateText("xquik-search.csv");
-        await WriteCsvRowAsync(csvWriter, Headers);
+        string jsonlPath = "xquik-search.jsonl";
+        string csvPath = "xquik-search.csv";
+        bool writeCsvHeader = !File.Exists(csvPath) || new FileInfo(csvPath).Length == 0;
+
+        using StreamWriter jsonlWriter = new(jsonlPath, append: true);
+        using StreamWriter csvWriter = new(csvPath, append: true);
+        if (writeCsvHeader)
+        {
+            await WriteCsvRowAsync(csvWriter, Headers);
+        }
 
         for (int pageIndex = 0; pageIndex < maxPages; pageIndex++)
         {
-            PaginatedTweets page = await client.X.Tweets.Search(
-                new TweetSearchParams
-                {
-                    Q = query,
-                    FromUser = fromUser,
-                    SinceTime = sinceTime,
-                    UntilTime = untilTime,
-                    MinFaves = minFaves,
-                    QueryType = QueryType.Latest,
-                    Limit = 50,
-                    Cursor = cursor,
-                },
-                ct
-            );
+            Dictionary<string, JsonElement> extraQuery = new();
+            if (!string.IsNullOrEmpty(activeSinceId))
+            {
+                extraQuery["sinceId"] = JsonSerializer.SerializeToElement(activeSinceId);
+            }
+
+            TweetSearchParams searchParams = new(
+                new Dictionary<string, JsonElement>(),
+                extraQuery
+            )
+            {
+                Q = query,
+                FromUser = fromUser,
+                SinceTime = sinceTime,
+                UntilTime = untilTime,
+                MinFaves = minFaves,
+                QueryType = QueryType.Latest,
+                Limit = 50,
+                Cursor = cursor,
+            };
+
+            PaginatedTweets page = await client.X.Tweets.Search(searchParams, ct);
 
             string? nextCursor =
                 page.HasNextPage && !string.IsNullOrEmpty(page.NextCursor)
                     ? page.NextCursor
                     : null;
 
+            bool reachedKnownId = false;
+            int pageNewRows = 0;
+
             foreach (SearchTweet tweet in page.Tweets)
             {
+                if (
+                    !string.IsNullOrEmpty(activeSinceId)
+                    && CompareSnowflakeIds(tweet.ID, activeSinceId) <= 0
+                )
+                {
+                    reachedKnownId = true;
+                    break;
+                }
+
                 if (!seenTweetIds.Add(tweet.ID))
                 {
                     continue;
+                }
+
+                if (
+                    pendingNewestId is null
+                    || CompareSnowflakeIds(tweet.ID, pendingNewestId) > 0
+                )
+                {
+                    pendingNewestId = tweet.ID;
                 }
 
                 Dictionary<string, object?> row = new()
@@ -232,16 +288,77 @@ public sealed class TweetSearchExporter(XTwitterScraperClient client)
                 await jsonlWriter.WriteLineAsync(JsonSerializer.Serialize(row));
                 await WriteCsvRowAsync(csvWriter, Headers.Select(key => row[key]));
                 written++;
+                pageNewRows++;
             }
 
-            if (nextCursor is null || !seenCursors.Add(nextCursor))
+            await jsonlWriter.FlushAsync(ct);
+            await csvWriter.FlushAsync(ct);
+
+            if (page.Tweets.Count > 0 && pageNewRows == 0)
             {
+                reachedKnownId = true;
+            }
+
+            bool finished =
+                reachedKnownId || nextCursor is null || !seenCursors.Add(nextCursor);
+            if (finished)
+            {
+                string? nextSinceId = pendingNewestId ?? state.SinceId;
+                await SaveCheckpointAsync(
+                    checkpointPath,
+                    new SearchCheckpoint(null, null, nextSinceId, null, [.. seenTweetIds]),
+                    ct
+                );
                 break;
             }
+
             cursor = nextCursor;
+            await SaveCheckpointAsync(
+                checkpointPath,
+                new SearchCheckpoint(
+                    cursor,
+                    activeSinceId,
+                    state.SinceId,
+                    pendingNewestId,
+                    [.. seenTweetIds]
+                ),
+                ct
+            );
         }
 
         return written;
+    }
+
+    private static int CompareSnowflakeIds(string left, string right)
+    {
+        int lengthDiff = left.Length.CompareTo(right.Length);
+        return lengthDiff != 0 ? lengthDiff : string.CompareOrdinal(left, right);
+    }
+
+    private static async Task<SearchCheckpoint> LoadCheckpointAsync(
+        string path,
+        CancellationToken ct
+    )
+    {
+        if (!File.Exists(path))
+        {
+            return new SearchCheckpoint(null, null, null, null, []);
+        }
+
+        string json = await File.ReadAllTextAsync(path, ct);
+        return JsonSerializer.Deserialize<SearchCheckpoint>(json)
+            ?? new SearchCheckpoint(null, null, null, null, []);
+    }
+
+    private static async Task SaveCheckpointAsync(
+        string path,
+        SearchCheckpoint state,
+        CancellationToken ct
+    )
+    {
+        string tempPath = $"{path}.tmp";
+        await File.WriteAllTextAsync(tempPath, JsonSerializer.Serialize(state), ct);
+        File.Move(tempPath, path, overwrite: true);
     }
 
     private static Task WriteCsvRowAsync(StreamWriter writer, IEnumerable<object?> values)
@@ -264,7 +381,7 @@ Read [C# tweet search](/sdks/csharp-tweet-search) for every filter parameter and
 ## Step 3. Hydrate batch profiles and scrape user timelines in .NET
 
 Call `client.X.Users.RetrieveBatch` to hydrate up to 100 profiles per call using comma-separated numeric user IDs.
-`UserRetrieveBatchParams.Ids` is a required property, and `UserRetrieveBatchResponse` exposes `Users`, `NotFoundIDs`, and `SuspendedIDs`.
+In `XTwitterScraper` `0.6.2`, `UserRetrieveBatchParams.Ids` is required, and `UserRetrieveBatchResponse` exposes `Users`, `UnavailableIds`, and `UnprocessedIds`.
 
 {"\n"}
 
@@ -280,6 +397,7 @@ public sealed class TwitterProfileService(XTwitterScraperClient client)
 {
     public async Task<List<UserProfile>> HydrateProfilesAsync(
         IEnumerable<string> numericUserIds,
+        long minFollowers = 0,
         CancellationToken ct = default
     )
     {
@@ -291,12 +409,13 @@ public sealed class TwitterProfileService(XTwitterScraperClient client)
                 new UserRetrieveBatchParams
                 {
                     Ids = string.Join(",", batch),
-                    MinFollowers = 100,
                 },
                 ct
             );
 
-            profiles.AddRange(response.Users);
+            profiles.AddRange(
+                response.Users.Where(user => (user.Followers ?? 0) >= minFollowers)
+            );
         }
 
         return profiles;
@@ -359,8 +478,9 @@ Call `client.Extractions.EstimateCost` at 0 credits first and confirm `estimate.
 
 {"\n"}
 
-In `XTwitterScraper` `0.7+`, `client.Extractions.Run` returns a union unwrapped with `TryPickStarted(out ExtractionStarted? job)`.
-In `XTwitterScraper` `0.6.2`, `ExtractionRunResponse` exposes `job.ID` directly and polls without `Wait`.
+In `XTwitterScraper` `0.6.2`, `client.Extractions.Run` returns `ExtractionRunResponse` with `job.ID` directly.
+Save `idempotencyKey` and `job.ID` to a checkpoint file so a restart resumes polling instead of starting another billed job.
+Send `Idempotency-Key` through `ExtractionRunParams` raw header data so retried creation requests return the same job.
 When polling `client.Extractions.Retrieve`, read `statusPage.Job.TryGetValue("status", out JsonElement statusValue)` and check `"completed"`, `"failed"`, and `"canceled"`.
 Stream stored rows with `Limit` up to `10000`, then save free CSV, JSON, and XLSX files with `ExportResults`.
 
@@ -372,46 +492,75 @@ using XTwitterScraper.Models.Extractions;
 
 public sealed class TwitterExtractionRunner(XTwitterScraperClient client)
 {
-    public async Task RunExportAsync(string searchQuery, long resultsLimit, CancellationToken ct = default)
+    private sealed record ExtractionCheckpoint(string IdempotencyKey, string? JobId);
+
+    public async Task RunExportAsync(
+        string searchQuery,
+        long resultsLimit,
+        string checkpointPath = "xquik-extraction.checkpoint.json",
+        CancellationToken ct = default
+    )
     {
-        ExtractionEstimateCostResponse estimate = await client.Extractions.EstimateCost(
-            new ExtractionEstimateCostParams
-            {
-                ToolType = ExtractionEstimateCostParamsToolType.TweetSearchExtractor,
-                SearchQuery = searchQuery,
-                ResultsLimit = resultsLimit,
-            },
-            ct
-        );
+        ExtractionCheckpoint? state = await LoadCheckpointAsync(checkpointPath, ct);
+        string? jobId = state?.JobId;
 
-        if (!estimate.Allowed)
+        if (string.IsNullOrEmpty(jobId))
         {
-            throw new InvalidOperationException(
-                $"Insufficient credits: need {estimate.CreditsRequired}, have {estimate.CreditsAvailable}."
+            ExtractionEstimateCostResponse estimate = await client.Extractions.EstimateCost(
+                new ExtractionEstimateCostParams
+                {
+                    ToolType = ExtractionEstimateCostParamsToolType.TweetSearchExtractor,
+                    SearchQuery = searchQuery,
+                    ResultsLimit = resultsLimit,
+                },
+                ct
             );
-        }
 
-        ExtractionRunResponse runResponse = await client.Extractions.Run(
-            new ExtractionRunParams
+            if (!estimate.Allowed)
+            {
+                throw new InvalidOperationException(
+                    $"Insufficient credits: need {estimate.CreditsRequired}, have {estimate.CreditsAvailable}."
+                );
+            }
+
+            string idempotencyKey = string.IsNullOrEmpty(state?.IdempotencyKey)
+                ? Guid.NewGuid().ToString("D")
+                : state.IdempotencyKey;
+            await SaveCheckpointAsync(
+                checkpointPath,
+                new ExtractionCheckpoint(idempotencyKey, null),
+                ct
+            );
+
+            ExtractionRunParams runParams = new(
+                new Dictionary<string, JsonElement>
+                {
+                    ["Idempotency-Key"] = JsonSerializer.SerializeToElement(idempotencyKey),
+                },
+                new Dictionary<string, JsonElement>(),
+                new Dictionary<string, JsonElement>()
+            )
             {
                 ToolType = ExtractionRunParamsToolType.TweetSearchExtractor,
                 SearchQuery = searchQuery,
                 ResultsLimit = resultsLimit,
-            },
-            ct
-        );
+            };
 
-        if (!runResponse.TryPickStarted(out ExtractionStarted? job))
-        {
-            throw new InvalidOperationException("Expected a started extraction job.");
+            ExtractionRunResponse job = await client.Extractions.Run(runParams, ct);
+            jobId = job.ID;
+            await SaveCheckpointAsync(
+                checkpointPath,
+                new ExtractionCheckpoint(idempotencyKey, jobId),
+                ct
+            );
         }
 
         bool completed = false;
         for (int attempt = 0; attempt < 120; attempt++)
         {
             ExtractionRetrieveResponse statusPage = await client.Extractions.Retrieve(
-                job.ID,
-                new ExtractionRetrieveParams { Limit = 1, Wait = 10 },
+                jobId,
+                new ExtractionRetrieveParams { Limit = 1 },
                 ct
             );
 
@@ -430,25 +579,24 @@ public sealed class TwitterExtractionRunner(XTwitterScraperClient client)
                 string reason = statusPage.Job.TryGetValue("errorMessage", out JsonElement errValue)
                     ? errValue.GetString() ?? "unknown error"
                     : "unknown error";
-                throw new InvalidOperationException($"Extraction {job.ID} ended as {status} ({reason}).");
+                throw new InvalidOperationException($"Extraction {jobId} ended as {status} ({reason}).");
             }
 
-            int delayMs = (int)(statusPage.PollAfterMs ?? 5000);
-            await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(delayMs, 1000)), ct);
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
         }
 
         if (!completed)
         {
-            throw new TimeoutException($"Extraction {job.ID} did not complete in time.");
+            throw new TimeoutException($"Extraction {jobId} did not complete in time.");
         }
 
         string? cursor = null;
-        using (StreamWriter writer = File.CreateText($"extraction-{job.ID}.jsonl"))
+        using (StreamWriter writer = File.CreateText($"extraction-{jobId}.jsonl"))
         {
             do
             {
                 ExtractionRetrieveResponse page = await client.Extractions.Retrieve(
-                    job.ID,
+                    jobId,
                     new ExtractionRetrieveParams { Cursor = cursor, Limit = 10000 },
                     ct
                 );
@@ -463,26 +611,55 @@ public sealed class TwitterExtractionRunner(XTwitterScraperClient client)
         }
 
         using HttpResponse csvResponse = await client.Extractions.ExportResults(
-            job.ID,
+            jobId,
             new ExtractionExportResultsParams { Format = Format.Csv },
             ct
         );
-        await File.WriteAllTextAsync($"extraction-{job.ID}.csv", await csvResponse.ReadAsString(), ct);
+        await File.WriteAllTextAsync($"extraction-{jobId}.csv", await csvResponse.ReadAsString(), ct);
 
         using HttpResponse xlsxResponse = await client.Extractions.ExportResults(
-            job.ID,
+            jobId,
             new ExtractionExportResultsParams { Format = Format.Xlsx },
             ct
         );
         using Stream xlsxStream = await xlsxResponse.ReadAsStream();
-        using FileStream xlsxFile = File.Create($"extraction-{job.ID}.xlsx");
+        using FileStream xlsxFile = File.Create($"extraction-{jobId}.xlsx");
         await xlsxStream.CopyToAsync(xlsxFile, ct);
+
+        if (File.Exists(checkpointPath))
+        {
+            File.Delete(checkpointPath);
+        }
+    }
+
+    private static async Task<ExtractionCheckpoint?> LoadCheckpointAsync(
+        string path,
+        CancellationToken ct
+    )
+    {
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+
+        string json = await File.ReadAllTextAsync(path, ct);
+        return JsonSerializer.Deserialize<ExtractionCheckpoint>(json);
+    }
+
+    private static async Task SaveCheckpointAsync(
+        string path,
+        ExtractionCheckpoint state,
+        CancellationToken ct
+    )
+    {
+        string tempPath = $"{path}.tmp";
+        await File.WriteAllTextAsync(tempPath, JsonSerializer.Serialize(state), ct);
+        File.Move(tempPath, path, overwrite: true);
     }
 }
 ```
 
-Save `job.ID` before polling so a worker restart resumes with `client.Extractions.Retrieve` without restarting the extraction.
-When calling `POST /api/v1/extractions` directly or through a delegating `HttpMessageHandler`, send a UUID v4 `Idempotency-Key` header on retries.
+The runner persists `idempotencyKey` before `Run` and saves `job.ID` before polling so restarts never create duplicate jobs.
 For follower lists with CRM filters, switch `ToolType` to `FollowerExplorer` as shown in [C# follower export](/sdks/csharp-follower-export).
 
 </section>
@@ -493,8 +670,10 @@ For follower lists with CRM filters, switch `ToolType` to `FollowerExplorer` as 
 
 Pair batch exports with 1-second account monitors so ASP.NET Core receives signed HTTPS deliveries when new tweets appear.
 Webhook registration and deliveries cost 0 credits, while active monitors bill 30 credits per monitor-hour.
+Save `webhook.Secret` and load it into `XQUIK_WEBHOOK_SECRET` on your receiver before calling `client.Webhooks.Test`.
 
 ```csharp MonitorSetup.cs
+using System.Text.Json;
 using XTwitterScraper;
 using XTwitterScraper.Models;
 using XTwitterScraper.Models.Monitors;
@@ -502,18 +681,26 @@ using XTwitterScraper.Models.Webhooks;
 
 XTwitterScraperClient client = new();
 
-WebhookCreateResponse webhook = await client.Webhooks.Create(
-    new WebhookCreateParams
-    {
-        UrlValue = "https://your-app.example.com/api/xquik-webhook",
-        EventTypes = [EventType.TweetNew, EventType.TweetReply],
-    }
-);
+string? webhookId = Environment.GetEnvironmentVariable("XQUIK_WEBHOOK_ID");
+if (string.IsNullOrEmpty(webhookId))
+{
+    WebhookCreateResponse webhook = await client.Webhooks.Create(
+        new WebhookCreateParams
+        {
+            UrlValue = "https://your-app.example.com/api/xquik-webhook",
+            EventTypes = [EventType.TweetNew, EventType.TweetReply],
+        }
+    );
+    webhookId = webhook.ID;
+    await SaveWebhookSecretAsync(webhook.ID, webhook.Secret);
+}
 
-WebhookTestResponse probe = await client.Webhooks.Test(webhook.ID);
+WebhookTestResponse probe = await client.Webhooks.Test(webhookId);
 if (!probe.Success)
 {
-    throw new InvalidOperationException($"Webhook test returned HTTP {probe.StatusCode}.");
+    throw new InvalidOperationException(
+        $"Webhook {webhookId} test returned HTTP {probe.StatusCode}. Load the saved secret into XQUIK_WEBHOOK_SECRET, set XQUIK_WEBHOOK_ID={webhookId}, and rerun."
+    );
 }
 
 MonitorCreateResponse monitor = await client.Monitors.Create(
@@ -521,14 +708,33 @@ MonitorCreateResponse monitor = await client.Monitors.Create(
     {
         Username = "nasa",
         EventTypes = [EventType.TweetNew, EventType.TweetReply],
-        Name = "NASA live alerts",
     }
 );
 
-Console.WriteLine($"webhook={webhook.ID} monitor={monitor.ID}");
+Console.WriteLine($"webhook={webhookId} monitor={monitor.ID}");
+
+static async Task SaveWebhookSecretAsync(string id, string secret)
+{
+    string path = "xquik-webhook-secret.json";
+    string payload = JsonSerializer.Serialize(new { webhookId = id, secret });
+    FileStreamOptions options = new()
+    {
+        Mode = FileMode.Create,
+        Access = FileAccess.Write,
+    };
+    if (!OperatingSystem.IsWindows())
+    {
+        options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+    }
+
+    await using StreamWriter writer = new(path, options);
+    await writer.WriteAsync(payload);
+}
 ```
 
-Store `webhook.Secret` once in Azure Key Vault, AWS Secrets Manager, or user secrets because Xquik returns it only on creation.
+Xquik returns `webhook.Secret` once on creation, so `SaveWebhookSecretAsync` persists it before `client.Webhooks.Test` runs.
+Load that secret into Azure Key Vault, AWS Secrets Manager, or `XQUIK_WEBHOOK_SECRET` before testing.
+If the probe fails before your receiver reloads the secret, set `XQUIK_WEBHOOK_ID` and rerun without creating a duplicate webhook.
 Read raw UTF-8 body bytes in your Minimal API endpoint before calling `JsonDocument.Parse`.
 Reject an empty secret before computing HMAC-SHA256 so a missing configuration value can never authenticate a delivery.
 
@@ -639,6 +845,7 @@ public static class XquikWebhookEndpoint
 ```
 
 Use Redis or PostgreSQL for `SeenNonces`, `SeenDeliveries`, and `SeenEvents` when running multiple ASP.NET Core replicas.
+Keep `deliveryId` and `streamEventId` records for at least 30 days to cover Xquik's full 30-day retry window.
 Claim the nonce only after `FixedTimeEquals` passes so spoofed traffic cannot exhaust memory.
 Return `2xx` within 10 seconds and push heavy work onto a `Channel<T>` or background queue.
 Xquik retries failed webhook deliveries for up to 30 days.
@@ -718,11 +925,10 @@ No. Public reads need no X developer account, OAuth app approval, or connected X
 Send HTTPS requests through `XTwitterScraper` with your Xquik API key.
 Connected X accounts serve only posting and write actions.
 
-### How does C# extraction polling work across `0.6.2` and `0.7+`?
+### How does C# extraction polling work in `XTwitterScraper` `0.6.2`?
 
-In `0.7+`, unwrap `ExtractionRunResponse` with `TryPickStarted(out ExtractionStarted? job)` and poll `Retrieve` with `Wait = 10`.
-In `0.6.2`, `ExtractionRunResponse` exposes `job.ID` directly and polls without `Wait`.
-In both versions, read `statusPage.Job.TryGetValue("status", out JsonElement statusValue)` and check `"completed"`, `"failed"`, and `"canceled"`.
+`client.Extractions.Run` returns `ExtractionRunResponse` with `job.ID` directly.
+Poll `client.Extractions.Retrieve` with `Limit = 1`, read `statusPage.Job.TryGetValue("status", out JsonElement statusValue)`, and check `"completed"`, `"failed"`, and `"canceled"`.
 
 ### Can I scrape Twitter in C# without creating an Xquik account?
 

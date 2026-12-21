@@ -146,13 +146,15 @@ Pass `from_user`, `since_time`, `until_time`, and `min_faves` so Xquik drops non
 
 {"\n"}
 
-Keep `q`, filters, `query_type`, and `limit` identical whenever you pass `page.next_cursor` back as `cursor`.
-Track seen cursors and tweet IDs in `Set` instances so retries never duplicate rows.
+Keep `q`, filters, `query_type`, `limit`, and `since_id` identical whenever you pass `page.next_cursor` back as `cursor`.
+The service persists `cursor`, `since_id`, and seen IDs to `tmp/xquik-search-checkpoint.json` after each page and appends rows without truncating files.
+Restarts resume from the saved cursor or stop at `since_id` so earlier pages are never read or billed twice.
 
 ```ruby app/services/xquik/tweet_search_service.rb
 # frozen_string_literal: true
 
 require "csv"
+require "fileutils"
 require "json"
 require "set"
 
@@ -176,19 +178,33 @@ module Xquik
       @client = client
     end
 
-    def call(query:, from_user: nil, since_time: nil, until_time: nil, min_faves: nil, max_pages: 5)
-      cursor = nil
+    def call(
+      query:,
+      from_user: nil,
+      since_time: nil,
+      until_time: nil,
+      min_faves: nil,
+      max_pages: 5,
+      checkpoint_path: Rails.root.join("tmp", "xquik-search-checkpoint.json")
+    )
+      FileUtils.mkdir_p(File.dirname(checkpoint_path))
+      state = load_checkpoint(checkpoint_path)
+      cursor = state["cursor"]
+      active_since_id = cursor ? state["active_since_id"] : state["since_id"]
+      pending_newest_id = state["pending_newest_id"]
       seen_cursors = Set.new
-      seen_tweet_ids = Set.new
+      seen_cursors.add(cursor) if cursor && !cursor.empty?
+      seen_tweet_ids = Set.new(state["seen_ids"])
       written = 0
 
       jsonl_path = Rails.root.join("tmp", "xquik-search.jsonl")
       csv_path = Rails.root.join("tmp", "xquik-search.csv")
+      write_headers = !File.exist?(csv_path) || File.zero?(csv_path)
 
-      CSV.open(csv_path, "w", write_headers: true, headers: HEADERS) do |csv|
-        File.open(jsonl_path, "w") do |jsonl|
+      CSV.open(csv_path, "a", write_headers: write_headers, headers: HEADERS) do |csv|
+        File.open(jsonl_path, "a") do |jsonl|
           max_pages.times do
-            page = @client.x.tweets.search(
+            params = {
               q: query,
               from_user: from_user,
               since_time: since_time,
@@ -197,14 +213,28 @@ module Xquik
               query_type: :Latest,
               limit: 50,
               cursor: cursor
-            )
+            }
+            params[:since_id] = active_since_id if active_since_id && !active_since_id.empty?
+
+            page = @client.x.tweets.search(**params)
 
             next_cursor = page.has_next_page && !page.next_cursor.to_s.empty? ? page.next_cursor : nil
+            reached_known_id = false
+            page_new_rows = 0
 
             page.tweets.each do |tweet|
+              if active_since_id && !active_since_id.empty? && compare_snowflake_ids(tweet.id, active_since_id) <= 0
+                reached_known_id = true
+                break
+              end
+
               next if seen_tweet_ids.include?(tweet.id)
 
               seen_tweet_ids.add(tweet.id)
+              if pending_newest_id.nil? || compare_snowflake_ids(tweet.id, pending_newest_id) > 0
+                pending_newest_id = tweet.id
+              end
+
               row = {
                 "tweet_id" => tweet.id,
                 "created_at" => tweet.created_at,
@@ -222,17 +252,60 @@ module Xquik
               csv << HEADERS.map { |key| row.fetch(key) }
               jsonl.puts(JSON.generate(row))
               written += 1
+              page_new_rows += 1
             end
 
-            break if next_cursor.nil? || seen_cursors.include?(next_cursor)
+            csv.flush
+            jsonl.flush
+
+            reached_known_id = true if !page.tweets.empty? && page_new_rows.zero?
+
+            if reached_known_id || next_cursor.nil? || seen_cursors.include?(next_cursor)
+              save_checkpoint(
+                checkpoint_path,
+                "cursor" => nil,
+                "active_since_id" => nil,
+                "since_id" => pending_newest_id || state["since_id"],
+                "pending_newest_id" => nil,
+                "seen_ids" => seen_tweet_ids.to_a
+              )
+              break
+            end
 
             seen_cursors.add(next_cursor)
             cursor = next_cursor
+            save_checkpoint(
+              checkpoint_path,
+              "cursor" => cursor,
+              "active_since_id" => active_since_id,
+              "since_id" => state["since_id"],
+              "pending_newest_id" => pending_newest_id,
+              "seen_ids" => seen_tweet_ids.to_a
+            )
           end
         end
       end
 
       { written: written, jsonl_path: jsonl_path.to_s, csv_path: csv_path.to_s }
+    end
+
+    private
+
+    def compare_snowflake_ids(left, right)
+      length_diff = left.length <=> right.length
+      length_diff.zero? ? left <=> right : length_diff
+    end
+
+    def load_checkpoint(path)
+      return { "cursor" => nil, "active_since_id" => nil, "since_id" => nil, "pending_newest_id" => nil, "seen_ids" => [] } unless File.exist?(path)
+
+      JSON.parse(File.read(path))
+    end
+
+    def save_checkpoint(path, payload)
+      tmp_path = "#{path}.tmp"
+      File.write(tmp_path, JSON.generate(payload))
+      File.rename(tmp_path, path)
     end
   end
 end
@@ -432,21 +505,39 @@ For follower exports with CRM filters, switch `tool_type` to `:follower_explorer
 
 Register a signed HTTPS webhook and a 1-second account monitor so Rails receives new tweets without polling.
 Webhook setup and deliveries cost 0 credits, and each active monitor bills 30 credits per monitor-hour.
+Save `webhook.secret` and load it into `XQUIK_WEBHOOK_SECRET` on your Rails receiver before calling `client.webhooks.test_`.
 
 ```ruby scripts/register_monitor.rb
 # frozen_string_literal: true
 
+require "fileutils"
 require "json"
 
+def save_webhook_secret(webhook_id, secret)
+  path = ENV.fetch("XQUIK_WEBHOOK_SECRET_PATH", "tmp/xquik-webhook-secret.json")
+  FileUtils.mkdir_p(File.dirname(path))
+  File.open(path, File::WRONLY | File::CREAT | File::TRUNC, 0o600) do |file|
+    file.write(JSON.generate(webhook_id: webhook_id, secret: secret))
+  end
+  path
+end
+
 client = XquikClient.build
+webhook_id = ENV["XQUIK_WEBHOOK_ID"].to_s
 
-webhook = client.webhooks.create(
-  url: "https://your-app.example.com/api/xquik-webhook",
-  event_types: [:"tweet.new", :"tweet.reply"]
-)
+if webhook_id.empty?
+  webhook = client.webhooks.create(
+    url: "https://your-app.example.com/api/xquik-webhook",
+    event_types: [:"tweet.new", :"tweet.reply"]
+  )
+  webhook_id = webhook.id
+  save_webhook_secret(webhook.id, webhook.secret)
+end
 
-probe = client.webhooks.test(webhook.id)
-raise "Webhook test returned HTTP #{probe.status_code}." unless probe.success
+probe = client.webhooks.test_(webhook_id)
+unless probe.success
+  raise "Webhook #{webhook_id} test returned HTTP #{probe.status_code}. Load the saved secret into XQUIK_WEBHOOK_SECRET, set XQUIK_WEBHOOK_ID=#{webhook_id}, and rerun."
+end
 
 monitor = client.monitors.create(
   username: "nasa",
@@ -454,10 +545,12 @@ monitor = client.monitors.create(
   name: "NASA live alerts"
 )
 
-puts(JSON.generate(webhook_id: webhook.id, monitor_id: monitor.id))
+puts(JSON.generate(webhook_id: webhook_id, monitor_id: monitor.id))
 ```
 
-Save `webhook.secret` once in your secret manager because Xquik returns it only when you create the webhook.
+Xquik returns `webhook.secret` once on creation, so `save_webhook_secret` writes it with `0600` permissions before `client.webhooks.test_` runs.
+Load that secret into your secret manager and `XQUIK_WEBHOOK_SECRET` on the Rails receiver before sending the test delivery.
+If the probe fails before your receiver reloads the secret, set `XQUIK_WEBHOOK_ID` and rerun without creating a duplicate webhook.
 Verify `X-Xquik-Signature` over unparsed bytes from `request.raw_post` before calling `JSON.parse`.
 Reject an empty secret before computing HMAC-SHA256 so an unset environment variable never validates a delivery.
 
@@ -506,11 +599,11 @@ class XquikWebhooksController < ActionController::API
     delivery_id = payload["deliveryId"].to_s
     stream_event_id = payload["streamEventId"].to_s
     unless delivery_id.empty?
-      claimed = Rails.cache.write("xquik:delivery:#{delivery_id}", "1", unless_exist: true, expires_in: 24.hours)
+      claimed = Rails.cache.write("xquik:delivery:#{delivery_id}", "1", unless_exist: true, expires_in: 30.days)
       return head :ok unless claimed
     end
     unless stream_event_id.empty?
-      claimed = Rails.cache.write("xquik:event:#{stream_event_id}", "1", unless_exist: true, expires_in: 24.hours)
+      claimed = Rails.cache.write("xquik:event:#{stream_event_id}", "1", unless_exist: true, expires_in: 30.days)
       return head :ok unless claimed
     end
 
@@ -521,6 +614,7 @@ end
 
 Mount `post "/api/xquik-webhook", to: "xquik_webhooks#create"` in `config/routes.rb`.
 Claim the nonce in `Rails.cache` only after `secure_compare` passes so spoofed requests cannot fill Redis.
+Keep `deliveryId` and `streamEventId` dedupe keys for at least 30 days in Redis or PostgreSQL to match Xquik's retry window.
 Return `2xx` within 10 seconds and enqueue Sidekiq work asynchronously.
 Xquik retries failed webhook deliveries for up to 30 days.
 Review [Verify HMAC signatures](/webhooks/verification) and [Webhook idempotency](/webhooks/idempotency) for production receiver checklists.
