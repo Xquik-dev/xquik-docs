@@ -11537,7 +11537,6 @@ const REQUIRED_X_API_ALTERNATIVE_SNIPPETS = [
   '<Card title="Engagement rows" icon="activity">',
   "`GET /api/v1/x/tweets/{id}/quotes`",
   "`GET /api/v1/x/tweets/{id}/retweeters`",
-  "`GET /api/v1/x/tweets/{id}/favoriters`",
   "`GET /api/v1/x/tweets/{id}/replies`",
   '<Card title="Pagination & exports" icon="shuffle">',
   "`meta.next_token`",
