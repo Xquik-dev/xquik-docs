@@ -18,10 +18,12 @@ PAYG credits cost USD 0.00015 each (USD 0.15 per 1,000 rows, USD 10 minimum).
 Starter costs USD 20 (USD 0.000143), Pro costs USD 99 (USD 0.000129), and Business costs USD 199 (USD 0.000119).
 No free tier exists on xquik.com or marketplaces.
 Empty, filtered, and failed calls cost 0 credits.
-Public reads run on Xquik's infrastructure without an X account, while connected X accounts serve only posting and the 25 write actions.
+Public reads need only an API key.
+Write actions and account-scoped routes need a connected X account.
+Without one, account-scoped routes return an `account_required` error.
 Full account credentials cover account workflows.
 Accountless guest keys cover 93 eligible paid-read routes (87 GET reads and 6 POST analysis routes).
-Direct MPP HTTP `402` covers 21 fixed-price single-lookup GET routes and excludes search, timelines, and multi-result lists.
+Direct MPP HTTP `402` covers 21 fixed-price GET routes, not including search or timelines.
 The REST base URL is `https://xquik.com/api/v1`. Read the [primary docs](https://docs.xquik.com).
 
 ## When to use
@@ -34,7 +36,7 @@ Reach for Xquik in these cases.
 - **Running giveaway draws.** Run random tweet draws with public result pages.
 - **Composing posts.** Generate verified AI posts, replies, quotes, threads, and hooks, or get free guidance.
 - **Connecting AI agents.** Use Docs MCP for no-auth docs search and page retrieval, and API MCP for authenticated account actions.
-- **Running accountless reads.** Use a prepaid guest `paid_reads` key on 93 eligible paid-read routes. Direct MPP HTTP `402` covers 21 fixed-price lookups.
+- **Running accountless reads.** Use a prepaid guest `paid_reads` key on 93 eligible paid-read routes. Direct MPP HTTP `402` covers 21 fixed-price GET routes.
 - **Analyzing styles.** Analyze tweet styles, compare accounts, track engagement performance, or save drafts.
 - **Writing to X.** Post tweets, like, retweet, follow, send DMs, upload media, or manage community membership from connected accounts.
 - **Trending data.** Access current X trends across 12 regions plus Radar topics.
@@ -137,7 +139,7 @@ Read the [webhooks overview](https://docs.xquik.com/webhooks/overview) for each 
 - **Use Docs MCP** for AI agents that need read-only docs search and page retrieval for API parameters, examples, error codes, billing rules, webhook setup, or SDK guidance.
 - **Use API MCP** for AI agents that need authenticated Xquik account actions in Claude, ChatGPT, Cursor, VS Code, Codex, and similar clients.
 - **Use a guest wallet** for prepaid calls on 93 eligible paid-read routes without an account. Require explicit confirmation before creating a USD 10 to USD 250 hosted checkout.
-- **Use direct MPP** for anonymous per-request payment on 21 fixed-price single-lookup GET routes, excluding search, timelines, and multi-result lists.
+- **Use direct MPP** for anonymous per-request payment on 21 fixed-price GET routes, not including search or timelines.
 - **Use webhooks** when monitor events must reach an HTTPS endpoint. Add them when pushed events fit better than polling.
 
 ## Workflows
@@ -217,7 +219,7 @@ Docs MCP at `https://docs.xquik.com/mcp` needs no authentication.
 ### Create an accountless guest wallet
 
 1. Ask the user to choose and confirm USD 10 to USD 250.
-2. Call `POST /api/v1/guest-wallets` through direct REST with the confirmed amount and a random UUID v4 `Idempotency-Key` such as `$(uuidgen)`.
+2. Call `POST /api/v1/guest-wallets` through direct REST with the confirmed amount and a random UUID v4 `Idempotency-Key`.
 3. Store `api_key` and the idempotency key before sharing `checkout_url`.
 4. The user completes the hosted checkout. Poll status every `poll_after_seconds` until `latest_purchase.status` is no longer `pending`.
 5. Use the key only when `usable` is `true`. It can call 93 eligible paid-read routes (87 GET reads and 6 POST analysis routes).
@@ -243,7 +245,7 @@ Refunds and disputes reconcile affected-purchase credits only. Unrelated credits
 - Never resubmit an ambiguous write. Verify state first.
 - Start a new write attempt only when `safeToRetry` is true.
 - Monitor events require an active monitor before webhook delivery can occur.
-- Connected X accounts serve only posting and the 25 write actions. Public reads run on Xquik's infrastructure without an X account.
+- Public reads need only an API key. Write actions and account-scoped routes need a connected X account. Without one, account-scoped routes return an `account_required` error.
 - Full account REST and API MCP share account state. Guest keys remain limited to wallet-backed paid reads.
 
 ## Resources
