@@ -205,7 +205,7 @@ Never create a checkout automatically after HTTP `401` or `402`.
 
 ## Step 2. Scrape filtered tweets with cursor checkpoints
 
-Call `client.x().tweets().search` (`GET /api/v1/x/tweets/search`) with `TweetSearchParams` to write JSON Lines and CSV files.
+Call `client.x().tweets().search` (`GET /api/v1/x/tweets/search`) and call `.asPaginatedTweets()` on `TweetSearchResponse` to read `PaginatedTweets`.
 In `0.9.3`, `tweet.author()` returns nullable `UserProfile?`, metric counts return non-null `Long`, and minimum likes uses `.minFaves(...)`.
 
 ```kotlin ScrapeSearch.kt
@@ -287,7 +287,7 @@ fun main() {
                 .minFaves(5L)
             cursor?.takeIf { it.isNotEmpty() }?.let { builder.cursor(it) }
 
-            val page = client.x().tweets().search(builder.build())
+            val page = client.x().tweets().search(builder.build()).asPaginatedTweets()
             Files.newBufferedWriter(
                 jsonlFile,
                 StandardCharsets.UTF_8,
@@ -339,7 +339,7 @@ Read [Kotlin tweet search](/sdks/kotlin-tweet-search) and [Twitter advanced sear
 ## Step 3. Fetch batch profiles and concurrent coroutine timelines
 
 Use `XTwitterScraperOkHttpClientAsync` to call `client.x().users().retrieveBatch` (`GET /api/v1/x/users/batch`) inside a coroutine scope.
-Then fan out suspending `client.x().users().retrieveTweets` (`GET /api/v1/x/users/{id}/tweets`) with `kotlinx.coroutines.sync.Semaphore` and `.pageSize(50L)`.
+Then fan out suspending `client.x().users().retrieveTweets` (`GET /api/v1/x/users/{id}/tweets`) with `.sinceId(...)`, `.pageSize(50L)`, and atomic per-handle checkpoints.
 
 ```kotlin ScrapeTimelinesCoroutines.kt
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -349,66 +349,136 @@ import com.x_twitter_scraper.api.models.x.users.UserRetrieveTweetsParams
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.util.Locale
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 
+private val timelineMapper = ObjectMapper()
+private val timelineStateFile = Path.of("timelines_checkpoint.json")
+private val timelineOutputFile = Path.of("timelines.jsonl")
+private val targetHandles = listOf("nasa", "kotlin", "github", "cloudflare")
+
+private fun isNewerTweetId(candidate: String, current: String): Boolean {
+    val a = candidate.toULongOrNull()
+    val b = current.toULongOrNull()
+    return if (a != null && b != null) a > b else candidate > current
+}
+
+private fun saveTimelineCheckpoint(
+    completedHandles: Set<String>,
+    sinceIds: Map<String, String>,
+    seenIds: Set<String>,
+) {
+    val payload = linkedMapOf(
+        "completed_handles" to completedHandles.toList(),
+        "since_ids" to sinceIds,
+        "seen_ids" to seenIds.toList(),
+    )
+    val tmp = timelineStateFile.resolveSibling("${timelineStateFile.fileName}.tmp")
+    Files.writeString(tmp, timelineMapper.writeValueAsString(payload), StandardCharsets.UTF_8)
+    Files.move(tmp, timelineStateFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+}
+
 fun main() = runBlocking {
-    val mapper = ObjectMapper()
+    val completedHandles = linkedSetOf<String>()
+    val sinceIds = linkedMapOf<String, String>()
+    val seenIds = linkedSetOf<String>()
+
+    if (Files.exists(timelineStateFile)) {
+        val saved = timelineMapper.readTree(timelineStateFile.toFile())
+        saved.path("completed_handles").forEach { node ->
+            completedHandles.add(node.asText().lowercase(Locale.ROOT))
+        }
+        for ((key, value) in saved.path("since_ids").properties()) {
+            sinceIds[key.lowercase(Locale.ROOT)] = value.asText()
+        }
+        saved.path("seen_ids").forEach { node -> seenIds.add(node.asText()) }
+    }
+
+    val pendingHandles = targetHandles.filter { handle ->
+        handle.lowercase(Locale.ROOT) !in completedHandles
+    }
+    if (pendingHandles.isEmpty()) {
+        println("completed_handles=${completedHandles.size} new_rows=0")
+        return@runBlocking
+    }
+
+    val initialSinceIds = sinceIds.toMap()
+    val writeMutex = Mutex()
+    var newRows = 0
     val client = XTwitterScraperOkHttpClientAsync.fromEnv()
 
     try {
         val batch = client.x().users().retrieveBatch(
             UserRetrieveBatchParams.builder()
-                .ids("nasa,kotlin,github,cloudflare")
+                .ids(pendingHandles.joinToString(","))
                 .build(),
         )
 
+        val profilesToFetch = batch.users().filter { profile ->
+            println("profile=${profile.username()} followers=${profile.followers() ?: 0L}")
+            profile.username().lowercase(Locale.ROOT) !in completedHandles
+        }
+
         val semaphore = Semaphore(permits = 4)
-        val results = coroutineScope {
-            batch.users().map { profile ->
-                println("profile=${profile.username()} followers=${profile.followers() ?: 0L}")
+        coroutineScope {
+            profilesToFetch.map { profile ->
+                val handle = profile.username()
+                val key = handle.lowercase(Locale.ROOT)
+                val lastSinceId = initialSinceIds[key]
                 async {
-                    semaphore.withPermit {
-                        val page = client.x().users().retrieveTweets(
-                            UserRetrieveTweetsParams.builder()
-                                .id(profile.username())
-                                .pageSize(50L)
-                                .includeReplies(false)
-                                .build(),
-                        )
-                        profile.username() to page.tweets()
+                    val page = semaphore.withPermit {
+                        val params = UserRetrieveTweetsParams.builder()
+                            .id(handle)
+                            .pageSize(50L)
+                            .includeReplies(false)
+                        lastSinceId?.takeIf { it.isNotBlank() }?.let { params.sinceId(it) }
+                        client.x().users().retrieveTweets(params.build())
+                    }
+
+                    writeMutex.withLock {
+                        var newestId = lastSinceId
+                        Files.newBufferedWriter(
+                            timelineOutputFile,
+                            StandardCharsets.UTF_8,
+                            StandardOpenOption.CREATE,
+                            StandardOpenOption.APPEND,
+                        ).use { writer ->
+                            for (tweet in page.tweets()) {
+                                if (lastSinceId != null && tweet.id() == lastSinceId) break
+                                if (!seenIds.add(tweet.id())) continue
+                                if (newestId == null || isNewerTweetId(tweet.id(), newestId)) {
+                                    newestId = tweet.id()
+                                }
+                                val row = linkedMapOf<String, Any?>(
+                                    "username" to handle,
+                                    "tweet_id" to tweet.id(),
+                                    "created_at" to (tweet.createdAt() ?: ""),
+                                    "text" to tweet.text(),
+                                    "likes" to tweet.likeCount(),
+                                    "views" to tweet.viewCount(),
+                                )
+                                writer.write(timelineMapper.writeValueAsString(row))
+                                writer.newLine()
+                                newRows++
+                            }
+                        }
+                        completedHandles.add(key)
+                        newestId?.takeIf { it.isNotBlank() }?.let { sinceIds[key] = it }
+                        saveTimelineCheckpoint(completedHandles, sinceIds, seenIds)
                     }
                 }
             }.awaitAll()
         }
-
-        Files.newBufferedWriter(
-            Path.of("timelines.jsonl"),
-            StandardCharsets.UTF_8,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.APPEND,
-        ).use { writer ->
-            for ((handle, tweets) in results) {
-                for (tweet in tweets) {
-                    val row = linkedMapOf<String, Any?>(
-                        "username" to handle,
-                        "tweet_id" to tweet.id(),
-                        "created_at" to (tweet.createdAt() ?: ""),
-                        "text" to tweet.text(),
-                        "likes" to tweet.likeCount(),
-                        "views" to tweet.viewCount(),
-                    )
-                    writer.write(mapper.writeValueAsString(row))
-                    writer.newLine()
-                }
-            }
-        }
-        println("completed_handles=${results.size}")
+        println("completed_handles=${completedHandles.size} new_rows=$newRows")
     } finally {
         client.close()
     }
@@ -417,7 +487,8 @@ fun main() = runBlocking {
 
 {"\n"}
 
-Run `ScrapeTimelinesCoroutinesKt` to hydrate profiles in 1 batch call and write timeline rows into `timelines.jsonl`.
+Run `ScrapeTimelinesCoroutinesKt` to hydrate pending profiles and checkpoint each handle into `timelines_checkpoint.json` beside `timelines.jsonl`.
+Reruns skip completed handles and pass saved `sinceId` bounds so restarts never duplicate rows or repeat billed reads.
 `XTwitterScraperOkHttpClientAsync` exposes native `suspend` functions, so Ktor routes and background coroutine jobs never block worker threads.
 
 </section>

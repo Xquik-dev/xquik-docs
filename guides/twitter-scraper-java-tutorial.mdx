@@ -1,7 +1,7 @@
 ---
 title: "Twitter scraper Java tutorial with the Xquik SDK"
 sidebarTitle: "Java scraper tutorial"
-description: "Build a Twitter scraper in Java 8+ with the Xquik SDK and CompletableFuture. Export tweets, profiles, and CSV files at USD 0.15 per 1,000 with zero proxies."
+description: "Build a Twitter scraper in Java 11+ with the Xquik SDK and CompletableFuture. Export tweets, profiles, and CSV files at USD 0.15 per 1,000 with zero proxies."
 keywords:
   [
     "Twitter scraper Java",
@@ -25,7 +25,7 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 <LlmsDirective />
 
-Build a production Twitter scraper in Java 8+ with no proxies, browser sessions, or X developer portal approval.
+Build a production Twitter scraper in Java 11+ with no proxies, browser sessions, or X developer portal approval.
 Public reads need only an API key.
 Write actions and account-scoped routes need a connected X account.
 Connected X accounts serve only posting and write actions.
@@ -211,7 +211,7 @@ Never create a checkout automatically after HTTP `401` or `402`.
 
 ## Step 2. Scrape filtered tweets with cursor checkpoints
 
-Call `client.x().tweets().search` (`GET /api/v1/x/tweets/search`) with `TweetSearchParams` to pull tweets into JSON Lines and CSV files.
+Call `client.x().tweets().search` (`GET /api/v1/x/tweets/search`) and call `.asPaginatedTweets()` on `TweetSearchResponse` to read `PaginatedTweets`.
 In `0.10.3`, `tweet.author()` returns `Optional<UserProfile>`, metric counts return primitive `long`, and minimum likes uses `.minFaves(...)`.
 
 ```java ScrapeSearch.java
@@ -278,7 +278,7 @@ public final class ScrapeSearch {
                     builder.cursor(cursor);
                 }
 
-                PaginatedTweets page = client.x().tweets().search(builder.build());
+                PaginatedTweets page = client.x().tweets().search(builder.build()).asPaginatedTweets();
                 try (BufferedWriter jsonl = Files.newBufferedWriter(
                     JSONL_FILE,
                     StandardCharsets.UTF_8,
@@ -386,9 +386,10 @@ Read [Java tweet search](/sdks/java-tweet-search) and [Twitter advanced search](
 ## Step 3. Fetch batch profiles and concurrent CompletableFuture timelines
 
 Call `client.x().users().retrieveBatch` (`GET /api/v1/x/users/batch`) with comma-separated usernames or user IDs in `.ids(...)`.
-Then fan out `client.async().x().users().retrieveTweets` (`GET /api/v1/x/users/{id}/tweets`) using `.pageSize(50L)` and a `Semaphore`.
+Then fan out `client.async().x().users().retrieveTweets` (`GET /api/v1/x/users/{id}/tweets`) with `.sinceId(...)`, `.pageSize(50L)`, and atomic per-handle checkpoints.
 
 ```java ScrapeTimelinesAsync.java
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.x_twitter_scraper.api.client.XTwitterScraperClient;
 import com.x_twitter_scraper.api.client.okhttp.XTwitterScraperOkHttpClient;
@@ -399,79 +400,181 @@ import com.x_twitter_scraper.api.models.x.users.UserRetrieveBatchParams;
 import com.x_twitter_scraper.api.models.x.users.UserRetrieveBatchResponse;
 import com.x_twitter_scraper.api.models.x.users.UserRetrieveTweetsParams;
 import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 public final class ScrapeTimelinesAsync {
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final Path STATE_FILE = Path.of("timelines_checkpoint.json");
+    private static final Path OUTPUT_FILE = Path.of("timelines.jsonl");
+    private static final List<String> TARGET_HANDLES = List.of("nasa", "github", "cloudflare", "java");
+    private static final Object WRITE_LOCK = new Object();
 
     public static void main(String[] args) throws Exception {
+        Set<String> completedHandles = new LinkedHashSet<>();
+        Map<String, String> sinceIds = new LinkedHashMap<>();
+        Set<String> seenIds = new LinkedHashSet<>();
+
+        if (Files.exists(STATE_FILE)) {
+            JsonNode saved = MAPPER.readTree(STATE_FILE.toFile());
+            for (JsonNode node : saved.path("completed_handles")) {
+                completedHandles.add(node.asText().toLowerCase(Locale.ROOT));
+            }
+            for (Map.Entry<String, JsonNode> entry : saved.path("since_ids").properties()) {
+                sinceIds.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue().asText());
+            }
+            for (JsonNode node : saved.path("seen_ids")) {
+                seenIds.add(node.asText());
+            }
+        }
+
+        List<String> pendingHandles = TARGET_HANDLES.stream()
+            .filter(handle -> !completedHandles.contains(handle.toLowerCase(Locale.ROOT)))
+            .collect(Collectors.toList());
+        if (pendingHandles.isEmpty()) {
+            System.out.println("completed_handles=" + completedHandles.size() + " new_rows=0");
+            return;
+        }
+
+        Map<String, String> initialSinceIds = Map.copyOf(sinceIds);
+        AtomicInteger newRows = new AtomicInteger();
         XTwitterScraperClient client = XTwitterScraperOkHttpClient.fromEnv();
         try {
             UserRetrieveBatchResponse batch = client.x().users().retrieveBatch(
                 UserRetrieveBatchParams.builder()
-                    .ids("nasa,github,cloudflare,java")
+                    .ids(String.join(",", pendingHandles))
                     .build()
             );
 
-            Semaphore permits = new Semaphore(4);
-            List<CompletableFuture<Map.Entry<String, PaginatedTweets>>> futures = new ArrayList<>();
-
+            List<UserProfile> profilesToFetch = new ArrayList<>();
             for (UserProfile profile : batch.users()) {
-                System.out.println("profile=" + profile.username()
-                    + " followers=" + profile.followers().orElse(0L));
-                permits.acquire();
                 String handle = profile.username();
-                CompletableFuture<Map.Entry<String, PaginatedTweets>> task = client
+                System.out.println("profile=" + handle
+                    + " followers=" + profile.followers().orElse(0L));
+                if (!completedHandles.contains(handle.toLowerCase(Locale.ROOT))) {
+                    profilesToFetch.add(profile);
+                }
+            }
+
+            Semaphore permits = new Semaphore(4);
+            List<CompletableFuture<Void>> futures = new ArrayList<>();
+
+            for (UserProfile profile : profilesToFetch) {
+                String handle = profile.username();
+                String key = handle.toLowerCase(Locale.ROOT);
+                String sinceId = initialSinceIds.get(key);
+                UserRetrieveTweetsParams.Builder params = UserRetrieveTweetsParams.builder()
+                    .id(handle)
+                    .pageSize(50L)
+                    .includeReplies(false);
+                if (sinceId != null && !sinceId.isBlank()) {
+                    params.sinceId(sinceId);
+                }
+
+                permits.acquire();
+                CompletableFuture<Void> task = client
                     .async()
                     .x()
                     .users()
-                    .retrieveTweets(
-                        UserRetrieveTweetsParams.builder()
-                            .id(handle)
-                            .pageSize(50L)
-                            .includeReplies(false)
-                            .build()
-                    )
+                    .retrieveTweets(params.build())
                     .whenComplete((result, err) -> permits.release())
-                    .thenApply(page -> Map.entry(handle, page));
+                    .thenAccept(page -> newRows.addAndGet(
+                        persistHandle(handle, key, sinceId, page, completedHandles, sinceIds, seenIds)
+                    ));
                 futures.add(task);
             }
 
             CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+            System.out.println("completed_handles=" + completedHandles.size() + " new_rows=" + newRows.get());
+        } finally {
+            client.close();
+        }
+    }
 
+    private static int persistHandle(
+        String handle,
+        String key,
+        String lastSinceId,
+        PaginatedTweets page,
+        Set<String> completedHandles,
+        Map<String, String> sinceIds,
+        Set<String> seenIds
+    ) {
+        synchronized (WRITE_LOCK) {
+            int appended = 0;
+            String newestId = lastSinceId;
             try (BufferedWriter writer = Files.newBufferedWriter(
-                Path.of("timelines.jsonl"),
+                OUTPUT_FILE,
                 StandardCharsets.UTF_8,
                 StandardOpenOption.CREATE,
                 StandardOpenOption.APPEND
             )) {
-                for (CompletableFuture<Map.Entry<String, PaginatedTweets>> future : futures) {
-                    Map.Entry<String, PaginatedTweets> entry = future.join();
-                    for (SearchTweet tweet : entry.getValue().tweets()) {
-                        Map<String, Object> row = new LinkedHashMap<>();
-                        row.put("username", entry.getKey());
-                        row.put("tweet_id", tweet.id());
-                        row.put("created_at", tweet.createdAt().orElse(""));
-                        row.put("text", tweet.text());
-                        row.put("likes", tweet.likeCount());
-                        row.put("views", tweet.viewCount());
-                        writer.write(MAPPER.writeValueAsString(row));
-                        writer.newLine();
+                for (SearchTweet tweet : page.tweets()) {
+                    if (lastSinceId != null && lastSinceId.equals(tweet.id())) {
+                        break;
                     }
+                    if (!seenIds.add(tweet.id())) {
+                        continue;
+                    }
+                    if (newestId == null || isNewerId(tweet.id(), newestId)) {
+                        newestId = tweet.id();
+                    }
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("username", handle);
+                    row.put("tweet_id", tweet.id());
+                    row.put("created_at", tweet.createdAt().orElse(""));
+                    row.put("text", tweet.text());
+                    row.put("likes", tweet.likeCount());
+                    row.put("views", tweet.viewCount());
+                    writer.write(MAPPER.writeValueAsString(row));
+                    writer.newLine();
+                    appended++;
                 }
+            } catch (IOException error) {
+                throw new UncheckedIOException(error);
             }
-            System.out.println("completed_handles=" + futures.size());
-        } finally {
-            client.close();
+
+            completedHandles.add(key);
+            if (newestId != null && !newestId.isBlank()) {
+                sinceIds.put(key, newestId);
+            }
+
+            Map<String, Object> checkpoint = new LinkedHashMap<>();
+            checkpoint.put("completed_handles", new ArrayList<>(completedHandles));
+            checkpoint.put("since_ids", sinceIds);
+            checkpoint.put("seen_ids", new ArrayList<>(seenIds));
+            try {
+                Path tmp = STATE_FILE.resolveSibling(STATE_FILE.getFileName() + ".tmp");
+                Files.writeString(tmp, MAPPER.writeValueAsString(checkpoint), StandardCharsets.UTF_8);
+                Files.move(tmp, STATE_FILE, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException error) {
+                throw new UncheckedIOException(error);
+            }
+            return appended;
+        }
+    }
+
+    private static boolean isNewerId(String candidate, String current) {
+        try {
+            return Long.compareUnsigned(Long.parseUnsignedLong(candidate), Long.parseUnsignedLong(current)) > 0;
+        } catch (NumberFormatException ignored) {
+            return candidate.compareTo(current) > 0;
         }
     }
 }
@@ -479,7 +582,8 @@ public final class ScrapeTimelinesAsync {
 
 {"\n"}
 
-Run `ScrapeTimelinesAsync` to hydrate profiles in 1 batch call and write timeline tweets into `timelines.jsonl`.
+Run `ScrapeTimelinesAsync` to hydrate pending profiles and checkpoint each handle into `timelines_checkpoint.json` beside `timelines.jsonl`.
+Reruns skip completed handles and pass saved `sinceId` bounds so restarts never duplicate rows or repeat billed reads.
 Standard account buckets allow 500 reads per second, so `Semaphore(4)` bounds in-flight sockets cleanly inside Spring or batch JVMs.
 
 </section>
