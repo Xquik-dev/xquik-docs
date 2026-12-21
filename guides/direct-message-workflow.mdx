@@ -46,6 +46,15 @@ Failed calls, rejected sends, and exact replays cost 0 credits.
 Direct [MPP](/mpp/machine-payments-protocol) (21 GET routes) and [guest wallets](/guides/guest-wallets) (93 public reads) do not cover DMs.
 See [TwitterAPI.io migration](/alternatives/twitterapi-io) to move off discontinued TwitterAPI.io (`HTTP 410`).
 
+| Operation         | Route                                        | Connected account | Credits       | PAYG cost   | Failed call |
+| ----------------- | -------------------------------------------- | ----------------- | ------------- | ----------- | ----------- |
+| Look up recipient | `GET /x/users/{id}`                          | No                | 1 per call    | USD 0.00015 | 0 credits   |
+| Get DM history    | `GET /x/dm/{userId}/history`                 | Yes (participant) | 1 per message | USD 0.00015 | 0 credits   |
+| Upload 1 DM file  | `POST /x/media`                              | Yes               | 10 per upload | USD 0.0015  | 0 credits   |
+| Send a DM         | `POST /x/dm/{userId}`                        | Yes               | 10 per send   | USD 0.0015  | 0 credits   |
+| Delete a DM       | `DELETE /x/dm/{userId}/messages/{messageId}` | Yes               | 10 if deleted | USD 0.0015  | 0 credits   |
+| Poll write status | `GET /x/write-actions/{id}`                  | No                | 0 credits     | USD 0.00    | 0 credits   |
+
 <section>
 
 ## Choose the DM path
@@ -179,7 +188,7 @@ Store that stable ID because handles can change later.
 <CodeGroup>
 
 ```bash cURL
-curl "https://xquik.com/api/v1/x/users/nasa" \
+curl -fsS "https://xquik.com/api/v1/x/users/nasa" \
   -H "x-api-key: $XQUIK_API_KEY" | jq
 ```
 
@@ -232,7 +241,7 @@ The connected account must belong to the conversation.
 <CodeGroup>
 
 ```bash cURL
-curl -G "https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID/history" \
+curl -fsS -G "https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID/history" \
   --data-urlencode "account=YOUR_CONNECTED_HANDLE" \
   -H "x-api-key: $XQUIK_API_KEY" | jq
 ```
@@ -354,7 +363,7 @@ KEY_FILE="dm-send.idempotency-key"
 [ -s "$KEY_FILE" ] || uuidgen | tr '[:upper:]' '[:lower:]' > "$KEY_FILE"
 IDEM_KEY=$(cat "$KEY_FILE")
 
-ACTION=$(curl -sS -X POST "https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID" \
+ACTION=$(curl -fsS -X POST "https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Idempotency-Key: $IDEM_KEY" \
   -H "Prefer: wait=60" \
@@ -369,7 +378,7 @@ ACTION_ID=$(echo "$ACTION" | jq -r '.id // empty')
 TERMINAL=$(echo "$ACTION" | jq -r '.terminal // true')
 while [ "$TERMINAL" = "false" ] && [ -n "$ACTION_ID" ]; do
   sleep 2
-  ACTION=$(curl -sS "https://xquik.com/api/v1/x/write-actions/$ACTION_ID" \
+  ACTION=$(curl -fsS "https://xquik.com/api/v1/x/write-actions/$ACTION_ID" \
     -H "x-api-key: $XQUIK_API_KEY")
   TERMINAL=$(echo "$ACTION" | jq -r '.terminal')
 done
@@ -384,7 +393,7 @@ interface WriteAction {
   status: string;
   terminal: boolean;
   safeToRetry: boolean;
-  statusUrl: string;
+  statusUrl?: string;
   pollAfterMs: number | null;
   messageId?: string;
   success: boolean;
@@ -417,16 +426,24 @@ const sendResponse = await fetch(`https://xquik.com/api/v1/x/dm/${partnerId}`, {
   }),
 });
 
-let action = (await sendResponse.json()) as WriteAction;
 if (!sendResponse.ok && sendResponse.status !== 202) {
-  throw new Error(JSON.stringify(action));
+  throw new Error(`DM send failed with HTTP ${sendResponse.status}: ${await sendResponse.text()}`);
 }
+let action = (await sendResponse.json()) as WriteAction;
 
 while (!action.terminal) {
+  if (!action.statusUrl) {
+    throw new Error(`Missing statusUrl for pending DM ${action.id}`);
+  }
   await new Promise((resolve) => setTimeout(resolve, action.pollAfterMs ?? 2000));
   const pollResponse = await fetch(`https://xquik.com${action.statusUrl}`, {
     headers: { "x-api-key": apiKey },
   });
+  if (!pollResponse.ok) {
+    throw new Error(
+      `Status poll failed with HTTP ${pollResponse.status}: ${await pollResponse.text()}`,
+    );
+  }
   action = (await pollResponse.json()) as WriteAction;
 }
 
@@ -443,10 +460,10 @@ from uuid import uuid4
 import requests
 
 def load_key(p: Path) -> str:
-    k = p.read_text().strip() if p.exists() else ""
+    k = p.read_text(encoding="utf-8").strip() if p.exists() else ""
     if not k:
         k = str(uuid4())
-        p.write_text(f"{k}\n")
+        p.write_text(f"{k}\n", encoding="utf-8")
     return k
 
 api_key = os.environ["XQUIK_API_KEY"]
@@ -466,20 +483,28 @@ response = requests.post(
     },
     timeout=90,
 )
-action = response.json()
 if response.status_code not in (200, 202):
-    raise RuntimeError(action)
+    raise RuntimeError(f"DM send failed with HTTP {response.status_code}: {response.text}")
+action = response.json()
 
 while not action.get("terminal", True):
+    status_url = action.get("statusUrl")
+    if not status_url:
+        raise RuntimeError(f"Missing statusUrl for pending DM {action.get('id')}")
     time.sleep((action.get("pollAfterMs") or 2000) / 1000)
     poll = requests.get(
-        f"https://xquik.com{action['statusUrl']}",
+        f"https://xquik.com{status_url}",
         headers={"x-api-key": api_key},
         timeout=30,
     )
+    poll.raise_for_status()
     action = poll.json()
 
-print({"messageId": action.get("messageId"), "status": action["status"], "safeToRetry": action["safeToRetry"]})
+print({
+    "messageId": action.get("messageId"),
+    "status": action.get("status"),
+    "safeToRetry": action.get("safeToRetry"),
+})
 ```
 
 </CodeGroup>
@@ -567,50 +592,67 @@ Uploaded media IDs stay valid for 24 hours from the same connected account.
 ```bash cURL
 MEDIA_KEY_FILE="dm-media-upload.idempotency-key"
 [ -s "$MEDIA_KEY_FILE" ] || uuidgen | tr '[:upper:]' '[:lower:]' > "$MEDIA_KEY_FILE"
-MEDIA_KEY=$(cat "$MEDIA_KEY_FILE")
 
-UPLOAD=$(curl -sS -X POST "https://xquik.com/api/v1/x/media" \
+UPLOAD=$(curl -fsS -X POST "https://xquik.com/api/v1/x/media" \
   -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Idempotency-Key: $MEDIA_KEY" \
+  -H "Idempotency-Key: $(cat "$MEDIA_KEY_FILE")" \
+  -H "Prefer: wait=60" \
   -H "Content-Type: application/json" \
-  -d '{
-    "account": "YOUR_CONNECTED_HANDLE",
-    "url": "https://example.com/support-image.png"
-  }')
-MEDIA_ID=$(echo "$UPLOAD" | jq -r '.mediaId')
+  -d '{"account":"YOUR_CONNECTED_HANDLE","url":"https://example.com/support-image.png"}')
+while [ "$(echo "$UPLOAD" | jq -r '.terminal // true')" = "false" ]; do
+  sleep 2
+  UPLOAD=$(curl -fsS "https://xquik.com$(echo "$UPLOAD" | jq -r '.statusUrl')" -H "x-api-key: $XQUIK_API_KEY")
+done
+MEDIA_ID=$(echo "$UPLOAD" | jq -r '.mediaId // empty')
+[ -n "$MEDIA_ID" ] || { echo "Upload failed: $UPLOAD" >&2; exit 1; }
 
 DM_KEY_FILE="dm-media-send.idempotency-key"
 [ -s "$DM_KEY_FILE" ] || uuidgen | tr '[:upper:]' '[:lower:]' > "$DM_KEY_FILE"
-DM_KEY=$(cat "$DM_KEY_FILE")
-
-curl -sS -X POST "https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID" \
+curl -fsS -X POST "https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID" \
   -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Idempotency-Key: $DM_KEY" \
+  -H "Idempotency-Key: $(cat "$DM_KEY_FILE")" \
+  -H "Prefer: wait=60" \
   -H "Content-Type: application/json" \
-  -d "{
-    \"account\": \"YOUR_CONNECTED_HANDLE\",
-    \"text\": \"Here is the requested image.\",
-    \"media_ids\": [\"$MEDIA_ID\"]
-  }" | jq
+  -d "{\"account\":\"YOUR_CONNECTED_HANDLE\",\"text\":\"Here is the requested image.\",\"media_ids\":[\"$MEDIA_ID\"]}" | jq
 ```
 
 ```typescript TypeScript
 import { readFile, writeFile } from "node:fs/promises";
 
+type Action = {
+  id?: string;
+  terminal?: boolean;
+  statusUrl?: string;
+  pollAfterMs?: number | null;
+  mediaId?: string;
+  messageId?: string;
+  status?: string;
+};
 const loadKey = async (p: string): Promise<string> => {
-  const saved = (await readFile(p, "utf8").catch(() => "")).trim();
-  if (saved) return saved;
-  const key = crypto.randomUUID();
-  await writeFile(p, `${key}\n`);
-  return key;
+  const s = (await readFile(p, "utf8").catch(() => "")).trim();
+  if (s) return s;
+  const k = crypto.randomUUID();
+  await writeFile(p, `${k}\n`, "utf8");
+  return k;
+};
+const waitAction = async (key: string, a: Action): Promise<Action> => {
+  while (a.terminal === false) {
+    if (!a.statusUrl) throw new Error(`Missing statusUrl for ${a.id ?? ""}`);
+    await new Promise((r) => setTimeout(r, a.pollAfterMs ?? 2000));
+    const r = await fetch(`https://xquik.com${a.statusUrl}`, { headers: { "x-api-key": key } });
+    if (!r.ok) throw new Error(`Poll HTTP ${r.status}: ${await r.text()}`);
+    a = (await r.json()) as Action;
+  }
+  return a;
 };
 
 const apiKey = process.env.XQUIK_API_KEY ?? "";
-const uploadRes = await fetch("https://xquik.com/api/v1/x/media", {
+const up = await fetch("https://xquik.com/api/v1/x/media", {
   method: "POST",
   headers: {
     "x-api-key": apiKey,
     "Idempotency-Key": await loadKey("dm-media-upload.idempotency-key"),
+    Prefer: "wait=60",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -618,14 +660,16 @@ const uploadRes = await fetch("https://xquik.com/api/v1/x/media", {
     url: "https://example.com/support-image.png",
   }),
 });
-const uploaded = (await uploadRes.json()) as { mediaId: string };
-if (!uploadRes.ok) throw new Error(JSON.stringify(uploaded));
+if (!up.ok && up.status !== 202) throw new Error(`Upload HTTP ${up.status}: ${await up.text()}`);
+const uploaded = await waitAction(apiKey, (await up.json()) as Action);
+if (!uploaded.mediaId) throw new Error(`No mediaId: ${uploaded.status ?? ""}`);
 
-const dmRes = await fetch("https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID", {
+const dm = await fetch("https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID", {
   method: "POST",
   headers: {
     "x-api-key": apiKey,
     "Idempotency-Key": await loadKey("dm-media-send.idempotency-key"),
+    Prefer: "wait=60",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -634,42 +678,60 @@ const dmRes = await fetch("https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID", {
     media_ids: [uploaded.mediaId],
   }),
 });
-process.stdout.write(`${JSON.stringify(await dmRes.json())}\n`);
+if (!dm.ok && dm.status !== 202) throw new Error(`DM HTTP ${dm.status}: ${await dm.text()}`);
+const sent = await waitAction(apiKey, (await dm.json()) as Action);
+process.stdout.write(
+  `${JSON.stringify({ messageId: sent.messageId, mediaId: uploaded.mediaId })}\n`,
+);
 ```
 
 ```python Python
-import os
+import os, time
 from pathlib import Path
 from uuid import uuid4
 import requests
 
 def load_key(p: Path) -> str:
-    k = p.read_text().strip() if p.exists() else ""
+    k = p.read_text(encoding="utf-8").strip() if p.exists() else ""
     if not k:
         k = str(uuid4())
-        p.write_text(f"{k}\n")
+        p.write_text(f"{k}\n", encoding="utf-8")
     return k
 
+def wait_action(api_key: str, action: dict) -> dict:
+    while not action.get("terminal", True):
+        url = action.get("statusUrl")
+        if not url:
+            raise RuntimeError(f"Missing statusUrl for {action.get('id')}")
+        time.sleep((action.get("pollAfterMs") or 2000) / 1000)
+        poll = requests.get(f"https://xquik.com{url}", headers={"x-api-key": api_key}, timeout=30)
+        poll.raise_for_status()
+        action = poll.json()
+    return action
+
 api_key = os.environ["XQUIK_API_KEY"]
-upload = requests.post(
+up = requests.post(
     "https://xquik.com/api/v1/x/media",
-    headers={"x-api-key": api_key, "Idempotency-Key": load_key(Path("dm-media-upload.idempotency-key"))},
+    headers={"x-api-key": api_key, "Idempotency-Key": load_key(Path("dm-media-upload.idempotency-key")), "Prefer": "wait=60"},
     json={"account": "YOUR_CONNECTED_HANDLE", "url": "https://example.com/support-image.png"},
     timeout=90,
 )
-upload.raise_for_status()
+if up.status_code not in (200, 202):
+    raise RuntimeError(f"Upload HTTP {up.status_code}: {up.text}")
+media_id = wait_action(api_key, up.json()).get("mediaId")
+if not media_id:
+    raise RuntimeError("Upload ended without mediaId")
+
 dm = requests.post(
     "https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID",
-    headers={"x-api-key": api_key, "Idempotency-Key": load_key(Path("dm-media-send.idempotency-key"))},
-    json={
-        "account": "YOUR_CONNECTED_HANDLE",
-        "text": "Here is the requested image.",
-        "media_ids": [upload.json()["mediaId"]],
-    },
+    headers={"x-api-key": api_key, "Idempotency-Key": load_key(Path("dm-media-send.idempotency-key")), "Prefer": "wait=60"},
+    json={"account": "YOUR_CONNECTED_HANDLE", "text": "Here is the requested image.", "media_ids": [media_id]},
     timeout=90,
 )
-dm.raise_for_status()
-print(dm.json())
+if dm.status_code not in (200, 202):
+    raise RuntimeError(f"DM HTTP {dm.status_code}: {dm.text}")
+sent = wait_action(api_key, dm.json())
+print({"messageId": sent.get("messageId"), "mediaId": media_id, "status": sent.get("status")})
 ```
 
 </CodeGroup>
@@ -720,35 +782,46 @@ DEL_KEY_FILE="dm-delete-1893726451029384193.idempotency-key"
 [ -s "$DEL_KEY_FILE" ] || uuidgen | tr '[:upper:]' '[:lower:]' > "$DEL_KEY_FILE"
 DEL_KEY=$(cat "$DEL_KEY_FILE")
 
-curl -X DELETE \
+curl -fsS -X DELETE \
   "https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID/messages/1893726451029384193?account=YOUR_CONNECTED_HANDLE" \
   -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Idempotency-Key: $DEL_KEY" | jq
+  -H "Idempotency-Key: $DEL_KEY" \
+  -H "Prefer: wait=60" | jq
 ```
 
 ```typescript TypeScript
 import { readFile, writeFile } from "node:fs/promises";
 
 const loadKey = async (p: string): Promise<string> => {
-  const saved = (await readFile(p, "utf8").catch(() => "")).trim();
-  if (saved) return saved;
-  const key = crypto.randomUUID();
-  await writeFile(p, `${key}\n`);
-  return key;
+  const s = (await readFile(p, "utf8").catch(() => "")).trim();
+  if (s) return s;
+  const k = crypto.randomUUID();
+  await writeFile(p, `${k}\n`, "utf8");
+  return k;
 };
-
+const apiKey = process.env.XQUIK_API_KEY ?? "";
 const messageId = "1893726451029384193";
 const url = new URL(`https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID/messages/${messageId}`);
 url.searchParams.set("account", "YOUR_CONNECTED_HANDLE");
 
-const response = await fetch(url, {
+const res = await fetch(url, {
   method: "DELETE",
   headers: {
-    "x-api-key": process.env.XQUIK_API_KEY ?? "",
+    "x-api-key": apiKey,
     "Idempotency-Key": await loadKey(`dm-delete-${messageId}.idempotency-key`),
+    Prefer: "wait=60",
   },
 });
-process.stdout.write(`${JSON.stringify(await response.json())}\n`);
+if (!res.ok && res.status !== 202) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+const action = (await res.json()) as {
+  id?: string;
+  terminal?: boolean;
+  statusUrl?: string;
+  status?: string;
+};
+process.stdout.write(
+  `${JSON.stringify({ id: action.id, status: action.status, statusUrl: action.statusUrl })}\n`,
+);
 ```
 
 ```python Python
@@ -758,30 +831,87 @@ from uuid import uuid4
 import requests
 
 def load_key(p: Path) -> str:
-    k = p.read_text().strip() if p.exists() else ""
+    k = p.read_text(encoding="utf-8").strip() if p.exists() else ""
     if not k:
         k = str(uuid4())
-        p.write_text(f"{k}\n")
+        p.write_text(f"{k}\n", encoding="utf-8")
     return k
 
 message_id = "1893726451029384193"
-response = requests.delete(
+res = requests.delete(
     f"https://xquik.com/api/v1/x/dm/YOUR_DM_PARTNER_ID/messages/{message_id}",
     params={"account": "YOUR_CONNECTED_HANDLE"},
-    headers={
-        "x-api-key": os.environ["XQUIK_API_KEY"],
-        "Idempotency-Key": load_key(Path(f"dm-delete-{message_id}.idempotency-key")),
-    },
+    headers={"x-api-key": os.environ["XQUIK_API_KEY"], "Idempotency-Key": load_key(Path(f"dm-delete-{message_id}.idempotency-key")), "Prefer": "wait=60"},
     timeout=90,
 )
-print(response.status_code, response.json())
+if res.status_code not in (200, 202):
+    raise RuntimeError(f"HTTP {res.status_code}: {res.text}")
+print(res.json())
 ```
 
 </CodeGroup>
 
 A `200` means the conversation no longer shows the DM. It costs 10 credits.
+If delete returns `202` with `terminal: false`, poll `statusUrl` using the Step 3 loop.
 `422 x_dm_not_deleted` means X still shows it. You pay nothing.
 After the `200`, mark the stored `message_id` row as deleted.
+
+### Run DM workflows from the Xquik CLI or MCP
+
+Automate approved DM handoffs in shell jobs with the [Xquik CLI](/sdks/cli) or inside [MCP](/mcp/tools) Code Mode.
+Keep full DM text out of shared logs and return only IDs and terminal status.
+
+<CodeGroup>
+
+```bash Xquik CLI
+export X_TWITTER_SCRAPER_API_KEY="$XQUIK_API_KEY"
+
+UPLOAD_KEY_FILE="cli-dm-media.idempotency-key"
+[ -s "$UPLOAD_KEY_FILE" ] || uuidgen | tr '[:upper:]' '[:lower:]' > "$UPLOAD_KEY_FILE"
+MEDIA_ID=$(x-twitter-scraper x:media upload \
+  --account "@YOUR_CONNECTED_HANDLE" \
+  --url "https://example.com/support-image.png" \
+  --idempotency-key "$(cat "$UPLOAD_KEY_FILE")" \
+  --transform mediaId \
+  --raw-output)
+
+DM_KEY_FILE="cli-dm-send.idempotency-key"
+[ -s "$DM_KEY_FILE" ] || uuidgen | tr '[:upper:]' '[:lower:]' > "$DM_KEY_FILE"
+x-twitter-scraper x:dm send \
+  --account "@YOUR_CONNECTED_HANDLE" \
+  --user-id "987654321" \
+  --text "Here is the setup image." \
+  --media-id "$MEDIA_ID" \
+  --idempotency-key "$(cat "$DM_KEY_FILE")" \
+  --format json | jq '{messageId, status}'
+```
+
+```javascript MCP Code Mode
+async () => {
+  const userId = "987654321";
+  let action = await xquik.request({
+    method: "POST",
+    path: `/api/v1/x/dm/${userId}`,
+    body: {
+      account: "YOUR_CONNECTED_HANDLE",
+      text: "Thanks for reaching out. Here is the next step.",
+    },
+  });
+
+  while (action.terminal === false && action.status_url) {
+    await new Promise((r) => setTimeout(r, action.poll_after_ms ?? 2000));
+    action = await xquik.request({ path: action.status_url });
+  }
+
+  return {
+    write_action_id: action.id ?? null,
+    message_id: action.message_id ?? null,
+    status: action.status ?? null,
+  };
+};
+```
+
+</CodeGroup>
 
 </section>
 
@@ -803,7 +933,7 @@ A changed payload under the same key returns `409 idempotency_conflict`.
 | `429 x_rate_limited`                              | X paused DMs, 0 credits.                       | Wait for `Retry-After` or `nextAction.afterMs` (24 hr). |
 | `422 x_automation_refused`                        | X refused automated DM, 0 credits.             | Wait 6 hours before sending another DM on that account. |
 
-Each connected account allows 120 X (Twitter) actions per minute on Xquik.
+Each connected account allows 120 X (Twitter) writes per minute on Xquik.
 Read [Get write action status](/api-reference/x-write/get-write-action-status) for the full lifecycle schema.
 
 </section>
@@ -963,6 +1093,30 @@ Manage sender sessions at [Xquik X accounts](https://dashboard.xquik.com/en/x-ac
   <Card title="403 dm_not_permitted" icon="user-check">
 
     Use a connected account that participates in the conversation, or reconnect the account.
+
+  </Card>
+
+  <Card title="403 api_key_budget_reached" icon="shield-alert">
+
+    Raise the monthly key budget at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) before retrying.
+
+  </Card>
+
+  <Card title="404 account_not_found" icon="user-x">
+
+    Connect the named X account at [Xquik X accounts](https://dashboard.xquik.com/en/x-accounts) before sending.
+
+  </Card>
+
+  <Card title="409 idempotency_conflict" icon="copy-x">
+
+    Reuse an `Idempotency-Key` only for the exact original request payload.
+
+  </Card>
+
+  <Card title="413 media_too_large" icon="file-warning">
+
+    Keep `POST /x/media` files and URL downloads at 95 MB or less.
 
   </Card>
 
