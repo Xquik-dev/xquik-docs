@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 
-import { findProductRoot } from "./lib/product-root.ts";
+import { findProductRoot, staleRemoteRef } from "./lib/product-root.ts";
 
 const product = findProductRoot();
 if (product === undefined) {
@@ -11,9 +11,10 @@ if (product === undefined) {
   );
   process.exitCode = 1;
 } else {
+  const ref = staleRemoteRef(product, "openapi.yaml") ?? "HEAD";
   writeFileSync(
     "openapi.yaml",
-    execFileSync("git", ["show", "HEAD:openapi.yaml"], { cwd: product, maxBuffer: 2 ** 28 }),
+    execFileSync("git", ["show", `${ref}:openapi.yaml`], { cwd: product, maxBuffer: 2 ** 28 }),
   );
   process.stdout.write("Copied openapi.yaml from the application checkout.\n");
 }
