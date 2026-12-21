@@ -1,0 +1,528 @@
+---
+title: "LlamaIndex RAG knowledge base for X (Twitter) API"
+sidebarTitle: "LlamaIndex RAG API"
+description: "Build a continuously refreshed X (Twitter) RAG index in LlamaIndex with cursor sync, free extraction exports, metadata filters, and 1-second monitor updates."
+keywords:
+  [
+    "LlamaIndex Twitter API",
+    "LlamaIndex X API",
+    "LlamaIndex RAG Twitter",
+    "Twitter RAG knowledge base",
+    "Twitter dataset RAG",
+    "LlamaIndex IngestionPipeline",
+    "DocstoreStrategy UPSERTS",
+    "LlamaIndex MetadataFilters",
+    "LlamaIndex VectorStoreIndex",
+    "Twitter cursor sync Python",
+    "Twitter extraction export JSON",
+    "Twitter webhook FastAPI",
+    "Twitter search API Python",
+    "Twitter scraper API",
+    "X API alternative",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a continuously refreshed X (Twitter) RAG knowledge base in LlamaIndex using Xquik extraction exports, incremental cursor sync, and 1-second monitor webhooks.
+Map tweets and X Articles into deterministic LlamaIndex `Document` objects keyed by tweet ID so `IngestionPipeline` upserts changes cleanly with `DocstoreStrategy.UPSERTS`.
+Query the index with `MetadataFilters` on author, language, engagement counts, and Unix timestamps.
+Xquik is the cheapest X (Twitter) API option for RAG pipelines.
+Public tweet, reply, profile, and search reads cost 1 credit per unique, delivered, filter-matching result.
+Pay-as-you-go top-ups cost USD 0.00015 per credit, or USD 0.15 per 1,000 results.
+Business plans drop that rate to USD 0.119 per 1,000 results.
+Official X API v2 charges USD 5.00 per 1,000 post reads and USD 10.00 per 1,000 user reads.
+Polling extraction status, downloading filtered exports, empty searches, and bad inputs cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Public reads, searches, exports, and monitors run on Xquik's infrastructure without any connected X account.
+Connected X accounts serve only posting, write actions, and account-scoped routes.
+
+<Info>
+
+Official X API pricing was verified on 2026-12-21 at [docs.x.com/x-api/getting-started/pricing](https://docs.x.com/x-api/getting-started/pricing).
+Xquik rates match live December 2026 billing.
+Compare throughput and completeness on [Xquik benchmarks](https://xquik.com/en/benchmarks).
+If you build on Haystack instead, read the [Haystack RAG guide](/guides/haystack).
+
+</Info>
+
+<section>
+
+## RAG ingestion paths and December 2026 pricing
+
+Combine three Xquik ingestion patterns so your LlamaIndex knowledge base stays complete and current without re-billing old tweets.
+
+| Pipeline stage            | Xquik REST route                      | Credit cost                 | LlamaIndex role                               |
+| ------------------------- | ------------------------------------- | --------------------------- | --------------------------------------------- |
+| Historical bulk backfill  | `POST /api/v1/extractions`            | 1 credit per tweet row      | Initial corpus load across queries or users   |
+| Extraction status polling | `GET /api/v1/extractions/{id}`        | 0 credits (free)            | Wait for `completed`, `failed`, or `canceled` |
+| Filtered corpus export    | `GET /api/v1/extractions/{id}/export` | 0 credits (free)            | Download JSON rows with 29 server filters     |
+| Incremental cursor sync   | `GET /api/v1/x/tweets/search`         | 1 credit per returned tweet | Scheduled catch-up with `sinceId` and cursor  |
+| Single-tweet enrichment   | `GET /api/v1/x/tweets/{id}`           | 1 credit per call           | Fetch `tweet.*` and `author.*` detail fields  |
+| Long-form X Articles      | `GET /api/v1/x/articles/{tweetId}`    | 5 credits per article       | Index full article bodies with metadata       |
+| AI topic classification   | `POST /api/v1/x/analysis/classify`    | 2 credits per analyzed post | Tag documents before vector embedding         |
+| Real-time 1-second stream | `POST /api/v1/monitors/keywords`      | 30 credits per active hour  | Push new matching posts to signed webhooks    |
+
+{"\n"}
+
+Indexing 100,000 tweets costs USD 15.00 on Xquik PAYG or USD 11.92 on Business, versus USD 500.00 on official X API pay-per-usage.
+PAYG top-ups start at USD 10 for 66,666 credits and never expire.
+Starter costs USD 20 a month for 140,000 credits, Pro costs USD 99 for 770,000 credits, and Business costs USD 199 for 1,670,000 credits.
+Active 1-second monitors cost 30 credits per monitor-hour (720 credits a day) and include webhook delivery.
+See every operation rate in [API pricing](/guides/billing).
+
+</section>
+
+<section>
+
+## Install LlamaIndex and map deterministic documents
+
+Install `llama-index-core`, an embedding integration, a persistent vector store, and `httpx`.
+
+```bash
+python -m pip install --upgrade \
+  llama-index-core \
+  llama-index-embeddings-openai \
+  llama-index-vector-stores-chroma \
+  chromadb \
+  httpx \
+  fastapi \
+  uvicorn
+export XQUIK_API_KEY="xq_your_api_key_here"
+export OPENAI_API_KEY="sk-your-openai-key"
+```
+
+{"\n"}
+
+Set `doc_id` to the immutable X tweet ID on every LlamaIndex `Document`.
+Store numeric fields (`like_count`, `retweet_count`, `created_ts`) in `metadata` so vector stores support range filtering.
+Exclude raw IDs and URLs from embedding text with `excluded_embed_metadata_keys` so vector similarity focuses on post content.
+
+```python Document mapper and IngestionPipeline with DocstoreStrategy.UPSERTS
+from datetime import datetime, timezone
+import os
+import chromadb
+from llama_index.core import Document
+from llama_index.core.ingestion import DocstoreStrategy, IngestionPipeline
+from llama_index.core.node_parser import SentenceSplitter
+from llama_index.core.storage.docstore import SimpleDocumentStore
+from llama_index.embeddings.openai import OpenAIEmbedding
+from llama_index.vector_stores.chroma import ChromaVectorStore
+
+DOCSTORE_PATH = "./storage/xquik-docstore.json"
+
+def iso_to_epoch(value: str | None) -> int:
+    if not value:
+        return 0
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return int(dt.astimezone(timezone.utc).timestamp())
+
+def tweet_to_document(tweet: dict, author: dict | None = None) -> Document:
+    resolved_author = author or tweet.get("author") or {}
+    tweet_id = str(tweet["id"])
+    username = resolved_author.get("username") or tweet.get("xUsername") or "unknown"
+    text = tweet.get("text") or tweet.get("tweetText") or ""
+    return Document(
+        doc_id=tweet_id,
+        text=f"@{username}: {text}",
+        metadata={
+            "tweet_id": tweet_id,
+            "author_username": username.lower(),
+            "author_id": str(resolved_author.get("id") or tweet.get("xUserId") or ""),
+            "lang": (tweet.get("lang") or "und").lower(),
+            "like_count": int(tweet.get("likeCount", 0)),
+            "retweet_count": int(tweet.get("retweetCount", 0)),
+            "view_count": int(tweet.get("viewCount", 0)),
+            "created_ts": iso_to_epoch(tweet.get("createdAt") or tweet.get("tweetCreatedAt")),
+            "tweet_url": tweet.get("url") or tweet.get("tweetUrl") or f"https://x.com/i/status/{tweet_id}",
+        },
+        excluded_embed_metadata_keys=["tweet_id", "author_id", "tweet_url", "created_ts"],
+        excluded_llm_metadata_keys=["author_id"],
+    )
+
+def build_pipeline() -> tuple[IngestionPipeline, ChromaVectorStore, SimpleDocumentStore]:
+    chroma_client = chromadb.PersistentClient(path="./storage/chroma")
+    collection = chroma_client.get_or_create_collection("xquik_tweets")
+    vector_store = ChromaVectorStore(chroma_collection=collection)
+    docstore = (
+        SimpleDocumentStore.from_persist_path(DOCSTORE_PATH)
+        if os.path.exists(DOCSTORE_PATH)
+        else SimpleDocumentStore()
+    )
+    pipeline = IngestionPipeline(
+        transformations=[
+            SentenceSplitter(chunk_size=512, chunk_overlap=40),
+            OpenAIEmbedding(model="text-embedding-3-small"),
+        ],
+        vector_store=vector_store,
+        docstore=docstore,
+        docstore_strategy=DocstoreStrategy.UPSERTS,
+    )
+    return pipeline, vector_store, docstore
+```
+
+{"\n"}
+
+`DocstoreStrategy.UPSERTS` requires both `vector_store` and `docstore`.
+When a tweet's text or engagement metadata changes under the same `doc_id`, LlamaIndex deletes stale chunks and inserts updated nodes.
+Persist `docstore.persist(DOCSTORE_PATH)` after each batch so incremental runs skip unchanged documents.
+
+</section>
+
+<section>
+
+## Backfill with extractions and run incremental cursor sync
+
+Start large topic indexes with an asynchronous extraction job (`POST /api/v1/extractions`), then keep the index fresh with cursor-based search sync (`GET /api/v1/x/tweets/search`).
+Check `job.status` against all three terminal states (`"completed"`, `"failed"`, and `"canceled"`) while polling `GET /api/v1/extractions/{id}`.
+For `GET /api/v1/x/tweets/search`, continue paging while `has_next_page` is `true` even if a filtered page contains fewer rows than `limit`.
+
+<CodeGroup>
+
+```python Bulk backfill via extraction export
+import os
+import time
+import uuid
+import httpx
+
+BASE_URL = "https://xquik.com/api/v1"
+HEADERS = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+TERMINAL_STATUSES = {"completed", "failed", "canceled"}
+
+def backfill_from_extraction(search_query: str, results_limit: int = 2000) -> list[dict]:
+    # Save this UUID v4 before sending and reuse it only on retries for this exact job.
+    idempotency_key = str(uuid.uuid4())
+    with httpx.Client(timeout=30.0) as client:
+        create = client.post(
+            f"{BASE_URL}/extractions",
+            headers={**HEADERS, "Idempotency-Key": idempotency_key},
+            json={
+                "toolType": "tweet_search_extractor",
+                "searchQuery": search_query,
+                "resultsLimit": results_limit,
+                "language": "en",
+            },
+        )
+        create.raise_for_status()
+        job_id = create.json()["id"]
+
+        while True:
+            poll = client.get(
+                f"{BASE_URL}/extractions/{job_id}",
+                headers=HEADERS,
+                params={"wait": 10, "limit": 1, "outputMode": "compact"},
+            )
+            poll.raise_for_status()
+            job = poll.json()["job"]
+            status = job["status"]
+            if status in TERMINAL_STATUSES:
+                if status != "completed":
+                    raise RuntimeError(f"Extraction {job_id} ended with status {status}")
+                break
+            time.sleep(max(poll.json().get("pollAfterMs", 2000) / 1000, 1.0))
+
+        # Downloading filtered JSON exports from completed jobs costs 0 credits.
+        export = client.get(
+            f"{BASE_URL}/extractions/{job_id}/export",
+            headers=HEADERS,
+            params={"format": "json", "minLikes": 15, "hideFake": "true", "lang": "en"},
+        )
+        export.raise_for_status()
+        return export.json()
+```
+
+```python Incremental cursor sync with sinceId
+import os
+import httpx
+
+BASE_URL = "https://xquik.com/api/v1"
+HEADERS = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+
+def sync_new_tweets(query: str, since_id: str | None, max_pages: int = 10) -> tuple[list[dict], str | None]:
+    collected: list[dict] = []
+    cursor: str | None = None
+    newest_id = since_id
+
+    with httpx.Client(timeout=30.0, headers=HEADERS) as client:
+        for _ in range(max_pages):
+            params: dict[str, str | int] = {
+                "q": query,
+                "queryType": "Latest",
+                "limit": 100,
+                "lang": "en",
+            }
+            if since_id:
+                params["sinceId"] = since_id
+            if cursor:
+                params["cursor"] = cursor
+
+            res = client.get(f"{BASE_URL}/x/tweets/search", params=params)
+            res.raise_for_status()
+            page = res.json()
+            tweets = page.get("tweets", [])
+            collected.extend(tweets)
+
+            for item in tweets:
+                if newest_id is None or int(item["id"]) > int(newest_id):
+                    newest_id = str(item["id"])
+
+            if not page.get("has_next_page") or not page.get("next_cursor"):
+                break
+            cursor = page["next_cursor"]
+
+    return collected, newest_id
+```
+
+```python Single-tweet enrichment wrapper
+import os
+import httpx
+
+def fetch_tweet_detail(tweet_id: str) -> tuple[dict, dict]:
+    """Read GET /api/v1/x/tweets/{id} using the tweet.* and author.* wrapper."""
+    with httpx.Client(timeout=30.0, headers={"x-api-key": os.environ["XQUIK_API_KEY"]}) as client:
+        res = client.get(f"https://xquik.com/api/v1/x/tweets/{tweet_id}")
+        res.raise_for_status()
+        payload = res.json()
+    return payload["tweet"], payload.get("author") or {}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Read [extraction results](/api-reference/extractions/twitter-extraction-results) and [export extraction](/api-reference/extractions/export) for all 7 export formats and 29 server-side export filters.
+
+</section>
+
+<section>
+
+## Stream 1-second monitor webhooks into the index
+
+Create a keyword monitor with `POST /api/v1/monitors/keywords` at 30 credits per active monitor-hour.
+Register a signed webhook with `POST /api/v1/webhooks` at 0 credits to upsert breaking posts within seconds.
+Always fail closed when `XQUIK_WEBHOOK_SECRET` is empty, and read exact raw bytes before JSON parsing.
+Verify the 5-minute timestamp window, compare HMAC-SHA256 digests in constant time, and dedupe nonces.
+
+```python FastAPI signed webhook receiver with empty-secret guard
+import hashlib
+import hmac
+import json
+import os
+import time
+from fastapi import FastAPI, HTTPException, Request
+
+app = FastAPI()
+WEBHOOK_SECRET = os.environ.get("XQUIK_WEBHOOK_SECRET", "")
+FIVE_MINUTES_MS = 5 * 60 * 1000
+SEEN_NONCES: dict[str, int] = {}
+
+def verify_xquik_webhook(
+    raw_body: bytes,
+    timestamp: str,
+    nonce: str,
+    signature: str,
+    secret: str,
+) -> bool:
+    if not secret:
+        return False
+    if not (timestamp and nonce and signature):
+        return False
+    try:
+        ts_ms = int(timestamp)
+    except ValueError:
+        return False
+    now_ms = int(time.time() * 1000)
+    if abs(now_ms - ts_ms) > FIVE_MINUTES_MS:
+        return False
+
+    signing_input = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    expected = "sha256=" + hmac.new(
+        secret.encode("utf-8"), signing_input, hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        return False
+
+    expired = [key for key, exp in SEEN_NONCES.items() if exp <= now_ms]
+    for key in expired:
+        SEEN_NONCES.pop(key, None)
+    if nonce in SEEN_NONCES:
+        return False
+    SEEN_NONCES[nonce] = now_ms + FIVE_MINUTES_MS
+    return True
+
+@app.post("/webhooks/xquik-rag")
+async def ingest_monitor_event(request: Request) -> dict:
+    raw_body = await request.body()
+    verified = verify_xquik_webhook(
+        raw_body=raw_body,
+        timestamp=request.headers.get("x-xquik-timestamp", ""),
+        nonce=request.headers.get("x-xquik-nonce", ""),
+        signature=request.headers.get("x-xquik-signature", ""),
+        secret=WEBHOOK_SECRET,
+    )
+    if not verified:
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+    event = json.loads(raw_body.decode("utf-8"))
+    if event.get("eventType") == "webhook.test":
+        return {"status": "test_accepted"}
+
+    # Enqueue event["data"] for background pipeline.run(documents=[...]) so this handler replies under 10 seconds.
+    return {"status": "queued", "eventId": event.get("streamEventId")}
+```
+
+{"\n"}
+
+Return `2xx` within 10 seconds and run vector embedding in a background worker queue.
+Multi-worker deployments should store nonce hashes in Redis or PostgreSQL with a 300-second TTL.
+See [verify webhooks in Python](/webhooks/verification-python) and [webhook idempotency](/webhooks/idempotency).
+
+</section>
+
+<section>
+
+## Filter by metadata and expose a LlamaIndex tool
+
+Build `VectorStoreIndex.from_vector_store` over your Chroma, Qdrant, or pgvector store and apply `MetadataFilters` at query time.
+Wrap the filtered query engine with `FunctionTool.from_defaults` so LlamaIndex agents query verified tweets with engagement and recency constraints.
+
+```python Metadata-filtered LlamaIndex query engine and FunctionTool
+import time
+from llama_index.core import StorageContext, VectorStoreIndex
+from llama_index.core.tools import FunctionTool
+from llama_index.core.vector_stores import FilterOperator, MetadataFilter, MetadataFilters
+
+def create_x_rag_tool(vector_store) -> FunctionTool:
+    storage_context = StorageContext.from_defaults(vector_store=vector_store)
+    index = VectorStoreIndex.from_vector_store(
+        vector_store=vector_store,
+        storage_context=storage_context,
+    )
+
+    def query_x_knowledge_base(
+        question: str,
+        lang: str = "en",
+        min_likes: int = 25,
+        days_back: int = 30,
+        author_username: str | None = None,
+    ) -> str:
+        cutoff_ts = int(time.time()) - (days_back * 86400)
+        filter_list = [
+            MetadataFilter(key="lang", value=lang.lower(), operator=FilterOperator.EQ),
+            MetadataFilter(key="like_count", value=min_likes, operator=FilterOperator.GTE),
+            MetadataFilter(key="created_ts", value=cutoff_ts, operator=FilterOperator.GTE),
+        ]
+        if author_username:
+            filter_list.append(
+                MetadataFilter(
+                    key="author_username",
+                    value=author_username.lstrip("@").lower(),
+                    operator=FilterOperator.EQ,
+                )
+            )
+
+        query_engine = index.as_query_engine(
+            similarity_top_k=6,
+            filters=MetadataFilters(filters=filter_list),
+        )
+        response = query_engine.query(question)
+        sources = [node.metadata.get("tweet_url") for node in response.source_nodes]
+        return f"{response}\nSources: {', '.join(s for s in sources if s)}"
+
+    return FunctionTool.from_defaults(
+        fn=query_x_knowledge_base,
+        name="query_x_knowledge_base",
+        description="Search the indexed X (Twitter) RAG knowledge base with engagement and recency filters.",
+    )
+```
+
+</section>
+
+<section>
+
+## Guest wallets, MPP 402, and key budgets for RAG
+
+Read-only LlamaIndex sync jobs using `GET /api/v1/x/tweets/search` and `POST /api/v1/x/analysis/classify` work with an accountless [guest wallet](/guides/guest-wallets).
+Guest keys carry `paid_reads` scope across all 93 eligible read and analysis routes.
+Bulk extractions (`POST /api/v1/extractions`) and 1-second monitors (`POST /api/v1/monitors/keywords`) require a full account API key.
+
+{"\n"}
+
+Create team API keys in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) with `monthlyBudgetCredits` caps.
+`POST /api/v1/api-keys` accepts only a signed-in dashboard session cookie (`__Host-xquik_session`) and returns `403 session_required` to API keys and OAuth tokens.
+When creating a guest wallet after user confirmation of USD 10 to USD 250, save the secret file under `umask 077`.
+
+```bash Create a read-only RAG guest wallet with 0600 permissions
+idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+wallet=$(curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $idempotency_key" \
+  -d '{"amount_minor": 1000, "currency": "usd"}')
+
+api_key=$(jq -r '.api_key' <<<"$wallet")
+checkout_url=$(jq -r '.checkout_url' <<<"$wallet")
+
+(umask 077 && jq -n \
+  --arg api_key "$api_key" \
+  --arg idempotency_key "$idempotency_key" \
+  '{api_key: $api_key, idempotency_key: $idempotency_key}' > "$HOME/.xquik-rag-wallet.json")
+
+printf 'Approve checkout in browser: %s\n' "$checkout_url"
+```
+
+{"\n"}
+
+Poll `GET /api/v1/guest-wallets/status` until `usable` is `true` before starting cursor sync.
+Direct [MPP](/mpp/machine-payments-protocol) covers only 21 fixed-price GET lookups (such as `GET /api/v1/x/tweets/{id}` at USD 0.00015 and `GET /api/v1/x/articles/{tweetId}` at USD 0.00075) and excludes `GET /api/v1/x/tweets/search`.
+
+</section>
+
+<section>
+
+## FAQ
+
+### How does LlamaIndex avoid duplicate tweet chunks on incremental sync?
+
+Assign the tweet ID to `doc_id` on every `Document` and configure `IngestionPipeline` with both a persistent `SimpleDocumentStore` and `DocstoreStrategy.UPSERTS`.
+LlamaIndex skips unchanged documents and replaces outdated chunks when metadata or text changes.
+
+### Which terminal statuses should my extraction poller check?
+
+Poll `GET /api/v1/extractions/{id}` until `job.status` reaches `"completed"`, `"failed"`, or `"canceled"`.
+Only download `GET /api/v1/extractions/{id}/export?format=json` after the status is `"completed"`.
+
+### Does downloading filtered extraction exports for LlamaIndex cost extra credits?
+
+No.
+Polling `GET /api/v1/extractions/{id}` and exporting via `GET /api/v1/extractions/{id}/export` both cost 0 credits.
+You pay 1 credit per unique tweet row once when the extraction runs.
+
+### Why should my RAG webhook handler guard against an empty secret?
+
+If `XQUIK_WEBHOOK_SECRET` is unset and defaults to an empty string, an unguarded HMAC helper computes valid digests against an empty key.
+Always reject deliveries immediately with `if not secret: return False` before hashing the raw body.
+
+### Do LlamaIndex RAG backfills or keyword monitors need a connected X account?
+
+No.
+Public reads, searches, exports, and monitors run on Xquik's infrastructure without any connected X account.
+Connected X accounts serve only posting, write actions, and account-scoped routes.
+
+</section>
+
+<section>
+
+## Next steps
+
+- [Extraction workflow](/guides/extraction-workflow) for estimating and running bulk corpus jobs.
+- [Export extraction](/api-reference/extractions/export) for all 7 export formats and 29 filter parameters.
+- [Search Tweets](/api-reference/x/search-tweets) for cursor pagination and search operators.
+- [Create keyword monitor](/api-reference/monitors/create-keyword) for 1-second real-time ingestion.
+- [Verify webhooks in Python](/webhooks/verification-python) for production HMAC and Redis nonce checks.
+- [Haystack RAG guide](/guides/haystack) if your team uses Haystack pipelines instead of LlamaIndex.
+- [X (Twitter) API pricing](/guides/billing) for PAYG top-ups, plans, and monitor-hour costs.
+
+</section>
