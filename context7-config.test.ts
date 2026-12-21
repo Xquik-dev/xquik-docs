@@ -8,6 +8,7 @@ const CONTEXT7_WEBSITE_URL = "https://context7.com/websites/xquik";
 const PUBLIC_KEY_PREFIX = "pk_";
 const CONTEXT7_PUBLIC_KEY = "pk_oCPeRRqZFJsY4cCUSotDD";
 const DOC_FOLDERS = [
+  "alternatives",
   "api-reference",
   "guides",
   "mcp",
@@ -26,7 +27,6 @@ const REQUIRED_EXCLUDED_FILES = [
   "llms.txt",
   "robots.txt",
   "security.txt",
-  "twitter-api-alternatives.mdx",
 ] as const;
 const PAGE_PATH = /^[a-z\d-]+\/[a-z\d/-]+$/u;
 const REQUIRED_RULE_SNIPPETS = [
@@ -51,6 +51,9 @@ const REQUIRED_RULE_SNIPPETS = [
   "guides/follower-export-crm.mdx",
   "guides/media-upload-workflow.mdx",
   "guides/direct-message-workflow.mdx",
+  "twitter-api-alternatives.mdx",
+  "alternatives/x-api.mdx",
+  "alternatives/twitter-mcp-servers.mdx",
 ] as const;
 
 const context7Config = z.looseObject({
@@ -90,7 +93,7 @@ describe("Context7 configuration", (): void => {
     expect(config.public_key?.startsWith(PUBLIC_KEY_PREFIX)).toBe(true);
   });
 
-  it("indexes the doc folders the navigation shows, apart from alternatives and the changelog", (): void => {
+  it("indexes the doc folders the navigation shows, apart from the changelog", (): void => {
     expect.assertions(2);
 
     const config = readContext7Config("context7.json");
@@ -101,7 +104,6 @@ describe("Context7 configuration", (): void => {
         .filter((value): boolean => PAGE_PATH.test(value))
         .map((page): string => page.split("/")[0] ?? ""),
     );
-    shown.delete("alternatives");
     shown.delete("changelog");
 
     expect(config.folders).toStrictEqual(DOC_FOLDERS);
@@ -109,11 +111,12 @@ describe("Context7 configuration", (): void => {
   });
 
   it("keeps non-doc root files out by file name, the only form Context7 reads", (): void => {
-    expect.assertions(2);
+    expect.assertions(3);
 
     const config = readContext7Config("context7.json");
 
     expect(missingEntries(config.excludeFiles, REQUIRED_EXCLUDED_FILES)).toStrictEqual([]);
+    expect(config.excludeFiles ?? []).not.toContain("twitter-api-alternatives.mdx");
     expect((config.excludeFiles ?? []).filter((file): boolean => file.includes("/"))).toStrictEqual(
       [],
     );
