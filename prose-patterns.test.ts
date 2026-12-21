@@ -195,6 +195,7 @@ const HEADING_NAMES: readonly string[] = [
   "Google",
   "Google Agent Development Kit",
   "Google Cloud",
+  "Google Custom Search",
   "Google Sheets",
   "Haystack",
   "Haystack Enterprise Platform",
