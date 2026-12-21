@@ -54,7 +54,9 @@ Manage keys in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and con
 
 Combine lightweight ID exports, real-time account monitors, and idempotent write actions in one pipeline.
 Official X API v2 charges USD 10.00 per 1,000 user reads, verified on 2026-12-21 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
-Official X API v2 offers no real-time `follower.removed` webhook and no remove-follower endpoint.
+X's [Activity API](https://docs.x.com/x-api/activity/introduction) delivers `follow.unfollow` webhook events with an `inbound` direction filter at USD 0.010 per event.
+Official X API v2 offers no remove-follower endpoint.
+Xquik bundles unlimited `follower.removed` webhooks and stored events into 30 credits per active monitor hour, or USD 3.24 for 30 days PAYG.
 
 | Workflow stage                      | Xquik REST endpoint                         | Connected X account | Credits and PAYG cost              |
 | ----------------------------------- | ------------------------------------------- | ------------------- | ---------------------------------- |
@@ -163,8 +165,9 @@ See [Webhook signature verification](/webhooks/verification) for complete HMAC h
 ## Compute snapshot unfollowers and non-followers via ID lists
 
 For accounts you did not monitor earlier, pull `GET /api/v1/x/users/{id}/follower-ids` and `GET /api/v1/x/users/{id}/following-ids` at up to 5,000 IDs per page.
-Diff two stored snapshots to identify lost followers, then compute `following - followers` to find non-followers.
-Hydrate only the changed IDs with `GET /api/v1/x/users/batch` (up to 100 IDs per request) so you never pay to fetch unchanged profiles.
+Diff two complete snapshots only after `has_next_page` is `false`, then compute `following - followers` to find non-followers.
+Raise `max_pages` for accounts above 100,000 followers, or use a 1-second account monitor for large accounts.
+Hydrate only the changed IDs with `GET /api/v1/x/users/batch` before overwriting your saved snapshot.
 
 ```python unfollower_diff.py
 import json
@@ -191,10 +194,19 @@ def fetch_all_ids(username: str, relation: str, max_pages: int = 20) -> list[str
         resp.raise_for_status()
         page = resp.json()
         ids.extend(page.get("ids", []))
-        if not page.get("has_next_page") or not page.get("next_cursor"):
-            break
-        cursor = page["next_cursor"]
-    return ids
+        has_next = bool(page.get("has_next_page"))
+        next_cursor = page.get("next_cursor") or ""
+        if not has_next:
+            return ids
+        if not next_cursor:
+            raise RuntimeError(
+                f"Incomplete {relation} pagination for {username}: missing next_cursor.",
+            )
+        cursor = next_cursor
+    raise RuntimeError(
+        f"Account '{username}' exceeded max_pages={max_pages} for {relation}; "
+        "increase max_pages or use a real-time account monitor.",
+    )
 
 
 def hydrate_ids(user_ids: list[str]) -> list[dict[str, object]]:
@@ -212,17 +224,32 @@ def hydrate_ids(user_ids: list[str]) -> list[dict[str, object]]:
     return profiles
 
 
-def run_diff(username: str) -> None:
-    snap_path = Path(f"{username}_followers_snapshot.json")
-    prev_followers = set(json.loads(snap_path.read_text("utf-8"))) if snap_path.exists() else set()
+def load_snapshot(snap_path: Path) -> set[str]:
+    try:
+        parsed = json.loads(snap_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    if not isinstance(parsed, list):
+        raise ValueError(f"Invalid snapshot format in {snap_path}.")
+    return set(parsed)
 
-    current_followers = set(fetch_all_ids(username, "follower-ids"))
-    current_following = set(fetch_all_ids(username, "following-ids"))
+
+def save_snapshot_atomic(snap_path: Path, follower_ids: set[str]) -> None:
+    tmp_path = snap_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(sorted(follower_ids)), encoding="utf-8")
+    os.replace(tmp_path, snap_path)
+
+
+def run_diff(username: str, max_pages: int = 20) -> None:
+    snap_path = Path(f"{username}_followers_snapshot.json")
+    prev_followers = load_snapshot(snap_path)
+
+    current_followers = set(fetch_all_ids(username, "follower-ids", max_pages=max_pages))
+    current_following = set(fetch_all_ids(username, "following-ids", max_pages=max_pages))
 
     unfollowers = sorted(prev_followers - current_followers)
     not_following_back = sorted(current_following - current_followers)
 
-    snap_path.write_text(json.dumps(sorted(current_followers)), encoding="utf-8")
     hydrated = hydrate_ids(unfollowers[:100])
     print(
         json.dumps(
@@ -233,9 +260,10 @@ def run_diff(username: str) -> None:
             }
         )
     )
+    save_snapshot_atomic(snap_path, current_followers)
 
 
-run_diff("nasa")
+run_diff("myaccount")
 ```
 
 {"\n"}
@@ -257,7 +285,7 @@ Generate and persist one UUID v4 `Idempotency-Key` per target user ID before sen
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, rename, writeFile } from "node:fs/promises";
 
 interface ActionRecord {
   id: string;
@@ -268,39 +296,85 @@ interface ActionRecord {
   billing: { chargedCredits: string };
 }
 
+const TRANSIENT_STATUSES = new Set([429, 502, 503, 504]);
+
+async function saveJsonAtomically(filePath: string, data: unknown): Promise<void> {
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  await writeFile(tmpPath, JSON.stringify(data, null, 2), "utf8");
+  await rename(tmpPath, filePath);
+}
+
 async function loadOrCreateKey(storePath: string, targetId: string): Promise<string> {
-  const store: Record<string, string> = await readFile(storePath, "utf8")
-    .then((raw) => JSON.parse(raw) as Record<string, string>)
-    .catch(() => ({}));
+  let raw: string | null = null;
+  try {
+    raw = await readFile(storePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  let store: Record<string, string> = {};
+  if (raw !== null) {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error(`Invalid idempotency key store in ${storePath}.`);
+    }
+    store = parsed as Record<string, string>;
+  }
+
   if (!store[targetId]) {
     store[targetId] = randomUUID();
-    await writeFile(storePath, JSON.stringify(store, null, 2), "utf8");
+    await saveJsonAtomically(storePath, store);
   }
   return store[targetId];
 }
 
 async function unfollowSafely(account: string, targetUserId: string): Promise<ActionRecord> {
   const idempotencyKey = await loadOrCreateKey("unfollow-keys.json", targetUserId);
+  const apiKey = process.env.XQUIK_API_KEY ?? "";
   const headers = {
-    "x-api-key": process.env.XQUIK_API_KEY ?? "",
+    "x-api-key": apiKey,
     "Idempotency-Key": idempotencyKey,
     "Content-Type": "application/json",
   };
 
-  let res = await fetch(`https://xquik.com/api/v1/x/users/${targetUserId}/follow`, {
+  const res = await fetch(`https://xquik.com/api/v1/x/users/${targetUserId}/follow`, {
     method: "DELETE",
     headers,
     body: JSON.stringify({ account }),
   });
+  if (!res.ok) {
+    throw new Error(`Unfollow failed (${res.status}): ${await res.text()}`);
+  }
   let action = (await res.json()) as ActionRecord;
-  if (!res.ok) throw new Error(JSON.stringify(action));
+  const actionId = action.id;
+  if (!actionId) throw new Error("Write action response missing id.");
 
-  while (!action.terminal) {
+  let transientFailures = 0;
+  for (let attempt = 0; !action.terminal && attempt < 30; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, action.pollAfterMs ?? 2000));
-    res = await fetch(`https://xquik.com/api/v1/x/write-actions/${action.id}`, {
-      headers: { "x-api-key": process.env.XQUIK_API_KEY ?? "" },
+    const pollRes = await fetch(`https://xquik.com/api/v1/x/write-actions/${actionId}`, {
+      headers: { "x-api-key": apiKey },
     });
-    action = (await res.json()) as ActionRecord;
+    if (!pollRes.ok) {
+      const body = await pollRes.text();
+      if (TRANSIENT_STATUSES.has(pollRes.status) && transientFailures < 3) {
+        transientFailures += 1;
+        const retryAfter = Number(pollRes.headers.get("retry-after"));
+        const delayMs =
+          Number.isFinite(retryAfter) && retryAfter > 0
+            ? retryAfter * 1000
+            : 1000 * 2 ** transientFailures;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw new Error(`Poll failed (${pollRes.status}) for action ${actionId}: ${body}`);
+    }
+    transientFailures = 0;
+    action = (await pollRes.json()) as ActionRecord;
+  }
+
+  if (!action.terminal) {
+    throw new Error(`Write action ${actionId} did not reach a terminal state.`);
   }
   return action;
 }
@@ -315,11 +389,12 @@ for (const targetId of targets) {
 
 ```bash cURL
 KEY_FILE="unfollow-44196397.idempotency-key"
-if [ -s "$KEY_FILE" ]; then
+if [ -e "$KEY_FILE" ]; then
   IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+  [ -n "$IDEMPOTENCY_KEY" ] || { echo "Empty or corrupt $KEY_FILE" >&2; exit 1; }
 else
   IDEMPOTENCY_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
-  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "${KEY_FILE}.tmp" && mv "${KEY_FILE}.tmp" "$KEY_FILE"
 fi
 
 curl -s -X DELETE "https://xquik.com/api/v1/x/users/44196397/follow" \

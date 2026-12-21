@@ -120,7 +120,7 @@ HEADERS = {
     "Content-Type": "application/json",
 }
 
-composed = requests.post(
+compose_resp = requests.post(
     "https://xquik.com/api/v1/compose",
     headers=HEADERS,
     json={
@@ -129,17 +129,20 @@ composed = requests.post(
         "count": 4,
     },
     timeout=30,
-).json()
+)
+compose_resp.raise_for_status()
+composed = compose_resp.json()
 
 saved_drafts = []
-for post_text in composed.get("drafts", []):
-    draft = requests.post(
+for item in composed.get("drafts", []):
+    draft_resp = requests.post(
         "https://xquik.com/api/v1/drafts",
         headers=HEADERS,
-        json={"text": post_text, "topic": "X API backfills", "goal": "authority"},
+        json={"text": item["text"], "topic": "X API backfills", "goal": "authority"},
         timeout=30,
-    ).json()
-    saved_drafts.append(draft["id"])
+    )
+    draft_resp.raise_for_status()
+    saved_drafts.append(draft_resp.json()["id"])
 
 print(f"saved_draft_ids={saved_drafts}")
 ```
@@ -168,7 +171,7 @@ Second, poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true` and s
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, rename, writeFile } from "node:fs/promises";
 
 interface ThreadSlot {
   text: string;
@@ -190,28 +193,59 @@ interface WriteActionResponse {
 
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
 const STATE_PATH = "thread-release-001.json";
+const TRANSIENT_STATUSES = new Set([429, 502, 503, 504]);
 
 async function saveState(slots: ThreadSlot[]): Promise<void> {
-  await writeFile(STATE_PATH, JSON.stringify(slots, null, 2), "utf8");
+  const tmpPath = `${STATE_PATH}.${process.pid}.tmp`;
+  await writeFile(tmpPath, JSON.stringify(slots, null, 2), "utf8");
+  await rename(tmpPath, STATE_PATH);
+}
+
+async function loadState(initialSlots: ThreadSlot[]): Promise<ThreadSlot[]> {
+  let raw: string | null = null;
+  try {
+    raw = await readFile(STATE_PATH, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  if (raw === null) return initialSlots.map((slot) => ({ ...slot }));
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) {
+    throw new Error(`Invalid thread state format in ${STATE_PATH}.`);
+  }
+  return parsed as ThreadSlot[];
 }
 
 async function pollWriteAction(actionId: string): Promise<WriteActionResponse> {
-  while (true) {
+  let transientFailures = 0;
+  for (let attempt = 0; attempt < 30; attempt += 1) {
     const res = await fetch(`https://xquik.com/api/v1/x/write-actions/${actionId}`, {
       headers: { "x-api-key": API_KEY },
     });
+    if (!res.ok) {
+      const body = await res.text();
+      if (TRANSIENT_STATUSES.has(res.status) && transientFailures < 3) {
+        transientFailures += 1;
+        const retryAfter = Number(res.headers.get("retry-after"));
+        const delayMs =
+          Number.isFinite(retryAfter) && retryAfter > 0
+            ? retryAfter * 1000
+            : 1000 * 2 ** transientFailures;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw new Error(`Poll failed (${res.status}) for action ${actionId}: ${body}`);
+    }
+    transientFailures = 0;
     const action = (await res.json()) as WriteActionResponse;
-    if (!res.ok) throw new Error(JSON.stringify(action));
     if (action.terminal) return action;
     await new Promise((resolve) => setTimeout(resolve, action.pollAfterMs ?? 2000));
   }
+  throw new Error(`Write action ${actionId} did not reach a terminal state.`);
 }
 
 async function publishThread(account: string, initialSlots: ThreadSlot[]): Promise<string[]> {
-  const slots: ThreadSlot[] = await readFile(STATE_PATH, "utf8")
-    .then((raw) => JSON.parse(raw) as ThreadSlot[])
-    .catch(() => initialSlots);
-
+  const slots = await loadState(initialSlots);
   let parentTweetId: string | undefined;
 
   for (const slot of slots) {
@@ -238,8 +272,10 @@ async function publishThread(account: string, initialSlots: ThreadSlot[]): Promi
       },
       body: JSON.stringify(body),
     });
+    if (!res.ok) {
+      throw new Error(`Create tweet failed (${res.status}): ${await res.text()}`);
+    }
     let action = (await res.json()) as WriteActionResponse;
-    if (!res.ok) throw new Error(JSON.stringify(action));
 
     slot.writeActionId = action.id;
     await saveState(slots);
@@ -291,30 +327,58 @@ import requests
 API_KEY = os.environ["XQUIK_API_KEY"]
 STATE_FILE = Path("thread-release-001.json")
 BASE = "https://xquik.com/api/v1"
+TRANSIENT_STATUSES = {429, 502, 503, 504}
+
+
+def save_state(slots: list[dict[str, object]]) -> None:
+    tmp_path = STATE_FILE.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(slots, indent=2), encoding="utf-8")
+    os.replace(tmp_path, STATE_FILE)
+
+
+def load_state(initial_slots: list[dict[str, object]]) -> list[dict[str, object]]:
+    try:
+        parsed = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return [dict(slot) for slot in initial_slots]
+    if not isinstance(parsed, list):
+        raise ValueError(f"Invalid thread state format in {STATE_FILE}.")
+    return parsed
 
 
 def poll_action(action_id: str) -> dict[str, object]:
-    while True:
+    transient_failures = 0
+    for _ in range(30):
         resp = requests.get(
             f"{BASE}/x/write-actions/{action_id}",
             headers={"x-api-key": API_KEY},
             timeout=30,
         )
-        resp.raise_for_status()
+        if not resp.ok:
+            if resp.status_code in TRANSIENT_STATUSES and transient_failures < 3:
+                transient_failures += 1
+                retry_after = resp.headers.get("Retry-After")
+                delay = (
+                    float(retry_after)
+                    if retry_after and retry_after.isdigit()
+                    else float(2**transient_failures)
+                )
+                time.sleep(delay)
+                continue
+            resp.raise_for_status()
+        transient_failures = 0
         action = resp.json()
         if action["terminal"]:
             return action
         wait_ms = action.get("pollAfterMs") or 2000
         time.sleep(wait_ms / 1000.0)
+    raise RuntimeError(f"Write action {action_id} did not reach a terminal state.")
 
 
 def publish_thread(account: str, initial_slots: list[dict[str, object]]) -> list[str]:
-    if STATE_FILE.exists():
-        slots = json.loads(STATE_FILE.read_text("utf-8"))
-    else:
-        slots = initial_slots
-
+    slots = load_state(initial_slots)
     parent_id: str | None = None
+
     for slot in slots:
         if slot.get("tweet_id"):
             parent_id = str(slot["tweet_id"])
@@ -322,7 +386,7 @@ def publish_thread(account: str, initial_slots: list[dict[str, object]]) -> list
 
         if not slot.get("idempotency_key"):
             slot["idempotency_key"] = str(uuid.uuid4())
-            STATE_FILE.write_text(json.dumps(slots, indent=2), encoding="utf-8")
+            save_state(slots)
 
         payload: dict[str, object] = {"account": account, "text": slot["text"]}
         if parent_id:
@@ -343,7 +407,7 @@ def publish_thread(account: str, initial_slots: list[dict[str, object]]) -> list
         resp.raise_for_status()
         action = resp.json()
         slot["write_action_id"] = action["id"]
-        STATE_FILE.write_text(json.dumps(slots, indent=2), encoding="utf-8")
+        save_state(slots)
 
         if not action["terminal"]:
             action = poll_action(action["id"])
@@ -351,11 +415,32 @@ def publish_thread(account: str, initial_slots: list[dict[str, object]]) -> list
             raise RuntimeError(f"Write failed with status={action['status']}")
 
         confirmed_id = (action.get("result") or {}).get("id") or action.get("tweetId")
+        if not confirmed_id:
+            raise RuntimeError("Confirmed write missing tweet ID.")
         slot["tweet_id"] = confirmed_id
         parent_id = str(confirmed_id)
-        STATE_FILE.write_text(json.dumps(slots, indent=2), encoding="utf-8")
+        save_state(slots)
 
     return [str(slot["tweet_id"]) for slot in slots]
+
+
+if __name__ == "__main__":
+    ids = publish_thread(
+        "myhandle",
+        [
+            {
+                "text": "1/ How to run crash-safe Twitter data backfills without missing rows.",
+                "media": ["https://example.com/backfill-diagram.png"],
+            },
+            {
+                "text": "2/ Save next_cursor and unique tweet IDs atomically after each page.",
+            },
+            {
+                "text": "3/ Full docs and Python examples at https://docs.xquik.com/guides/twitter-scraper-python-tutorial",
+            },
+        ],
+    )
+    print(json.dumps(ids))
 ```
 
 </CodeGroup>
@@ -374,8 +459,10 @@ Do not combine `community_id` with `reply_to_tweet_id`, because X keeps thread r
 
 ## Step 3. Verify and monitor the published thread
 
-Confirm that every post landed in reading order by reading the root post back through `GET /api/v1/x/tweets/{id}/thread`.
-Attach a post monitor (`POST /api/v1/monitors/posts`) at 30 credits per active monitor hour to track replies, quotes, likes, views, and edits every second.
+Confirm that every post landed in reading order by calling `GET /api/v1/x/tweets/{id}/thread` on the root post.
+Attach a post monitor (`POST /api/v1/monitors/posts`) at 30 credits per active monitor hour to track replies, quotes, edits, and metric changes continuously.
+Include `post.views.changed` in `eventTypes` when you want view alerts, because default post monitors omit view events.
+Metric events fire at most once per minute when a count holds a new value.
 Deliver those alerts to any signed HTTPS destination through `POST /api/v1/webhooks` at 0 extra credits.
 
 ```bash cURL
@@ -387,7 +474,14 @@ curl -s -X POST "https://xquik.com/api/v1/monitors/posts" \
   -H "Content-Type: application/json" \
   -d '{
     "post": "ROOT_TWEET_ID",
-    "name": "Thread launch monitor"
+    "name": "Thread launch monitor",
+    "eventTypes": [
+      "post.reply.new",
+      "post.quote.new",
+      "post.likes.changed",
+      "post.views.changed",
+      "post.edited"
+    ]
   }' | jq
 ```
 

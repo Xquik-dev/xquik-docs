@@ -58,7 +58,7 @@ Each module saves durable checkpoints so network drops never duplicate rows or w
 | Python scraper task               | Xquik REST endpoint                   | Python SDK method                   | Cost per unit (PAYG)          |
 | --------------------------------- | ------------------------------------- | ----------------------------------- | ----------------------------- |
 | Live filtered tweet search        | `GET /api/v1/x/tweets/search`         | `client.x.tweets.search`            | 1 credit (USD 0.00015)        |
-| Batch profile lookup              | `GET /api/v1/x/users/batch`           | `client.x.users.batch`              | 1 credit per user             |
+| Batch profile lookup              | `GET /api/v1/x/users/batch`           | `client.x.users.retrieve_batch`     | 1 credit per user             |
 | User timeline pagination          | `GET /api/v1/x/users/{id}/tweets`     | `client.x.users.retrieve_tweets`    | 1 credit per tweet            |
 | Cost estimate before bulk extract | `POST /api/v1/extractions/estimate`   | `client.extractions.estimate_cost`  | 0 credits                     |
 | Durable bulk extraction job       | `POST /api/v1/extractions`            | `client.extractions.run`            | 1 credit per extracted result |
@@ -127,11 +127,15 @@ import uuid
 import urllib.request
 
 KEY_PATH = Path("guest-wallet-idempotency.key")
-if KEY_PATH.exists():
+try:
     idempotency_key = KEY_PATH.read_text(encoding="utf-8").strip()
-else:
+    if not idempotency_key:
+        raise ValueError(f"{KEY_PATH} is empty.")
+except FileNotFoundError:
     idempotency_key = str(uuid.uuid4())
-    KEY_PATH.write_text(idempotency_key, encoding="utf-8")
+    tmp_path = KEY_PATH.with_suffix(".key.tmp")
+    tmp_path.write_text(idempotency_key, encoding="utf-8")
+    os.replace(tmp_path, KEY_PATH)
 
 payload = json.dumps({"amount_minor": 1000, "currency": "usd"}).encode("utf-8")
 req = urllib.request.Request(
@@ -167,6 +171,7 @@ Save `next_cursor` and deduplicate by `tweet.id` after every completed page so r
 ```python scrape_search.py
 import csv
 import json
+import os
 from pathlib import Path
 from x_twitter_scraper import XTwitterScraper
 
@@ -179,21 +184,77 @@ QUERY = "python scraper -is:retweet"
 QUERY_TYPE = "Latest"
 PAGE_LIMIT = 100
 MAX_PAGES = 5
+FIELDNAMES = [
+    "tweet_id",
+    "created_at",
+    "author_id",
+    "author_username",
+    "text",
+    "likes",
+    "retweets",
+    "replies",
+    "views",
+]
 
-state = json.loads(STATE_FILE.read_text("utf-8")) if STATE_FILE.exists() else {}
-cursor: str | None = state.get("cursor")
+
+def write_json_atomic(path: Path, data: object) -> None:
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def load_state() -> dict[str, object]:
+    try:
+        parsed = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Invalid checkpoint format in {STATE_FILE}.")
+    return parsed
+
+
+def rebuild_csv_from_jsonl() -> int:
+    if not JSONL_FILE.exists():
+        return 0
+    written: set[str] = set()
+    tmp_csv = CSV_FILE.with_suffix(".csv.tmp")
+    with (
+        JSONL_FILE.open("r", encoding="utf-8") as src,
+        tmp_csv.open("w", newline="", encoding="utf-8-sig") as dst,
+    ):
+        writer = csv.DictWriter(dst, fieldnames=FIELDNAMES)
+        writer.writeheader()
+        for line in src:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            tweet_id = str(row["tweet_id"])
+            if tweet_id in written:
+                continue
+            written.add(tweet_id)
+            writer.writerow({key: row.get(key, "") for key in FIELDNAMES})
+    os.replace(tmp_csv, CSV_FILE)
+    return len(written)
+
+
+state = load_state()
+cursor: str | None = state.get("cursor") if isinstance(state.get("cursor"), str) else None
 seen_ids: set[str] = set(state.get("seen_ids", []))
-rows: list[dict[str, object]] = []
+if JSONL_FILE.exists():
+    with JSONL_FILE.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                seen_ids.add(str(json.loads(line)["tweet_id"]))
 
 for _ in range(MAX_PAGES):
     params: dict[str, object] = {
         "q": QUERY,
-        "queryType": QUERY_TYPE,
+        "query_type": QUERY_TYPE,
         "limit": PAGE_LIMIT,
-        "sinceTime": "2026-12-01",
-        "untilTime": "2026-12-21",
-        "lang": "en",
-        "minLikes": 5,
+        "since_time": "2026-12-01T00:00:00Z",
+        "until_time": "2026-12-21T23:59:59Z",
+        "language": "en",
+        "min_likes": 5,
     }
     if cursor:
         params["cursor"] = cursor
@@ -215,30 +276,21 @@ for _ in range(MAX_PAGES):
                 "replies": tweet.reply_count,
                 "views": tweet.view_count,
             }
-            rows.append(row)
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     cursor = page.next_cursor if page.has_next_page and page.next_cursor else None
-    STATE_FILE.write_text(
-        json.dumps({"cursor": cursor, "seen_ids": sorted(seen_ids)}),
-        encoding="utf-8",
-    )
+    write_json_atomic(STATE_FILE, {"cursor": cursor, "seen_ids": sorted(seen_ids)})
     if cursor is None:
         break
 
-if rows:
-    with CSV_FILE.open("w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
-        writer.writeheader()
-        writer.writerows(rows)
-
-print(f"saved_unique_tweets={len(seen_ids)} next_cursor={cursor}")
+csv_count = rebuild_csv_from_jsonl()
+print(f"saved_unique_tweets={csv_count} next_cursor={cursor}")
 ```
 
 {"\n"}
 
-Running `python scrape_search.py` creates `tweets.jsonl`, `tweets.csv`, and `search_checkpoint.json` and prints the unique tweet count.
-Keep `q`, `queryType`, filters, and `limit` identical while resuming from a saved cursor.
+Running `python scrape_search.py` appends unique rows to `tweets.jsonl`, updates `search_checkpoint.json`, and rebuilds `tweets.csv` from `tweets.jsonl`.
+Keep `q`, `query_type`, filters, and `limit` identical while resuming from a saved cursor.
 Read [Twitter advanced search](/guides/twitter-advanced-search) for every date, media, and engagement operator.
 
 </section>
@@ -247,32 +299,51 @@ Read [Twitter advanced search](/guides/twitter-advanced-search) for every date, 
 
 ## Step 3. Scrape profiles and timelines concurrently with asyncio
 
-Use `GET /api/v1/x/users/batch` to hydrate up to 100 profiles per call, then fan out timeline reads with `AsyncXTwitterScraper`.
-Pass `page_size` (`pageSize` in REST, accepting `1` to `200`) on `retrieve_tweets`, never `limit`.
+Use `GET /api/v1/x/users/batch` with `client.x.users.retrieve_batch` to hydrate up to 100 profiles per call.
+Then fan out timeline reads with `AsyncXTwitterScraper`.
+Pass `page_size` (`pageSize` in REST, accepting `1` to `10,000`) on `retrieve_tweets`, never `limit`.
 
 ```python scrape_timelines_async.py
 import asyncio
 import json
+import os
 from pathlib import Path
 from x_twitter_scraper import AsyncXTwitterScraper
 
 HANDLES = ["nasa", "python", "github", "cloudflare"]
 CONCURRENCY = 4
 OUTPUT_FILE = Path("timelines.jsonl")
+STATE_FILE = Path("timelines_checkpoint.json")
+
+
+def load_completed() -> set[str]:
+    try:
+        parsed = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("completed"), list):
+        raise ValueError(f"Invalid checkpoint format in {STATE_FILE}.")
+    return set(parsed["completed"])
+
+
+def save_completed(completed: set[str]) -> None:
+    tmp_path = STATE_FILE.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps({"completed": sorted(completed)}), encoding="utf-8")
+    os.replace(tmp_path, STATE_FILE)
 
 
 async def fetch_timeline(
     client: AsyncXTwitterScraper,
     sem: asyncio.Semaphore,
     username: str,
-) -> list[dict[str, object]]:
+) -> tuple[str, list[dict[str, object]]]:
     async with sem:
         page = await client.x.users.retrieve_tweets(
             username,
             page_size=50,
             include_replies=False,
         )
-        return [
+        rows = [
             {
                 "username": username,
                 "tweet_id": tweet.id,
@@ -283,20 +354,54 @@ async def fetch_timeline(
             }
             for tweet in page.tweets
         ]
+        return username, rows
 
 
 async def main() -> None:
+    completed = load_completed()
+    seen_ids: set[str] = set()
+    if OUTPUT_FILE.exists():
+        with OUTPUT_FILE.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    seen_ids.add(str(json.loads(line)["tweet_id"]))
+
+    pending = [handle for handle in HANDLES if handle not in completed]
     sem = asyncio.Semaphore(CONCURRENCY)
+    failed: dict[str, Exception] = {}
+
+    async def run_one(
+        client: AsyncXTwitterScraper,
+        username: str,
+    ) -> tuple[str, list[dict[str, object]] | None, Exception | None]:
+        try:
+            _, rows = await fetch_timeline(client, sem, username)
+            return username, rows, None
+        except Exception as exc:
+            return username, None, exc
+
     async with AsyncXTwitterScraper() as client:
-        tasks = [fetch_timeline(client, sem, handle) for handle in HANDLES]
-        batches = await asyncio.gather(*tasks)
+        tasks = [asyncio.create_task(run_one(client, handle)) for handle in pending]
+        for task in asyncio.as_completed(tasks):
+            username, rows, error = await task
+            if error is not None or rows is None:
+                failed[username] = error or RuntimeError("Timeline fetch failed.")
+                continue
+            with OUTPUT_FILE.open("a", encoding="utf-8") as handle:
+                for row in rows:
+                    tweet_id = str(row["tweet_id"])
+                    if tweet_id in seen_ids:
+                        continue
+                    seen_ids.add(tweet_id)
+                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            completed.add(username)
+            save_completed(completed)
 
-    all_rows = [row for batch in batches for row in batch]
-    with OUTPUT_FILE.open("w", encoding="utf-8") as handle:
-        for row in all_rows:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    if failed:
+        names = ", ".join(sorted(failed))
+        raise RuntimeError(f"Failed accounts saved for retry: {names}.")
 
-    print(f"scraped_accounts={len(HANDLES)} scraped_tweets={len(all_rows)}")
+    print(f"scraped_accounts={len(completed)} scraped_tweets={len(seen_ids)}")
 
 
 asyncio.run(main())
@@ -304,7 +409,7 @@ asyncio.run(main())
 
 {"\n"}
 
-Running `python scrape_timelines_async.py` writes `timelines.jsonl` and reports total scraped accounts and tweets.
+Running `python scrape_timelines_async.py` appends each completed account to `timelines.jsonl` and checkpoints `timelines_checkpoint.json`.
 Xquik allows 500 reads per second across all standard API keys on one account.
 Bound `asyncio.Semaphore` so concurrent jobs leave headroom below 500 reads per second.
 Load `tweets.jsonl` or `timelines.jsonl` straight into pandas with `pandas.read_json("timelines.jsonl", lines=True)`.
@@ -321,6 +426,7 @@ Create the job with a saved UUID v4 `Idempotency-Key`, poll `GET /api/v1/extract
 
 ```python bulk_extract_export.py
 import json
+import os
 from pathlib import Path
 import time
 import uuid
@@ -328,11 +434,15 @@ from x_twitter_scraper import XTwitterScraper
 
 client = XTwitterScraper()
 KEY_FILE = Path("extraction-nasa-2026-12.idempotency-key")
-if KEY_FILE.exists():
+try:
     idempotency_key = KEY_FILE.read_text(encoding="utf-8").strip()
-else:
+    if not idempotency_key:
+        raise ValueError(f"{KEY_FILE} is empty.")
+except FileNotFoundError:
     idempotency_key = str(uuid.uuid4())
-    KEY_FILE.write_text(idempotency_key, encoding="utf-8")
+    tmp_path = KEY_FILE.with_suffix(".idempotency-key.tmp")
+    tmp_path.write_text(idempotency_key, encoding="utf-8")
+    os.replace(tmp_path, KEY_FILE)
 
 estimate = client.extractions.estimate_cost(
     tool_type="tweet_search_extractor",
