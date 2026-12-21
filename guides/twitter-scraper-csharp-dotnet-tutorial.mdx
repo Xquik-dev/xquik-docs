@@ -99,30 +99,25 @@ Check your balance with `client.Account.Retrieve()` at 0 credits during startup 
 using XTwitterScraper;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
-
 builder.Services.AddSingleton<XTwitterScraperClient>(_ =>
 {
-    string apiKey = Environment.GetEnvironmentVariable("X_TWITTER_SCRAPER_API_KEY") ?? "";
-    if (string.IsNullOrEmpty(apiKey))
-    {
-        throw new InvalidOperationException("Set X_TWITTER_SCRAPER_API_KEY before starting.");
-    }
-
-    return new XTwitterScraperClient { ApiKey = apiKey };
+  string apiKey = Environment.GetEnvironmentVariable("X_TWITTER_SCRAPER_API_KEY") ?? "";
+  if (string.IsNullOrEmpty(apiKey))
+    throw new InvalidOperationException("Set X_TWITTER_SCRAPER_API_KEY before starting.");
+  return new XTwitterScraperClient { ApiKey = apiKey };
 });
 
 WebApplication app = builder.Build();
-
 app.MapGet("/health/xquik", async (XTwitterScraperClient client, CancellationToken ct) =>
 {
-    var account = await client.Account.Retrieve(cancellationToken: ct);
-    return Results.Ok(new
-    {
-        plan = account.Plan.Raw(),
-        balance = account.CreditInfo?.Balance ?? "0",
-        monitorsUsed = account.MonitorsUsed,
-        hourlyBurn = account.MonitorBilling.ActiveHourlyBurn,
-    });
+  var account = await client.Account.Retrieve(cancellationToken: ct);
+  return Results.Ok(new
+  {
+    plan = account.Plan.Raw(),
+    balance = account.CreditInfo?.Balance ?? "0",
+    monitorsUsed = account.MonitorsUsed,
+    hourlyBurn = account.MonitorBilling.ActiveHourlyBurn,
+  });
 });
 
 app.MapXquikWebhook();
@@ -159,263 +154,144 @@ using XTwitterScraper.Models.X.Tweets;
 
 public sealed class TweetSearchExporter(XTwitterScraperClient client)
 {
-    private static readonly string[] Headers =
-    [
-        "tweet_id",
-        "created_at",
-        "author_id",
-        "author_username",
-        "text",
-        "like_count",
-        "reply_count",
-        "retweet_count",
-        "quote_count",
-        "view_count",
-        "next_cursor",
-    ];
+  private static readonly string[] Headers =
+  [
+    "tweet_id", "created_at", "author_id", "author_username", "text",
+    "like_count", "reply_count", "retweet_count", "quote_count", "view_count", "next_cursor",
+  ];
 
-    private sealed record SearchScope(
-        string Query,
-        string? FromUser,
-        string? SinceTime,
-        string? UntilTime,
-        long? MinFaves
+  private sealed record SearchScope(
+    string Query, string? FromUser, string? SinceTime, string? UntilTime, long? MinFaves
+  );
+
+  private sealed record SearchCheckpoint(
+    string SearchKey, string? Cursor, string? ActiveSinceId,
+    string? SinceId, string? PendingNewestId, List<string> SeenIds
+  );
+
+  public async Task<int> ExportAsync(
+    string query, string? fromUser, string? sinceTime, string? untilTime,
+    long? minFaves, int maxPages, string? checkpointPath = null, CancellationToken ct = default
+  )
+  {
+    string searchKey = JsonSerializer.Serialize(
+      new SearchScope(query, fromUser, sinceTime, untilTime, minFaves)
     );
+    string cpPath = string.IsNullOrWhiteSpace(checkpointPath)
+      ? $"xquik-search-{KeyHash(searchKey)}.checkpoint.json"
+      : checkpointPath;
 
-    private sealed record SearchCheckpoint(
-        string SearchKey,
-        string? Cursor,
-        string? ActiveSinceId,
-        string? SinceId,
-        string? PendingNewestId,
-        List<string> SeenIds
-    );
+    SearchCheckpoint state = await LoadCheckpointAsync(cpPath, searchKey, ct);
+    string? cursor = state.Cursor;
+    string? activeSinceId = cursor is not null ? state.ActiveSinceId : state.SinceId;
+    string? pendingNewestId = state.PendingNewestId;
+    HashSet<string> seenCursors = new(StringComparer.Ordinal);
+    if (!string.IsNullOrEmpty(cursor)) seenCursors.Add(cursor);
+    HashSet<string> seenTweetIds = new(state.SeenIds, StringComparer.Ordinal);
+    int written = 0;
 
-    public async Task<int> ExportAsync(
-        string query,
-        string? fromUser,
-        string? sinceTime,
-        string? untilTime,
-        long? minFaves,
-        int maxPages,
-        string? checkpointPath = null,
-        CancellationToken ct = default
-    )
+    string jsonlPath = "xquik-search.jsonl";
+    string csvPath = "xquik-search.csv";
+    bool writeHeader = !File.Exists(csvPath) || new FileInfo(csvPath).Length == 0;
+
+    using StreamWriter jsonl = new(jsonlPath, append: true);
+    using StreamWriter csv = new(csvPath, append: true);
+    if (writeHeader) await WriteCsvRowAsync(csv, Headers);
+
+    for (int i = 0; i < maxPages; i++)
     {
-        string searchKey = JsonSerializer.Serialize(
-            new SearchScope(query, fromUser, sinceTime, untilTime, minFaves)
+      Dictionary<string, JsonElement> extraQuery = new();
+      if (!string.IsNullOrEmpty(activeSinceId))
+        extraQuery["sinceId"] = JsonSerializer.SerializeToElement(activeSinceId);
+
+      TweetSearchParams searchParams = new(new Dictionary<string, JsonElement>(), extraQuery)
+      {
+        Q = query, FromUser = fromUser, SinceTime = sinceTime, UntilTime = untilTime,
+        MinFaves = minFaves, QueryType = QueryType.Latest, Limit = 50, Cursor = cursor,
+      };
+      PaginatedTweets page = await client.X.Tweets.Search(searchParams, ct);
+      string? nextCursor = page.HasNextPage && !string.IsNullOrEmpty(page.NextCursor)
+        ? page.NextCursor : null;
+      bool reachedKnownId = false;
+      int pageNewRows = 0;
+
+      foreach (SearchTweet tweet in page.Tweets)
+      {
+        if (!string.IsNullOrEmpty(activeSinceId) && CompareIds(tweet.ID, activeSinceId) <= 0)
+        {
+          reachedKnownId = true;
+          break;
+        }
+        if (!seenTweetIds.Add(tweet.ID)) continue;
+        if (pendingNewestId is null || CompareIds(tweet.ID, pendingNewestId) > 0)
+          pendingNewestId = tweet.ID;
+
+        Dictionary<string, object?> row = new()
+        {
+          ["tweet_id"] = tweet.ID, ["created_at"] = tweet.CreatedAt,
+          ["author_id"] = tweet.Author?.ID, ["author_username"] = tweet.Author?.Username,
+          ["text"] = tweet.Text, ["like_count"] = tweet.LikeCount,
+          ["reply_count"] = tweet.ReplyCount, ["retweet_count"] = tweet.RetweetCount,
+          ["quote_count"] = tweet.QuoteCount, ["view_count"] = tweet.ViewCount,
+          ["next_cursor"] = nextCursor,
+        };
+        await jsonl.WriteLineAsync(JsonSerializer.Serialize(row));
+        await WriteCsvRowAsync(csv, Headers.Select(key => row[key]));
+        written++;
+        pageNewRows++;
+      }
+
+      await jsonl.FlushAsync(ct);
+      await csv.FlushAsync(ct);
+      if (page.Tweets.Count > 0 && pageNewRows == 0) reachedKnownId = true;
+
+      if (reachedKnownId || nextCursor is null || !seenCursors.Add(nextCursor))
+      {
+        await SaveCheckpointAsync(
+          cpPath,
+          new SearchCheckpoint(searchKey, null, null, pendingNewestId ?? state.SinceId, null, [.. seenTweetIds]),
+          ct
         );
-        string resolvedCheckpointPath = string.IsNullOrWhiteSpace(checkpointPath)
-            ? $"xquik-search-{ComputeKeyHash(searchKey)}.checkpoint.json"
-            : checkpointPath;
+        break;
+      }
 
-        SearchCheckpoint state = await LoadCheckpointAsync(
-            resolvedCheckpointPath,
-            searchKey,
-            ct
-        );
-        string? cursor = state.Cursor;
-        string? activeSinceId = cursor is not null ? state.ActiveSinceId : state.SinceId;
-        string? pendingNewestId = state.PendingNewestId;
-        HashSet<string> seenCursors = new(StringComparer.Ordinal);
-        if (!string.IsNullOrEmpty(cursor))
-        {
-            seenCursors.Add(cursor);
-        }
-        HashSet<string> seenTweetIds = new(state.SeenIds, StringComparer.Ordinal);
-        int written = 0;
-
-        string jsonlPath = "xquik-search.jsonl";
-        string csvPath = "xquik-search.csv";
-        bool writeCsvHeader = !File.Exists(csvPath) || new FileInfo(csvPath).Length == 0;
-
-        using StreamWriter jsonlWriter = new(jsonlPath, append: true);
-        using StreamWriter csvWriter = new(csvPath, append: true);
-        if (writeCsvHeader)
-        {
-            await WriteCsvRowAsync(csvWriter, Headers);
-        }
-
-        for (int pageIndex = 0; pageIndex < maxPages; pageIndex++)
-        {
-            Dictionary<string, JsonElement> extraQuery = new();
-            if (!string.IsNullOrEmpty(activeSinceId))
-            {
-                extraQuery["sinceId"] = JsonSerializer.SerializeToElement(activeSinceId);
-            }
-
-            TweetSearchParams searchParams = new(
-                new Dictionary<string, JsonElement>(),
-                extraQuery
-            )
-            {
-                Q = query,
-                FromUser = fromUser,
-                SinceTime = sinceTime,
-                UntilTime = untilTime,
-                MinFaves = minFaves,
-                QueryType = QueryType.Latest,
-                Limit = 50,
-                Cursor = cursor,
-            };
-
-            PaginatedTweets page = await client.X.Tweets.Search(searchParams, ct);
-
-            string? nextCursor =
-                page.HasNextPage && !string.IsNullOrEmpty(page.NextCursor)
-                    ? page.NextCursor
-                    : null;
-
-            bool reachedKnownId = false;
-            int pageNewRows = 0;
-
-            foreach (SearchTweet tweet in page.Tweets)
-            {
-                if (
-                    !string.IsNullOrEmpty(activeSinceId)
-                    && CompareSnowflakeIds(tweet.ID, activeSinceId) <= 0
-                )
-                {
-                    reachedKnownId = true;
-                    break;
-                }
-
-                if (!seenTweetIds.Add(tweet.ID))
-                {
-                    continue;
-                }
-
-                if (
-                    pendingNewestId is null
-                    || CompareSnowflakeIds(tweet.ID, pendingNewestId) > 0
-                )
-                {
-                    pendingNewestId = tweet.ID;
-                }
-
-                Dictionary<string, object?> row = new()
-                {
-                    ["tweet_id"] = tweet.ID,
-                    ["created_at"] = tweet.CreatedAt,
-                    ["author_id"] = tweet.Author?.ID,
-                    ["author_username"] = tweet.Author?.Username,
-                    ["text"] = tweet.Text,
-                    ["like_count"] = tweet.LikeCount,
-                    ["reply_count"] = tweet.ReplyCount,
-                    ["retweet_count"] = tweet.RetweetCount,
-                    ["quote_count"] = tweet.QuoteCount,
-                    ["view_count"] = tweet.ViewCount,
-                    ["next_cursor"] = nextCursor,
-                };
-
-                await jsonlWriter.WriteLineAsync(JsonSerializer.Serialize(row));
-                await WriteCsvRowAsync(csvWriter, Headers.Select(key => row[key]));
-                written++;
-                pageNewRows++;
-            }
-
-            await jsonlWriter.FlushAsync(ct);
-            await csvWriter.FlushAsync(ct);
-
-            if (page.Tweets.Count > 0 && pageNewRows == 0)
-            {
-                reachedKnownId = true;
-            }
-
-            bool finished =
-                reachedKnownId || nextCursor is null || !seenCursors.Add(nextCursor);
-            if (finished)
-            {
-                string? nextSinceId = pendingNewestId ?? state.SinceId;
-                await SaveCheckpointAsync(
-                    resolvedCheckpointPath,
-                    new SearchCheckpoint(
-                        searchKey,
-                        null,
-                        null,
-                        nextSinceId,
-                        null,
-                        [.. seenTweetIds]
-                    ),
-                    ct
-                );
-                break;
-            }
-
-            cursor = nextCursor;
-            await SaveCheckpointAsync(
-                resolvedCheckpointPath,
-                new SearchCheckpoint(
-                    searchKey,
-                    cursor,
-                    activeSinceId,
-                    state.SinceId,
-                    pendingNewestId,
-                    [.. seenTweetIds]
-                ),
-                ct
-            );
-        }
-
-        return written;
+      cursor = nextCursor;
+      await SaveCheckpointAsync(
+        cpPath,
+        new SearchCheckpoint(searchKey, cursor, activeSinceId, state.SinceId, pendingNewestId, [.. seenTweetIds]),
+        ct
+      );
     }
 
-    private static string ComputeKeyHash(string key) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..12]
-            .ToLowerInvariant();
+    return written;
+  }
 
-    private static int CompareSnowflakeIds(string left, string right)
-    {
-        int lengthDiff = left.Length.CompareTo(right.Length);
-        return lengthDiff != 0 ? lengthDiff : string.CompareOrdinal(left, right);
-    }
+  private static string KeyHash(string key) =>
+    Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..12].ToLowerInvariant();
 
-    private static async Task<SearchCheckpoint> LoadCheckpointAsync(
-        string path,
-        string searchKey,
-        CancellationToken ct
-    )
-    {
-        SearchCheckpoint fresh = new(searchKey, null, null, null, null, []);
-        if (!File.Exists(path))
-        {
-            return fresh;
-        }
+  private static int CompareIds(string left, string right) =>
+    left.Length != right.Length ? left.Length.CompareTo(right.Length) : string.CompareOrdinal(left, right);
 
-        string json = await File.ReadAllTextAsync(path, ct);
-        SearchCheckpoint? saved = JsonSerializer.Deserialize<SearchCheckpoint>(json);
-        if (saved is null || !string.Equals(saved.SearchKey, searchKey, StringComparison.Ordinal))
-        {
-            return fresh;
-        }
+  private static async Task<SearchCheckpoint> LoadCheckpointAsync(string path, string searchKey, CancellationToken ct)
+  {
+    SearchCheckpoint fresh = new(searchKey, null, null, null, null, []);
+    if (!File.Exists(path)) return fresh;
+    SearchCheckpoint? saved = JsonSerializer.Deserialize<SearchCheckpoint>(await File.ReadAllTextAsync(path, ct));
+    if (saved is null || !string.Equals(saved.SearchKey, searchKey, StringComparison.Ordinal)) return fresh;
+    return saved with { SeenIds = saved.SeenIds ?? [] };
+  }
 
-        return saved with { SeenIds = saved.SeenIds ?? [] };
-    }
+  private static async Task SaveCheckpointAsync(string path, SearchCheckpoint state, CancellationToken ct)
+  {
+    string? dir = Path.GetDirectoryName(path);
+    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+    string tmp = $"{path}.tmp";
+    await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(state), ct);
+    File.Move(tmp, path, overwrite: true);
+  }
 
-    private static async Task SaveCheckpointAsync(
-        string path,
-        SearchCheckpoint state,
-        CancellationToken ct
-    )
-    {
-        string? directory = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        string tempPath = $"{path}.tmp";
-        await File.WriteAllTextAsync(tempPath, JsonSerializer.Serialize(state), ct);
-        File.Move(tempPath, path, overwrite: true);
-    }
-
-    private static Task WriteCsvRowAsync(StreamWriter writer, IEnumerable<object?> values)
-    {
-        static string Escape(object? value) =>
-            "\"" + (value?.ToString() ?? "").Replace("\"", "\"\"") + "\"";
-
-        return writer.WriteLineAsync(string.Join(",", values.Select(Escape)));
-    }
+  private static Task WriteCsvRowAsync(StreamWriter writer, IEnumerable<object?> values) =>
+    writer.WriteLineAsync(string.Join(",", values.Select(v => "\"" + (v?.ToString() ?? "").Replace("\"", "\"\"") + "\"")));
 }
 ```
 
@@ -444,79 +320,50 @@ using XTwitterScraper.Models.X.Users;
 
 public sealed class TwitterProfileService(XTwitterScraperClient client)
 {
-    public async Task<List<UserProfile>> HydrateProfilesAsync(
-        IEnumerable<string> numericUserIds,
-        long minFollowers = 0,
-        CancellationToken ct = default
-    )
+  public async Task<List<UserProfile>> HydrateProfilesAsync(
+    IEnumerable<string> numericUserIds, long minFollowers = 0, CancellationToken ct = default
+  )
+  {
+    List<UserProfile> profiles = [];
+    foreach (string[] batch in numericUserIds.Chunk(100))
     {
-        List<UserProfile> profiles = [];
+      Dictionary<string, JsonElement> extraQuery = new();
+      if (minFollowers > 0)
+        extraQuery["minFollowers"] = JsonSerializer.SerializeToElement(minFollowers);
 
-        foreach (string[] batch in numericUserIds.Chunk(100))
+      UserRetrieveBatchResponse response = await client.X.Users.RetrieveBatch(
+        new UserRetrieveBatchParams(new Dictionary<string, JsonElement>(), extraQuery)
         {
-            Dictionary<string, JsonElement> extraQuery = new();
-            if (minFollowers > 0)
-            {
-                extraQuery["minFollowers"] = JsonSerializer.SerializeToElement(minFollowers);
-            }
-
-            UserRetrieveBatchResponse response = await client.X.Users.RetrieveBatch(
-                new UserRetrieveBatchParams(
-                    new Dictionary<string, JsonElement>(),
-                    extraQuery
-                )
-                {
-                    Ids = string.Join(",", batch),
-                },
-                ct
-            );
-
-            profiles.AddRange(response.Users);
-        }
-
-        return profiles;
+          Ids = string.Join(",", batch),
+        },
+        ct
+      );
+      profiles.AddRange(response.Users);
     }
+    return profiles;
+  }
 
-    public async Task<List<SearchTweet>> FetchRecentTimelineAsync(
-        string username,
-        int maxPages = 3,
-        CancellationToken ct = default
-    )
+  public async Task<List<SearchTweet>> FetchRecentTimelineAsync(
+    string username, int maxPages = 3, CancellationToken ct = default
+  )
+  {
+    string? cursor = null;
+    HashSet<string> seen = new(StringComparer.Ordinal);
+    List<SearchTweet> tweets = [];
+    for (int i = 0; i < maxPages; i++)
     {
-        string? cursor = null;
-        HashSet<string> seen = new(StringComparer.Ordinal);
-        List<SearchTweet> tweets = [];
-
-        for (int pageIndex = 0; pageIndex < maxPages; pageIndex++)
-        {
-            PaginatedTweets page = await client.X.Users.RetrieveTweets(
-                username,
-                new UserRetrieveTweetsParams
-                {
-                    IncludeReplies = false,
-                    PageSize = 20,
-                    Cursor = cursor,
-                },
-                ct
-            );
-
-            foreach (SearchTweet tweet in page.Tweets)
-            {
-                if (seen.Add(tweet.ID))
-                {
-                    tweets.Add(tweet);
-                }
-            }
-
-            if (!page.HasNextPage || string.IsNullOrEmpty(page.NextCursor))
-            {
-                break;
-            }
-            cursor = page.NextCursor;
-        }
-
-        return tweets;
+      PaginatedTweets page = await client.X.Users.RetrieveTweets(
+        username,
+        new UserRetrieveTweetsParams { IncludeReplies = false, PageSize = 20, Cursor = cursor },
+        ct
+      );
+      foreach (SearchTweet tweet in page.Tweets)
+        if (seen.Add(tweet.ID)) tweets.Add(tweet);
+      if (!page.HasNextPage || string.IsNullOrEmpty(page.NextCursor)) break;
+      cursor = page.NextCursor;
     }
+    return tweets;
+  }
 }
 ```
 
@@ -551,214 +398,125 @@ using XTwitterScraper.Models.Extractions;
 
 public sealed class TwitterExtractionRunner(XTwitterScraperClient client)
 {
-    private sealed record ExtractionScope(
-        string ToolType,
-        string SearchQuery,
-        long ResultsLimit
+  private sealed record ExtractionScope(string ToolType, string SearchQuery, long ResultsLimit);
+  private sealed record ExtractionCheckpoint(string RequestKey, string IdempotencyKey, string? JobId);
+
+  public async Task RunExportAsync(
+    string searchQuery, long resultsLimit, string? checkpointPath = null, CancellationToken ct = default
+  )
+  {
+    string requestKey = JsonSerializer.Serialize(
+      new ExtractionScope("tweet_search_extractor", searchQuery, resultsLimit)
     );
+    string cpPath = string.IsNullOrWhiteSpace(checkpointPath)
+      ? $"xquik-extraction-{KeyHash(requestKey)}.checkpoint.json"
+      : checkpointPath;
 
-    private sealed record ExtractionCheckpoint(
-        string RequestKey,
-        string IdempotencyKey,
-        string? JobId
+    ExtractionCheckpoint? state = await LoadCheckpointAsync(cpPath, requestKey, ct);
+    string? jobId = state?.JobId;
+
+    if (string.IsNullOrEmpty(jobId))
+    {
+      ExtractionEstimateCostResponse estimate = await client.Extractions.EstimateCost(
+        new ExtractionEstimateCostParams
+        {
+          ToolType = ExtractionEstimateCostParamsToolType.TweetSearchExtractor,
+          SearchQuery = searchQuery, ResultsLimit = resultsLimit,
+        },
+        ct
+      );
+      if (!estimate.Allowed)
+        throw new InvalidOperationException(
+          $"Insufficient credits: need {estimate.CreditsRequired}, have {estimate.CreditsAvailable}."
+        );
+
+      string idempotencyKey = string.IsNullOrEmpty(state?.IdempotencyKey)
+        ? Guid.NewGuid().ToString("D") : state.IdempotencyKey;
+      await SaveCheckpointAsync(cpPath, new ExtractionCheckpoint(requestKey, idempotencyKey, null), ct);
+
+      ExtractionRunParams runParams = new(
+        new Dictionary<string, JsonElement> { ["Idempotency-Key"] = JsonSerializer.SerializeToElement(idempotencyKey) },
+        new Dictionary<string, JsonElement>(),
+        new Dictionary<string, JsonElement>()
+      )
+      {
+        ToolType = ExtractionRunParamsToolType.TweetSearchExtractor,
+        SearchQuery = searchQuery, ResultsLimit = resultsLimit,
+      };
+      ExtractionRunResponse job = await client.Extractions.Run(runParams, ct);
+      jobId = job.ID;
+      await SaveCheckpointAsync(cpPath, new ExtractionCheckpoint(requestKey, idempotencyKey, jobId), ct);
+    }
+
+    bool completed = false;
+    for (int i = 0; i < 120; i++)
+    {
+      ExtractionRetrieveResponse statusPage = await client.Extractions.Retrieve(
+        jobId, new ExtractionRetrieveParams { Limit = 1 }, ct
+      );
+      string? status = statusPage.Job.TryGetValue("status", out JsonElement sVal) ? sVal.GetString() : null;
+      if (status == "completed") { completed = true; break; }
+      if (status is "failed" or "canceled")
+      {
+        DeleteCheckpointIfExists(cpPath);
+        string reason = statusPage.Job.TryGetValue("errorMessage", out JsonElement eVal)
+          ? eVal.GetString() ?? "unknown error" : "unknown error";
+        throw new InvalidOperationException($"Extraction {jobId} ended as {status} ({reason}).");
+      }
+      await Task.Delay(TimeSpan.FromSeconds(5), ct);
+    }
+    if (!completed) throw new TimeoutException($"Extraction {jobId} did not complete in time.");
+
+    string? cursor = null;
+    using (StreamWriter writer = File.CreateText($"extraction-{jobId}.jsonl"))
+    {
+      do
+      {
+        ExtractionRetrieveResponse page = await client.Extractions.Retrieve(
+          jobId, new ExtractionRetrieveParams { Cursor = cursor, Limit = 10000 }, ct
+        );
+        foreach (var row in page.Results) await writer.WriteLineAsync(JsonSerializer.Serialize(row));
+        cursor = page.HasMore ? page.NextCursor : null;
+      } while (!string.IsNullOrEmpty(cursor));
+    }
+
+    using XTwitterScraper.Core.HttpResponse csvResponse = await client.Extractions.ExportResults(
+      jobId, new ExtractionExportResultsParams { Format = Format.Csv }, ct
     );
+    await File.WriteAllTextAsync($"extraction-{jobId}.csv", await csvResponse.ReadAsString(), ct);
 
-    public async Task RunExportAsync(
-        string searchQuery,
-        long resultsLimit,
-        string? checkpointPath = null,
-        CancellationToken ct = default
-    )
-    {
-        string requestKey = JsonSerializer.Serialize(
-            new ExtractionScope("tweet_search_extractor", searchQuery, resultsLimit)
-        );
-        string resolvedCheckpointPath = string.IsNullOrWhiteSpace(checkpointPath)
-            ? $"xquik-extraction-{ComputeKeyHash(requestKey)}.checkpoint.json"
-            : checkpointPath;
+    using XTwitterScraper.Core.HttpResponse xlsxResponse = await client.Extractions.ExportResults(
+      jobId, new ExtractionExportResultsParams { Format = Format.Xlsx }, ct
+    );
+    using Stream xlsxStream = await xlsxResponse.ReadAsStream();
+    using FileStream xlsxFile = File.Create($"extraction-{jobId}.xlsx");
+    await xlsxStream.CopyToAsync(xlsxFile, ct);
+    DeleteCheckpointIfExists(cpPath);
+  }
 
-        ExtractionCheckpoint? state = await LoadCheckpointAsync(
-            resolvedCheckpointPath,
-            requestKey,
-            ct
-        );
-        string? jobId = state?.JobId;
+  private static string KeyHash(string key) =>
+    Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..12].ToLowerInvariant();
 
-        if (string.IsNullOrEmpty(jobId))
-        {
-            ExtractionEstimateCostResponse estimate = await client.Extractions.EstimateCost(
-                new ExtractionEstimateCostParams
-                {
-                    ToolType = ExtractionEstimateCostParamsToolType.TweetSearchExtractor,
-                    SearchQuery = searchQuery,
-                    ResultsLimit = resultsLimit,
-                },
-                ct
-            );
+  private static void DeleteCheckpointIfExists(string path)
+  {
+    if (File.Exists(path)) File.Delete(path);
+  }
 
-            if (!estimate.Allowed)
-            {
-                throw new InvalidOperationException(
-                    $"Insufficient credits: need {estimate.CreditsRequired}, have {estimate.CreditsAvailable}."
-                );
-            }
+  private static async Task<ExtractionCheckpoint?> LoadCheckpointAsync(string path, string requestKey, CancellationToken ct)
+  {
+    if (!File.Exists(path)) return null;
+    ExtractionCheckpoint? saved = JsonSerializer.Deserialize<ExtractionCheckpoint>(await File.ReadAllTextAsync(path, ct));
+    return saved is not null && string.Equals(saved.RequestKey, requestKey, StringComparison.Ordinal) ? saved : null;
+  }
 
-            string idempotencyKey = string.IsNullOrEmpty(state?.IdempotencyKey)
-                ? Guid.NewGuid().ToString("D")
-                : state.IdempotencyKey;
-            await SaveCheckpointAsync(
-                resolvedCheckpointPath,
-                new ExtractionCheckpoint(requestKey, idempotencyKey, null),
-                ct
-            );
-
-            ExtractionRunParams runParams = new(
-                new Dictionary<string, JsonElement>
-                {
-                    ["Idempotency-Key"] = JsonSerializer.SerializeToElement(idempotencyKey),
-                },
-                new Dictionary<string, JsonElement>(),
-                new Dictionary<string, JsonElement>()
-            )
-            {
-                ToolType = ExtractionRunParamsToolType.TweetSearchExtractor,
-                SearchQuery = searchQuery,
-                ResultsLimit = resultsLimit,
-            };
-
-            ExtractionRunResponse job = await client.Extractions.Run(runParams, ct);
-            jobId = job.ID;
-            await SaveCheckpointAsync(
-                resolvedCheckpointPath,
-                new ExtractionCheckpoint(requestKey, idempotencyKey, jobId),
-                ct
-            );
-        }
-
-        bool completed = false;
-        for (int attempt = 0; attempt < 120; attempt++)
-        {
-            ExtractionRetrieveResponse statusPage = await client.Extractions.Retrieve(
-                jobId,
-                new ExtractionRetrieveParams { Limit = 1 },
-                ct
-            );
-
-            string? status = statusPage.Job.TryGetValue("status", out JsonElement statusValue)
-                ? statusValue.GetString()
-                : null;
-
-            if (status == "completed")
-            {
-                completed = true;
-                break;
-            }
-
-            if (status == "failed" || status == "canceled")
-            {
-                DeleteCheckpointIfExists(resolvedCheckpointPath);
-                string reason = statusPage.Job.TryGetValue("errorMessage", out JsonElement errValue)
-                    ? errValue.GetString() ?? "unknown error"
-                    : "unknown error";
-                throw new InvalidOperationException($"Extraction {jobId} ended as {status} ({reason}).");
-            }
-
-            await Task.Delay(TimeSpan.FromSeconds(5), ct);
-        }
-
-        if (!completed)
-        {
-            throw new TimeoutException($"Extraction {jobId} did not complete in time.");
-        }
-
-        string? cursor = null;
-        using (StreamWriter writer = File.CreateText($"extraction-{jobId}.jsonl"))
-        {
-            do
-            {
-                ExtractionRetrieveResponse page = await client.Extractions.Retrieve(
-                    jobId,
-                    new ExtractionRetrieveParams { Cursor = cursor, Limit = 10000 },
-                    ct
-                );
-
-                foreach (var row in page.Results)
-                {
-                    await writer.WriteLineAsync(JsonSerializer.Serialize(row));
-                }
-
-                cursor = page.HasMore ? page.NextCursor : null;
-            } while (!string.IsNullOrEmpty(cursor));
-        }
-
-        using XTwitterScraper.Core.HttpResponse csvResponse = await client.Extractions.ExportResults(
-            jobId,
-            new ExtractionExportResultsParams { Format = Format.Csv },
-            ct
-        );
-        await File.WriteAllTextAsync($"extraction-{jobId}.csv", await csvResponse.ReadAsString(), ct);
-
-        using XTwitterScraper.Core.HttpResponse xlsxResponse = await client.Extractions.ExportResults(
-            jobId,
-            new ExtractionExportResultsParams { Format = Format.Xlsx },
-            ct
-        );
-        using Stream xlsxStream = await xlsxResponse.ReadAsStream();
-        using FileStream xlsxFile = File.Create($"extraction-{jobId}.xlsx");
-        await xlsxStream.CopyToAsync(xlsxFile, ct);
-
-        DeleteCheckpointIfExists(resolvedCheckpointPath);
-    }
-
-    private static string ComputeKeyHash(string key) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..12]
-            .ToLowerInvariant();
-
-    private static void DeleteCheckpointIfExists(string path)
-    {
-        if (File.Exists(path))
-        {
-            File.Delete(path);
-        }
-    }
-
-    private static async Task<ExtractionCheckpoint?> LoadCheckpointAsync(
-        string path,
-        string requestKey,
-        CancellationToken ct
-    )
-    {
-        if (!File.Exists(path))
-        {
-            return null;
-        }
-
-        string json = await File.ReadAllTextAsync(path, ct);
-        ExtractionCheckpoint? saved = JsonSerializer.Deserialize<ExtractionCheckpoint>(json);
-        if (saved is null || !string.Equals(saved.RequestKey, requestKey, StringComparison.Ordinal))
-        {
-            return null;
-        }
-
-        return saved;
-    }
-
-    private static async Task SaveCheckpointAsync(
-        string path,
-        ExtractionCheckpoint state,
-        CancellationToken ct
-    )
-    {
-        string? directory = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        string tempPath = $"{path}.tmp";
-        await File.WriteAllTextAsync(tempPath, JsonSerializer.Serialize(state), ct);
-        File.Move(tempPath, path, overwrite: true);
-    }
+  private static async Task SaveCheckpointAsync(string path, ExtractionCheckpoint state, CancellationToken ct)
+  {
+    string? dir = Path.GetDirectoryName(path);
+    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+    string tmp = $"{path}.tmp";
+    await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(state), ct);
+    File.Move(tmp, path, overwrite: true);
+  }
 }
 ```
 
@@ -785,55 +543,38 @@ using XTwitterScraper.Models.Monitors;
 using XTwitterScraper.Models.Webhooks;
 
 XTwitterScraperClient client = new();
-
 string? webhookId = Environment.GetEnvironmentVariable("XQUIK_WEBHOOK_ID");
 if (string.IsNullOrEmpty(webhookId))
 {
-    WebhookCreateResponse webhook = await client.Webhooks.Create(
-        new WebhookCreateParams
-        {
-            UrlValue = "https://your-app.example.com/api/xquik-webhook",
-            EventTypes = [EventType.TweetNew, EventType.TweetReply],
-        }
-    );
-    webhookId = webhook.ID;
-    await SaveWebhookSecretAsync(webhook.ID, webhook.Secret);
+  WebhookCreateResponse webhook = await client.Webhooks.Create(new WebhookCreateParams
+  {
+    UrlValue = "https://your-app.example.com/api/xquik-webhook",
+    EventTypes = [EventType.TweetNew, EventType.TweetReply],
+  });
+  webhookId = webhook.ID;
+  await SaveWebhookSecretAsync(webhook.ID, webhook.Secret);
 }
 
 WebhookTestResponse probe = await client.Webhooks.Test(webhookId);
 if (!probe.Success)
+  throw new InvalidOperationException(
+    $"Webhook {webhookId} test returned HTTP {probe.StatusCode}. Load the saved secret into XQUIK_WEBHOOK_SECRET, set XQUIK_WEBHOOK_ID={webhookId}, and rerun."
+  );
+
+MonitorCreateResponse monitor = await client.Monitors.Create(new MonitorCreateParams
 {
-    throw new InvalidOperationException(
-        $"Webhook {webhookId} test returned HTTP {probe.StatusCode}. Load the saved secret into XQUIK_WEBHOOK_SECRET, set XQUIK_WEBHOOK_ID={webhookId}, and rerun."
-    );
-}
-
-MonitorCreateResponse monitor = await client.Monitors.Create(
-    new MonitorCreateParams
-    {
-        Username = "nasa",
-        EventTypes = [EventType.TweetNew, EventType.TweetReply],
-    }
-);
-
+  Username = "nasa",
+  EventTypes = [EventType.TweetNew, EventType.TweetReply],
+});
 Console.WriteLine($"webhook={webhookId} monitor={monitor.ID}");
 
 static async Task SaveWebhookSecretAsync(string id, string secret)
 {
-    string path = "xquik-webhook-secret.json";
-    string payload = JsonSerializer.Serialize(new { webhookId = id, secret });
-    FileStreamOptions options = new()
-    {
-        Mode = FileMode.Create,
-        Access = FileAccess.Write,
-    };
-    if (!OperatingSystem.IsWindows())
-    {
-        options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-    }
-
-    await using StreamWriter writer = new(path, options);
-    await writer.WriteAsync(payload);
+  FileStreamOptions options = new() { Mode = FileMode.Create, Access = FileAccess.Write };
+  if (!OperatingSystem.IsWindows())
+    options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+  await using StreamWriter writer = new("xquik-webhook-secret.json", options);
+  await writer.WriteAsync(JsonSerializer.Serialize(new { webhookId = id, secret }));
 }
 ```
 
@@ -851,101 +592,59 @@ using System.Text.Json;
 
 public static class XquikWebhookEndpoint
 {
-    private const long FiveMinutesMs = 300_000;
-    private static readonly ConcurrentDictionary<string, long> SeenNonces = new();
-    private static readonly ConcurrentDictionary<string, byte> SeenDeliveries = new();
-    private static readonly ConcurrentDictionary<string, byte> SeenEvents = new();
+  private const long FiveMinutesMs = 300_000;
+  private static readonly ConcurrentDictionary<string, long> SeenNonces = new();
+  private static readonly ConcurrentDictionary<string, byte> SeenDeliveries = new();
+  private static readonly ConcurrentDictionary<string, byte> SeenEvents = new();
 
-    public static void MapXquikWebhook(this WebApplication app)
+  public static void MapXquikWebhook(this WebApplication app)
+  {
+    app.MapPost("/api/xquik-webhook", async (HttpRequest request) =>
     {
-        app.MapPost("/api/xquik-webhook", async (HttpRequest request) =>
-        {
-            string secret = Environment.GetEnvironmentVariable("XQUIK_WEBHOOK_SECRET") ?? "";
-            string? timestamp = request.Headers["X-Xquik-Timestamp"].FirstOrDefault();
-            string? nonce = request.Headers["X-Xquik-Nonce"].FirstOrDefault();
-            string? signature = request.Headers["X-Xquik-Signature"].FirstOrDefault();
+      string secret = Environment.GetEnvironmentVariable("XQUIK_WEBHOOK_SECRET") ?? "";
+      string? timestamp = request.Headers["X-Xquik-Timestamp"].FirstOrDefault();
+      string? nonce = request.Headers["X-Xquik-Nonce"].FirstOrDefault();
+      string? signature = request.Headers["X-Xquik-Signature"].FirstOrDefault();
+      if (string.IsNullOrEmpty(secret) || string.IsNullOrEmpty(timestamp)
+          || string.IsNullOrEmpty(nonce) || string.IsNullOrEmpty(signature))
+        return Results.Unauthorized();
+      if (!long.TryParse(timestamp, out long ts)) return Results.Unauthorized();
 
-            if (
-                string.IsNullOrEmpty(secret)
-                || string.IsNullOrEmpty(timestamp)
-                || string.IsNullOrEmpty(nonce)
-                || string.IsNullOrEmpty(signature)
-            )
-            {
-                return Results.Unauthorized();
-            }
+      long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+      if (Math.Abs(nowMs - ts) > FiveMinutesMs) return Results.Unauthorized();
 
-            if (!long.TryParse(timestamp, out long ts))
-            {
-                return Results.Unauthorized();
-            }
+      using MemoryStream buffer = new();
+      await request.Body.CopyToAsync(buffer);
+      byte[] rawBody = buffer.ToArray();
 
-            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            if (Math.Abs(nowMs - ts) > FiveMinutesMs)
-            {
-                return Results.Unauthorized();
-            }
+      byte[] prefix = Encoding.UTF8.GetBytes($"{timestamp}.{nonce}.");
+      byte[] signingBytes = new byte[prefix.Length + rawBody.Length];
+      Buffer.BlockCopy(prefix, 0, signingBytes, 0, prefix.Length);
+      Buffer.BlockCopy(rawBody, 0, signingBytes, prefix.Length, rawBody.Length);
 
-            using MemoryStream buffer = new();
-            await request.Body.CopyToAsync(buffer);
-            byte[] rawBody = buffer.ToArray();
+      byte[] hash = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), signingBytes);
+      byte[] expected = Encoding.UTF8.GetBytes("sha256=" + Convert.ToHexString(hash).ToLowerInvariant());
+      byte[] actual = Encoding.UTF8.GetBytes(signature);
+      if (expected.Length != actual.Length || !CryptographicOperations.FixedTimeEquals(expected, actual))
+        return Results.Unauthorized();
 
-            byte[] prefix = Encoding.UTF8.GetBytes($"{timestamp}.{nonce}.");
-            byte[] signingBytes = new byte[prefix.Length + rawBody.Length];
-            Buffer.BlockCopy(prefix, 0, signingBytes, 0, prefix.Length);
-            Buffer.BlockCopy(rawBody, 0, signingBytes, prefix.Length, rawBody.Length);
+      foreach (var entry in SeenNonces)
+        if (entry.Value <= nowMs) SeenNonces.TryRemove(entry.Key, out _);
+      if (!SeenNonces.TryAdd(nonce, nowMs + FiveMinutesMs)) return Results.Unauthorized();
 
-            byte[] hash = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), signingBytes);
-            byte[] expected = Encoding.UTF8.GetBytes("sha256=" + Convert.ToHexString(hash).ToLowerInvariant());
-            byte[] actual = Encoding.UTF8.GetBytes(signature);
-            if (expected.Length != actual.Length || !CryptographicOperations.FixedTimeEquals(expected, actual))
-            {
-                return Results.Unauthorized();
-            }
+      using JsonDocument doc = JsonDocument.Parse(rawBody);
+      if (doc.RootElement.TryGetProperty("eventType", out JsonElement et) && et.GetString() == "webhook.test")
+        return Results.Ok();
+      if (doc.RootElement.TryGetProperty("deliveryId", out JsonElement did)
+          && did.GetString() is string deliveryId && !SeenDeliveries.TryAdd(deliveryId, 0))
+        return Results.Ok();
+      if (doc.RootElement.TryGetProperty("streamEventId", out JsonElement seid)
+          && seid.GetString() is string streamEventId && !SeenEvents.TryAdd(streamEventId, 0))
+        return Results.Ok();
 
-            foreach (var entry in SeenNonces)
-            {
-                if (entry.Value <= nowMs)
-                {
-                    SeenNonces.TryRemove(entry.Key, out _);
-                }
-            }
-
-            if (!SeenNonces.TryAdd(nonce, nowMs + FiveMinutesMs))
-            {
-                return Results.Unauthorized();
-            }
-
-            using JsonDocument doc = JsonDocument.Parse(rawBody);
-            string? eventType = doc.RootElement.TryGetProperty("eventType", out JsonElement et)
-                ? et.GetString()
-                : null;
-            if (eventType == "webhook.test")
-            {
-                return Results.Ok();
-            }
-
-            if (
-                doc.RootElement.TryGetProperty("deliveryId", out JsonElement did)
-                && did.GetString() is string deliveryId
-                && !SeenDeliveries.TryAdd(deliveryId, 0)
-            )
-            {
-                return Results.Ok();
-            }
-
-            if (
-                doc.RootElement.TryGetProperty("streamEventId", out JsonElement seid)
-                && seid.GetString() is string streamEventId
-                && !SeenEvents.TryAdd(streamEventId, 0)
-            )
-            {
-                return Results.Ok();
-            }
-
-            return Results.Accepted();
-        });
-    }
+      return Results.Accepted();
+    });
+  }
 }
 ```
 
@@ -971,46 +670,31 @@ using XTwitterScraper.Exceptions;
 
 public static class XquikRetry
 {
-    public static async Task<T> RunAsync<T>(
-        Func<CancellationToken, Task<T>> operation,
-        int maxAttempts = 3,
-        CancellationToken ct = default
-    )
+  public static async Task<T> RunAsync<T>(
+    Func<CancellationToken, Task<T>> operation, int maxAttempts = 3, CancellationToken ct = default
+  )
+  {
+    for (int attempt = 1; attempt <= maxAttempts; attempt++)
     {
-        for (int attempt = 1; attempt <= maxAttempts; attempt++)
-        {
-            try
-            {
-                return await operation(ct);
-            }
-            catch (XTwitterScraperRateLimitException) when (attempt < maxAttempts)
-            {
-                int backoffMs = (1 << (attempt - 1)) * 1000 + Random.Shared.Next(50, 250);
-                await Task.Delay(backoffMs, ct);
-            }
-            catch (XTwitterScraperApiException error)
-            {
-                if (error.StatusCode == HttpStatusCode.PaymentRequired)
-                {
-                    throw new InvalidOperationException(
-                        "Insufficient credits. Top up in dashboard billing.",
-                        error
-                    );
-                }
-
-                int status = (int)error.StatusCode;
-                if ((status is not (424 or 502 or 503)) || attempt == maxAttempts)
-                {
-                    throw;
-                }
-
-                int backoffMs = Math.Min(1 << (attempt - 1), 15) * 1000 + Random.Shared.Next(50, 250);
-                await Task.Delay(backoffMs, ct);
-            }
-        }
-
-        throw new InvalidOperationException("Retry attempts exhausted.");
+      try
+      {
+        return await operation(ct);
+      }
+      catch (XTwitterScraperRateLimitException) when (attempt < maxAttempts)
+      {
+        await Task.Delay((1 << (attempt - 1)) * 1000 + Random.Shared.Next(50, 250), ct);
+      }
+      catch (XTwitterScraperApiException error)
+      {
+        if (error.StatusCode == HttpStatusCode.PaymentRequired)
+          throw new InvalidOperationException("Insufficient credits. Top up in dashboard billing.", error);
+        if (((int)error.StatusCode is not (424 or 502 or 503)) || attempt == maxAttempts)
+          throw;
+        await Task.Delay(Math.Min(1 << (attempt - 1), 15) * 1000 + Random.Shared.Next(50, 250), ct);
+      }
     }
+    throw new InvalidOperationException("Retry attempts exhausted.");
+  }
 }
 ```
 
