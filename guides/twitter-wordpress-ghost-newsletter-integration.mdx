@@ -86,8 +86,10 @@ Separate connected-account publishing routes from public read routes used to bui
 {"\n"}
 
 Always generate a UUID v4 `Idempotency-Key` before calling `POST /api/v1/x/tweets` or `POST /api/v1/x/media`.
-Store that UUID v4 on your WordPress post meta or Ghost webhook record and reuse the exact key across retries.
-Never resend a new key after a timeout without checking `GET /api/v1/x/write-actions/{id}` for `safeToRetry: true`.
+Store that UUID v4 on your WordPress post meta or Ghost webhook record.
+Keep the saved key after timeouts, `202` responses, or `safeToRetry: false`.
+Poll `GET /api/v1/x/write-actions/{id}` while `terminal` is `false`.
+When the API returns `terminal: true` and `safeToRetry: true`, remove the saved key and use a new UUID v4.
 
 </section>
 
@@ -141,11 +143,36 @@ add_action('transition_post_status', function (string $new_status, string $old_s
         return;
     }
 
-    $body = json_decode(wp_remote_retrieve_body($response), true);
-    if (is_array($body) && isset($body['writeActionId'])) {
-        update_post_meta($post->ID, '_xquik_write_action_id', (string) $body['writeActionId']);
+    $http_code = (int) wp_remote_retrieve_response_code($response);
+    $raw_body = wp_remote_retrieve_body($response);
+    $body = json_decode($raw_body, true);
+    if (!is_array($body)) {
+        error_log(sprintf('Xquik auto-post returned HTTP %d: %s', $http_code, $raw_body));
+        return;
     }
-    $tweet_id = is_array($body) ? ($body['tweetId'] ?? ($body['result']['id'] ?? null)) : null;
+
+    $write_action_id = $body['writeActionId'] ?? ($body['id'] ?? null);
+    if (is_string($write_action_id) && $write_action_id !== '') {
+        update_post_meta($post->ID, '_xquik_write_action_id', $write_action_id);
+    }
+
+    $terminal = ($body['terminal'] ?? false) === true;
+    $safe_to_retry = ($body['safeToRetry'] ?? false) === true;
+    $status = is_string($body['status'] ?? null) ? $body['status'] : '';
+
+    if ($terminal && $safe_to_retry && $status !== 'success') {
+        delete_post_meta($post->ID, '_xquik_idempotency_key');
+    }
+
+    if ($http_code >= 400 || ($terminal && $status !== 'success')) {
+        $detail = is_string($body['error'] ?? null)
+            ? $body['error']
+            : ($status !== '' ? $status : 'unknown');
+        error_log(sprintf('Xquik auto-post failed (HTTP %d, %s): %s', $http_code, $detail, $raw_body));
+        return;
+    }
+
+    $tweet_id = $body['tweetId'] ?? ($body['result']['id'] ?? null);
     if (is_string($tweet_id) && $tweet_id !== '') {
         update_post_meta($post->ID, '_xquik_tweet_id', $tweet_id);
     }
@@ -163,9 +190,27 @@ const XQUIK_ACCOUNT = process.env.XQUIK_X_ACCOUNT ?? "";
 const GHOST_WEBHOOK_SECRET = process.env.GHOST_WEBHOOK_SECRET ?? "";
 const KEY_STORE_PATH = process.env.XQUIK_KEY_STORE_PATH ?? "./ghost-idempotency-keys.json";
 
+interface WriteActionResponse {
+  id?: string;
+  writeActionId?: string;
+  status?: string;
+  terminal?: boolean;
+  safeToRetry?: boolean;
+  error?: string;
+  tweetId?: string;
+  result?: { id?: string } | null;
+  pollAfterMs?: number;
+}
+
 function loadSavedKeys(): Record<string, string> {
   if (!existsSync(KEY_STORE_PATH)) return {};
   return JSON.parse(readFileSync(KEY_STORE_PATH, "utf8")) as Record<string, string>;
+}
+
+function saveKeys(keys: Record<string, string>): void {
+  const tmpPath = `${KEY_STORE_PATH}.${randomUUID()}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(keys, null, 2), "utf8");
+  renameSync(tmpPath, KEY_STORE_PATH);
 }
 
 function getOrCreateIdempotencyKey(postId: string): string {
@@ -174,10 +219,15 @@ function getOrCreateIdempotencyKey(postId: string): string {
   if (existing) return existing;
   const nextKey = randomUUID();
   keys[postId] = nextKey;
-  const tmpPath = `${KEY_STORE_PATH}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(keys, null, 2), "utf8");
-  renameSync(tmpPath, KEY_STORE_PATH);
+  saveKeys(keys);
   return nextKey;
+}
+
+function dropIdempotencyKey(postId: string): void {
+  const keys = loadSavedKeys();
+  if (!(postId in keys)) return;
+  delete keys[postId];
+  saveKeys(keys);
 }
 
 function verifyGhostSignature(req: express.Request): boolean {
@@ -195,30 +245,27 @@ function verifyGhostSignature(req: express.Request): boolean {
   return expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf);
 }
 
-async function pollWriteAction(
-  writeActionId: string,
-): Promise<{ status: string; tweetId?: string }> {
+async function pollWriteAction(writeActionId: string): Promise<WriteActionResponse> {
   for (let attempt = 0; attempt < 6; attempt += 1) {
     const res = await fetch(`https://xquik.com/api/v1/x/write-actions/${writeActionId}`, {
       headers: { "x-api-key": XQUIK_API_KEY },
     });
-    const state = (await res.json()) as {
-      status?: string;
-      terminal?: boolean;
-      tweetId?: string;
-      result?: { id?: string } | null;
-      pollAfterMs?: number;
-    };
-    if (!res.ok) throw new Error(`Write status poll failed (${res.status})`);
+    if (res.status === 429) {
+      const retrySec = Number(res.headers.get("retry-after") ?? "2");
+      await new Promise((resolve) => setTimeout(resolve, Math.max(retrySec, 1) * 1000));
+      continue;
+    }
+    const rawBody = await res.text();
+    if (!res.ok && res.status !== 202) {
+      throw new Error(`Write status poll failed (${res.status}): ${rawBody}`);
+    }
+    const state = JSON.parse(rawBody) as WriteActionResponse;
     if (state.terminal) {
-      return {
-        status: state.status ?? "completed",
-        tweetId: state.tweetId ?? state.result?.id,
-      };
+      return state;
     }
     await new Promise((resolve) => setTimeout(resolve, state.pollAfterMs ?? 2000));
   }
-  return { status: "pending" };
+  return { status: "pending", terminal: false, safeToRetry: false };
 }
 
 app.post(
@@ -251,33 +298,77 @@ app.post(
       body.media = [post.feature_image];
     }
 
-    const postRes = await fetch("https://xquik.com/api/v1/x/tweets", {
-      method: "POST",
-      headers: {
-        "x-api-key": XQUIK_API_KEY,
-        "Idempotency-Key": idempotencyKey,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-    const write = (await postRes.json()) as {
-      writeActionId?: string;
-      terminal?: boolean;
-      tweetId?: string;
-      result?: { id?: string } | null;
-      status?: string;
-    };
-    if (!postRes.ok) {
-      res.status(502).json(write);
+    let postRes: Response;
+    try {
+      postRes = await fetch("https://xquik.com/api/v1/x/tweets", {
+        method: "POST",
+        headers: {
+          "x-api-key": XQUIK_API_KEY,
+          "Idempotency-Key": idempotencyKey,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      res.status(502).json({ postId: post.id, error: String(err) });
       return;
     }
 
-    const finalState =
-      write.terminal || !write.writeActionId
-        ? { status: write.status ?? "completed", tweetId: write.tweetId ?? write.result?.id }
-        : await pollWriteAction(write.writeActionId);
+    const rawBody = await postRes.text();
+    let write: WriteActionResponse | null = null;
+    try {
+      write = JSON.parse(rawBody) as WriteActionResponse;
+    } catch {
+      // Keep the saved key when the response is not JSON.
+    }
 
-    res.status(200).json({ postId: post.id, writeActionId: write.writeActionId, ...finalState });
+    if (!postRes.ok) {
+      if (write?.terminal === true && write.safeToRetry === true && write.status !== "success") {
+        dropIdempotencyKey(post.id);
+      }
+      res.status(502).json(write ?? { error: "non_json_response", status: postRes.status });
+      return;
+    }
+
+    if (!write) {
+      res.status(502).json({ error: "non_json_response", status: postRes.status });
+      return;
+    }
+
+    const writeActionId = write.writeActionId ?? write.id;
+    let finalState: WriteActionResponse;
+    if (write.terminal || !writeActionId) {
+      finalState = write;
+    } else {
+      try {
+        finalState = await pollWriteAction(writeActionId);
+      } catch (err) {
+        res.status(502).json({ postId: post.id, writeActionId, error: String(err) });
+        return;
+      }
+    }
+
+    if (finalState.terminal && finalState.status !== "success") {
+      if (finalState.safeToRetry === true) {
+        dropIdempotencyKey(post.id);
+      }
+      res.status(502).json({
+        postId: post.id,
+        writeActionId,
+        status: finalState.status ?? "failed",
+        error: finalState.error,
+      });
+      return;
+    }
+
+    const tweetId = finalState.tweetId ?? finalState.result?.id;
+    const httpStatus = finalState.terminal === false ? 202 : 200;
+    res.status(httpStatus).json({
+      postId: post.id,
+      writeActionId,
+      status: finalState.status ?? "pending",
+      tweetId,
+    });
   },
 );
 
@@ -448,7 +539,9 @@ Write actions and account-scoped routes need a connected X account.
 ### How do I prevent WordPress or Ghost webhook retries from posting duplicate tweets?
 
 Generate a UUID v4 `Idempotency-Key` once per CMS post and persist it in post metadata before calling `POST /api/v1/x/tweets`.
-Reuse that saved UUID v4 on retries and check `GET /api/v1/x/write-actions/{id}` before creating a new attempt.
+Keep that saved key after timeouts, `202` responses, or `safeToRetry: false`.
+Poll `GET /api/v1/x/write-actions/{id}` while `terminal` is `false`.
+When the API returns `terminal: true` and `safeToRetry: true`, delete the saved key and retry with a new UUID v4.
 
 ### Should I upload WordPress featured images to `POST /api/v1/x/media` first?
 
