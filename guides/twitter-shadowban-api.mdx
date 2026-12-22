@@ -278,7 +278,10 @@ Agencies and bot operators monitor dozens of client accounts for sudden search s
 Connect Claude, ChatGPT, Cursor, or Codex to `https://xquik.com/mcp` to inspect accounts conversationally.
 Autonomous monitoring scripts can run without creating a full Xquik account.
 Persist a dynamic UUID v4 `Idempotency-Key` to disk before calling `POST /api/v1/guest-wallets` after user confirmation to fund USD 10 to USD 250.
-Save the one-time `api_key` into a mode-0600 file and keep that file persisted on disk.
+Save the one-time `api_key` into a mode-0600 file.
+Keep both the key file and the `Idempotency-Key` file persisted on disk.
+Show only `checkout_url` so the user can complete payment.
+Then poll `GET /api/v1/guest-wallets/status` until `usable` is `true` before starting reads.
 Every scheduled audit can then reuse the funded wallet.
 Pass the saved `paid_reads` Bearer key in `Authorization` on `GET /api/v1/x/users/{id}/shadowban`.
 Note that shadowban checks support guest wallets, not single-call MPP `402` challenges.
@@ -297,25 +300,53 @@ if [ ! -s "$KEY_FILE" ]; then
   else
     IDEM_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
   fi
-  umask 077
-  printf '%s\n' "$IDEM_KEY" > "$KEY_FILE"
+  (umask 077 && printf '%s\n' "$IDEM_KEY" > "$KEY_FILE")
+  chmod 600 "$KEY_FILE"
 else
   IDEM_KEY="$(tr -d '\r\n' < "$KEY_FILE")"
 fi
 
+CHECKOUT_URL=""
 if [ ! -s "$SECRET_FILE" ]; then
   RESPONSE="$(curl -fsS -X POST "https://xquik.com/api/v1/guest-wallets" \
     -H "Idempotency-Key: $IDEM_KEY" \
     -H "Content-Type: application/json" \
     -d '{"amount_minor":1000,"currency":"usd"}')"
   GUEST_KEY="$(printf '%s' "$RESPONSE" | jq -er '.api_key | select(type == "string" and length > 0)')"
-  umask 077
-  printf '%s\n' "$GUEST_KEY" > "$SECRET_FILE"
+  CHECKOUT_URL="$(printf '%s' "$RESPONSE" | jq -er '.checkout_url | select(type == "string" and length > 0)')"
+  (umask 077 && printf '%s\n' "$GUEST_KEY" > "$SECRET_FILE")
   chmod 600 "$SECRET_FILE"
-  rm -f "$KEY_FILE"
+  printf 'Complete checkout to fund the guest wallet: %s\n' "$CHECKOUT_URL" >&2
 fi
 
 GUEST_KEY="$(tr -d '\r\n' < "$SECRET_FILE")"
+USABLE="false"
+for _ in $(seq 1 60); do
+  STATUS_JSON="$(curl -fsS "https://xquik.com/api/v1/guest-wallets/status" \
+    -H "Authorization: Bearer $GUEST_KEY")"
+  USABLE="$(printf '%s' "$STATUS_JSON" | jq -r '.usable')"
+  if [ "$USABLE" = "true" ]; then
+    break
+  fi
+  PURCHASE_STATUS="$(printf '%s' "$STATUS_JSON" | jq -r '.latest_purchase.status // ""')"
+  STATUS_CHECKOUT="$(printf '%s' "$STATUS_JSON" | jq -r '.latest_purchase.checkout_url // ""')"
+  if [ -z "$CHECKOUT_URL" ] && [ -n "$STATUS_CHECKOUT" ]; then
+    CHECKOUT_URL="$STATUS_CHECKOUT"
+    printf 'Complete checkout to fund the guest wallet: %s\n' "$CHECKOUT_URL" >&2
+  fi
+  if [ "$PURCHASE_STATUS" = "failed" ] || [ "$PURCHASE_STATUS" = "expired" ] || [ "$PURCHASE_STATUS" = "canceled" ]; then
+    printf 'Guest wallet purchase ended with status %s\n' "$PURCHASE_STATUS" >&2
+    exit 1
+  fi
+  POLL_SEC="$(printf '%s' "$STATUS_JSON" | jq -r '.poll_after_seconds // 2')"
+  sleep "$POLL_SEC"
+done
+
+if [ "$USABLE" != "true" ]; then
+  printf 'Guest wallet is not usable yet. Open checkout_url: %s\n' "$CHECKOUT_URL" >&2
+  exit 1
+fi
+
 curl -fsS --get "https://xquik.com/api/v1/x/users/NASA/shadowban" \
   -H "Authorization: Bearer $GUEST_KEY" \
   --data-urlencode "limit=20" \

@@ -97,6 +97,7 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -132,6 +133,7 @@ func newUUIDv4() (string, error) {
 func loadOrCreateKey(path string) (string, error) {
 	if raw, err := os.ReadFile(path); err == nil {
 		if existing := strings.TrimSpace(string(raw)); existing != "" {
+			_ = os.Chmod(path, 0o600)
 			return existing, nil
 		}
 	}
@@ -142,6 +144,7 @@ func loadOrCreateKey(path string) (string, error) {
 	if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
 		return "", err
 	}
+	_ = os.Chmod(path, 0o600)
 	return key, nil
 }
 
@@ -209,16 +212,16 @@ func main() {
 		log.Fatal(err)
 	}
 	defer postResp.Body.Close()
-	if postResp.StatusCode >= 400 {
+	var action WriteActionState
+	_ = json.NewDecoder(postResp.Body).Decode(&action)
+	if postResp.StatusCode < 200 || postResp.StatusCode >= 300 {
+		if action.Terminal && action.SafeToRetry {
+			_ = os.Remove(keyFile)
+		}
 		log.Fatalf("create tweet failed with HTTP %d", postResp.StatusCode)
 	}
-	var action WriteActionState
-	if err := json.NewDecoder(postResp.Body).Decode(&action); err != nil {
-		log.Fatal(err)
-	}
-	_ = os.Remove(keyFile)
 
-	for !action.Terminal {
+	for polls := 0; !action.Terminal && polls < 30; polls++ {
 		delay := 2 * time.Second
 		if action.PollAfterMs > 0 {
 			delay = time.Duration(action.PollAfterMs) * time.Millisecond
@@ -233,12 +236,36 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+		if pollResp.StatusCode == http.StatusTooManyRequests {
+			retrySec, _ := strconv.Atoi(pollResp.Header.Get("Retry-After"))
+			pollResp.Body.Close()
+			if retrySec < 1 {
+				retrySec = 2
+			}
+			time.Sleep(time.Duration(retrySec) * time.Second)
+			continue
+		}
+		if pollResp.StatusCode < 200 || pollResp.StatusCode >= 300 {
+			pollResp.Body.Close()
+			log.Fatalf("status poll for write action %s failed with HTTP %d", action.ID, pollResp.StatusCode)
+		}
 		if err := json.NewDecoder(pollResp.Body).Decode(&action); err != nil {
 			pollResp.Body.Close()
 			log.Fatal(err)
 		}
 		pollResp.Body.Close()
 	}
+
+	if !action.Terminal {
+		log.Fatalf("write action %s stayed non-terminal (%s) after 30 polls", action.ID, action.Status)
+	}
+	if action.Status != "success" {
+		if action.Status == "failed" && action.SafeToRetry {
+			_ = os.Remove(keyFile)
+		}
+		log.Fatalf("write action %s ended with status %s", action.ID, action.Status)
+	}
+	_ = os.Remove(keyFile)
 
 	out := map[string]any{
 		"balance":         balance.String(),
@@ -470,12 +497,11 @@ func sendDmWithMedia(ctx context.Context, client xtwitterscraper.Client) {
 	if err != nil {
 		panic(err)
 	}
-	_ = os.Remove(uploadKeyFile)
-
 	if !media.Terminal {
 		finalUpload := pollUntilTerminal(ctx, client, media.ID)
 		media.MediaID = finalUpload.MediaID
 	}
+	_ = os.Remove(uploadKeyFile)
 
 	dmKeyFile := "./dm-send.idem"
 	dm, err := client.X.Dm.Send(ctx, "44196397", xtwitterscraper.XDmSendParams{
@@ -487,11 +513,20 @@ func sendDmWithMedia(ctx context.Context, client xtwitterscraper.Client) {
 	if err != nil {
 		panic(err)
 	}
+	dmStatus := string(dm.Status)
+	dmMessageID := dm.MessageID
+	if !dm.Terminal {
+		finalDm := pollUntilTerminal(ctx, client, dm.ID)
+		dmStatus = string(finalDm.Status)
+	}
+	if dmStatus != "success" {
+		panic("dm send ended with status " + dmStatus)
+	}
 	_ = os.Remove(dmKeyFile)
 
 	dmHandoff := map[string]any{
-		"status":     "sent",
-		"message_id": dm.MessageID,
+		"status":     dmStatus,
+		"message_id": dmMessageID,
 		"media_id":   media.MediaID,
 		"account":    "@username",
 		"user_id":    "44196397",
@@ -546,7 +581,7 @@ Polling `GET /api/v1/x/write-actions/{id}` uses the `read` tier at 500 requests 
 | `403`       | `insufficient_scope`, `account_needs_reauth` | Grant the `write` scope or run [Re-authenticate](/api-reference/x-accounts/reauth).            |
 | `404`       | `account_not_found`                          | Connect the acting X account first in [X accounts](https://dashboard.xquik.com/en/x-accounts). |
 | `409`       | `idempotency_conflict`                       | Poll the existing action or persist a fresh UUID v4 for a different post.                      |
-| `413`       | `payload_too_large`                          | Keep video attachments at 100 MB or less before uploading.                                     |
+| `413`       | `media_too_large`                            | Keep `POST /x/media` uploads at 95 MB or less, and public video URLs at 100 MB or less.        |
 | `422`       | `x_dm_not_allowed`, `x_rejected`             | Confirm recipient DM permissions or check tweet text and media limits.                         |
 | `429`       | `rate_limit_exceeded`, `x_rate_limited`      | Wait `Retry-After` seconds before sending another write action.                                |
 | `503`       | `write_tracking_unavailable`                 | Retry with the same persisted `Idempotency-Key` when `safeToRetry` is `true`.                  |
@@ -572,7 +607,8 @@ Failed writes cost 0 credits.
 
 ### How do I avoid duplicate tweets on Go retries?
 
-Persist a dynamic UUID v4 `IdempotencyKey` to disk before calling each write route and remove the file only after a response arrives.
+Persist a dynamic UUID v4 `IdempotencyKey` to disk before calling each write route.
+Remove it only after confirmed `success` or a terminal failure with `SafeToRetry` true.
 Poll `client.X.WriteActions.Get` while `Terminal` is false.
 Generate and persist a new key only when `SafeToRetry` is true.
 

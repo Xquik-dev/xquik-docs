@@ -42,7 +42,7 @@ from:NASA since:2012-01-01 until:2013-01-01
 from:NASA -filter:nativeretweets since:2015-01-01 until:2016-01-01
 ```
 
-Xquik is the cheapest X data provider, and there is no free tier on xquik.com, Apify, RapidAPI, or other marketplaces.
+Xquik is the cheapest X archive search API, and there is no free tier on xquik.com, Apify, RapidAPI, or other marketplaces.
 Each returned tweet costs 1 credit, which equals USD 0.15 per 1,000 tweets on pay-as-you-go top-ups.
 Starter costs USD 0.143 per 1,000, Pro costs USD 0.129, and Business costs USD 0.119.
 Empty searches, invalid queries, and protected accounts cost 0 credits.
@@ -140,7 +140,8 @@ Direct MPP HTTP `402` covers 21 fixed-price GET routes, not including search or 
 
 Before starting a large historical export, check `creditInfo.balance` from Full-access [`GET /api/v1/account`](/api-reference/account/get) or `balance` from [`GET /api/v1/credits`](/api-reference/credits/get).
 Parse decimal-string balances with `BigInt` in TypeScript and `int` in Python.
-Persist a dynamic UUID v4 `Idempotency-Key` to disk before calling `POST /api/v1/extractions`, reuse it on dropped-connection reruns, and delete the key file only after `202` acceptance.
+Persist a dynamic UUID v4 `Idempotency-Key` to disk before calling `POST /api/v1/extractions` and reuse it on reruns.
+Delete the key file only on `failed`, `canceled`, or after the export succeeds.
 Poll `waitUrl` honoring `pollAfterMs` until `job.status` reaches `completed`, and exit non-zero on `failed` or `canceled` before calling `/export`.
 
 <CodeGroup>
@@ -182,7 +183,7 @@ curl -fsS -G "https://xquik.com/api/v1/x/users/NASA/tweets" \
 
 ```typescript TypeScript saved archive export
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 interface AccountPreflight {
   readonly creditInfo?: {
@@ -233,9 +234,11 @@ if (balance < 1n) {
 let idempotencyKey: string;
 if (existsSync(keyFile)) {
   idempotencyKey = readFileSync(keyFile, "utf8").trim();
+  chmodSync(keyFile, 0o600);
 } else {
   idempotencyKey = randomUUID();
   writeFileSync(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+  chmodSync(keyFile, 0o600);
 }
 
 const createResponse = await fetch("https://xquik.com/api/v1/extractions", {
@@ -258,7 +261,6 @@ if (!createResponse.ok) {
   throw new Error(`Extraction create failed with HTTP ${String(createResponse.status)}`);
 }
 const created = (await createResponse.json()) as ExtractionCreateResponse;
-unlinkSync(keyFile);
 
 let waitUrl = created.waitUrl;
 let pollAfterMs = created.pollAfterMs;
@@ -272,6 +274,11 @@ for (;;) {
     headers,
     signal: AbortSignal.timeout(30_000),
   });
+  if (pollResponse.status === 429) {
+    const retrySec = Number(pollResponse.headers.get("retry-after") ?? "2");
+    await new Promise((resolve) => setTimeout(resolve, Math.max(retrySec, 1) * 1000));
+    continue;
+  }
   if (!pollResponse.ok) {
     throw new Error(`Extraction poll failed with HTTP ${String(pollResponse.status)}`);
   }
@@ -281,8 +288,9 @@ for (;;) {
     break;
   }
   if (polled.job.status === "failed" || polled.job.status === "canceled") {
+    rmSync(keyFile, { force: true });
     throw new Error(
-      `Archive extraction ended with status ${polled.job.status} ${polled.job.completionReason ?? ""}`,
+      `Archive extraction ${created.id} ended with status ${polled.job.status} ${polled.job.completionReason ?? ""}`,
     );
   }
   waitUrl = polled.waitUrl;
@@ -301,6 +309,7 @@ if (!exportResponse.ok) {
 }
 const csvBytes = Buffer.from(await exportResponse.arrayBuffer());
 writeFileSync(outFile, csvBytes);
+rmSync(keyFile, { force: true });
 process.stdout.write(
   `${JSON.stringify({ balance: balance.toString(), bytes: csvBytes.length, job_id: created.id, total_results: totalResults })}\n`,
 );
@@ -355,7 +364,6 @@ create = requests.post(
 )
 create.raise_for_status()
 created = create.json()
-key_file.unlink(missing_ok=True)
 job_id = created["id"]
 wait_url = created["waitUrl"]
 poll_after_ms = int(created.get("pollAfterMs", 1000))
@@ -368,6 +376,10 @@ while True:
         headers=headers,
         timeout=30,
     )
+    if poll.status_code == 429:
+        retry_after = int(poll.headers.get("Retry-After", "2") or "2")
+        time.sleep(max(retry_after, 1))
+        continue
     poll.raise_for_status()
     polled = poll.json()
     status = polled["job"]["status"]
@@ -375,7 +387,8 @@ while True:
         total_results = polled["job"]["totalResults"]
         break
     if status in ("failed", "canceled"):
-        raise RuntimeError(f"Archive extraction ended with status {status}")
+        key_file.unlink(missing_ok=True)
+        raise RuntimeError(f"Archive extraction {job_id} ended with status {status}")
     wait_url = polled["waitUrl"]
     poll_after_ms = int(polled.get("pollAfterMs", 1000))
 
@@ -387,6 +400,7 @@ export = requests.get(
 )
 export.raise_for_status()
 out_file.write_bytes(export.content)
+key_file.unlink(missing_ok=True)
 print(
     json.dumps(
         {
@@ -454,15 +468,15 @@ Extraction job metadata fields such as `job.createdAt` and `job.completedAt` use
 Archive read endpoints run on the `read` tier at 500 requests per second with `RateLimit-Policy: "read";q=500;w=1`.
 Creating saved archive jobs with `POST /api/v1/extractions` uses the `change` tier at 6,000 requests per minute and requires the `exports` scope or a Full access key.
 
-| HTTP status | Error code             | Credits charged | Next step                                                              |
-| ----------- | ---------------------- | --------------- | ---------------------------------------------------------------------- |
-| `400`       | `invalid_input`        | 0               | Check `limit`, `pageSize`, `mediaType`, or ISO date parameter names.   |
-| `401`       | `unauthenticated`      | 0               | Send a valid `x-api-key`, OAuth token, or guest wallet bearer key.     |
-| `402`       | `insufficient_credits` | 0               | Top up account or guest wallet credits before retrying.                |
-| `403`       | `x_account_protected`  | 0               | Skip protected accounts because X restricts their historical tweets.   |
-| `403`       | `insufficient_scope`   | 0               | Add `exports` for extractions or use a Full access key for `/account`. |
-| `409`       | `idempotency_conflict` | 0               | Generate a new UUID v4 `Idempotency-Key` for a different export job.   |
-| `429`       | `rate_limit_exceeded`  | 0               | Wait `Retry-After` seconds before sending the next request.            |
+| HTTP status | Error code             | Credits charged | Next step                                                                                                  |
+| ----------- | ---------------------- | --------------- | ---------------------------------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`        | 0               | Check `limit`, `pageSize`, `sinceTime`, or `sinceDate`. Unknown `mediaType` values are ignored and billed. |
+| `401`       | `unauthenticated`      | 0               | Send a valid `x-api-key`, OAuth token, or guest wallet bearer key.                                         |
+| `402`       | `insufficient_credits` | 0               | Top up account or guest wallet credits before retrying.                                                    |
+| `403`       | `x_account_protected`  | 0               | Skip protected accounts because X restricts their historical tweets.                                       |
+| `403`       | `insufficient_scope`   | 0               | Add `exports` for extractions or use a Full access key for `/account`.                                     |
+| `409`       | `idempotency_conflict` | 0               | Generate a new UUID v4 `Idempotency-Key` for a different export job.                                       |
+| `429`       | `rate_limit_exceeded`  | 0               | Wait `Retry-After` seconds before sending the next request.                                                |
 
 </section>
 

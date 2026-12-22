@@ -66,23 +66,56 @@ else
 fi
 
 BODY="$(jq -nc --arg account "$ACTING_ACCOUNT" '{account: $account}')"
-RESPONSE="$(curl -fsS -X DELETE "https://xquik.com/api/v1/x/users/${TARGET_USER_ID}/mute" \
+BODY_FILE="$(mktemp)"
+POLL_FILE="$(mktemp)"
+trap 'rm -f -- "$BODY_FILE" "$POLL_FILE"' EXIT
+
+HTTP_STATUS="$(curl -sS -o "$BODY_FILE" -w '%{http_code}' -X DELETE \
+  "https://xquik.com/api/v1/x/users/${TARGET_USER_ID}/mute" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Idempotency-Key: $IDEM_KEY" \
   -H "Prefer: wait=30" \
   -H "Content-Type: application/json" \
   -d "$BODY")"
 
-rm -f "$KEY_FILE"
+if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+  if jq -e '.terminal == true and .safeToRetry == true' "$BODY_FILE" >/dev/null 2>&1; then
+    rm -f -- "$KEY_FILE"
+  fi
+  cat "$BODY_FILE" >&2
+  exit 1
+fi
+RESPONSE="$(cat "$BODY_FILE")"
 
+POLLS=0
 while [ "$(printf '%s' "$RESPONSE" | jq -r '.terminal')" != "true" ]; do
+  POLLS=$((POLLS + 1))
+  if [ "$POLLS" -gt 30 ]; then
+    echo "Write action $(printf '%s' "$RESPONSE" | jq -r '.id // "unknown"') stayed non-terminal" >&2
+    exit 1
+  fi
   STATUS_URL="$(printf '%s' "$RESPONSE" | jq -r '.statusUrl')"
   POLL_MS="$(printf '%s' "$RESPONSE" | jq -r '.pollAfterMs // 2000')"
   SLEEP_SEC="$(( (POLL_MS + 999) / 1000 ))"
   sleep "$SLEEP_SEC"
-  RESPONSE="$(curl -fsS "https://xquik.com${STATUS_URL}" \
+  POLL_STATUS="$(curl -sS -o "$POLL_FILE" -w '%{http_code}' "https://xquik.com${STATUS_URL}" \
     -H "x-api-key: $XQUIK_API_KEY")"
+  if [ "$POLL_STATUS" = "429" ]; then
+    sleep 2
+    continue
+  fi
+  if [ "$POLL_STATUS" -lt 200 ] || [ "$POLL_STATUS" -ge 300 ]; then
+    cat "$POLL_FILE" >&2
+    exit 1
+  fi
+  RESPONSE="$(cat "$POLL_FILE")"
 done
+
+STATUS="$(printf '%s' "$RESPONSE" | jq -r '.status // "unknown"')"
+SAFE_TO_RETRY="$(printf '%s' "$RESPONSE" | jq -r '.safeToRetry')"
+if [ "$STATUS" = "success" ] || { [ "$STATUS" = "failed" ] && [ "$SAFE_TO_RETRY" = "true" ]; }; then
+  rm -f -- "$KEY_FILE"
+fi
 
 printf '%s' "$RESPONSE" | jq '{
   write_action_id: .id,
@@ -94,29 +127,34 @@ printf '%s' "$RESPONSE" | jq '{
   poll_after_ms: .pollAfterMs,
   charged_credits: .chargedCredits
 }'
+
+if [ "$STATUS" != "success" ]; then
+  echo "Write action $(printf '%s' "$RESPONSE" | jq -r '.id // "unknown"') ended with status $STATUS" >&2
+  exit 1
+fi
 ```
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 interface CreditsBalance {
   readonly balance: string;
 }
 
 interface WriteActionReceipt {
-  readonly action: string;
+  readonly action?: string;
   readonly chargedCredits?: string;
   readonly error?: string;
-  readonly id: string;
+  readonly id?: string;
   readonly message?: string;
-  readonly pollAfterMs: number | null;
-  readonly retryable: boolean;
-  readonly safeToRetry: boolean;
-  readonly status: string;
-  readonly statusUrl: string;
-  readonly terminal: boolean;
-  readonly writeActionId: string;
+  readonly pollAfterMs?: number | null;
+  readonly retryable?: boolean;
+  readonly safeToRetry?: boolean;
+  readonly status?: string;
+  readonly statusUrl?: string;
+  readonly terminal?: boolean;
+  readonly writeActionId?: string;
 }
 
 const apiKey = process.env["XQUIK_API_KEY"] ?? "";
@@ -144,9 +182,11 @@ if (balance < 10n) {
 let idempotencyKey: string;
 if (existsSync(keyFile)) {
   idempotencyKey = readFileSync(keyFile, "utf8").trim();
+  chmodSync(keyFile, 0o600);
 } else {
   idempotencyKey = randomUUID();
   writeFileSync(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+  chmodSync(keyFile, 0o600);
 }
 
 const response = await fetch(
@@ -163,38 +203,62 @@ const response = await fetch(
     signal: AbortSignal.timeout(45_000),
   },
 );
-let action = (await response.json()) as WriteActionReceipt;
+let action = (await response.json().catch(() => ({}))) as WriteActionReceipt;
 if (!response.ok) {
+  if (action.terminal === true && action.safeToRetry === true) {
+    rmSync(keyFile, { force: true });
+  }
   throw new Error(`${String(response.status)} ${action.error ?? "error"} ${action.message ?? ""}`);
 }
-unlinkSync(keyFile);
 
-while (!action.terminal) {
+let polls = 0;
+while (action.terminal !== true && polls < 30) {
+  polls += 1;
   const delayMs = Math.max(action.pollAfterMs ?? 2000, 100);
   await new Promise((resolve) => setTimeout(resolve, delayMs));
-  const pollUrl = new URL(action.statusUrl, "https://xquik.com");
+  const pollUrl = new URL(action.statusUrl ?? "", "https://xquik.com");
   const pollResponse = await fetch(pollUrl, {
     headers: { "x-api-key": apiKey },
     signal: AbortSignal.timeout(30_000),
   });
+  if (pollResponse.status === 429) {
+    const retrySec = Number(pollResponse.headers.get("retry-after") ?? "2");
+    await new Promise((resolve) => setTimeout(resolve, Math.max(retrySec, 1) * 1000));
+    continue;
+  }
   if (!pollResponse.ok) {
     throw new Error(`Status poll failed with HTTP ${String(pollResponse.status)}`);
   }
   action = (await pollResponse.json()) as WriteActionReceipt;
 }
 
+if (action.terminal !== true) {
+  throw new Error(
+    `Write action ${action.id ?? "unknown"} stayed non-terminal (${action.status ?? "unknown"}) after 30 polls.`,
+  );
+}
+if (action.status === "success" || (action.status === "failed" && action.safeToRetry === true)) {
+  rmSync(keyFile, { force: true });
+}
+
 process.stdout.write(
   `${JSON.stringify({
     balance: balance.toString(),
     chargedCredits: action.chargedCredits ?? null,
-    pollAfterMs: action.pollAfterMs,
-    safeToRetry: action.safeToRetry,
-    status: action.status,
-    statusUrl: action.statusUrl,
+    pollAfterMs: action.pollAfterMs ?? null,
+    safeToRetry: action.safeToRetry ?? false,
+    status: action.status ?? "unknown",
+    statusUrl: action.statusUrl ?? null,
     terminal: action.terminal,
-    writeActionId: action.id,
+    writeActionId: action.id ?? "unknown",
   })}\n`,
 );
+
+if (action.status !== "success") {
+  throw new Error(
+    `Write action ${action.id ?? "unknown"} ended with status ${action.status ?? "unknown"}.`,
+  );
+}
 ```
 
 ```python Python
@@ -226,11 +290,13 @@ if balance < 10:
 
 if key_file.is_file() and key_file.read_text(encoding="utf-8").strip():
     idempotency_key = key_file.read_text(encoding="utf-8").strip()
+    os.chmod(key_file, 0o600)
 else:
     idempotency_key = str(uuid4())
     fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(f"{idempotency_key}\n")
+    os.chmod(key_file, 0o600)
 
 response = requests.delete(
     f"https://xquik.com/api/v1/x/users/{quote(target_user_id, safe='')}/mute",
@@ -242,12 +308,18 @@ response = requests.delete(
     json={"account": acting_account},
     timeout=45,
 )
-body = response.json()
+try:
+    body = response.json() if response.content else {}
+except ValueError:
+    body = {}
 if not response.ok:
+    if body.get("terminal") is True and body.get("safeToRetry") is True:
+        key_file.unlink(missing_ok=True)
     raise RuntimeError(f"{response.status_code} {body.get('error')} {body.get('message')}")
-key_file.unlink(missing_ok=True)
 
-while not body.get("terminal"):
+polls = 0
+while body.get("terminal") is not True and polls < 30:
+    polls += 1
     delay_sec = max((body.get("pollAfterMs") or 2000) / 1000.0, 0.1)
     time.sleep(delay_sec)
     poll = requests.get(
@@ -255,8 +327,21 @@ while not body.get("terminal"):
         headers={"x-api-key": api_key},
         timeout=30,
     )
+    if poll.status_code == 429:
+        retry_after = int(poll.headers.get("Retry-After", "2") or "2")
+        time.sleep(max(retry_after, 1))
+        continue
     poll.raise_for_status()
     body = poll.json()
+
+if body.get("terminal") is not True:
+    raise RuntimeError(
+        f"Write action {body.get('id', 'unknown')} stayed non-terminal ({body.get('status')}) after 30 polls."
+    )
+if body.get("status") == "success" or (
+    body.get("status") == "failed" and body.get("safeToRetry") is True
+):
+    key_file.unlink(missing_ok=True)
 
 print(
     json.dumps(
@@ -272,6 +357,11 @@ print(
         }
     )
 )
+
+if body.get("status") != "success":
+    raise RuntimeError(
+        f"Write action {body.get('id', 'unknown')} ended with status {body.get('status')}."
+    )
 ```
 
 </CodeGroup>
