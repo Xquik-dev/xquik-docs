@@ -38,6 +38,8 @@ Unused subscription credits carry over between billing periods.
 Active 1-second monitors cost 30 credits per active monitor-hour (720 credits, or USD 0.108 per day PAYG), with events and webhook delivery included.
 AI brand mention analysis via `POST /api/v1/x/analysis/brand` costs 2 credits per analyzed post (USD 0.00030 PAYG).
 Regional trend lists via `GET /api/v1/x/trends` and `GET /api/v1/x/trends/history` cost 1 credit per returned list.
+At default 5-minute polling (25 posts per brand check plus 1 trends call), the exporter uses up to 612 credits per hour.
+That equals up to 14,688 credits per day (USD 2.20 PAYG), or 672 credits per hour with two active monitors.
 Account checks, SSE event streams, webhook setup, post monitor metric history, failed calls, and empty results cost 0 credits.
 No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
 Manage keys at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and review live latency at [Xquik benchmarks](https://xquik.com/en/benchmarks).
@@ -101,6 +103,7 @@ That sequence prevents active monitors from billing 30 credits per hour while a 
 export X_TWITTER_SCRAPER_API_KEY="xq_your_api_key_here"
 export XQUIK_WEBHOOK_URL="https://metrics.example.com/hooks/xquik"
 
+umask 077
 curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
   -H "Content-Type: application/json" \
@@ -108,16 +111,23 @@ curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
     \"url\": \"$XQUIK_WEBHOOK_URL\",
     \"eventTypes\": [\"tweet.new\", \"tweet.reply\", \"tweet.quote\", \"post.reply.new\", \"post.views.changed\"]
   }" > webhook-registration.json
+
+export XQUIK_WEBHOOK_ID="$(jq -r '.id' webhook-registration.json)"
+export XQUIK_WEBHOOK_SECRET="$(jq -r '.secret' webhook-registration.json)"
 ```
 
-Store `secret` from `webhook-registration.json` in your secret manager as `XQUIK_WEBHOOK_SECRET` and remove the local JSON file.
-After starting the exporter below, verify delivery and then create your keyword and post monitors.
+Copy `XQUIK_WEBHOOK_SECRET` into your secret manager and keep `webhook-registration.json` until the test ping below passes.
+Start `exporter.py` from the next section with `XQUIK_WEBHOOK_SECRET` loaded, then verify delivery before creating billing monitors.
 
 ```bash
-WEBHOOK_ID="$(jq -r '.id' webhook-registration.json)"
+set -euo pipefail
+WEBHOOK_ID="${XQUIK_WEBHOOK_ID:-$(jq -r '.id // empty' webhook-registration.json 2>/dev/null || true)}"
+: "${WEBHOOK_ID:?Export XQUIK_WEBHOOK_ID or keep webhook-registration.json before running this step.}"
 
-curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/test" \
-  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" | jq '{success, statusCode, error}'
+TEST_RESULT="$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY")"
+printf '%s\n' "$TEST_RESULT" | jq '{success, statusCode, error}'
+printf '%s\n' "$TEST_RESULT" | jq -e '.success == true' >/dev/null
 
 curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
@@ -136,6 +146,8 @@ curl -fsS -X POST "https://xquik.com/api/v1/monitors/posts" \
     "name": "launch-announcement",
     "eventTypes": ["post.reply.new", "post.views.changed", "post.likes.changed"]
   }' | jq '{id, postId, isActive, nextBillingAt}'
+
+rm -f webhook-registration.json
 ```
 
 Keyword monitors accept only `tweet.*` event types, and post monitors accept only `post.*` event types.
@@ -165,6 +177,7 @@ from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import json
+import logging
 import os
 import time
 from typing import Any
@@ -174,19 +187,26 @@ import httpx
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, generate_latest
 import psycopg
 
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("xquik.exporter")
+
 BASE_URL = "https://xquik.com/api/v1"
 API_KEY = os.environ["X_TWITTER_SCRAPER_API_KEY"].strip()
 WEBHOOK_SECRET = os.environ["XQUIK_WEBHOOK_SECRET"].strip()
 PG_CONNINFO = os.environ["PG_CONNINFO"].strip()
 BRAND_QUERY = os.environ.get("XQUIK_BRAND_QUERY", "(AcmeCloud OR @AcmeCloud) lang:en -filter:nativeretweets")
 BRAND_NAME = os.environ.get("XQUIK_BRAND_NAME", "AcmeCloud")
+BRAND_LIMIT = int(os.environ.get("XQUIK_BRAND_LIMIT", "25"))
+POLL_INTERVAL_SECONDS = max(60, int(os.environ.get("XQUIK_POLL_INTERVAL_SECONDS", "300")))
 TREND_WOEID = int(os.environ.get("XQUIK_TREND_WOEID", "23424977"))
 POST_MONITOR_ID = os.environ.get("XQUIK_POST_MONITOR_ID", "").strip()
 
 FIVE_MINUTES_MS = 5 * 60 * 1000
+MAX_SEEN_BRAND_TWEETS = 50_000
 _seen_nonces: dict[str, int] = {}
 _seen_deliveries: set[str] = set()
 _seen_events: set[str] = set()
+_seen_brand_tweets: dict[str, None] = {}
 
 BRAND_EVENTS_TOTAL = Counter(
     "xquik_brand_events_total",
@@ -195,11 +215,16 @@ BRAND_EVENTS_TOTAL = Counter(
 )
 BRAND_SENTIMENT_TOTAL = Counter(
     "xquik_brand_sentiment_total",
-    "Total AI-scored relevant brand mentions by sentiment and experience",
+    "Total unique AI-scored relevant brand mentions by sentiment and experience",
     ["target", "sentiment", "experience"],
 )
 CREDIT_BALANCE = Gauge("xquik_credit_balance", "Available Xquik credits from GET /api/v1/account")
 MONITOR_HOURLY_BURN = Gauge("xquik_monitor_hourly_burn", "Hourly monitor credit burn")
+EXPORTER_HOURLY_BURN = Gauge(
+    "xquik_exporter_hourly_burn",
+    "Maximum hourly credit burn from scheduled brand analysis and trend polls",
+)
+EXPORTER_HOURLY_BURN.set((3600.0 / POLL_INTERVAL_SECONDS) * (BRAND_LIMIT * 2 + 1))
 ACTIVE_MONITORS = Gauge("xquik_active_monitors", "Active account and keyword monitors")
 TREND_RANK = Gauge("xquik_trend_rank", "Current X trend rank by WOEID and rank slot", ["woeid", "slot"])
 TREND_VOLUME = Gauge("xquik_trend_volume", "Reported X trend tweet volume when non-null", ["woeid", "slot"])
@@ -294,6 +319,12 @@ async def poll_kpis_once(client: httpx.AsyncClient) -> None:
             CREDIT_BALANCE.set(float(int(credit_info["balance"])))
         MONITOR_HOURLY_BURN.set(float(int(acct.get("monitorBilling", {}).get("activeHourlyBurn", "0"))))
         ACTIVE_MONITORS.set(float(int(acct.get("monitorsUsed", 0))))
+    else:
+        logger.warning(
+            "GET /account failed with %s (requires a Full access API key): %s",
+            acct_resp.status_code,
+            acct_resp.text,
+        )
 
     trends_resp = await client.get("/x/trends", params={"woeid": TREND_WOEID, "count": 10})
     if trends_resp.is_success:
@@ -305,13 +336,15 @@ async def poll_kpis_once(client: httpx.AsyncClient) -> None:
             volume = trend.get("tweetVolume")
             if isinstance(volume, int):
                 TREND_VOLUME.labels(woeid=str(TREND_WOEID), slot=f"top_{idx}").set(float(volume))
+    else:
+        logger.warning("GET /x/trends failed with %s: %s", trends_resp.status_code, trends_resp.text)
 
     brand_resp = await client.post(
         "/x/analysis/brand",
         json={
             "query": BRAND_QUERY,
             "queryType": "Latest",
-            "limit": 25,
+            "limit": BRAND_LIMIT,
             "analysis": {"targets": [{"name": BRAND_NAME}]},
         },
         timeout=120.0,
@@ -324,14 +357,21 @@ async def poll_kpis_once(client: httpx.AsyncClient) -> None:
             relevance = float(answers.get("relevance") or 0.0)
             if relevance < 0.5:
                 continue
+            tweet = item.get("tweet") or {}
+            tweet_id = str(tweet.get("id") or "")
+            if not tweet_id:
+                continue
             sentiment = str(answers.get("sentiment") or "unclear")
             experience = str(answers.get("experience") or "unclear")
-            BRAND_SENTIMENT_TOTAL.labels(target=BRAND_NAME, sentiment=sentiment, experience=experience).inc()
-            tweet = item.get("tweet") or {}
+            if tweet_id not in _seen_brand_tweets:
+                if len(_seen_brand_tweets) >= MAX_SEEN_BRAND_TWEETS:
+                    _seen_brand_tweets.pop(next(iter(_seen_brand_tweets)))
+                _seen_brand_tweets[tweet_id] = None
+                BRAND_SENTIMENT_TOTAL.labels(target=BRAND_NAME, sentiment=sentiment, experience=experience).inc()
             author = tweet.get("author") or {}
             db_rows.append(
                 {
-                    "tweet_id": str(tweet.get("id", "")),
+                    "tweet_id": tweet_id,
                     "target_name": BRAND_NAME,
                     "occurred_at": tweet.get("createdAt"),
                     "author_username": author.get("username"),
@@ -346,6 +386,8 @@ async def poll_kpis_once(client: httpx.AsyncClient) -> None:
                 }
             )
         store_brand_rows(db_rows)
+    else:
+        logger.warning("POST /x/analysis/brand failed with %s: %s", brand_resp.status_code, brand_resp.text)
 
     if POST_MONITOR_ID:
         metrics_resp = await client.get(f"/monitors/posts/{POST_MONITOR_ID}/metrics", params={"hours": 2})
@@ -357,6 +399,13 @@ async def poll_kpis_once(client: httpx.AsyncClient) -> None:
                     gain = latest_metrics.get(metric_name, {}).get("gain")
                     if isinstance(gain, int):
                         POST_HOURLY_GAIN.labels(monitor_id=POST_MONITOR_ID, metric=metric_name).set(float(gain))
+        else:
+            logger.warning(
+                "GET /monitors/posts/%s/metrics failed with %s: %s",
+                POST_MONITOR_ID,
+                metrics_resp.status_code,
+                metrics_resp.text,
+            )
 
 
 async def scheduler_loop() -> None:
@@ -365,8 +414,8 @@ async def scheduler_loop() -> None:
             try:
                 await poll_kpis_once(client)
             except Exception:
-                pass
-            await asyncio.sleep(300)
+                logger.exception("Scheduled Xquik KPI poll failed")
+            await asyncio.sleep(POLL_INTERVAL_SECONDS)
 
 
 @asynccontextmanager
@@ -430,43 +479,77 @@ Persist `Last-Event-ID` across restarts and pass `lookBack=true` plus `include=p
 
 ```python
 import json
+import logging
 import os
 from pathlib import Path
 import time
 
 import httpx
 
+logger = logging.getLogger("xquik.sse")
 CHECKPOINT = Path("last_event_id.txt")
+MAX_SEEN_SSE_EVENTS = 50_000
 
 
 def stream_events_to_callback(on_event) -> None:
-    headers = {"x-api-key": os.environ["X_TWITTER_SCRAPER_API_KEY"].strip()}
+    api_key = os.environ["X_TWITTER_SCRAPER_API_KEY"].strip()
+    seen_event_ids: dict[str, None] = {}
+    backoff = 1.0
+
     while True:
+        headers = {"x-api-key": api_key}
         if CHECKPOINT.exists():
-            saved_id = CHECKPOINT.read_text().strip()
+            saved_id = CHECKPOINT.read_text(encoding="utf-8").strip()
             if saved_id:
                 headers["Last-Event-ID"] = saved_id
-        with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0)) as client:
-            with client.stream(
-                "GET",
-                "https://xquik.com/api/v1/events/stream",
-                params={"include": "post_metrics", "lookBack": "true"},
-                headers=headers,
-            ) as response:
-                response.raise_for_status()
-                frame: dict[str, str] = {}
-                for line in response.iter_lines():
-                    if line == "":
-                        if "data" in frame:
-                            event = json.loads(frame["data"])
-                            on_event(event)
-                            if frame.get("id"):
-                                CHECKPOINT.write_text(frame["id"])
-                        frame = {}
-                    elif line and not line.startswith(":"):
-                        key, _, val = line.partition(":")
-                        frame[key] = val.lstrip(" ")
-        time.sleep(3)
+
+        try:
+            with httpx.Client(
+                timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0)
+            ) as client:
+                with client.stream(
+                    "GET",
+                    "https://xquik.com/api/v1/events/stream",
+                    params={"include": "post_metrics", "lookBack": "true"},
+                    headers=headers,
+                ) as response:
+                    response.raise_for_status()
+                    backoff = 1.0
+                    frame: dict[str, str] = {}
+                    for line in response.iter_lines():
+                        if line == "":
+                            if "data" in frame:
+                                event = json.loads(frame["data"])
+                                event_id = frame.get("id") or str(event.get("id") or event.get("streamEventId") or "")
+                                if not event_id or event_id not in seen_event_ids:
+                                    on_event(event)
+                                    if event_id:
+                                        if len(seen_event_ids) >= MAX_SEEN_SSE_EVENTS:
+                                            seen_event_ids.pop(next(iter(seen_event_ids)))
+                                        seen_event_ids[event_id] = None
+                                if frame.get("id"):
+                                    tmp = CHECKPOINT.with_suffix(".tmp")
+                                    tmp.write_text(frame["id"], encoding="utf-8")
+                                    os.replace(tmp, CHECKPOINT)
+                            frame = {}
+                        elif line and not line.startswith(":"):
+                            key, _, val = line.partition(":")
+                            frame[key] = val.lstrip(" ")
+        except httpx.HTTPStatusError as exc:
+            retry_after = exc.response.headers.get("Retry-After")
+            wait_s = float(retry_after) if retry_after and retry_after.isdigit() else backoff
+            logger.warning("SSE stream returned HTTP %s; reconnecting in %.1fs", exc.response.status_code, wait_s)
+            time.sleep(min(wait_s, 60.0))
+            backoff = min(backoff * 2.0, 30.0)
+            continue
+        except httpx.TransportError as exc:
+            logger.warning("SSE stream disconnected (%s); reconnecting in %.1fs", exc, backoff)
+            time.sleep(backoff)
+            backoff = min(backoff * 2.0, 30.0)
+            continue
+
+        time.sleep(backoff)
+        backoff = min(backoff * 2.0, 30.0)
 ```
 
 </section>
@@ -493,8 +576,14 @@ Use the four PromQL expressions below for Grafana time-series panels and alert r
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
 | Brand mention rate (5m)      | `sum by (event_type) (rate(xquik_brand_events_total[5m]) * 60)`                                                                                             | Alert on > 3x rolling baseline        |
 | Negative customer share (1h) | `sum(increase(xquik_brand_sentiment_total{sentiment="negative",experience="customer"}[1h])) / clamp_min(sum(increase(xquik_brand_sentiment_total[1h])), 1)` | Page support team above `0.25`        |
-| Credit runway in hours       | `xquik_credit_balance / clamp_min(xquik_monitor_hourly_burn, 1)`                                                                                            | Warn below `48` hours remaining       |
+| Credit runway in hours       | `xquik_credit_balance / clamp_min(xquik_monitor_hourly_burn + xquik_exporter_hourly_burn, 1)`                                                               | Warn below `48` hours remaining       |
 | Monitored post view velocity | `xquik_post_hourly_gain{metric="views"}`                                                                                                                    | Track campaign launch pickup per hour |
+
+{"\n"}
+
+At default 5-minute polling (25 brand posts plus 1 trends call), `xquik_exporter_hourly_burn` reports 612 credits per hour (14,688 per day, USD 2.20 PAYG).
+With two active monitors (60 credits per hour), total worst-case burn reaches 672 credits per hour, giving 50,000 credits about 74 hours of runway.
+Raise `XQUIK_POLL_INTERVAL_SECONDS` or lower `XQUIK_BRAND_LIMIT` to cut scheduled exporter spend.
 
 </section>
 
@@ -590,13 +679,13 @@ Read [Get trends history](/api-reference/x/trends-history) for archive start dat
 
 Keep both collectors resilient across transient API responses and monitor billing changes.
 
-| HTTP status | Error code             | Credit cost | Collector action                                                                                               |
-| ----------- | ---------------------- | ----------- | -------------------------------------------------------------------------------------------------------------- |
-| `401`       | `unauthenticated`      | 0           | Verify `x-api-key` and stop tight retry loops.                                                                 |
-| `402`       | `insufficient_credits` | 0           | Trigger the Grafana credit runway alert and top up on [Xquik billing](https://dashboard.xquik.com/en/billing). |
-| `403`       | `insufficient_scope`   | 0           | Grant `monitors` or Full access on [Xquik API keys](https://dashboard.xquik.com/en/api-keys).                  |
-| `429`       | `too_many_streams`     | 0           | Keep open SSE connections at 200 or fewer per account.                                                         |
-| `429`       | `rate_limit_exceeded`  | 0           | Sleep for `Retry-After` seconds before reconnecting or polling.                                                |
+| HTTP status | Error code             | Credit cost | Collector action                                                                                                            |
+| ----------- | ---------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `401`       | `unauthenticated`      | 0           | Verify `x-api-key` and stop tight retry loops.                                                                              |
+| `402`       | `insufficient_credits` | 0           | Trigger the Grafana credit runway alert and top up on [Xquik billing](https://dashboard.xquik.com/en/billing).              |
+| `403`       | `insufficient_scope`   | 0           | Grant Full access on [Xquik API keys](https://dashboard.xquik.com/en/api-keys); `GET /api/v1/account` requires Full access. |
+| `429`       | `too_many_streams`     | 0           | Keep open SSE connections at 200 or fewer per account.                                                                      |
+| `429`       | `rate_limit_exceeded`  | 0           | Sleep for `Retry-After` seconds before reconnecting or polling.                                                             |
 
 </section>
 
@@ -604,9 +693,10 @@ Keep both collectors resilient across transient API responses and monitor billin
 
 ## FAQ
 
-### How much do 1-second brand monitors cost for Grafana dashboards?
+### How much do 1-second brand monitors and the exporter cost for Grafana dashboards?
 
 Each active account, keyword, or post monitor costs 30 credits per active monitor-hour (720 credits, or USD 0.108 per day PAYG).
+At default 5-minute polling, scheduled brand analysis and trends use up to 612 credits per hour (14,688 credits, or USD 2.20 per day PAYG).
 Webhook deliveries, `GET /api/v1/events/stream`, `GET /api/v1/account`, and `GET /api/v1/monitors/posts/{id}/metrics` all cost 0 extra credits.
 
 ### Why keep Prometheus labels bounded instead of labeling by tweet ID or username?
@@ -622,7 +712,7 @@ Connected X accounts serve only posting and write actions.
 
 ### How can I alert before active monitors pause from zero credits?
 
-Poll `GET /api/v1/account` at 0 credits, expose `creditInfo.balance` and `monitorBilling.activeHourlyBurn`, and trigger a Grafana alert when runway drops below 48 hours.
+Poll `GET /api/v1/account` at 0 credits with a Full access key, combine `xquik_monitor_hourly_burn` with `xquik_exporter_hourly_burn`, and alert below 48 hours of runway.
 
 </section>
 

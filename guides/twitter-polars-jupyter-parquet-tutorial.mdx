@@ -122,7 +122,7 @@ If you prefer typed models over `httpx`, install `pip install x_twitter_scraper`
 ## Stream paginated search into a typed Polars DataFrame
 
 Declare an explicit Polars schema before ingesting JSON pages so integer counts stay `pl.Int64` and Snowflake IDs stay `pl.String`.
-Write each page to disk and persist `next_cursor` in a checkpoint file so kernel restarts resume without re-billing paid pages.
+Write each page to disk and save `next_cursor` plus `done` so rerunning a finished cell bills 0 credits.
 
 ```python
 from datetime import datetime, timezone
@@ -202,61 +202,72 @@ def search_to_parquet_shards(
     *,
     max_pages: int = 5,
     page_limit: int = 100,
+    reset: bool = False,
 ) -> pl.DataFrame:
     out_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = out_dir / "cursor_checkpoint.json"
-    state = json.loads(checkpoint_path.read_text()) if checkpoint_path.exists() else {"cursor": "", "page": 0}
+    default_state: dict[str, Any] = {"cursor": "", "page": 0, "done": False}
+    state = (
+        default_state
+        if reset or not checkpoint_path.exists()
+        else {**default_state, **json.loads(checkpoint_path.read_text())}
+    )
 
-    with httpx.Client(base_url=BASE_URL, headers={"x-api-key": API_KEY}, timeout=45.0) as client:
-        for _ in range(max_pages):
-            params: dict[str, Any] = {
-                "q": query,
-                "queryType": "Latest",
-                "limit": page_limit,
-                "retweets": "exclude",
-            }
-            if state["cursor"]:
-                params["cursor"] = state["cursor"]
+    if not state["done"]:
+        with httpx.Client(base_url=BASE_URL, headers={"x-api-key": API_KEY}, timeout=45.0) as client:
+            for _ in range(max_pages):
+                params: dict[str, Any] = {
+                    "q": query,
+                    "queryType": "Latest",
+                    "limit": page_limit,
+                    "retweets": "exclude",
+                }
+                if state["cursor"]:
+                    params["cursor"] = state["cursor"]
 
-            body = xquik_request(client, "GET", "/x/tweets/search", params=params)
-            rows = []
-            for tweet in body.get("tweets", []):
-                author = tweet.get("author") or {}
-                rows.append(
-                    {
-                        "tweet_id": str(tweet.get("id", "")),
-                        "created_at_raw": tweet.get("createdAt"),
-                        "created_at": parse_utc(tweet.get("createdAt")),
-                        "author_id": str(author.get("id", "")) if author.get("id") else None,
-                        "author_username": author.get("username"),
-                        "author_followers": int(author.get("followers") or 0),
-                        "lang": tweet.get("lang"),
-                        "text": tweet.get("text", ""),
-                        "like_count": int(tweet.get("likeCount") or 0),
-                        "retweet_count": int(tweet.get("retweetCount") or 0),
-                        "reply_count": int(tweet.get("replyCount") or 0),
-                        "quote_count": int(tweet.get("quoteCount") or 0),
-                        "view_count": int(tweet.get("viewCount") or 0),
-                        "bookmark_count": int(tweet.get("bookmarkCount") or 0),
-                        "is_reply": bool(tweet.get("isReply", False)),
-                        "is_retweet": bool(tweet.get("isRetweet", False)),
-                    }
-                )
+                body = xquik_request(client, "GET", "/x/tweets/search", params=params)
+                rows = []
+                for tweet in body.get("tweets", []):
+                    author = tweet.get("author") or {}
+                    rows.append(
+                        {
+                            "tweet_id": str(tweet.get("id", "")),
+                            "created_at_raw": tweet.get("createdAt"),
+                            "created_at": parse_utc(tweet.get("createdAt")),
+                            "author_id": str(author.get("id", "")) if author.get("id") else None,
+                            "author_username": author.get("username"),
+                            "author_followers": int(author.get("followers") or 0),
+                            "lang": tweet.get("lang"),
+                            "text": tweet.get("text", ""),
+                            "like_count": int(tweet.get("likeCount") or 0),
+                            "retweet_count": int(tweet.get("retweetCount") or 0),
+                            "reply_count": int(tweet.get("replyCount") or 0),
+                            "quote_count": int(tweet.get("quoteCount") or 0),
+                            "view_count": int(tweet.get("viewCount") or 0),
+                            "bookmark_count": int(tweet.get("bookmarkCount") or 0),
+                            "is_reply": bool(tweet.get("isReply", False)),
+                            "is_retweet": bool(tweet.get("isRetweet", False)),
+                        }
+                    )
 
-            if rows:
-                shard_path = out_dir / f"page_{state['page']:04d}.parquet"
-                pl.DataFrame(rows, schema=TWEET_SCHEMA).write_parquet(shard_path, compression="zstd")
+                if rows:
+                    shard_path = out_dir / f"page_{state['page']:04d}.parquet"
+                    pl.DataFrame(rows, schema=TWEET_SCHEMA).write_parquet(shard_path, compression="zstd")
 
-            state["page"] += 1
-            next_cursor = body.get("next_cursor") or ""
-            if not body.get("has_next_page") or not next_cursor:
-                state["cursor"] = ""
+                state["page"] += 1
+                next_cursor = body.get("next_cursor") or ""
+                if not body.get("has_next_page") or not next_cursor:
+                    state["cursor"] = ""
+                    state["done"] = True
+                    checkpoint_path.write_text(json.dumps(state))
+                    break
+                state["cursor"] = next_cursor
                 checkpoint_path.write_text(json.dumps(state))
-                break
-            state["cursor"] = next_cursor
-            checkpoint_path.write_text(json.dumps(state))
 
-    return pl.scan_parquet(str(out_dir / "page_*.parquet")).unique(subset=["tweet_id"], keep="last").collect()
+    parquet_files = sorted(out_dir.glob("page_*.parquet"))
+    if not parquet_files:
+        return pl.DataFrame(schema=TWEET_SCHEMA)
+    return pl.scan_parquet(parquet_files).unique(subset=["tweet_id"], keep="last").collect()
 
 
 search_df = search_to_parquet_shards("(polars OR pyarrow) lang:en", Path("data/search_shards"), max_pages=3)
