@@ -1,0 +1,521 @@
+---
+title: "Serverless Twitter API webhooks for edge runtimes"
+sidebarTitle: "Edge cloud webhooks"
+description: "Deploy X (Twitter) webhooks and cron collectors on Google Cloud Run, Azure Functions, and Deno Deploy with raw HMAC and replay from USD 0.00015 per result."
+keywords:
+  [
+    "twitter webhook",
+    "x webhook",
+    "google cloud run twitter webhook",
+    "azure functions twitter webhook",
+    "deno deploy twitter webhook",
+    "deno kv webhook nonce dedupe",
+    "twitter keyword alerts",
+    "twitter monitor",
+    "monitor twitter account",
+    "webhook replay api",
+    "hmac sha256 raw body verification",
+    "serverless twitter collector",
+    "scheduled twitter extraction",
+    "X API webhooks",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Deploy raw-body X (Twitter) webhook receivers, replay recovery jobs, and scheduled collectors on Google Cloud Run, Azure Functions, and Deno Deploy.
+Verify `X-Xquik-Signature` over unparsed UTF-8 bytes, reject empty secrets and replayed nonces, and replay missed events via `POST /api/v1/webhooks/{id}/replay`.
+For public reads, monitors, webhooks, and scheduled extractions, you need no X account.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits that never expire, or USD 0.00015 per result (USD 0.15 per 1,000 reads).
+Starter costs USD 20 per month for 140,000 credits (USD 0.000143 per result).
+Pro costs USD 99 per month for 770,000 credits (USD 0.000129 per result).
+Business costs USD 199 per month for 1,670,000 credits (USD 0.000119 per result), and unused plan credits carry over.
+Active 1-second monitors cost 30 credits per active monitor-hour (720 credits per day, USD 0.108 daily PAYG).
+Webhook registration, test pings, 30-day delivery retries, resumes, replays, cost estimates, job polling, and exports cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+
+Create a key with `read`, `monitors`, and `exports` scopes in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) before deploying.
+
+<section>
+
+## Runtime matrix and December 2026 cost math
+
+Match each serverless runtime to its native raw-body API, atomic nonce store, and cron trigger.
+
+| Serverless runtime | Raw body source         | Atomic nonce and 30-day dedupe store | Scheduled collector trigger |
+| ------------------ | ----------------------- | ------------------------------------ | --------------------------- |
+| Deno Deploy        | `request.arrayBuffer()` | Deno KV `atomic().check(null)`       | `Deno.cron` job             |
+| Google Cloud Run   | `Buffer.concat(chunks)` | Firestore `create()` transaction     | Cloud Scheduler HTTP target |
+| Azure Functions v4 | `request.arrayBuffer()` | Azure Table `createEntity` (409)     | Azure Timer Trigger         |
+
+{"\n"}
+
+Compare December 2026 serverless monitoring and collection costs against Official X API pay-per-usage.
+Official X API bills USD 5.00 per 1,000 post reads and USD 10.00 per 1,000 user reads.
+Those official rates were verified on 2026-12-22 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
+
+| Monthly edge workload         | Official X API pay-per-usage | Xquik PAYG (USD 0.00015/result) | Xquik Business (USD 0.000119/result) |
+| ----------------------------- | ---------------------------- | ------------------------------- | ------------------------------------ |
+| 1 active 1s monitor (30 days) | Stream or polling fees       | USD 3.24 (21,600 credits)       | USD 2.57 (21,600 credits)            |
+| 3 active 1s monitors (30d)    | Stream or polling fees       | USD 9.72 (64,800 credits)       | USD 7.72 (64,800 credits)            |
+| 100,000 scheduled tweets      | USD 500.00                   | USD 15.00                       | USD 11.92                            |
+| 100,000 enriched profiles     | USD 1,000.00                 | USD 15.00                       | USD 11.92                            |
+
+{"\n"}
+
+If you run Cloudflare Workers or AWS Lambda instead, read [Serverless webhooks on Cloudflare and AWS](/guides/twitter-serverless-webhooks-cloudflare-aws-lambda).
+Accountless read workers also support prepaid [guest wallets](/guides/guest-wallets), while monitors, webhooks, and extractions require an Xquik account API key.
+
+</section>
+
+<section>
+
+## Step 1. Save the webhook secret before calling test
+
+Register your deployed HTTPS receiver on `POST /api/v1/webhooks` and persist `secret` immediately.
+Store `secret` in Google Secret Manager, Azure Key Vault, or Deno Deploy environment variables before calling `POST /api/v1/webhooks/{id}/test`.
+Never send the test probe until the deployed revision reads the stored secret, and reject empty secrets with HTTP `401`.
+
+```bash Register webhook, save secret, and test
+WEBHOOK_JSON=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://edge-receiver.example.com/webhooks/xquik",
+    "eventTypes": ["tweet.new", "tweet.reply", "follower.added"]
+  }')
+
+WEBHOOK_ID=$(printf '%s' "$WEBHOOK_JSON" | jq -r '.id')
+WEBHOOK_SECRET=$(printf '%s' "$WEBHOOK_JSON" | jq -r '.secret')
+printf '%s' "$WEBHOOK_SECRET" > "$SECRET_OUT_FILE"
+chmod 600 "$SECRET_OUT_FILE"
+
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{success, statusCode, error}'
+```
+
+{"\n"}
+
+Verify that the test response returns `success: true` and `statusCode: 200` before creating monitors.
+Inspect registered endpoints at [Xquik webhooks](https://dashboard.xquik.com/en/webhooks) and read [Test webhook](/api-reference/webhooks/test).
+
+</section>
+
+<section>
+
+## Step 2. Verify raw-body HMAC with atomic nonce protection
+
+Read raw request bytes before any JSON parser touches the payload.
+Verify `<timestamp>.<nonce>.<rawBody>` using Web Crypto `crypto.subtle` on Deno Deploy and Azure Functions, or `node:crypto` on Cloud Run.
+Claim each nonce atomically with a 5-minute TTL, and store `deliveryId` and `streamEventId` for at least 30 days.
+
+<CodeGroup>
+
+```typescript Web Standard edge handler (Deno Deploy and Azure Functions)
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+
+export interface AtomicDedupeStore {
+  claimKey(key: string, ttlMs: number): Promise<boolean>;
+}
+
+export interface ParsedWebhookEvent {
+  eventType?: string;
+  deliveryId?: string;
+  streamEventId?: string;
+  occurredAt?: string;
+  replay?: boolean;
+  data?: { id?: string; text?: string };
+}
+
+function timingSafeHexEqual(left: string, right: string): boolean {
+  const encoder = new TextEncoder();
+  const a = encoder.encode(left);
+  const b = encoder.encode(right);
+  if (a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let index = 0; index < a.length; index += 1) {
+    diff |= (a[index] ?? 0) ^ (b[index] ?? 0);
+  }
+  return diff === 0;
+}
+
+export async function verifyWebCryptoSignature(options: {
+  rawBytes: Uint8Array;
+  timestamp: string;
+  nonce: string;
+  signature: string;
+  secret: string;
+  nowMs?: number;
+}): Promise<boolean> {
+  if (!options.secret || options.secret.trim() === "") {
+    return false;
+  }
+  if (!options.timestamp || !options.nonce || !options.signature.startsWith("sha256=")) {
+    return false;
+  }
+  const tsMs = Number(options.timestamp);
+  const nowMs = options.nowMs ?? Date.now();
+  if (!Number.isSafeInteger(tsMs) || Math.abs(nowMs - tsMs) > FIVE_MINUTES_MS) {
+    return false;
+  }
+
+  const encoder = new TextEncoder();
+  const prefix = encoder.encode(`${options.timestamp}.${options.nonce}.`);
+  const signedPayload = new Uint8Array(prefix.length + options.rawBytes.length);
+  signedPayload.set(prefix, 0);
+  signedPayload.set(options.rawBytes, prefix.length);
+
+  const hmacKey = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(options.secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const digest = new Uint8Array(await crypto.subtle.sign("HMAC", hmacKey, signedPayload));
+  const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return timingSafeHexEqual(`sha256=${hex}`, options.signature);
+}
+
+export async function handleEdgeWebhook(
+  request: Request,
+  config: {
+    secret: string;
+    webhookId: string;
+    store: AtomicDedupeStore;
+    enqueue: (event: ParsedWebhookEvent) => Promise<void>;
+  },
+): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response("Method Not Allowed", { status: 405 });
+  }
+  const rawBytes = new Uint8Array(await request.arrayBuffer());
+  const timestamp = request.headers.get("x-xquik-timestamp") ?? "";
+  const nonce = request.headers.get("x-xquik-nonce") ?? "";
+  const signature = request.headers.get("x-xquik-signature") ?? "";
+
+  const valid = await verifyWebCryptoSignature({
+    rawBytes,
+    timestamp,
+    nonce,
+    signature,
+    secret: config.secret,
+  });
+  if (!valid) {
+    return new Response("Invalid signature", { status: 401 });
+  }
+
+  const nonceClaimed = await config.store.claimKey(
+    `nonce:${config.webhookId}:${nonce}`,
+    FIVE_MINUTES_MS,
+  );
+  if (!nonceClaimed) {
+    return new Response("Replayed nonce", { status: 401 });
+  }
+
+  const event = JSON.parse(new TextDecoder().decode(rawBytes)) as ParsedWebhookEvent;
+  if (event.eventType === "webhook.test") {
+    return new Response("Test accepted", { status: 200 });
+  }
+  if (!event.deliveryId || !event.streamEventId) {
+    return new Response("Missing idempotency fields", { status: 400 });
+  }
+
+  const deliveryFresh = await config.store.claimKey(
+    `delivery:${config.webhookId}:${event.deliveryId}`,
+    THIRTY_DAYS_MS,
+  );
+  if (!deliveryFresh) {
+    return new Response("Duplicate delivery", { status: 200 });
+  }
+
+  const eventFresh = await config.store.claimKey(`event:${event.streamEventId}`, THIRTY_DAYS_MS);
+  if (!eventFresh) {
+    return new Response("Duplicate event", { status: 200 });
+  }
+
+  await config.enqueue(event);
+  return new Response("Accepted", { status: 202 });
+}
+```
+
+```typescript Cloud Run Node.js raw-body server (TypeScript)
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+
+export function verifyNodeHmac(
+  rawBody: Buffer,
+  timestamp: string,
+  nonce: string,
+  signature: string,
+  secret: string,
+): boolean {
+  if (!secret || secret.trim() === "") {
+    return false;
+  }
+  const tsMs = Number(timestamp);
+  if (
+    !timestamp ||
+    !nonce ||
+    !signature.startsWith("sha256=") ||
+    !Number.isSafeInteger(tsMs) ||
+    Math.abs(Date.now() - tsMs) > FIVE_MINUTES_MS
+  ) {
+    return false;
+  }
+  const prefix = Buffer.from(`${timestamp}.${nonce}.`, "utf8");
+  const digest = createHmac("sha256", secret).update(prefix).update(rawBody).digest("hex");
+  const expected = Buffer.from(`sha256=${digest}`, "utf8");
+  const received = Buffer.from(signature, "utf8");
+  return expected.length === received.length && timingSafeEqual(expected, received);
+}
+
+export async function cloudRunWebhookListener(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: {
+    secret: string;
+    claimNonce: (nonceHash: string) => Promise<boolean>;
+    onEvent: (event: Record<string, unknown>) => Promise<void>;
+  },
+): Promise<void> {
+  if (req.method !== "POST") {
+    res.writeHead(405).end("Method Not Allowed");
+    return;
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  const rawBody = Buffer.concat(chunks);
+  const timestamp = String(req.headers["x-xquik-timestamp"] ?? "");
+  const nonce = String(req.headers["x-xquik-nonce"] ?? "");
+  const signature = String(req.headers["x-xquik-signature"] ?? "");
+
+  if (!verifyNodeHmac(rawBody, timestamp, nonce, signature, deps.secret)) {
+    res.writeHead(401).end("Invalid signature");
+    return;
+  }
+  const nonceHash = createHash("sha256").update(nonce).digest("hex");
+  if (!(await deps.claimNonce(nonceHash))) {
+    res.writeHead(401).end("Replayed nonce");
+    return;
+  }
+  const event = JSON.parse(rawBody.toString("utf8")) as Record<string, unknown>;
+  if (event["eventType"] === "webhook.test") {
+    res.writeHead(200).end("Test accepted");
+    return;
+  }
+  await deps.onEvent(event);
+  res.writeHead(202).end("Accepted");
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Return `202` within 10 seconds and offload database writes to Cloud Tasks, Azure Queue Storage, or Deno Queues.
+In Deno Deploy, implement `claimKey` with `kv.atomic().check({ key, versionstamp: null }).set(key, 1, { expireIn: ttlMs }).commit()`.
+In Cloud Run, use Firestore `doc.create()` and treat `ALREADY_EXISTS` as a duplicate.
+In Azure Functions, use Table Storage `createEntity()` and treat HTTP `409` as a duplicate.
+
+</section>
+
+<section>
+
+## Step 3. Replay dead-letter deliveries and run scheduled collectors
+
+After fixing an endpoint outage, inspect failed attempts with `GET /api/v1/webhooks/{id}/deliveries`.
+Resume a paused webhook with `POST /api/v1/webhooks/{id}/resume`, then replay missed deliveries with `POST /api/v1/webhooks/{id}/replay`.
+Every replayed event carries `replay: true` and its original `deliveryId` within the 30-day event window.
+Run scheduled batch collectors on `Deno.cron`, Cloud Scheduler, or Azure Timer Triggers.
+Check `creditInfo.balance` first, then send a dynamic UUID v4 `Idempotency-Key` on each extraction.
+
+<CodeGroup>
+
+```python Python dead-letter replay and scheduled collector
+from datetime import datetime, timedelta, timezone
+import os
+import time
+import uuid
+import requests
+
+BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+API_KEY = os.environ["XQUIK_API_KEY"]
+WEBHOOK_ID = os.environ["XQUIK_WEBHOOK_ID"]
+HEADERS = {"x-api-key": API_KEY, "Content-Type": "application/json"}
+
+deliveries_res = requests.get(
+    f"{BASE_URL}/webhooks/{WEBHOOK_ID}/deliveries",
+    headers={"x-api-key": API_KEY},
+    params={"limit": 50},
+    timeout=30,
+)
+deliveries_res.raise_for_status()
+exhausted = [
+    item for item in deliveries_res.json().get("deliveries", []) if item.get("status") == "exhausted"
+]
+
+resume_res = requests.post(
+    f"{BASE_URL}/webhooks/{WEBHOOK_ID}/resume",
+    headers={"x-api-key": API_KEY},
+    timeout=30,
+)
+resume_res.raise_for_status()
+
+end_time = datetime.now(timezone.utc)
+start_time = end_time - timedelta(hours=6)
+replay_res = requests.post(
+    f"{BASE_URL}/webhooks/{WEBHOOK_ID}/replay",
+    headers=HEADERS,
+    json={
+        "from": start_time.isoformat(),
+        "to": end_time.isoformat(),
+        "status": "exhausted",
+        "eventTypes": ["tweet.new", "tweet.reply"],
+    },
+    timeout=30,
+)
+replay_res.raise_for_status()
+
+account_res = requests.get(f"{BASE_URL}/account", headers={"x-api-key": API_KEY}, timeout=30)
+account_res.raise_for_status()
+balance = int(account_res.json()["creditInfo"]["balance"])
+if balance < 500:
+    raise RuntimeError(f"Insufficient balance for scheduled extraction: {balance}")
+
+job_res = requests.post(
+    f"{BASE_URL}/extractions",
+    headers={**HEADERS, "Idempotency-Key": str(uuid.uuid4())},
+    json={
+        "toolType": "tweet_search_extractor",
+        "searchQuery": "from:NASA -is:retweet",
+        "resultsLimit": 500,
+    },
+    timeout=30,
+)
+job_res.raise_for_status()
+job_id = job_res.json()["id"]
+
+while True:
+    poll_res = requests.get(
+        f"{BASE_URL}/extractions/{job_id}",
+        headers={"x-api-key": API_KEY},
+        params={"wait": 10, "limit": 1},
+        timeout=30,
+    )
+    poll_res.raise_for_status()
+    poll_body = poll_res.json()
+    status = poll_body["job"]["status"]
+    if status == "completed":
+        break
+    if status in ("failed", "canceled"):
+        raise RuntimeError(f"Scheduled extraction {job_id} ended with status {status}")
+    time.sleep(max(poll_body.get("pollAfterMs", 2000) / 1000, 1))
+
+print(
+    {
+        "exhausted_seen": len(exhausted),
+        "replayed": replay_res.json()["queued"],
+        "job_id": job_id,
+        "rows": poll_body["job"]["totalResults"],
+    }
+)
+```
+
+```bash cURL resume and replay missed deliveries
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$XQUIK_WEBHOOK_ID/resume" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{success, deliveryStatus: .webhook.deliveryStatus}'
+
+jq -n 'now | floor as $end | {
+  from: ($end - 21600 | todateiso8601),
+  to: ($end | todateiso8601),
+  status: "exhausted",
+  eventTypes: ["tweet.new", "tweet.reply"]
+}' | curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$XQUIK_WEBHOOK_ID/replay" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d @- | jq '{queued}'
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Replaying missed deliveries from the last 30 days costs 0 credits.
+Read [Replay events](/api-reference/webhooks/replay) and [Resume webhook](/api-reference/webhooks/resume) for error codes and window limits.
+
+</section>
+
+<section>
+
+## Frequently asked questions
+
+### How does my serverless handler detect a replayed webhook delivery?
+
+Every replayed delivery sets `replay` to `true` alongside the original `deliveryId`, `streamEventId`, and `occurredAt`.
+Check your 30-day deduplication store before repeating side effects on replayed deliveries.
+
+### How long does Xquik retry failed serverless webhook deliveries?
+
+Xquik retries failed webhook deliveries for up to 30 days until your endpoint returns `2xx`.
+Events expire 30 days after Xquik creates them, so run dead-letter replays inside that 30-day window.
+
+### Why must I fail closed when the webhook secret is empty?
+
+An empty secret falls back to a predictable HMAC key if your environment variable fails to load.
+Rejecting empty or whitespace secrets with HTTP `401` blocks spoofed requests during misconfigured deploys.
+
+### Do serverless Twitter monitors and scheduled collectors need an X account?
+
+No. For monitors, webhooks, public reads, and bulk extractions, you need no X account.
+Connected X accounts serve only posting and write actions.
+
+### Is there a free tier for serverless Twitter webhooks or cron collectors?
+
+No. Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+PAYG top-ups start at USD 10 for 66,666 credits that never expire, while webhook setup, tests, and replays cost 0 credits.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Cloudflare and AWS Lambda webhooks" icon="cloud" href="/guides/twitter-serverless-webhooks-cloudflare-aws-lambda">
+
+    Deploy signed X webhook receivers on Cloudflare Workers with D1 and AWS Lambda with Redis Lua.
+
+  </Card>
+  <Card title="Replay missed webhook events" icon="rotate-ccw" href="/api-reference/webhooks/replay">
+
+    Inspect time-window rules, status filters, and signed replay payloads.
+
+  </Card>
+  <Card title="Webhook verification" icon="shield-check" href="/webhooks/verification">
+
+    Review signature header parsing, timestamp tolerance, and raw-body checks.
+
+  </Card>
+  <Card title="Pricing and billing" icon="coins" href="/guides/billing">
+
+    Compare monitor hourly credit burn, PAYG top-ups, and monthly credit plans.
+
+  </Card>
+</CardGroup>
+
+</section>
