@@ -118,9 +118,10 @@ Poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`, then parse `
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 umask 077
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
-KEY_FILE="${XQUIK_BOT_POST_KEY_FILE:-./bot-post-idempotency.key}"
+KEY_FILE="${XQUIK_BOT_POST_KEY_FILE:-./bot-post-curl.key}"
 
 if [ ! -s "$KEY_FILE" ]; then
   if command -v uuidgen >/dev/null 2>&1; then
@@ -145,13 +146,43 @@ ACTION_JSON="$(curl -fsS -X POST "https://xquik.com/api/v1/x/tweets" \
   }')"
 
 ACTION_ID="$(printf '%s' "$ACTION_JSON" | jq -r '.id')"
-curl -fsS "https://xquik.com/api/v1/x/write-actions/${ACTION_ID}" \
-  -H "x-api-key: ${XQUIK_API_KEY}" | jq '{id, status, terminal, tweetId}'
+TERMINAL="$(printf '%s' "$ACTION_JSON" | jq -r '.terminal')"
+STATUS="$(printf '%s' "$ACTION_JSON" | jq -r '.status')"
+SAFE_TO_RETRY="$(printf '%s' "$ACTION_JSON" | jq -r '.safeToRetry // false')"
+POLL_AFTER_MS="$(printf '%s' "$ACTION_JSON" | jq -r '.pollAfterMs // 2000')"
+
+ATTEMPT=0
+while [ "$TERMINAL" != "true" ]; do
+  if [ "$ATTEMPT" -ge 60 ]; then
+    echo "Write action did not finish in time (status: ${STATUS})." >&2
+    exit 1
+  fi
+  SLEEP_S="$(awk -v ms="$POLL_AFTER_MS" 'BEGIN { s = ms / 1000; if (s < 0.1) s = 0.1; printf "%.3f", s }')"
+  sleep "$SLEEP_S"
+  ACTION_JSON="$(curl -fsS "https://xquik.com/api/v1/x/write-actions/${ACTION_ID}" \
+    -H "x-api-key: ${XQUIK_API_KEY}")"
+  TERMINAL="$(printf '%s' "$ACTION_JSON" | jq -r '.terminal')"
+  STATUS="$(printf '%s' "$ACTION_JSON" | jq -r '.status')"
+  SAFE_TO_RETRY="$(printf '%s' "$ACTION_JSON" | jq -r '.safeToRetry // false')"
+  POLL_AFTER_MS="$(printf '%s' "$ACTION_JSON" | jq -r '.pollAfterMs // 2000')"
+  ATTEMPT=$((ATTEMPT + 1))
+done
+
+if [ "$STATUS" != "success" ]; then
+  if [ "$SAFE_TO_RETRY" = "true" ]; then
+    rm -f -- "$KEY_FILE"
+  fi
+  echo "Write ended with ${STATUS}, safeToRetry=${SAFE_TO_RETRY}." >&2
+  exit 1
+fi
+
+rm -f -- "$KEY_FILE"
+printf '%s\n' "$ACTION_JSON" | jq '{id, status, terminal, tweetId}'
 ```
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 
 interface AccountResponse {
   readonly creditInfo: {
@@ -190,11 +221,14 @@ if (balance < 32n) {
   throw new Error(`Need at least 32 credits for post with media, have ${balance.toString()}`);
 }
 
-const keyFile = process.env.XQUIK_BOT_POST_KEY_FILE ?? "./bot-post-idempotency.key";
+const keyFile = process.env.XQUIK_BOT_POST_KEY_FILE ?? "./bot-post-ts.key";
 let idempotencyKey = "";
 try {
   idempotencyKey = (await readFile(keyFile, "utf8")).trim();
 } catch {
+  idempotencyKey = "";
+}
+if (idempotencyKey === "") {
   idempotencyKey = randomUUID();
   await writeFile(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
   await chmod(keyFile, 0o600);
@@ -205,7 +239,7 @@ const createRes = await fetch("https://xquik.com/api/v1/x/tweets", {
   headers: { ...headers, "Idempotency-Key": idempotencyKey },
   body: JSON.stringify({
     account: "mybot",
-    text: "Daily release notes are live.",
+    text: "Daily release notes are live at https://example.com/changelog",
     media: ["https://example.com/release-chart.png"],
   }),
 });
@@ -214,7 +248,7 @@ if (!createRes.ok) {
 }
 let action = (await createRes.json()) as WriteActionRecord;
 
-while (!action.terminal) {
+for (let attempt = 0; attempt < 60 && !action.terminal; attempt += 1) {
   const waitMs = Math.max(action.pollAfterMs ?? 2000, 100);
   await new Promise((resolve) => setTimeout(resolve, waitMs));
   const pollRes = await fetch(`https://xquik.com/api/v1/x/write-actions/${action.id}`, { headers });
@@ -224,10 +258,18 @@ while (!action.terminal) {
   action = (await pollRes.json()) as WriteActionRecord;
 }
 
+if (!action.terminal) {
+  throw new Error(`Write action did not finish in time (status: ${action.status})`);
+}
+
 if (action.status !== "success") {
+  if (action.safeToRetry) {
+    await rm(keyFile, { force: true });
+  }
   throw new Error(`Write ended with ${action.status}, safeToRetry=${String(action.safeToRetry)}`);
 }
 
+await rm(keyFile, { force: true });
 const charged = BigInt(action.billing?.chargedCredits ?? "0");
 process.stdout.write(
   `${JSON.stringify({
@@ -257,21 +299,21 @@ balance = int(account_res.json()["creditInfo"]["balance"])
 if balance < 32:
     raise RuntimeError(f"Need at least 32 credits for post with media, have {balance}")
 
-key_path = Path(os.environ.get("XQUIK_BOT_POST_KEY_FILE", "./bot-post-idempotency.key"))
-if key_path.exists() and key_path.stat().st_size > 0:
-    idempotency_key = key_path.read_text(encoding="utf-8").strip()
-else:
+key_path = Path(os.environ.get("XQUIK_BOT_POST_KEY_FILE", "./bot-post-py.key"))
+idempotency_key = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else ""
+if not idempotency_key:
     idempotency_key = str(uuid4())
     fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(f"{idempotency_key}\n")
+    os.chmod(key_path, 0o600)
 
 create_res = requests.post(
     "https://xquik.com/api/v1/x/tweets",
     headers={**headers, "Idempotency-Key": idempotency_key},
     json={
         "account": "mybot",
-        "text": "Daily release notes are live.",
+        "text": "Daily release notes are live at https://example.com/changelog",
         "media": ["https://example.com/release-chart.png"],
     },
     timeout=30,
@@ -279,7 +321,9 @@ create_res = requests.post(
 create_res.raise_for_status()
 action = create_res.json()
 
-while not action["terminal"]:
+for _ in range(60):
+    if action["terminal"]:
+        break
     wait_ms = max(int(action.get("pollAfterMs") or 2000), 100)
     time.sleep(wait_ms / 1000)
     poll_res = requests.get(
@@ -290,9 +334,15 @@ while not action["terminal"]:
     poll_res.raise_for_status()
     action = poll_res.json()
 
+if not action["terminal"]:
+    raise RuntimeError(f"Write action did not finish in time (status: {action['status']})")
+
 if action["status"] != "success":
+    if action.get("safeToRetry"):
+        key_path.unlink(missing_ok=True)
     raise RuntimeError(f"Write failed with {action['status']}")
 
+key_path.unlink(missing_ok=True)
 charged = int((action.get("billing") or {}).get("chargedCredits", "0"))
 result = action.get("result") or {}
 print(
@@ -322,11 +372,14 @@ Call `POST /api/v1/x/tweets/{id}/retweet`, `POST /api/v1/x/tweets/{id}/like`, or
 Register your HTTPS receiver with `POST /api/v1/webhooks` without an `Idempotency-Key` header.
 Save the returned `secret` in a mode-0600 file and keep it intact so your receiver can verify `X-Xquik-Signature`.
 Reject blank secrets fail-closed before calling `POST /api/v1/webhooks/{id}/test`.
+If `POST /api/v1/webhooks/{id}/test` fails, reuse that webhook ID or delete it with `DELETE /api/v1/webhooks/{id}` before rerunning.
+Running `POST /api/v1/webhooks` again leaves the first webhook active and overwrites your local secret file.
 Create the keyword monitor via `POST /api/v1/monitors/keywords` without `Idempotency-Key` only after the webhook test returns `success: true`.
 
 <CodeGroup>
 
 ```bash cURL gated webhook and monitor
+set -euo pipefail
 umask 077
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
 SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./bot-webhook.secret}"
@@ -337,8 +390,8 @@ WEBHOOK_JSON="$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
   -d '{"url":"https://bot.example.com/webhooks/xquik","eventTypes":["tweet.new","tweet.reply"]}')"
 
 WEBHOOK_ID="$(printf '%s' "$WEBHOOK_JSON" | jq -r '.id')"
-WEBHOOK_SECRET="$(printf '%s' "$WEBHOOK_JSON" | jq -r '.secret // empty')"
-if [ -z "$WEBHOOK_SECRET" ]; then
+WEBHOOK_SECRET="$(printf '%s' "$WEBHOOK_JSON" | jq -r 'if (.secret | type) == "string" then .secret else "" end')"
+if [ -z "$(printf '%s' "$WEBHOOK_SECRET" | tr -d '[:space:]')" ]; then
   echo "Webhook creation returned a blank secret. Aborting before test." >&2
   exit 1
 fi
@@ -365,7 +418,7 @@ import { chmod, writeFile } from "node:fs/promises";
 interface WebhookCreated {
   readonly id: string;
   readonly url: string;
-  readonly secret: string;
+  readonly secret?: unknown;
 }
 
 interface WebhookTestResult {
@@ -401,7 +454,7 @@ if (!webhookRes.ok) {
   throw new Error(`POST /webhooks failed with HTTP ${String(webhookRes.status)}`);
 }
 const webhook = (await webhookRes.json()) as WebhookCreated;
-if (webhook.secret.trim() === "") {
+if (typeof webhook.secret !== "string" || webhook.secret.trim() === "") {
   throw new Error("Webhook response contained a blank secret. Aborting before test.");
 }
 await writeFile(secretFile, `${webhook.secret}\n`, { mode: 0o600 });
@@ -483,9 +536,9 @@ Read [webhook signature verification](/webhooks/verification) and [webhook idemp
 
 <section>
 
-## Production guardrails and error recovery
+## Production guardrails for reliable Twitter bots
 
-- **Persisted dynamic idempotency keys.** Generate and store one UUID v4 `Idempotency-Key` per intended write before calling `POST /api/v1/x/tweets`, and never send `Idempotency-Key` on monitor or webhook routes.
+- **Persisted dynamic idempotency keys.** Store one UUID v4 `Idempotency-Key` per write before calling `POST /api/v1/x/tweets` and delete it on terminal completion. Never send `Idempotency-Key` on monitor or webhook routes.
 - **Strict retry checks.** Trust `terminal`, `safeToRetry`, and `nextAction` from `GET /api/v1/x/write-actions/{id}`, retrying only when `safeToRetry` is `true` with a fresh key.
 - **Per-key credit caps.** Set `monthlyBudgetCredits` on your bot's API key at [API keys](https://dashboard.xquik.com/en/api-keys) to bound runaway loops.
 - **Rate-limit backoff.** Inspect `RateLimit` and `Retry-After` headers on every response and pace scheduled posts cleanly.
@@ -497,8 +550,8 @@ Read [webhook signature verification](/webhooks/verification) and [webhook idemp
 | `401 unauthenticated`      | Missing or invalid `x-api-key` or OAuth token     | Export `XQUIK_API_KEY` or check your bearer token.                |
 | `402 insufficient_credits` | Balance below 30 credits for post or monitor hour | Check `GET /account` with `BigInt()` or `int()` and top up first. |
 | `403 insufficient_scope`   | Key lacks Full access or `monitors` scope         | Grant the named `requiredScope` on the API key.                   |
+| `404 account_not_found`    | Write action sent with no connected X account     | Connect the bot handle on the X accounts dashboard page.          |
 | `409 idempotency_conflict` | Reused `Idempotency-Key` with changed post text   | Persist a fresh UUID v4 key for the revised post.                 |
-| `424 account_required`     | Write action sent with no connected X account     | Connect the bot handle on the X accounts dashboard page.          |
 | `429 rate_limit_exceeded`  | Write or monitor route hit its rate limit         | Wait `Retry-After` seconds before retrying.                       |
 
 For AI bots or multi-agent assistants, use the hosted [Xquik MCP server](/mcp/overview), [LangChain](/guides/langchain), or [CrewAI](/guides/crewai).

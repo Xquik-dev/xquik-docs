@@ -303,6 +303,7 @@ For unattended spreadsheet files, trigger `POST /api/v1/extractions` with a pers
 <CodeGroup>
 
 ```bash cURL preflight and extraction
+set -euo pipefail
 umask 077
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
 KEY_FILE="${XQUIK_PHP_EXTRACT_KEY_FILE:-./php-search-extract.key}"
@@ -335,14 +336,40 @@ JOB_JSON="$(curl -fsS -X POST "https://xquik.com/api/v1/extractions" \
   -d '{"toolType":"tweet_search_extractor","searchQuery":"from:nasa webhook OR SDK","resultsLimit":200}')"
 
 JOB_ID="$(printf '%s' "$JOB_JSON" | jq -r '.id')"
+STATUS="$(printf '%s' "$JOB_JSON" | jq -r '.status')"
+POLL_AFTER_MS="$(printf '%s' "$JOB_JSON" | jq -r '.pollAfterMs // 1000')"
 WAIT_URL="$(printf '%s' "$JOB_JSON" | jq -r '.waitUrl')"
 [[ "$WAIT_URL" == http* ]] || WAIT_URL="https://xquik.com${WAIT_URL}"
 
-POLL_JSON="$(curl -fsS "$WAIT_URL" -H "x-api-key: ${XQUIK_API_KEY}")"
-if [ "$(printf '%s' "$POLL_JSON" | jq -r '.job.status')" = "completed" ]; then
-  curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
-    -H "x-api-key: ${XQUIK_API_KEY}" | head -n 5
+ATTEMPT=0
+while [ "$STATUS" != "completed" ] && [ "$STATUS" != "failed" ] && [ "$STATUS" != "canceled" ]; do
+  if [ "$ATTEMPT" -ge 60 ]; then
+    echo "Extraction did not finish in time (status: ${STATUS})." >&2
+    exit 1
+  fi
+  SLEEP_S="$(awk -v ms="$POLL_AFTER_MS" 'BEGIN { s = ms / 1000; if (s < 0.1) s = 0.1; printf "%.3f", s }')"
+  sleep "$SLEEP_S"
+  POLL_JSON="$(curl -fsS "$WAIT_URL" -H "x-api-key: ${XQUIK_API_KEY}")"
+  STATUS="$(printf '%s' "$POLL_JSON" | jq -r '.job.status')"
+  POLL_AFTER_MS="$(printf '%s' "$POLL_JSON" | jq -r '.pollAfterMs // 1000')"
+  NEXT_WAIT_URL="$(printf '%s' "$POLL_JSON" | jq -r '.waitUrl // empty')"
+  if [ -n "$NEXT_WAIT_URL" ]; then
+    WAIT_URL="$NEXT_WAIT_URL"
+    [[ "$WAIT_URL" == http* ]] || WAIT_URL="https://xquik.com${WAIT_URL}"
+  fi
+  ATTEMPT=$((ATTEMPT + 1))
+done
+
+if [ "$STATUS" != "completed" ]; then
+  rm -f -- "$KEY_FILE"
+  echo "Extraction ended with status ${STATUS}." >&2
+  exit 1
 fi
+
+CSV_DATA="$(curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
+  -H "x-api-key: ${XQUIK_API_KEY}")"
+rm -f -- "$KEY_FILE"
+head -n 5 <<< "$CSV_DATA"
 ```
 
 ```python Python REST parity
@@ -365,13 +392,13 @@ if balance < 200:
     raise RuntimeError(f"Need at least 200 credits, have {balance}")
 
 key_path = Path(os.environ.get("XQUIK_PHP_EXTRACT_KEY_FILE", "./php-search-extract.key"))
-if key_path.exists() and key_path.stat().st_size > 0:
-    idempotency_key = key_path.read_text(encoding="utf-8").strip()
-else:
+idempotency_key = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else ""
+if not idempotency_key:
     idempotency_key = str(uuid4())
     fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(f"{idempotency_key}\n")
+    os.chmod(key_path, 0o600)
 
 start_res = requests.post(
     "https://xquik.com/api/v1/extractions",
@@ -387,7 +414,9 @@ poll_url = started["waitUrl"] if started["waitUrl"].startswith("http") else f'ht
 delay_s = max(int(started.get("pollAfterMs", 1000)), 100) / 1000
 status = started["status"]
 
-while status not in ("completed", "failed", "cancelled"):
+for _ in range(60):
+    if status in ("completed", "failed", "canceled"):
+        break
     time.sleep(delay_s)
     poll_res = requests.get(poll_url, headers=headers, timeout=35)
     poll_res.raise_for_status()
@@ -397,8 +426,11 @@ while status not in ("completed", "failed", "cancelled"):
     if poll.get("waitUrl"):
         poll_url = poll["waitUrl"] if poll["waitUrl"].startswith("http") else f'https://xquik.com{poll["waitUrl"]}'
 
-if status != "completed":
+if status in ("failed", "canceled"):
+    key_path.unlink(missing_ok=True)
     raise RuntimeError(f"Extraction ended in status {status}")
+if status != "completed":
+    raise RuntimeError(f"Extraction did not finish in time (status: {status})")
 
 export_res = requests.get(
     f'https://xquik.com/api/v1/extractions/{started["id"]}/export',
@@ -407,6 +439,7 @@ export_res = requests.get(
     timeout=30,
 )
 export_res.raise_for_status()
+key_path.unlink(missing_ok=True)
 print(json.dumps({"extraction_id": started["id"], "csv_bytes": len(export_res.text), "balance": str(balance)}))
 ```
 
@@ -446,16 +479,17 @@ For explicit `limit` pulls, resume with the same query, filters, `queryType`, an
 The PHP SDK retries connection errors, `408`, `409`, `429`, and `5xx` twice by default.
 Catch `RateLimitException` to read `Retry-After`, and catch `APIStatusException` for HTTP `402`.
 
-| Status and error code        | Cause                                    | Recovery action                                                 |
-| ---------------------------- | ---------------------------------------- | --------------------------------------------------------------- |
-| `400 invalid_input`          | Missing `q` or invalid `limit` value     | Pass a non-empty query and keep `limit` from `1` to `200`.      |
-| `400 unknown_field`          | Invalid field name in `fields` or `omit` | Read `fieldErrors[].suggestion` and fix the field list.         |
-| `401 unauthenticated`        | Missing or invalid API key or bearer key | Export `X_TWITTER_SCRAPER_API_KEY` or check your guest key.     |
-| `402 insufficient_credits`   | Balance cannot afford 1 matching tweet   | Check `GET /credits` with `bccomp` and top up before resuming.  |
-| `403 api_key_paused`         | Key is paused on the dashboard           | Resume the key on the API Keys page.                            |
-| `403 api_key_budget_reached` | Key reached `monthlyBudgetCredits`       | Raise the monthly cap or switch keys.                           |
-| `429 rate_limit_exceeded`    | Account exceeded 500 reads per second    | Wait `Retry-After` seconds before continuing from `nextCursor`. |
-| `424`, `502`, or `503`       | Read service returned a transient error  | Retry with exponential backoff using the saved `nextCursor`.    |
+| Status and error code        | Cause                                                         | Recovery action                                                 |
+| ---------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------- |
+| `400 missing_query`          | Missing or empty `q` search query                             | Pass a non-empty query in `q`.                                  |
+| `400 invalid_input`          | Invalid query syntax, or zero, negative, or non-whole `limit` | Pass a positive whole number for `limit` and valid syntax.      |
+| `400 unknown_field`          | Invalid field name in `fields` or `omit`                      | Read `fieldErrors[].suggestion` and fix the field list.         |
+| `401 unauthenticated`        | Missing or invalid API key or bearer key                      | Export `X_TWITTER_SCRAPER_API_KEY` or check your guest key.     |
+| `402 insufficient_credits`   | Balance cannot afford 1 matching tweet                        | Check `GET /credits` with `bccomp` and top up before resuming.  |
+| `403 api_key_paused`         | Key is paused on the dashboard                                | Resume the key on the API Keys page.                            |
+| `403 api_key_budget_reached` | Key reached `monthlyBudgetCredits`                            | Raise the monthly cap or switch keys.                           |
+| `429 rate_limit_exceeded`    | Account exceeded 500 reads per second                         | Wait `Retry-After` seconds before continuing from `nextCursor`. |
+| `424`, `502`, or `503`       | Read service returned a transient error                       | Retry with exponential backoff using the saved `nextCursor`.    |
 
 ```php
 <?php

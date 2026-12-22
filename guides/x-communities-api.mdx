@@ -289,6 +289,7 @@ When leaving or joining a Community with a connected X account, pass a persisted
 <CodeGroup>
 
 ```bash cURL extraction and write
+set -euo pipefail
 umask 077
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
 KEY_FILE="${XQUIK_COMM_EXTRACT_KEY_FILE:-./community-extract.key}"
@@ -312,19 +313,45 @@ JOB_JSON="$(curl -fsS -X POST "https://xquik.com/api/v1/extractions" \
   -d '{"toolType":"community_post_extractor","targetCommunityId":"1493446837214187523","resultsLimit":100}')"
 
 JOB_ID="$(printf '%s' "$JOB_JSON" | jq -r '.id')"
+STATUS="$(printf '%s' "$JOB_JSON" | jq -r '.status')"
+POLL_AFTER_MS="$(printf '%s' "$JOB_JSON" | jq -r '.pollAfterMs // 1000')"
 WAIT_URL="$(printf '%s' "$JOB_JSON" | jq -r '.waitUrl')"
 [[ "$WAIT_URL" == http* ]] || WAIT_URL="https://xquik.com${WAIT_URL}"
 
-POLL_JSON="$(curl -fsS "$WAIT_URL" -H "x-api-key: ${XQUIK_API_KEY}")"
-if [ "$(printf '%s' "$POLL_JSON" | jq -r '.job.status')" = "completed" ]; then
-  curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
-    -H "x-api-key: ${XQUIK_API_KEY}" | head -n 5
+ATTEMPT=0
+while [ "$STATUS" != "completed" ] && [ "$STATUS" != "failed" ] && [ "$STATUS" != "canceled" ]; do
+  if [ "$ATTEMPT" -ge 60 ]; then
+    echo "Extraction did not finish in time (status: ${STATUS})." >&2
+    exit 1
+  fi
+  SLEEP_S="$(awk -v ms="$POLL_AFTER_MS" 'BEGIN { s = ms / 1000; if (s < 0.1) s = 0.1; printf "%.3f", s }')"
+  sleep "$SLEEP_S"
+  POLL_JSON="$(curl -fsS "$WAIT_URL" -H "x-api-key: ${XQUIK_API_KEY}")"
+  STATUS="$(printf '%s' "$POLL_JSON" | jq -r '.job.status')"
+  POLL_AFTER_MS="$(printf '%s' "$POLL_JSON" | jq -r '.pollAfterMs // 1000')"
+  NEXT_WAIT_URL="$(printf '%s' "$POLL_JSON" | jq -r '.waitUrl // empty')"
+  if [ -n "$NEXT_WAIT_URL" ]; then
+    WAIT_URL="$NEXT_WAIT_URL"
+    [[ "$WAIT_URL" == http* ]] || WAIT_URL="https://xquik.com${WAIT_URL}"
+  fi
+  ATTEMPT=$((ATTEMPT + 1))
+done
+
+if [ "$STATUS" != "completed" ]; then
+  rm -f -- "$KEY_FILE"
+  echo "Extraction ended with status ${STATUS}." >&2
+  exit 1
 fi
+
+CSV_DATA="$(curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
+  -H "x-api-key: ${XQUIK_API_KEY}")"
+rm -f -- "$KEY_FILE"
+head -n 5 <<< "$CSV_DATA"
 ```
 
 ```ts TypeScript leave Community write polling
 import { randomUUID } from "node:crypto";
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 
 interface WriteActionState {
   readonly id: string;
@@ -347,6 +374,9 @@ let idempotencyKey = "";
 try {
   idempotencyKey = (await readFile(keyFile, "utf8")).trim();
 } catch {
+  idempotencyKey = "";
+}
+if (idempotencyKey === "") {
   idempotencyKey = randomUUID();
   await writeFile(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
   await chmod(keyFile, 0o600);
@@ -367,7 +397,7 @@ if (!leaveRes.ok) {
 }
 
 let action = (await leaveRes.json()) as WriteActionState;
-while (!action.terminal) {
+for (let attempt = 0; attempt < 60 && !action.terminal; attempt += 1) {
   const waitMs = Math.max(action.pollAfterMs ?? 2000, 100);
   await new Promise((resolve) => setTimeout(resolve, waitMs));
   const pollRes = await fetch(`https://xquik.com/api/v1/x/write-actions/${action.id}`, { headers });
@@ -377,6 +407,18 @@ while (!action.terminal) {
   action = (await pollRes.json()) as WriteActionState;
 }
 
+if (!action.terminal) {
+  throw new Error(`Write action did not finish in time (status: ${action.status})`);
+}
+
+if (action.status !== "success") {
+  if (action.safeToRetry) {
+    await rm(keyFile, { force: true });
+  }
+  throw new Error(`Write ended with ${action.status}, safeToRetry=${String(action.safeToRetry)}`);
+}
+
+await rm(keyFile, { force: true });
 const chargedCredits = BigInt(action.billing?.chargedCredits ?? "0");
 process.stdout.write(
   `${JSON.stringify({
@@ -396,17 +438,21 @@ process.stdout.write(
 ## Rate limits and error recovery
 
 Community read routes run on the read rate-limit tier at 500 reads per second with `RateLimit-Policy: "read";q=500;w=1`.
-Write and extraction creation routes run on the change tier at 6,000 changes per minute.
+Extraction creation runs on the change tier at 6,000 changes per minute.
+Connected-account join, leave, and delete writes allow 120 X actions per minute with `RateLimit-Policy: "write";q=120;w=60`.
 
 | Status and error code             | Cause                                             | Recovery action                                                     |
 | --------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------- |
-| `400 invalid_input`               | Invalid Community ID, alias, or body field        | Fix the named parameter and retry with valid input.                 |
+| `400 invalid_community_id`        | Malformed Community ID or URL in `{id}`           | Send a numeric Community ID or URL-encoded Community link.          |
+| `400 invalid_contributor_alias`   | Malformed Community Notes contributor alias       | Send a valid contributor alias or URL-encoded contributor link.     |
+| `400 invalid_input`               | Invalid query parameter or write request body     | Fix the named parameter and retry with valid input.                 |
 | `401 unauthenticated`             | Missing or invalid API key or guest key           | Pass `x-api-key` or a valid guest `paid_reads` Bearer key.          |
 | `402 insufficient_credits`        | Remaining balance cannot cover the read or write  | Check `GET /credits` with `BigInt()` or `int()` and top up first.   |
 | `403 api_key_paused`              | Account API key is paused                         | Resume the key on the API Keys page before retrying.                |
-| `404 not_found`                   | Community ID or contributor alias does not exist  | Confirm the ID or contributor alias on x.com.                       |
+| `404 account_not_found`           | Join, leave, or delete write lacks connected X    | Connect your X account on the dashboard, then retry writes.         |
+| `404 contributor_not_found`       | Community Notes contributor alias does not exist  | Confirm the contributor alias on x.com before retrying.             |
+| `404 not_found`                   | Community ID does not exist or was deleted        | Confirm the Community ID on x.com before retrying.                  |
 | `422 x_community_creation_closed` | Called retired `POST /api/v1/x/communities` route | Stop creation calls. X closed new Community creation in April 2026. |
-| `424 account_required`            | Join, leave, or delete write lacks connected X    | Connect your X account on the dashboard, then retry writes.         |
 | `429 rate_limit_exceeded`         | Account exceeded its rate-limit tier              | Wait `Retry-After` seconds before retrying.                         |
 
 </section>

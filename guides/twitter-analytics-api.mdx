@@ -309,6 +309,7 @@ Inspect dated speed and field proofs on [Xquik benchmarks](https://xquik.com/en/
 <CodeGroup>
 
 ```bash cURL extraction export
+set -euo pipefail
 umask 077
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
 KEY_FILE="${XQUIK_ANALYTICS_EXTRACT_KEY_FILE:-./analytics-extract.key}"
@@ -329,22 +330,48 @@ JOB_JSON="$(curl -fsS -X POST "https://xquik.com/api/v1/extractions" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"toolType":"user_timeline","targetUsername":"NASA","resultsLimit":100}')"
+  -d '{"toolType":"post_extractor","targetUsername":"NASA","resultsLimit":100}')"
 
 JOB_ID="$(printf '%s' "$JOB_JSON" | jq -r '.id')"
+STATUS="$(printf '%s' "$JOB_JSON" | jq -r '.status')"
+POLL_AFTER_MS="$(printf '%s' "$JOB_JSON" | jq -r '.pollAfterMs // 1000')"
 WAIT_URL="$(printf '%s' "$JOB_JSON" | jq -r '.waitUrl')"
 [[ "$WAIT_URL" == http* ]] || WAIT_URL="https://xquik.com${WAIT_URL}"
 
-POLL_JSON="$(curl -fsS "$WAIT_URL" -H "x-api-key: ${XQUIK_API_KEY}")"
-if [ "$(printf '%s' "$POLL_JSON" | jq -r '.job.status')" = "completed" ]; then
-  curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
-    -H "x-api-key: ${XQUIK_API_KEY}" | head -n 5
+ATTEMPT=0
+while [ "$STATUS" != "completed" ] && [ "$STATUS" != "failed" ] && [ "$STATUS" != "canceled" ]; do
+  if [ "$ATTEMPT" -ge 60 ]; then
+    echo "Extraction did not finish in time (status: ${STATUS})." >&2
+    exit 1
+  fi
+  SLEEP_S="$(awk -v ms="$POLL_AFTER_MS" 'BEGIN { s = ms / 1000; if (s < 0.1) s = 0.1; printf "%.3f", s }')"
+  sleep "$SLEEP_S"
+  POLL_JSON="$(curl -fsS "$WAIT_URL" -H "x-api-key: ${XQUIK_API_KEY}")"
+  STATUS="$(printf '%s' "$POLL_JSON" | jq -r '.job.status')"
+  POLL_AFTER_MS="$(printf '%s' "$POLL_JSON" | jq -r '.pollAfterMs // 1000')"
+  NEXT_WAIT_URL="$(printf '%s' "$POLL_JSON" | jq -r '.waitUrl // empty')"
+  if [ -n "$NEXT_WAIT_URL" ]; then
+    WAIT_URL="$NEXT_WAIT_URL"
+    [[ "$WAIT_URL" == http* ]] || WAIT_URL="https://xquik.com${WAIT_URL}"
+  fi
+  ATTEMPT=$((ATTEMPT + 1))
+done
+
+if [ "$STATUS" != "completed" ]; then
+  rm -f -- "$KEY_FILE"
+  echo "Extraction ended with status ${STATUS}." >&2
+  exit 1
 fi
+
+CSV_DATA="$(curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
+  -H "x-api-key: ${XQUIK_API_KEY}")"
+rm -f -- "$KEY_FILE"
+head -n 5 <<< "$CSV_DATA"
 ```
 
 ```ts TypeScript extraction polling
 import { randomUUID } from "node:crypto";
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 
 interface ExtractionAccepted {
   readonly id: string;
@@ -369,6 +396,9 @@ let idempotencyKey = "";
 try {
   idempotencyKey = (await readFile(keyFile, "utf8")).trim();
 } catch {
+  idempotencyKey = "";
+}
+if (idempotencyKey === "") {
   idempotencyKey = randomUUID();
   await writeFile(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
   await chmod(keyFile, 0o600);
@@ -382,7 +412,7 @@ const headers = {
 const startRes = await fetch("https://xquik.com/api/v1/extractions", {
   method: "POST",
   headers: { ...headers, "Idempotency-Key": idempotencyKey },
-  body: JSON.stringify({ toolType: "user_timeline", targetUsername: "NASA", resultsLimit: 100 }),
+  body: JSON.stringify({ toolType: "post_extractor", targetUsername: "NASA", resultsLimit: 100 }),
 });
 if (startRes.status !== 202) {
   throw new Error(`POST /extractions failed with HTTP ${String(startRes.status)}`);
@@ -395,7 +425,11 @@ let pollUrl = started.waitUrl.startsWith("http")
 let delayMs = Math.max(started.pollAfterMs, 100);
 let status = started.status;
 
-while (status !== "completed" && status !== "failed" && status !== "cancelled") {
+for (
+  let attempt = 0;
+  attempt < 60 && status !== "completed" && status !== "failed" && status !== "canceled";
+  attempt += 1
+) {
   await new Promise((resolve) => setTimeout(resolve, delayMs));
   const pollRes = await fetch(pollUrl, { headers });
   if (!pollRes.ok) {
@@ -409,8 +443,12 @@ while (status !== "completed" && status !== "failed" && status !== "cancelled") 
   }
 }
 
-if (status !== "completed") {
+if (status === "failed" || status === "canceled") {
+  await rm(keyFile, { force: true });
   throw new Error(`Extraction ended in status ${status}`);
+}
+if (status !== "completed") {
+  throw new Error(`Extraction did not finish in time (status: ${status})`);
 }
 
 const exportRes = await fetch(
@@ -421,6 +459,7 @@ if (!exportRes.ok) {
   throw new Error(`Export failed with HTTP ${String(exportRes.status)}`);
 }
 const csv = await exportRes.text();
+await rm(keyFile, { force: true });
 process.stdout.write(`${JSON.stringify({ extraction_id: started.id, csv_bytes: csv.length })}\n`);
 ```
 
@@ -437,16 +476,18 @@ Post monitor creation and extraction creation run on the change tier at 6,000 ch
 `TweetInsights.createdAt` and `PostMonitor.createdAt` use UTC RFC 3339 date-time strings.
 Raw tweet `createdAt` values use X's wire date string format in default v1, or integer Unix seconds under `xquik-api-contract: 2026-04-29`.
 
-| Status and error code        | Cause                                          | Recovery action                                                   |
-| ---------------------------- | ---------------------------------------------- | ----------------------------------------------------------------- |
-| `400 invalid_input`          | Invalid `hours`, `limit`, or post URL          | Fix the named parameter and retry with valid input.               |
-| `401 unauthenticated`        | Missing or invalid API key or guest key        | Send `x-api-key` or a funded guest `paid_reads` Bearer key.       |
-| `402 insufficient_credits`   | Balance cannot cover report or monitor hour    | Check `GET /credits` with `BigInt()` or `int()` and top up first. |
-| `403 x_account_protected`    | Target handle is private                       | Skip protected accounts at 0 credit cost.                         |
-| `403 api_key_budget_reached` | Key hit `monthlyBudgetCredits`                 | Raise the key cap or switch keys before retrying.                 |
-| `404 not_found`              | Handle, tweet ID, or monitor ID does not exist | Verify the target identifier before retrying.                     |
-| `429 rate_limit_exceeded`    | Account exceeded read or change tier limits    | Wait `Retry-After` seconds before retrying.                       |
-| `424`, `502`, or `503`       | Read service returned a transient error        | Retry with exponential backoff.                                   |
+| Status and error code        | Cause                                         | Recovery action                                                   |
+| ---------------------------- | --------------------------------------------- | ----------------------------------------------------------------- |
+| `400 invalid_input`          | Invalid `hours`, `limit`, or post URL         | Fix the named parameter and retry with valid input.               |
+| `401 unauthenticated`        | Missing or invalid API key or guest key       | Send `x-api-key` or a funded guest `paid_reads` Bearer key.       |
+| `402 insufficient_credits`   | Balance cannot cover report or monitor hour   | Check `GET /credits` with `BigInt()` or `int()` and top up first. |
+| `403 x_account_protected`    | Target handle is private                      | Skip protected accounts at 0 credit cost.                         |
+| `403 api_key_budget_reached` | Key hit `monthlyBudgetCredits`                | Raise the key cap or switch keys before retrying.                 |
+| `404 user_not_found`         | Target X handle or user ID does not exist     | Verify the handle or user ID before retrying.                     |
+| `404 tweet_not_found`        | Target tweet ID does not exist or was deleted | Verify the tweet ID before retrying.                              |
+| `404 not_found`              | Post monitor ID does not exist                | Verify the monitor ID before retrying.                            |
+| `429 rate_limit_exceeded`    | Account exceeded read or change tier limits   | Wait `Retry-After` seconds before retrying.                       |
+| `424`, `502`, or `503`       | Read service returned a transient error       | Retry with exponential backoff.                                   |
 
 </section>
 

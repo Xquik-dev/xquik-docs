@@ -243,7 +243,7 @@ Poll `waitUrl` using `pollAfterMs` until `job.status` equals `completed`, then d
 
 ```typescript TypeScript REST preflight and extraction
 import { randomUUID } from "node:crypto";
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 
 interface AccountResponse {
   readonly creditInfo: {
@@ -293,6 +293,9 @@ let idempotencyKey = "";
 try {
   idempotencyKey = (await readFile(keyFile, "utf8")).trim();
 } catch {
+  idempotencyKey = "";
+}
+if (idempotencyKey === "") {
   idempotencyKey = randomUUID();
   await writeFile(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
   await chmod(keyFile, 0o600);
@@ -318,7 +321,11 @@ let pollUrl = started.waitUrl.startsWith("http")
 let pollDelayMs = Math.max(started.pollAfterMs, 100);
 let status = started.status;
 
-while (status !== "completed" && status !== "failed" && status !== "cancelled") {
+for (
+  let attempt = 0;
+  attempt < 60 && status !== "completed" && status !== "failed" && status !== "canceled";
+  attempt += 1
+) {
   await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
   const pollRes = await fetch(pollUrl, { headers });
   if (!pollRes.ok) {
@@ -332,8 +339,12 @@ while (status !== "completed" && status !== "failed" && status !== "cancelled") 
   }
 }
 
-if (status !== "completed") {
+if (status === "failed" || status === "canceled") {
+  await rm(keyFile, { force: true });
   throw new Error(`Extraction ended in status ${status}`);
+}
+if (status !== "completed") {
+  throw new Error(`Extraction did not finish in time (status: ${status})`);
 }
 
 const exportRes = await fetch(
@@ -344,12 +355,14 @@ if (!exportRes.ok) {
   throw new Error(`Export failed with HTTP ${String(exportRes.status)}`);
 }
 const csvText = await exportRes.text();
+await rm(keyFile, { force: true });
 process.stdout.write(
   `${JSON.stringify({ extraction_id: started.id, csv_bytes: csvText.length, balance: balance.toString() })}\n`,
 );
 ```
 
 ```bash cURL extraction handoff
+set -euo pipefail
 umask 077
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
 KEY_FILE="${XQUIK_EXTRACT_KEY_FILE:-./ts-search-extract.key}"
@@ -373,15 +386,40 @@ JOB_JSON="$(curl -fsS -X POST "https://xquik.com/api/v1/extractions" \
   -d '{"toolType":"tweet_search_extractor","searchQuery":"from:nasa webhook OR SDK","resultsLimit":200}')"
 
 JOB_ID="$(printf '%s' "$JOB_JSON" | jq -r '.id')"
+STATUS="$(printf '%s' "$JOB_JSON" | jq -r '.status')"
+POLL_AFTER_MS="$(printf '%s' "$JOB_JSON" | jq -r '.pollAfterMs // 1000')"
 WAIT_URL="$(printf '%s' "$JOB_JSON" | jq -r '.waitUrl')"
 [[ "$WAIT_URL" == http* ]] || WAIT_URL="https://xquik.com${WAIT_URL}"
 
-POLL_JSON="$(curl -fsS "$WAIT_URL" -H "x-api-key: ${XQUIK_API_KEY}")"
-STATUS="$(printf '%s' "$POLL_JSON" | jq -r '.job.status')"
-if [ "$STATUS" = "completed" ]; then
-  curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
-    -H "x-api-key: ${XQUIK_API_KEY}" | head -n 5
+ATTEMPT=0
+while [ "$STATUS" != "completed" ] && [ "$STATUS" != "failed" ] && [ "$STATUS" != "canceled" ]; do
+  if [ "$ATTEMPT" -ge 60 ]; then
+    echo "Extraction did not finish in time (status: ${STATUS})." >&2
+    exit 1
+  fi
+  SLEEP_S="$(awk -v ms="$POLL_AFTER_MS" 'BEGIN { s = ms / 1000; if (s < 0.1) s = 0.1; printf "%.3f", s }')"
+  sleep "$SLEEP_S"
+  POLL_JSON="$(curl -fsS "$WAIT_URL" -H "x-api-key: ${XQUIK_API_KEY}")"
+  STATUS="$(printf '%s' "$POLL_JSON" | jq -r '.job.status')"
+  POLL_AFTER_MS="$(printf '%s' "$POLL_JSON" | jq -r '.pollAfterMs // 1000')"
+  NEXT_WAIT_URL="$(printf '%s' "$POLL_JSON" | jq -r '.waitUrl // empty')"
+  if [ -n "$NEXT_WAIT_URL" ]; then
+    WAIT_URL="$NEXT_WAIT_URL"
+    [[ "$WAIT_URL" == http* ]] || WAIT_URL="https://xquik.com${WAIT_URL}"
+  fi
+  ATTEMPT=$((ATTEMPT + 1))
+done
+
+if [ "$STATUS" != "completed" ]; then
+  rm -f -- "$KEY_FILE"
+  echo "Extraction ended with status ${STATUS}." >&2
+  exit 1
 fi
+
+CSV_DATA="$(curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
+  -H "x-api-key: ${XQUIK_API_KEY}")"
+rm -f -- "$KEY_FILE"
+head -n 5 <<< "$CSV_DATA"
 ```
 
 </CodeGroup>
@@ -432,16 +470,17 @@ The TypeScript SDK retries connection errors, `408`, `409`, `429`, and `5xx` fai
 Catch `RateLimitError` to honor `Retry-After` and catch `APIError` for `402` credit exhaustion.
 Live search uses the read rate-limit tier at 500 reads per second with `RateLimit-Policy: "read";q=500;w=1`.
 
-| Status and error code        | Cause                                          | Recovery action                                                   |
-| ---------------------------- | ---------------------------------------------- | ----------------------------------------------------------------- |
-| `400 invalid_input`          | Missing `q` or out-of-range `limit`            | Fix query syntax or keep `limit` between `1` and `200`.           |
-| `400 unknown_field`          | Invalid field name in `fields` or `omit`       | Read `fieldErrors[].suggestion` and fix the query parameter.      |
-| `401 unauthenticated`        | Missing or invalid `x-api-key` or bearer token | Export `XQUIK_API_KEY` or check your guest `paid_reads` token.    |
-| `402 insufficient_credits`   | Balance cannot afford 1 matching tweet         | Check `GET /credits` with `BigInt()` and top up before resuming.  |
-| `403 api_key_paused`         | Key is paused on the dashboard                 | Resume the key on the API Keys page.                              |
-| `403 api_key_budget_reached` | Scoped key reached `monthlyBudgetCredits`      | Increase the key cap or rotate keys.                              |
-| `429 rate_limit_exceeded`    | Account exceeded 500 reads per second          | Wait `Retry-After` seconds, then resume from the saved cursor.    |
-| `424`, `502`, or `503`       | Read service returned a transient error        | Retry with exponential backoff from the last saved `next_cursor`. |
+| Status and error code        | Cause                                                         | Recovery action                                                   |
+| ---------------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `400 missing_query`          | Missing or empty `q` search query                             | Pass a non-empty query in `q`.                                    |
+| `400 invalid_input`          | Invalid query syntax, or zero, negative, or non-whole `limit` | Fix query syntax and pass a positive whole number for `limit`.    |
+| `400 unknown_field`          | Invalid field name in `fields` or `omit`                      | Read `fieldErrors[].suggestion` and fix the query parameter.      |
+| `401 unauthenticated`        | Missing or invalid `x-api-key` or bearer token                | Export `XQUIK_API_KEY` or check your guest `paid_reads` token.    |
+| `402 insufficient_credits`   | Balance cannot afford 1 matching tweet                        | Check `GET /credits` with `BigInt()` and top up before resuming.  |
+| `403 api_key_paused`         | Key is paused on the dashboard                                | Resume the key on the API Keys page.                              |
+| `403 api_key_budget_reached` | Scoped key reached `monthlyBudgetCredits`                     | Increase the key cap or rotate keys.                              |
+| `429 rate_limit_exceeded`    | Account exceeded 500 reads per second                         | Wait `Retry-After` seconds, then resume from the saved cursor.    |
+| `424`, `502`, or `503`       | Read service returned a transient error                       | Retry with exponential backoff from the last saved `next_cursor`. |
 
 ```ts
 import XTwitterScraper from "x-twitter-scraper";
