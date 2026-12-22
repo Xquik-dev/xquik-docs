@@ -53,9 +53,11 @@ Check the credit cost and tool name before running write actions. With `?app=cla
 | ------------------------------ | -------------------------------------------- | ----------------------------------- | ------------------- |
 | Post tweet or reply with media | `POST /api/v1/x/tweets`                      | 30 base + 2 per started media MB    | Required            |
 | Poll a pending write action    | `GET /api/v1/x/write-actions/{id}`           | 0 (status check)                    | No                  |
+| Undo a repost by source ID     | `DELETE /api/v1/x/tweets/{id}/retweet`       | 10 per call                         | Required            |
 | Upload media & send DM         | `POST /api/v1/x/media` & `/x/dm/{userId}`    | 10 upload + 10 DM (20 total)        | Required            |
 | Download 1 tweet media gallery | `POST /api/v1/x/media/download`              | 1 per fresh tweet, 0 on cache hit   | No                  |
 | Bulk search & media download   | `GET /x/tweets/search` & `/x/media/download` | 1 per search row + 1 per fresh post | No                  |
+| Report a write or media bug    | `POST /api/v1/support/tickets`               | 0 (support ticket)                  | No                  |
 
 {"\n"}
 
@@ -118,7 +120,7 @@ async () => {
 {
   "source": "xquik_mcp",
   "job": "tweet_write",
-  "status": "succeeded",
+  "status": "success",
   "terminal": true,
   "safe_to_retry": false,
   "write_action_id": "wa_0194a8c07f3b",
@@ -170,7 +172,7 @@ async () => {
   "source": "xquik_mcp",
   "job": "write_action_poll",
   "write_action_id": "wa_0194a8c07f3b",
-  "status": "succeeded",
+  "status": "success",
   "terminal": true,
   "safe_to_retry": false,
   "poll_after_ms": null,
@@ -360,6 +362,92 @@ async () => {
 
 **Credit cost.** 1 credit per search result plus 1 credit per fresh tweet with media. Cached posts and posts without media add 0 download credits.
 
+### Undo a repost using the source tweet ID
+
+> Remove a repost safely through a connected X account (credits required)
+
+Pass the source tweet ID (`retweeted_tweet.id`), never the repost wrapper ID.
+With `?app=claude`, run `DELETE /api/v1/x/tweets/{id}/retweet` through `executeWrite`.
+Hosted MCP injects `Idempotency-Key` automatically.
+
+```javascript
+async () => {
+  const sourceTweetId = "1893704267862470862";
+  const result = await xquik.request({
+    path: `/api/v1/x/tweets/${sourceTweetId}/retweet`,
+    method: "DELETE",
+    body: { account: "myxhandle" },
+  });
+
+  return {
+    source: "xquik_mcp",
+    job: "unretweet",
+    source_tweet_id: sourceTweetId,
+    write_action_id: result.id ?? null,
+    status: result.status ?? null,
+    terminal: Boolean(result.terminal),
+    safe_to_retry: Boolean(result.safe_to_retry),
+    charged_credits: result.billing?.charged_credits ?? "0",
+  };
+};
+```
+
+**Expected output.** Settled unretweet status, write action ID, and decimal string `charged_credits`.
+
+```json
+{
+  "source": "xquik_mcp",
+  "job": "unretweet",
+  "source_tweet_id": "1893704267862470862",
+  "write_action_id": "wa_0194a8c07f4c",
+  "status": "success",
+  "terminal": true,
+  "safe_to_retry": false,
+  "charged_credits": "10"
+}
+```
+
+**Credit cost.** 10 credits when X confirms removal. Already-unretweeted or failed calls cost 0 credits.
+
+</section>
+
+<section>
+
+## Handle media and write errors
+
+Check the returned error code and `safe_to_retry` flag before starting a second write attempt.
+
+| HTTP status or code        | Cause                                                  | Agent action                                                                                |
+| -------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
+| `402 insufficient_credits` | Balance cannot cover post base plus media MB credits   | Stop writes and direct the user to [Xquik billing](https://dashboard.xquik.com/en/billing). |
+| `404 account_not_found`    | Specified `account` handle is not connected on Xquik   | List connected accounts via `GET /api/v1/x/accounts` or connect the handle first.           |
+| `409 idempotency_conflict` | Same `Idempotency-Key` reused with a different payload | Mint a new UUID v4 key only for a genuinely new REST request.                               |
+| `413 media_too_large`      | Uploaded asset exceeds size limits                     | Keep `POST /x/media` uploads at or under 95 MB and tweet MP4 URLs at or under 100 MB.       |
+| `422 x_dm_not_allowed`     | Recipient blocks direct messages from that sender      | Close the attempt without retrying from the same sender.                                    |
+| `424 account_required`     | Account-scoped or write route has no connected account | Connect an X account in the dashboard before retrying.                                      |
+| `429 rate_limit_exceeded`  | Connected account exceeded 120 writes per minute       | Wait for `Retry-After` seconds before sending the next write.                               |
+
+### Report media upload or write failures via MCP
+
+AI agents with full account access (`mcp:tools` or a full API key) can file a free support ticket through `POST /api/v1/support/tickets`.
+Use `executeWrite` on `?app=claude`, or `execute` on `/mcp`.
+Include the `write_action_id`, route path, media MIME type and byte size, HTTP status, and `X-Request-Id`.
+Never include DM message bodies, cookies, or API keys.
+
+```javascript
+async () =>
+  xquik.request({
+    method: "POST",
+    path: "/api/v1/support/tickets",
+    body: {
+      subject: "Media tweet stayed pending past 60 seconds",
+      body: "Called POST /api/v1/x/tweets with 4 MB MP4 URL. write_action_id wa_0194a8c07f3b remained terminal false after 60s of GET /api/v1/x/write-actions/wa_0194a8c07f3b polling. X-Request-Id req_example.",
+    },
+  });
+```
+
+Save `public_id` to inspect replies with `GET /api/v1/support/tickets/{id}` and reply through `POST /api/v1/support/tickets/{id}/messages`.
+
 </section>
 
 <section>
@@ -373,15 +461,15 @@ Direct REST callers must generate a distinct UUID v4 `Idempotency-Key` via `$(uu
 
 ```bash
 upload_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -sS -X POST https://xquik.com/api/v1/x/media \
-  -H "x-api-key: xq_your_api_key_here" \
+curl -fsS -X POST https://xquik.com/api/v1/x/media \
+  -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $upload_key" \
   -d '{"account":"myxhandle","url":"https://example.com/image.png"}'
 
 dm_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -sS -X POST https://xquik.com/api/v1/x/dm/44196397 \
-  -H "x-api-key: xq_your_api_key_here" \
+curl -fsS -X POST https://xquik.com/api/v1/x/dm/44196397 \
+  -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $dm_key" \
   -d '{"account":"myxhandle","text":"Here is the asset","media_ids":["1895432178065391234"]}'
@@ -408,6 +496,8 @@ Never post again unless `safe_to_retry` is `true`.
 - [Media upload workflow](/guides/media-upload-workflow)
 - [Direct message workflow](/guides/direct-message-workflow)
 - [Download media API](/api-reference/x/download-media)
+- [Unretweet API](/api-reference/x-write/unretweet)
+- [Create support ticket API](/api-reference/support/create)
 - [Monitor execute examples](/mcp/execute-monitor-examples)
 - [Manage API keys](https://dashboard.xquik.com/en/api-keys)
 
