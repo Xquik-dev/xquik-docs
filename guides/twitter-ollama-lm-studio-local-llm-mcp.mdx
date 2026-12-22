@@ -355,6 +355,8 @@ When publishing via `POST /api/v1/x/tweets`, generate a fresh UUID v4 `Idempoten
 Reuse that exact `Idempotency-Key` on transient `502` or `503` retries, and poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`.
 
 ```typescript
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
 interface AccountResponse {
   creditInfo: {
     balance: string;
@@ -400,7 +402,7 @@ async function xquikRequest<T>(
   method: string,
   path: string,
   options: { body?: unknown; idempotencyKey?: string } = {},
-): Promise<{ status: number; data: T }> {
+): Promise<{ status: number; data: T; retryAfterMs: number | null }> {
   const headers: Record<string, string> = {
     "x-api-key": apiKey,
     Accept: "application/json",
@@ -416,8 +418,12 @@ async function xquikRequest<T>(
     headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
   });
-  const data = (await response.json()) as T;
-  return { status: response.status, data };
+  const retryHeader = response.headers.get("retry-after");
+  const retrySec = retryHeader === null ? Number.NaN : Number(retryHeader);
+  const retryAfterMs =
+    Number.isFinite(retrySec) && retrySec >= 0 ? Math.min(retrySec, 60) * 1000 : null;
+  const data = (await response.json().catch(() => ({}))) as T;
+  return { status: response.status, data, retryAfterMs };
 }
 
 async function draftAndPublishWithApproval(
@@ -474,33 +480,77 @@ async function draftAndPublishWithApproval(
     return { draftId: draftRes.data.id };
   }
 
-  const idempotencyKey = crypto.randomUUID();
-  let writeRes: { status: number; data: WriteActionResponse } | undefined;
+  const keyFile = process.env.XQUIK_WRITE_KEY_FILE ?? "./ollama-tweet-idempotency.key";
+  const loadOrCreateKey = (): string => {
+    const existing = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+    if (existing !== "") {
+      chmodSync(keyFile, 0o600);
+      return existing;
+    }
+    const fresh = crypto.randomUUID();
+    writeFileSync(keyFile, `${fresh}\n`, { mode: 0o600 });
+    chmodSync(keyFile, 0o600);
+    return fresh;
+  };
+
+  let idempotencyKey = loadOrCreateKey();
+  let writeRes:
+    { status: number; data: WriteActionResponse; retryAfterMs: number | null } | undefined;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const res = await xquikRequest<WriteActionResponse>("POST", "/x/tweets", {
       idempotencyKey,
       body: { account: accountHandle, text: draftText },
     });
-    if (res.status === 502 || res.status === 503) {
+    if (res.status === 200 || res.status === 202) {
+      writeRes = res;
+      break;
+    }
+    const clearKey = res.data.terminal === true && res.data.safeToRetry === true;
+    if (clearKey) {
+      rmSync(keyFile, { force: true });
+    }
+    if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, res.retryAfterMs ?? (attempt + 1) * 1000));
+      if (clearKey) {
+        idempotencyKey = loadOrCreateKey();
+      }
       continue;
     }
     writeRes = res;
     break;
   }
   if (writeRes === undefined || (writeRes.status !== 200 && writeRes.status !== 202)) {
-    throw new Error("Write submission failed");
+    throw new Error(`Write submission failed with HTTP ${writeRes?.status ?? 0}`);
   }
 
   let action = writeRes.data;
-  for (let poll = 0; poll < 10 && !action.terminal; poll += 1) {
-    const waitMs = Math.min(action.pollAfterMs ?? 500, 1000);
+  for (let poll = 0; poll < 30 && action.terminal !== true; poll += 1) {
+    const waitMs = Math.max(action.pollAfterMs ?? 2000, 1000);
     await new Promise((resolve) => setTimeout(resolve, waitMs));
     const pollRes = await xquikRequest<WriteActionResponse>(
       "GET",
       `/x/write-actions/${encodeURIComponent(action.writeActionId)}`,
     );
+    if (pollRes.status === 429) {
+      await new Promise((resolve) => setTimeout(resolve, pollRes.retryAfterMs ?? 2000));
+      continue;
+    }
+    if (pollRes.status !== 200 && pollRes.status !== 202) {
+      throw new Error(`Write status poll failed with HTTP ${pollRes.status}`);
+    }
     action = pollRes.data;
   }
+
+  if (action.terminal !== true) {
+    throw new Error(`Write action ${action.writeActionId} stayed non-terminal after 30 polls`);
+  }
+  if (action.status !== "success") {
+    if (action.status === "failed" && action.safeToRetry === true) {
+      rmSync(keyFile, { force: true });
+    }
+    throw new Error(`Write action ${action.writeActionId} ended with status ${action.status}`);
+  }
+  rmSync(keyFile, { force: true });
 
   return {
     draftId: draftRes.data.id,

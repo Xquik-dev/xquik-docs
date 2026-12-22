@@ -295,6 +295,8 @@ Extraction jobs use the terminal status values `completed`, `canceled`, and `fai
 Poll status until the job ends, then page stored rows until `hasMore` is `false`.
 
 ```typescript
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
 interface AccountResponse {
   creditInfo: { balance: string };
 }
@@ -311,6 +313,7 @@ interface ExtractionCreateResponse {
   toolType: string;
   status: "pending" | "running" | "canceled" | "completed" | "failed";
   pollAfterMs?: number;
+  waitUrl?: string;
 }
 
 interface ExtractionPageResponse {
@@ -323,9 +326,11 @@ interface ExtractionPageResponse {
   hasMore: boolean;
   nextCursor?: string | null;
   pollAfterMs?: number;
+  waitUrl?: string;
 }
 
 const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1").replace(/\/$/, "");
+const apiOrigin = new URL(baseUrl).origin;
 const apiKey = process.env.XQUIK_API_KEY ?? "";
 
 if (apiKey === "") {
@@ -380,7 +385,12 @@ async function backfillCorpus(
     throw new Error(`Extraction blocked: balance=${balance}, required=${required}`);
   }
 
-  const idempotencyKey = crypto.randomUUID();
+  const keyFile = process.env.XQUIK_EXT_KEY_FILE ?? "./rag-extraction-idempotency.key";
+  const savedKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+  const idempotencyKey = savedKey || crypto.randomUUID();
+  writeFileSync(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+  chmodSync(keyFile, 0o600);
+
   const created = await apiFetch<ExtractionCreateResponse>("POST", "/extractions", {
     idempotencyKey,
     body: requestPayload,
@@ -391,61 +401,77 @@ async function backfillCorpus(
       "DELETE",
       `/extractions/${encodeURIComponent(created.id)}`,
     );
+    rmSync(keyFile, { force: true });
     return { jobId: canceled.id, status: canceled.status, collectedRows: 0 };
   }
 
-  const maxPolls = 30;
   let status = created.status;
-  let pollDelayMs = Math.min(created.pollAfterMs ?? 500, 1000);
-  for (let poll = 0; poll < maxPolls && (status === "pending" || status === "running"); poll += 1) {
-    if (poll > 0) {
-      await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
+  let pollDelayMs = Math.max(created.pollAfterMs ?? 1000, 500);
+  let nextPollUrl = created.waitUrl
+    ? new URL(created.waitUrl, apiOrigin).toString()
+    : `${baseUrl}/extractions/${encodeURIComponent(created.id)}?wait=10&limit=1`;
+
+  while (status === "pending" || status === "running") {
+    const pollRes = await fetch(nextPollUrl, {
+      headers: { "x-api-key": apiKey, Accept: "application/json" },
+    });
+    if (pollRes.status === 429) {
+      const retrySec = Number(pollRes.headers.get("retry-after") ?? "2");
+      await new Promise((resolve) => setTimeout(resolve, Math.max(retrySec, 1) * 1000));
+      continue;
     }
-    const check = await apiFetch<ExtractionPageResponse>(
-      "GET",
-      `/extractions/${encodeURIComponent(created.id)}?limit=1`,
-    );
+    if (!pollRes.ok) {
+      throw new Error(`GET extraction poll failed with HTTP ${pollRes.status}`);
+    }
+    const check = (await pollRes.json()) as ExtractionPageResponse;
     status = check.job.status;
-    pollDelayMs = Math.min(check.pollAfterMs ?? 500, 1000);
+    if (status !== "pending" && status !== "running") {
+      break;
+    }
+    nextPollUrl = check.waitUrl
+      ? new URL(check.waitUrl, apiOrigin).toString()
+      : `${baseUrl}/extractions/${encodeURIComponent(created.id)}?wait=10&limit=1`;
+    pollDelayMs = Math.max(check.pollAfterMs ?? 1000, 500);
+    await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
   }
-  if (status === "pending" || status === "running") {
-    throw new Error(
-      `Extraction job ${created.id} timed out after ${maxPolls} polls in status ${status}`,
-    );
+
+  if (status !== "completed") {
+    rmSync(keyFile, { force: true });
+    throw new Error(`Extraction job ${created.id} ended with status ${status}`);
   }
 
   const collected: Array<Record<string, unknown>> = [];
-  if (status === "completed") {
-    let cursor: string | undefined;
-    const seenCursors = new Set<string>();
-    while (true) {
-      const params = new URLSearchParams({ limit: "1000" });
-      if (cursor !== undefined) {
-        params.set("cursor", cursor);
-      }
-      const page = await apiFetch<ExtractionPageResponse>(
-        "GET",
-        `/extractions/${encodeURIComponent(created.id)}?${params}`,
-      );
-      collected.push(...page.results);
-      if (!page.hasMore || !page.nextCursor) {
-        break;
-      }
-      if (seenCursors.has(page.nextCursor)) {
-        throw new Error(`Extraction pagination repeated cursor ${page.nextCursor}`);
-      }
-      seenCursors.add(page.nextCursor);
-      cursor = page.nextCursor;
+  let cursor: string | undefined;
+  const seenCursors = new Set<string>();
+  while (true) {
+    const params = new URLSearchParams({ limit: "1000" });
+    if (cursor !== undefined) {
+      params.set("cursor", cursor);
     }
-
-    const exportRes = await fetch(
-      `${baseUrl}/extractions/${encodeURIComponent(created.id)}/export?format=json`,
-      { headers: { "x-api-key": apiKey } },
+    const page = await apiFetch<ExtractionPageResponse>(
+      "GET",
+      `/extractions/${encodeURIComponent(created.id)}?${params}`,
     );
-    if (!exportRes.ok) {
-      throw new Error(`Export failed with HTTP ${exportRes.status}`);
+    collected.push(...page.results);
+    if (!page.hasMore || !page.nextCursor) {
+      break;
     }
+    if (seenCursors.has(page.nextCursor)) {
+      throw new Error(`Extraction pagination repeated cursor ${page.nextCursor}`);
+    }
+    seenCursors.add(page.nextCursor);
+    cursor = page.nextCursor;
   }
+
+  const exportRes = await fetch(
+    `${baseUrl}/extractions/${encodeURIComponent(created.id)}/export?format=json`,
+    { headers: { "x-api-key": apiKey } },
+  );
+  if (!exportRes.ok) {
+    throw new Error(`Export failed with HTTP ${exportRes.status}`);
+  }
+  await exportRes.text();
+  rmSync(keyFile, { force: true });
 
   return { jobId: created.id, status, collectedRows: collected.length };
 }

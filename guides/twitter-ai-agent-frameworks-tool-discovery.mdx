@@ -276,6 +276,8 @@ Use an account key with `billing` and `write` scopes (or `full`) for credit chec
 Reuse the same `Idempotency-Key` on `502` or `503` retries, then poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`.
 
 ```typescript
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
 interface CreditsResponse {
   balance: string;
 }
@@ -312,7 +314,7 @@ async function requestJson<T>(
   method: string,
   path: string,
   options: { apiKey?: string; body?: unknown; idempotencyKey?: string } = {},
-): Promise<{ status: number; data: T }> {
+): Promise<{ status: number; data: T; retryAfterMs: number | null }> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (options.apiKey !== undefined && options.apiKey !== "") {
     headers["x-api-key"] = options.apiKey;
@@ -328,11 +330,30 @@ async function requestJson<T>(
     headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
   });
-  return { status: res.status, data: (await res.json()) as T };
+  const retryHeader = res.headers.get("retry-after");
+  const retrySec = retryHeader === null ? Number.NaN : Number(retryHeader);
+  const retryAfterMs =
+    Number.isFinite(retrySec) && retrySec >= 0 ? Math.min(retrySec, 60) * 1000 : null;
+  return { status: res.status, data: (await res.json().catch(() => ({}))) as T, retryAfterMs };
 }
 
-async function provisionGuestWallet(amountMinor = 1000): Promise<GuestWalletCreateResponse> {
-  const idempotencyKey = crypto.randomUUID();
+function loadOrCreateSecretKey(filePath: string): string {
+  const existing = existsSync(filePath) ? readFileSync(filePath, "utf8").trim() : "";
+  if (existing !== "") {
+    chmodSync(filePath, 0o600);
+    return existing;
+  }
+  const fresh = crypto.randomUUID();
+  writeFileSync(filePath, `${fresh}\n`, { mode: 0o600 });
+  chmodSync(filePath, 0o600);
+  return fresh;
+}
+
+async function provisionGuestWallet(
+  amountMinor = 1000,
+): Promise<{ wallet: GuestWalletCreateResponse; idempotencyKeyFile: string }> {
+  const idempotencyKeyFile = process.env.XQUIK_WALLET_KEY_FILE ?? "./guest-wallet-idempotency.key";
+  const idempotencyKey = loadOrCreateSecretKey(idempotencyKeyFile);
   const created = await requestJson<GuestWalletCreateResponse>("POST", "/guest-wallets", {
     idempotencyKey,
     body: { amount_minor: amountMinor, currency: "usd" },
@@ -340,7 +361,7 @@ async function provisionGuestWallet(amountMinor = 1000): Promise<GuestWalletCrea
   if (created.status !== 201) {
     throw new Error(`Guest wallet creation failed with HTTP ${created.status}`);
   }
-  return created.data;
+  return { wallet: created.data, idempotencyKeyFile };
 }
 
 async function checkGuestWallet(guestKey: string): Promise<GuestWalletStatusResponse> {
@@ -365,38 +386,69 @@ async function publishApprovedTweet(
     throw new Error("Insufficient credits for text tweet creation.");
   }
 
-  const idempotencyKey = crypto.randomUUID();
-  let submission: { status: number; data: WriteActionResponse } | undefined;
+  const writeKeyFile = process.env.XQUIK_WRITE_KEY_FILE ?? "./framework-tweet-idempotency.key";
+  let idempotencyKey = loadOrCreateSecretKey(writeKeyFile);
+  let submission:
+    { status: number; data: WriteActionResponse; retryAfterMs: number | null } | undefined;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const res = await requestJson<WriteActionResponse>("POST", "/x/tweets", {
       apiKey: accountKey,
       idempotencyKey,
       body: { account: accountHandle, text },
     });
-    if (res.status === 502 || res.status === 503) {
+    if (res.status === 200 || res.status === 202) {
+      submission = res;
+      break;
+    }
+    const clearKey = res.data.terminal === true && res.data.safeToRetry === true;
+    if (clearKey) {
+      rmSync(writeKeyFile, { force: true });
+    }
+    if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, res.retryAfterMs ?? (attempt + 1) * 1000));
+      if (clearKey) {
+        idempotencyKey = loadOrCreateSecretKey(writeKeyFile);
+      }
       continue;
     }
     submission = res;
     break;
   }
   if (submission === undefined || (submission.status !== 200 && submission.status !== 202)) {
-    throw new Error("Tweet creation did not succeed.");
+    throw new Error(`Tweet creation failed with HTTP ${submission?.status ?? 0}`);
   }
 
   let action = submission.data;
-  for (let step = 0; step < 10 && !action.terminal; step += 1) {
-    await new Promise((resolve) => setTimeout(resolve, Math.min(action.pollAfterMs ?? 500, 1000)));
+  for (let step = 0; step < 30 && action.terminal !== true; step += 1) {
+    await new Promise((resolve) => setTimeout(resolve, Math.max(action.pollAfterMs ?? 2000, 1000)));
     const polled = await requestJson<WriteActionResponse>(
       "GET",
       `/x/write-actions/${encodeURIComponent(action.writeActionId)}`,
       { apiKey: accountKey },
     );
+    if (polled.status === 429) {
+      await new Promise((resolve) => setTimeout(resolve, polled.retryAfterMs ?? 2000));
+      continue;
+    }
+    if (polled.status !== 200 && polled.status !== 202) {
+      throw new Error(`Write status poll failed with HTTP ${polled.status}`);
+    }
     action = polled.data;
   }
+  if (action.terminal !== true) {
+    throw new Error(`Write action ${action.writeActionId} stayed non-terminal after 30 polls.`);
+  }
+  if (action.status !== "success") {
+    if (action.status === "failed" && action.safeToRetry === true) {
+      rmSync(writeKeyFile, { force: true });
+    }
+    throw new Error(`Write action ${action.writeActionId} ended with status ${action.status}.`);
+  }
+  rmSync(writeKeyFile, { force: true });
   return action;
 }
 
-const wallet = await provisionGuestWallet(1000);
+const { wallet, idempotencyKeyFile } = await provisionGuestWallet(1000);
 const walletStatus = await checkGuestWallet(wallet.api_key);
 const writeResult =
   process.env.RUN_WRITE_DEMO === "true"
@@ -409,6 +461,8 @@ const writeResult =
 console.log(
   JSON.stringify({
     walletId: wallet.wallet_id,
+    checkoutUrl: wallet.checkout_url,
+    idempotencyKeyFile,
     walletStatus: walletStatus.status,
     walletBalance: BigInt(walletStatus.balance).toString(),
     writeStatus: writeResult?.status ?? "skipped",
