@@ -5,11 +5,19 @@ description: "Compare Threads, Bluesky, and X (Twitter) APIs, character limits, 
 keywords:
   [
     "Threads app vs Twitter comparison",
+    "Threads app vs Twitter",
     "Threads vs Twitter",
     "Bluesky vs Twitter",
+    "Threads API",
+    "Bluesky API",
     "Threads API vs X API",
     "Bluesky AT Protocol API",
     "X Twitter API comparison 2026",
+    "X API pricing",
+    "Twitter search API",
+    "Twitter scraper API",
+    "Twitter API",
+    "X API",
   ]
 ---
 
@@ -38,7 +46,7 @@ Each network trades openness, real-time search depth, and developer cost differe
 | Public read cost     | Free with Meta App Review.                               | Free public CDN endpoints.                    | USD 0.005/post and USD 0.010/user.                            | USD 0.00015/row PAYG (USD 0.000119 Business).            |
 | Post creation cost   | Free.                                                    | Free.                                         | USD 0.015 plain or USD 0.200 with URL.                        | 30 credits (USD 0.0045 PAYG) via connected accounts.     |
 | Write rate cap       | 250 posts per rolling 24 hours per profile.              | 5,000 points/hour (about 1,666 creates/hour). | Dynamic per credit balance and rate bucket.                   | Paced per connected account with safe retries.           |
-| Real-time monitoring | Graph webhooks and polling.                              | Open Firehose and Jetstream relay.            | Enterprise stream or paid polling.                            | 1-second account and keyword monitors (30 credits/hour). |
+| Real-time monitoring | Graph webhooks and polling.                              | Open Firehose and Jetstream relay.            | Pay-per-use filtered stream or polling.                       | 1-second account and keyword monitors (30 credits/hour). |
 
 </section>
 
@@ -93,14 +101,231 @@ AI agents can also connect via Remote MCP at `https://xquik.com/mcp`.
 
 ## Run X search alongside Threads and Bluesky
 
-Cross-network teams can pair free Threads and Bluesky APIs with Xquik for X.
+Cross-network teams pair free Threads API and Bluesky API calls with Xquik for X.
+Use cURL, TypeScript, or Python to paginate X search, track credits, and cross-post with idempotency.
 
-```bash
-curl -s "https://xquik.com/api/v1/x/tweets/search?q=Bluesky+OR+Threads+lang:en&limit=25" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+<CodeGroup>
+
+```bash cURL
+curl -fsS -D - -G "https://xquik.com/api/v1/x/tweets/search" \
+  -H "x-api-key: xq_YOUR_KEY_HERE" \
+  --data-urlencode "q=Bluesky OR Threads lang:en" \
+  --data-urlencode "limit=25"
+
+curl -fsS -X POST "https://xquik.com/api/v1/extractions/estimate" \
+  -H "x-api-key: xq_YOUR_KEY_HERE" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "toolType": "tweet_search_extractor",
+    "searchQuery": "Bluesky OR Threads lang:en",
+    "resultsLimit": 500
+  }' | jq
 ```
 
+```typescript TypeScript
+interface SearchPage {
+  tweets: Array<{ id: string; text: string; createdAt?: string; author?: { username?: string } }>;
+  has_next_page: boolean;
+  next_cursor: string;
+}
+
+interface WriteActionState {
+  id: string;
+  terminal: boolean;
+  safeToRetry: boolean;
+  pollAfterMs?: number;
+  statusUrl?: string;
+  tweetId?: string;
+}
+
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+
+async function collectCrossNetworkMentions(maxRows: number): Promise<SearchPage["tweets"]> {
+  const rows: SearchPage["tweets"] = [];
+  const seenIds = new Set<string>();
+  const seenCursors = new Set<string>();
+  let cursor = "";
+
+  while (rows.length < maxRows) {
+    const params = new URLSearchParams({
+      q: "Bluesky OR Threads lang:en",
+      limit: "50",
+      fields: "id,text,createdAt,author.username",
+    });
+    if (cursor) params.set("cursor", cursor);
+
+    const response = await fetch(`https://xquik.com/api/v1/x/tweets/search?${params.toString()}`, {
+      headers: { "x-api-key": apiKey },
+    });
+    if (response.status === 429) {
+      const waitSeconds = Number(response.headers.get("retry-after") ?? "2");
+      await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+      continue;
+    }
+    if (!response.ok) {
+      throw new Error(`X search failed with HTTP ${String(response.status)}`);
+    }
+
+    const page = (await response.json()) as SearchPage;
+    for (const tweet of page.tweets) {
+      if (!seenIds.has(tweet.id)) {
+        seenIds.add(tweet.id);
+        rows.push(tweet);
+      }
+    }
+    if (!page.has_next_page || !page.next_cursor || seenCursors.has(page.next_cursor)) {
+      break;
+    }
+    seenCursors.add(page.next_cursor);
+    cursor = page.next_cursor;
+  }
+  return rows.slice(0, maxRows);
+}
+
+async function crossPostToX(
+  account: string,
+  text: string,
+  idempotencyKey: string,
+): Promise<WriteActionState> {
+  const response = await fetch("https://xquik.com/api/v1/x/tweets", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+      "x-api-key": apiKey,
+    },
+    body: JSON.stringify({ account, text }),
+  });
+  if (!response.ok && response.status !== 202) {
+    throw new Error(`Post failed with HTTP ${String(response.status)}`);
+  }
+
+  let state = (await response.json()) as WriteActionState;
+  while (response.status === 202 && !state.terminal) {
+    await new Promise((resolve) => setTimeout(resolve, state.pollAfterMs ?? 2000));
+    const poll = await fetch(`https://xquik.com/api/v1/x/write-actions/${state.id}`, {
+      headers: { "x-api-key": apiKey },
+    });
+    if (!poll.ok && poll.status !== 202) {
+      throw new Error(`Write status poll failed with HTTP ${String(poll.status)}`);
+    }
+    state = (await poll.json()) as WriteActionState;
+  }
+  return state;
+}
+
+export { collectCrossNetworkMentions, crossPostToX };
+```
+
+```python Python
+import json
+import os
+from pathlib import Path
+from uuid import uuid4
+import requests
+
+headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+seen_ids: set[str] = set()
+seen_cursors: set[str] = set()
+cursor = ""
+collected = []
+credits_spent = 0
+
+while len(collected) < 100:
+    params = {
+        "q": "Bluesky OR Threads lang:en",
+        "limit": "50",
+        "fields": "id,text,createdAt,author.username",
+    }
+    if cursor:
+        params["cursor"] = cursor
+
+    res = requests.get(
+        "https://xquik.com/api/v1/x/tweets/search",
+        headers=headers,
+        params=params,
+        timeout=30,
+    )
+    res.raise_for_status()
+    credits_spent += int(res.headers.get("X-Xquik-Credits-Charged", "0"))
+    page = res.json()
+
+    for tweet in page.get("tweets", []):
+        tweet_id = str(tweet["id"])
+        if tweet_id not in seen_ids:
+            seen_ids.add(tweet_id)
+            collected.append(tweet)
+
+    next_cursor = page.get("next_cursor") or ""
+    if not page.get("has_next_page") or not next_cursor or next_cursor in seen_cursors:
+        break
+    seen_cursors.add(next_cursor)
+    cursor = next_cursor
+
+key_path = Path("cross-network-export.idempotency-key")
+if key_path.exists():
+    idempotency_key = key_path.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid4())
+    key_path.write_text(f"{idempotency_key}\n", encoding="utf-8")
+
+job_res = requests.post(
+    "https://xquik.com/api/v1/extractions",
+    headers={**headers, "Idempotency-Key": idempotency_key},
+    json={
+        "toolType": "tweet_search_extractor",
+        "searchQuery": "Bluesky OR Threads lang:en",
+        "resultsLimit": 500,
+    },
+    timeout=30,
+)
+job_res.raise_for_status()
+print(json.dumps({"rows": len(collected), "credits": credits_spent, "job": job_res.json()["id"]}))
+```
+
+</CodeGroup>
+
 Export cross-network comparison datasets as CSV, XLSX, JSON, or Markdown with [Create Extraction](/api-reference/extractions/create). Stream breaking X posts every second with [keyword monitors](/api-reference/monitors/create-keyword).
+
+</section>
+
+<section>
+
+## Pagination, idempotency, and write-action rules
+
+Apply these contract rules when syncing X data beside Meta Threads and Bluesky feeds.
+
+- **Separate read and write credentials.** Public X reads use an API key, OAuth token, or prepaid guest key. Connected X accounts handle writes and account-scoped routes only.
+- **Keep cursor queries unchanged.** Pass identical search parameters across pages while `has_next_page` stays `true`.
+- **Stop on cursor loops.** Store each `next_cursor` in a set and deduplicate stored tweets by string `id`.
+- **Reuse search cursors safely.** Search cursors live for 7 days after last use. Repeating one within 10 minutes replays that page at 0 credits.
+- **Persist write idempotency keys.** Save one UUID v4 `Idempotency-Key` before calling `POST /api/v1/x/tweets` or `POST /api/v1/extractions`.
+- **Poll 202 writes to completion.** When `POST /api/v1/x/tweets` returns `202`, poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`. Send a fresh key only when `safeToRetry` is `true` and `nextAction.requiresNewIdempotencyKey` is `true`.
+
+</section>
+
+<section>
+
+## Error recovery for cross-network pipelines
+
+Use the HTTP status and canonical error code to keep X steps isolated from Threads and Bluesky workers.
+
+| HTTP status | Error code                                              | Cause                                                | Recovery action                                                         |
+| ----------- | ------------------------------------------------------- | ---------------------------------------------------- | ----------------------------------------------------------------------- |
+| `400`       | `missing_query` or `invalid_input`                      | Empty search query or unsupported request field.     | Validate parameters before calling Xquik. Charged 0 credits.            |
+| `401`       | `unauthenticated` or `x_auth_failure`                   | Invalid API key or expired X write session.          | Check `x-api-key` or re-authenticate the connected write account.       |
+| `402`       | `insufficient_credits` or `no_credits`                  | Credit balance is too low for the call.              | Top up credits or check `GET /api/v1/credits` before scheduling.        |
+| `403`       | `api_key_paused` or `insufficient_scope`                | Key is paused or lacks `read` or `write` scope.      | Resume the key or add the scope listed in `requiredScope`.              |
+| `409`       | `coverage_cursor_unavailable` or `idempotency_conflict` | Search page is still running or key payload changed. | Wait `Retry-After` for busy cursors, or use a new key for new payloads. |
+| `410`       | `coverage_cursor_gone`                                  | Cursor passed its 7-day retention window.            | Restart without `cursor` and deduplicate by string `tweet.id`.          |
+| `422`       | `x_content_too_long` or `x_duplicate_action`            | Post exceeds X limits or repeats an exact post.      | Trim cross-posted Threads copy to 280 chars or skip duplicates.         |
+| `424`/`502` | `x_api_unavailable` or `x_api_rate_limited`             | Upstream X dependency failed temporarily.            | Retry reads with backoff. Retry writes only if `safeToRetry` is `true`. |
+| `429`       | `rate_limit_exceeded` or `x_daily_limit`                | API rate cap or 24-hour X write cap reached.         | Wait `Retry-After` on rate limits. Wait 24 hours on `x_daily_limit`.    |
+| `503`       | `x_api_unavailable` (with `X-Xquik-Busy`)               | Endpoint is temporarily overloaded.                  | Respect `Retry-After` and retry until your sync deadline.               |
+
+{"\n"}
+
+For unexpected responses, file a free ticket via [Create Support Ticket](/api-reference/support/create) (`POST /api/v1/support/tickets`) with the `x-request-id` header.
 
 </section>
 
@@ -119,6 +344,16 @@ Use Xquik for public X reads and exports at USD 0.00015 per row. Empty searches,
 ### Which platform has the longest standard post limit?
 
 Standard Threads posts allow 500 characters, with text attachments up to 10,000 characters. Bluesky allows 300 graphemes. Standard X posts allow 280 characters, while X Premium supports long posts and Articles.
+
+### Do Xquik public reads need a connected X account?
+
+No. Public reads across search, timelines, replies, and follower exports need only an API key, OAuth token, or prepaid guest key.
+Connected X accounts serve only posting and write actions.
+
+### How much does real-time X monitoring cost compared with polling?
+
+Active Xquik account and keyword monitors check every second and bill 30 credits per active hour (720 credits per day).
+Signed webhooks deliver matches within seconds without paying for empty polling cycles.
 
 </section>
 
