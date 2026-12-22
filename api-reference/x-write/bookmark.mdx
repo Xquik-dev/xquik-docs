@@ -47,7 +47,6 @@ Persist a dynamic UUID v4 `Idempotency-Key` on disk before sending the write so 
 
 ```bash cURL
 set -euo pipefail
-
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
 TWEET_ID="1895432178065391234"
@@ -55,78 +54,44 @@ KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-./bookmark-${TWEET_ID}.idem}"
 
 if [ ! -s "$KEY_FILE" ]; then
   umask 077
-  if [ -r /proc/sys/kernel/random/uuid ]; then
-    cat /proc/sys/kernel/random/uuid > "$KEY_FILE"
-  else
-    python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE"
-  fi
+  ([ -r /proc/sys/kernel/random/uuid ] && cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())') > "$KEY_FILE"
 fi
 chmod 600 "$KEY_FILE"
 IDEM_KEY="$(tr -d '[:space:]' < "$KEY_FILE")"
 
 RAW="$(curl -sS -w '\n%{http_code}' -X POST "${BASE_URL}/api/v1/x/tweets/${TWEET_ID}/bookmark" \
-  -H "x-api-key: ${API_KEY}" \
-  -H "Idempotency-Key: ${IDEM_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"account":"elonmusk"}')"
-HTTP_CODE="${RAW##*$'\n'}"
-RESULT="${RAW%$'\n'*}"
-
-if [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "202" ]; then
-  if printf '%s' "$RESULT" | jq -e '(.nextAction.requiresNewIdempotencyKey == true) or (.status == "failed" and .safeToRetry == true)' >/dev/null 2>&1; then
-    rm -f "$KEY_FILE"
-  fi
-  printf '%s\n' "$RESULT" >&2
-  exit 1
+  -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${IDEM_KEY}" \
+  -H "Content-Type: application/json" -d '{"account":"elonmusk"}')"
+CODE="${RAW##*$'\n'}"; RES="${RAW%$'\n'*}"
+if [ "$CODE" != "200" ] && [ "$CODE" != "202" ]; then
+  printf '%s' "$RES" | jq -e '(.nextAction.requiresNewIdempotencyKey == true) or (.status == "failed" and .safeToRetry == true)' >/dev/null 2>&1 && rm -f "$KEY_FILE"
+  printf '%s\n' "$RES" >&2; exit 1
 fi
 
 POLLS=0
-while [ "$(printf '%s' "$RESULT" | jq -r '.terminal // false')" != "true" ]; do
-  POLLS=$((POLLS + 1))
-  if [ "$POLLS" -gt 60 ]; then
-    echo "Timed out waiting for terminal write status" >&2
-    exit 1
-  fi
-  STATUS_URL="$(printf '%s' "$RESULT" | jq -r '.statusUrl')"
-  POLL_MS="$(printf '%s' "$RESULT" | jq -r '.pollAfterMs // 2000')"
-  case "$STATUS_URL" in
-    http://*|https://*) NEXT_URL="$STATUS_URL" ;;
-    *) NEXT_URL="${BASE_URL}${STATUS_URL}" ;;
-  esac
-  sleep "$(awk -v ms="$POLL_MS" 'BEGIN { s = ms / 1000; if (s < 0.05) s = 0.05; if (s > 10) s = 10; printf "%.2f", s }')"
-  RESULT="$(curl -sS --fail-with-body "$NEXT_URL" -H "x-api-key: ${API_KEY}")"
+while [ "$(printf '%s' "$RES" | jq -r '.terminal // false')" != "true" ]; do
+  POLLS=$((POLLS + 1)); [ "$POLLS" -le 60 ] || { echo "Timed out waiting for write status" >&2; exit 1; }
+  URL="$(printf '%s' "$RES" | jq -r '.statusUrl')"
+  MS="$(printf '%s' "$RES" | jq -r '.pollAfterMs // 2000')"
+  case "$URL" in http://*|https://*) ;; *) URL="${BASE_URL}${URL}" ;; esac
+  sleep "$(awk -v ms="$MS" 'BEGIN { s=ms/1000; if(s<0.05)s=0.05; if(s>10)s=10; printf "%.2f",s }')"
+  RES="$(curl -sS --fail-with-body "$URL" -H "x-api-key: ${API_KEY}")"
 done
 
-STATUS="$(printf '%s' "$RESULT" | jq -r '.status')"
+STATUS="$(printf '%s' "$RES" | jq -r '.status')"
 if [ "$STATUS" != "success" ]; then
-  if [ "$STATUS" = "failed" ] && printf '%s' "$RESULT" | jq -e '(.safeToRetry == true) or (.nextAction.requiresNewIdempotencyKey == true)' >/dev/null 2>&1; then
-    rm -f "$KEY_FILE"
-  fi
-  printf '%s\n' "$RESULT" >&2
-  exit 1
+  [ "$STATUS" = "failed" ] && printf '%s' "$RES" | jq -e '(.safeToRetry == true) or (.nextAction.requiresNewIdempotencyKey == true)' >/dev/null 2>&1 && rm -f "$KEY_FILE"
+  printf '%s\n' "$RES" >&2; exit 1
 fi
-
 rm -f "$KEY_FILE"
-printf '%s\n' "$RESULT" | jq --arg tweet_id "$TWEET_ID" '{
-  status,
-  terminal,
-  safe_to_retry: .safeToRetry,
-  write_action_id: .id,
-  requested_tweet_id: $tweet_id,
-  confirmed_tweet_id: (.result.id // .targetId),
-  charged_credits: (.billing.chargedCredits // .chargedCredits // null)
-}'
+printf '%s\n' "$RES" | jq --arg id "$TWEET_ID" '{status,terminal,safe_to_retry:.safeToRetry,write_action_id:.id,requested_tweet_id:$id,confirmed_tweet_id:(.result.id//.targetId),charged_credits:(.billing.chargedCredits//.chargedCredits//null)}'
 ```
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
-interface AccountResponse {
-  creditInfo?: { balance: string };
-}
-
-interface WriteActionResult {
+interface WriteAction {
   id: string;
   status: string;
   terminal: boolean;
@@ -135,9 +100,9 @@ interface WriteActionResult {
   pollAfterMs: number | null;
   targetId?: string | null;
   result?: { id?: string } | null;
-  billing?: { charged: boolean; chargedCredits: string } | null;
+  billing?: { chargedCredits: string } | null;
   chargedCredits?: string;
-  nextAction?: { requiresNewIdempotencyKey?: boolean; type?: string } | null;
+  nextAction?: { requiresNewIdempotencyKey?: boolean } | null;
   error?: string;
   message?: string;
 }
@@ -148,183 +113,110 @@ const tweetId = "1895432178065391234";
 const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? `./bookmark-${tweetId}.idem`;
 const headers = { "x-api-key": apiKey };
 
-const accountRes = await fetch(`${baseUrl}/api/v1/account`, {
+const accRes = await fetch(`${baseUrl}/api/v1/account`, {
   headers,
   signal: AbortSignal.timeout(30_000),
 });
-const accountBody = (await accountRes.json()) as AccountResponse & {
+const acc = (await accRes.json()) as {
+  creditInfo?: { balance: string };
   error?: string;
   message?: string;
 };
-if (!accountRes.ok) {
-  throw new Error(
-    `${String(accountRes.status)} ${accountBody.error ?? ""} ${accountBody.message ?? ""}`,
-  );
-}
+if (!accRes.ok) throw new Error(`${String(accRes.status)} ${acc.error ?? ""} ${acc.message ?? ""}`);
+if (BigInt(acc.creditInfo?.balance ?? "0") < 10n) throw new Error("Insufficient credits: need 10");
 
-const balance = BigInt(accountBody.creditInfo?.balance ?? "0");
-if (balance < 10n) {
-  throw new Error(`Insufficient credits: have ${balance.toString()}, need 10`);
-}
-
-let idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
-if (idempotencyKey === "") {
-  idempotencyKey = randomUUID();
-  writeFileSync(keyFile, `${idempotencyKey}\n`, { encoding: "utf8", mode: 0o600 });
+let key = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+if (!key) {
+  key = randomUUID();
+  writeFileSync(keyFile, `${key}\n`, { encoding: "utf8", mode: 0o600 });
 }
 chmodSync(keyFile, 0o600);
 
-const response = await fetch(`${baseUrl}/api/v1/x/tweets/${encodeURIComponent(tweetId)}/bookmark`, {
+const res = await fetch(`${baseUrl}/api/v1/x/tweets/${encodeURIComponent(tweetId)}/bookmark`, {
   method: "POST",
-  headers: {
-    ...headers,
-    "Idempotency-Key": idempotencyKey,
-    "Content-Type": "application/json",
-  },
+  headers: { ...headers, "Idempotency-Key": key, "Content-Type": "application/json" },
   body: JSON.stringify({ account: "elonmusk" }),
   signal: AbortSignal.timeout(30_000),
 });
-let current = (await response.json()) as WriteActionResult;
-if (!response.ok) {
-  if (
-    current.nextAction?.requiresNewIdempotencyKey === true ||
-    (current.status === "failed" && current.safeToRetry === true)
-  ) {
+let cur = (await res.json()) as WriteAction;
+if (!res.ok) {
+  if (cur.nextAction?.requiresNewIdempotencyKey || (cur.status === "failed" && cur.safeToRetry))
     rmSync(keyFile, { force: true });
-  }
-  throw new Error(`${String(response.status)} ${current.error ?? ""} ${current.message ?? ""}`);
+  throw new Error(`${String(res.status)} ${cur.error ?? ""} ${cur.message ?? ""}`);
 }
 
-for (let attempt = 0; !current.terminal; attempt += 1) {
-  if (attempt >= 60) {
-    throw new Error(`Timed out waiting for write action ${current.id}`);
-  }
-  const waitMs = Math.min(Math.max(50, current.pollAfterMs ?? 2_000), 10_000);
-  await new Promise((resolve) => setTimeout(resolve, waitMs));
-  const pollUrl = current.statusUrl.startsWith("http")
-    ? current.statusUrl
-    : `${baseUrl}${current.statusUrl}`;
-  const poll = await fetch(pollUrl, {
-    headers,
-    signal: AbortSignal.timeout(30_000),
-  });
-  current = (await poll.json()) as WriteActionResult;
-  if (!poll.ok) {
-    throw new Error(`${String(poll.status)} ${current.error ?? ""} ${current.message ?? ""}`);
-  }
+for (let i = 0; !cur.terminal; i += 1) {
+  if (i >= 60) throw new Error(`Timed out waiting for ${cur.id}`);
+  await new Promise((r) => setTimeout(r, Math.min(Math.max(50, cur.pollAfterMs ?? 2_000), 10_000)));
+  const url = cur.statusUrl.startsWith("http") ? cur.statusUrl : `${baseUrl}${cur.statusUrl}`;
+  const poll = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
+  cur = (await poll.json()) as WriteAction;
+  if (!poll.ok) throw new Error(`${String(poll.status)} ${cur.error ?? ""} ${cur.message ?? ""}`);
 }
-
-if (current.status !== "success") {
-  if (
-    current.status === "failed" &&
-    (current.safeToRetry === true || current.nextAction?.requiresNewIdempotencyKey === true)
-  ) {
+if (cur.status !== "success") {
+  if (cur.status === "failed" && (cur.safeToRetry || cur.nextAction?.requiresNewIdempotencyKey))
     rmSync(keyFile, { force: true });
-  }
-  throw new Error(`Bookmark write ended with status ${current.status}`);
+  throw new Error(`Bookmark write ended with status ${cur.status}`);
 }
-
 rmSync(keyFile, { force: true });
-const bookmarkRecord = {
-  status: current.status,
-  terminal: current.terminal,
-  safe_to_retry: current.safeToRetry,
-  write_action_id: current.id,
-  requested_tweet_id: tweetId,
-  confirmed_tweet_id: current.result?.id ?? current.targetId ?? null,
-  charged_credits: current.billing?.chargedCredits ?? current.chargedCredits ?? null,
-};
-process.stdout.write(`${JSON.stringify(bookmarkRecord)}\n`);
+process.stdout.write(
+  `${JSON.stringify({ status: cur.status, terminal: cur.terminal, safe_to_retry: cur.safeToRetry, write_action_id: cur.id, requested_tweet_id: tweetId, confirmed_tweet_id: cur.result?.id ?? cur.targetId ?? null, charged_credits: cur.billing?.chargedCredits ?? cur.chargedCredits ?? null })}\n`,
+);
 ```
 
 ```python Python
-import json
-import os
+import json, os, time, uuid
 from pathlib import Path
-import time
-import uuid
 import requests
 
-base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
-api_key = os.environ.get("XQUIK_API_KEY", "xq_YOUR_KEY_HERE")
+base = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
+headers = {"x-api-key": os.environ.get("XQUIK_API_KEY", "xq_YOUR_KEY_HERE")}
 tweet_id = "1895432178065391234"
 key_path = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", f"./bookmark-{tweet_id}.idem"))
-headers = {"x-api-key": api_key}
 
-account_res = requests.get(f"{base_url}/api/v1/account", headers=headers, timeout=30)
-account_body = account_res.json()
-if not account_res.ok:
-    raise RuntimeError(
-        f"{account_res.status_code} {account_body.get('error')} {account_body.get('message')}"
-    )
+acc_res = requests.get(f"{base}/api/v1/account", headers=headers, timeout=30)
+acc = acc_res.json()
+if not acc_res.ok:
+    raise RuntimeError(f"{acc_res.status_code} {acc.get('error')} {acc.get('message')}")
+if int((acc.get("creditInfo") or {}).get("balance", "0")) < 10:
+    raise RuntimeError("Insufficient credits: need 10")
 
-balance = int((account_body.get("creditInfo") or {}).get("balance", "0"))
-if balance < 10:
-    raise RuntimeError(f"Insufficient credits: have {balance}, need 10")
-
-idem_key = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else ""
-if not idem_key:
-    idem_key = str(uuid.uuid4())
-    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(f"{idem_key}\n")
+key = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else ""
+if not key:
+    key = str(uuid.uuid4())
+    with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+        fh.write(f"{key}\n")
 os.chmod(key_path, 0o600)
 
-response = requests.post(
-    f"{base_url}/api/v1/x/tweets/{tweet_id}/bookmark",
-    headers={**headers, "Idempotency-Key": idem_key},
+res = requests.post(
+    f"{base}/api/v1/x/tweets/{tweet_id}/bookmark",
+    headers={**headers, "Idempotency-Key": key},
     json={"account": "elonmusk"},
     timeout=30,
 )
-result = response.json()
-if not response.ok:
-    next_action = result.get("nextAction") or {}
-    if next_action.get("requiresNewIdempotencyKey") is True or (
-        result.get("status") == "failed" and result.get("safeToRetry") is True
-    ):
+cur = res.json()
+if not res.ok:
+    if (cur.get("nextAction") or {}).get("requiresNewIdempotencyKey") is True or (cur.get("status") == "failed" and cur.get("safeToRetry") is True):
         key_path.unlink(missing_ok=True)
-    raise RuntimeError(
-        f"{response.status_code} {result.get('error')} {result.get('message')}"
-    )
+    raise RuntimeError(f"{res.status_code} {cur.get('error')} {cur.get('message')}")
 
 for _ in range(60):
-    if result.get("terminal") is True:
+    if cur.get("terminal") is True:
         break
-    wait_seconds = min(max(0.05, (result.get("pollAfterMs") or 2000) / 1000), 10.0)
-    time.sleep(wait_seconds)
-    status_url = result["statusUrl"]
-    poll_url = status_url if status_url.startswith("http") else f"{base_url}{status_url}"
-    poll = requests.get(poll_url, headers=headers, timeout=30)
-    result = poll.json()
+    time.sleep(min(max(0.05, (cur.get("pollAfterMs") or 2000) / 1000), 10.0))
+    u = cur["statusUrl"]
+    poll = requests.get(u if u.startswith("http") else f"{base}{u}", headers=headers, timeout=30)
+    cur = poll.json()
     if not poll.ok:
-        raise RuntimeError(
-            f"{poll.status_code} {result.get('error')} {result.get('message')}"
-        )
-
-if result.get("terminal") is not True:
-    raise RuntimeError(f"Timed out waiting for write action {result.get('id')}")
-
-if result.get("status") != "success":
-    next_action = result.get("nextAction") or {}
-    if result.get("status") == "failed" and (
-        result.get("safeToRetry") is True
-        or next_action.get("requiresNewIdempotencyKey") is True
-    ):
+        raise RuntimeError(f"{poll.status_code} {cur.get('error')} {cur.get('message')}")
+if cur.get("terminal") is not True:
+    raise RuntimeError(f"Timed out waiting for {cur.get('id')}")
+if cur.get("status") != "success":
+    if cur.get("status") == "failed" and (cur.get("safeToRetry") is True or (cur.get("nextAction") or {}).get("requiresNewIdempotencyKey") is True):
         key_path.unlink(missing_ok=True)
-    raise RuntimeError(f"Bookmark write ended with status {result.get('status')}")
-
+    raise RuntimeError(f"Bookmark write ended with status {cur.get('status')}")
 key_path.unlink(missing_ok=True)
-billing = result.get("billing") or {}
-bookmark_record = {
-    "status": result["status"],
-    "terminal": result["terminal"],
-    "safe_to_retry": result["safeToRetry"],
-    "write_action_id": result["id"],
-    "requested_tweet_id": tweet_id,
-    "confirmed_tweet_id": (result.get("result") or {}).get("id") or result.get("targetId"),
-    "charged_credits": billing.get("chargedCredits") or result.get("chargedCredits"),
-}
-print(json.dumps(bookmark_record))
+print(json.dumps({"status": cur["status"], "terminal": cur["terminal"], "safe_to_retry": cur["safeToRetry"], "write_action_id": cur["id"], "requested_tweet_id": tweet_id, "confirmed_tweet_id": (cur.get("result") or {}).get("id") or cur.get("targetId"), "charged_credits": (cur.get("billing") or {}).get("chargedCredits") or cur.get("chargedCredits")}))
 ```
 
 </CodeGroup>
@@ -333,15 +225,9 @@ print(json.dumps(bookmark_record))
 
 ## Bookmark one tweet by ID
 
-Put the exact Tweet ID in the request path and the connected account username or ID in the JSON body.
-Store Tweet IDs as strings because 64-bit X IDs exceed JavaScript's safe integer range.
-This endpoint accepts 1 Tweet ID per request and keeps your bookmark private to that acting account.
-
-{"\n"}
-
-If a write takes longer than the synchronous wait window, Xquik returns `202` with `terminal` set to `false` and a `statusUrl`.
-Poll `statusUrl` after `pollAfterMs` until `terminal` turns `true`, and never send a fresh `Idempotency-Key` while an attempt is still running.
-Send `Prefer` set to `wait=50` up to `wait=85` when your caller prefers waiting synchronously before receiving `202`.
+Send the Tweet ID in the path and the connected acting account in the body, keeping 64-bit Tweet IDs as strings.
+If the write returns `202` with `terminal: false`, poll `statusUrl` after `pollAfterMs` until `terminal` turns `true`.
+Send `Prefer: wait=50` up to `wait=85` to wait synchronously before `202` polling.
 
 </section>
 
@@ -349,13 +235,8 @@ Send `Prefer` set to `wait=50` up to `wait=85` when your caller prefers waiting 
 
 ## Keep bookmarks private to the acting account
 
-X shows a bookmark only to the account that saved it.
-The post's author sees a bookmark count, never who saved it.
-Bookmarking never notifies the author or adds a public like.
-
-{"\n"}
-
-Read the saved posts with [Bookmarks](/api-reference/x/bookmarks) or remove a bookmark with [Remove bookmark](/api-reference/x-write/unbookmark).
+Only the acting account sees saved bookmarks; the author sees only the bookmark count and gets no notification.
+Read saved posts with [Bookmarks](/api-reference/x/bookmarks) or remove one with [Remove bookmark](/api-reference/x-write/unbookmark).
 
 </section>
 
@@ -363,21 +244,16 @@ Read the saved posts with [Bookmarks](/api-reference/x/bookmarks) or remove a bo
 
 ## Authentication, rate limits, and billing
 
-Authenticate with an account `x-api-key` holding write access, an OAuth 2.1 bearer token, or a dashboard session cookie.
-Guest wallet keys and direct MPP 402 do not cover X write endpoints because writes act through a connected X account.
+Send an `x-api-key` with write access, an OAuth 2.1 bearer token, or a dashboard session cookie.
+Guest wallet keys and direct MPP 402 do not cover X writes.
 Write actions and account-scoped routes need a connected X account.
 
 {"\n"}
 
-This route uses the X action rate-limit tier of 120 actions per minute per account, alongside X's own limits.
-Idempotency protection lasts at least 90 days.
-An identical replay returns the original response with `idempotent` set to `true` and charges 0 extra credits.
-
-{"\n"}
-
+This route uses the 120 actions/min X write tier plus X's own limits.
+Idempotency protection lasts at least 90 days, returning `idempotent: true` at 0 extra credits on exact replay.
 Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
-Bookmarking costs 10 credits, or USD 0.0015 on PAYG top-ups and USD 0.00119 on Business.
-Failed, refused, or canceled writes cost 0 credits, and Xquik offers no free tier on xquik.com, Apify, RapidAPI, or any marketplace.
+Bookmarking costs 10 credits ($0.0015 PAYG, $0.00119 Business), failed or refused writes cost 0 credits, and Xquik offers no free tier on xquik.com or marketplaces.
 
 </section>
 
@@ -385,16 +261,14 @@ Failed, refused, or canceled writes cost 0 credits, and Xquik offers no free tie
 
 ## Save a bookmark receipt
 
-Save the action first, then update your reading list.
-
-| Bookmark action column | Source                 | Rule                                                 |
-| ---------------------- | ---------------------- | ---------------------------------------------------- |
-| `acting_account`       | Request `account`      | Keep the connected X account with the bookmark.      |
-| `tweet_id`             | Path `id`              | Keep the exact Tweet ID as a string.                 |
-| `idempotency_key`      | Persisted UUID v4 file | Reuse the saved key only on exact network replays.   |
-| `write_action_id`      | Response `id`          | Store the action ID before polling `statusUrl`.      |
-| `terminal`             | Response `terminal`    | Mark the bookmark confirmed only when `true`.        |
-| `safe_to_retry`        | Response `safeToRetry` | Generate a new UUID v4 key only when this is `true`. |
+| Column            | Source                 | Rule                                            |
+| ----------------- | ---------------------- | ----------------------------------------------- |
+| `acting_account`  | Request `account`      | Keep the connected X account with the bookmark. |
+| `tweet_id`        | Path `id`              | Store the exact Tweet ID as a string.           |
+| `idempotency_key` | Persisted UUID v4 file | Reuse only on exact network replays.            |
+| `write_action_id` | Response `id`          | Store before polling `statusUrl`.               |
+| `terminal`        | Response `terminal`    | Mark confirmed only when `true`.                |
+| `safe_to_retry`   | Response `safeToRetry` | Generate a new UUID v4 only when `true`.        |
 
 </section>
 
@@ -402,12 +276,12 @@ Save the action first, then update your reading list.
 
 ## Choose bookmark, like, or read bookmarks
 
-| Intent                   | API route                        | Credits | Result                                    |
-| ------------------------ | -------------------------------- | ------- | ----------------------------------------- |
-| Save one tweet privately | `POST /x/tweets/{id}/bookmark`   | 10      | Adds the post to the account's bookmarks. |
-| Remove one saved tweet   | `DELETE /x/tweets/{id}/bookmark` | 10      | Removes the post from the bookmarks.      |
-| Read saved tweets        | `GET /x/bookmarks`               | 1/row   | Returns the account's bookmarked posts.   |
-| Like one tweet in public | `POST /x/tweets/{id}/like`       | 10      | Adds a public like instead.               |
+| Intent            | Route                            | Credits | Result                       |
+| ----------------- | -------------------------------- | ------- | ---------------------------- |
+| Save privately    | `POST /x/tweets/{id}/bookmark`   | 10      | Adds post to bookmarks.      |
+| Remove saved post | `DELETE /x/tweets/{id}/bookmark` | 10      | Removes post from bookmarks. |
+| Read saved posts  | `GET /x/bookmarks`               | 1/row   | Returns bookmarked posts.    |
+| Like publicly     | `POST /x/tweets/{id}/like`       | 10      | Adds a public like instead.  |
 
 Use [Remove bookmark](/api-reference/x-write/unbookmark) to reverse a bookmark.
 
@@ -417,21 +291,20 @@ Use [Remove bookmark](/api-reference/x-write/unbookmark) to reverse a bookmark.
 
 ## Handle errors
 
-Never infer failure from a client timeout.
-Replay the request with the persisted `Idempotency-Key`, or poll the returned `statusUrl` before sending another write.
+Replay timeouts with the saved `Idempotency-Key` or poll `statusUrl` before sending another write.
 
-| HTTP status | Error code                   | Credits | Client action                                                          |
-| ----------- | ---------------------------- | ------- | ---------------------------------------------------------------------- |
-| `400`       | `missing_idempotency_key`    | 0       | Persist a dynamic UUID v4 `Idempotency-Key` and resend.                |
-| `401`       | `unauthenticated`            | 0       | Replace the missing or invalid Xquik API key or bearer token.          |
-| `402`       | `insufficient_credits`       | 0       | Top up credits before retrying.                                        |
-| `403`       | `api_key_paused`             | 0       | Resume the API key, or reconnect the acting X account if auth expired. |
-| `404`       | `account_not_found`          | 0       | Connect the acting X account on the dashboard before retrying.         |
-| `409`       | `idempotency_conflict`       | 0       | Keep the original action, or generate a new key for a different write. |
-| `422`       | `x_rejected`                 | 0       | Inspect the tweet and account status on x.com before trying again.     |
-| `429`       | `x_rate_limited`             | 0       | Wait for `Retry-After` or about 15 minutes before sending more writes. |
-| `500`       | `x_write_failed`             | 0       | Check `safeToRetry` and `terminal` before creating a new write key.    |
-| `503`       | `write_tracking_unavailable` | 0       | Retry safely with the same `Idempotency-Key` after a short pause.      |
+| Status | Error code                   | Credits | Action                                                |
+| ------ | ---------------------------- | ------- | ----------------------------------------------------- |
+| `400`  | `missing_idempotency_key`    | 0       | Persist a UUID v4 `Idempotency-Key` and resend.       |
+| `401`  | `unauthenticated`            | 0       | Fix the API key or bearer token.                      |
+| `402`  | `insufficient_credits`       | 0       | Top up credits before retrying.                       |
+| `403`  | `api_key_paused`             | 0       | Resume the API key or reconnect the acting X account. |
+| `404`  | `account_not_found`          | 0       | Connect the acting X account on the dashboard.        |
+| `409`  | `idempotency_conflict`       | 0       | Keep the original action, or generate a new key.      |
+| `422`  | `x_rejected`                 | 0       | Inspect the tweet and account status on x.com.        |
+| `429`  | `x_rate_limited`             | 0       | Wait for `Retry-After` or about 15 minutes.           |
+| `500`  | `x_write_failed`             | 0       | Check `safeToRetry` and `terminal` before retrying.   |
+| `503`  | `write_tracking_unavailable` | 0       | Retry safely with the same `Idempotency-Key`.         |
 
 </section>
 
@@ -439,13 +312,13 @@ Replay the request with the persisted `Idempotency-Key`, or poll the returned `s
 
 ## Headers
 
-| Header            | Type     | Required | Description                                                                            |
-| ----------------- | -------- | -------- | -------------------------------------------------------------------------------------- |
-| `x-api-key`       | `string` | No       | Send your Xquik API key in this header. Alternatively, send an OAuth 2.1 bearer token. |
-| `Authorization`   | `string` | No       | Send `Bearer <token>` instead of `x-api-key` when using OAuth 2.1.                     |
-| `Idempotency-Key` | `string` | Yes      | Unique key for this intended write. Reuse it only for an exact network replay.         |
-| `Content-Type`    | `string` | Yes      | Must be `application/json`.                                                            |
-| `Prefer`          | `string` | No       | Send `wait=<seconds>` up to 85 to wait before `202` polling.                           |
+| Header            | Type     | Required | Description                                                                |
+| ----------------- | -------- | -------- | -------------------------------------------------------------------------- |
+| `x-api-key`       | `string` | No       | Xquik API key; alternatively send an OAuth 2.1 bearer token.               |
+| `Authorization`   | `string` | No       | `Bearer <token>` for OAuth 2.1 instead of `x-api-key`.                     |
+| `Idempotency-Key` | `string` | Yes      | Unique UUID v4 per intended write; reuse only for an exact network replay. |
+| `Content-Type`    | `string` | Yes      | Must be `application/json`.                                                |
+| `Prefer`          | `string` | No       | `wait=<seconds>` up to 85 before `202` polling.                            |
 
 </section>
 
@@ -453,9 +326,9 @@ Replay the request with the persisted `Idempotency-Key`, or poll the returned `s
 
 ## Path parameters
 
-| Path parameter | Type     | Required | Description                                                                                                        |
-| -------------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------ |
-| `id`           | `string` | Yes      | Post ID or URL-encoded post URL, such as `x.com/nasa/status/20`. See [path IDs](/api-reference/overview#path-ids). |
+| Path parameter | Type     | Required | Description                                                                                                 |
+| -------------- | -------- | -------- | ----------------------------------------------------------------------------------------------------------- |
+| `id`           | `string` | Yes      | Post ID or URL-encoded post URL (`x.com/nasa/status/20`). See [path IDs](/api-reference/overview#path-ids). |
 
 </section>
 
@@ -463,9 +336,9 @@ Replay the request with the persisted `Idempotency-Key`, or poll the returned `s
 
 ## Body
 
-| Body parameter | Type     | Required | Description                                                                                                                    |
-| -------------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `account`      | `string` | Yes      | X (Twitter) username or account ID of the connected account that bookmarks the tweet. Xquik strips the `@` prefix if included. |
+| Body parameter | Type     | Required | Description                                                      |
+| -------------- | -------- | -------- | ---------------------------------------------------------------- |
+| `account`      | `string` | Yes      | Connected X (Twitter) username or account ID (Xquik strips `@`). |
 
 </section>
 
@@ -483,26 +356,23 @@ Replay the request with the persisted `Idempotency-Key`, or poll the returned `s
 
 ### Can an API bookmark a tweet by ID?
 
-Yes. Send the Tweet ID in the path, the connected account in the body, and a unique UUID v4 `Idempotency-Key` header.
+Yes. Send the Tweet ID in the path, the acting account in the body, and a UUID v4 `Idempotency-Key` header.
 
 ### Can other people see the bookmark?
 
-No. X shows bookmarks only to the account that saved them.
-The author sees the total bookmark count on the post.
+No. Only the saving account sees bookmarks; the author sees only the count.
 
 ### Why should I persist Idempotency-Key to disk before calling this endpoint?
 
-Saving the UUID v4 before sending guarantees a crash or timeout retry returns the original write action with `idempotent` set to `true`.
-Replaying the saved key sends no second write to X and charges 0 extra credits.
+Replaying the saved UUID v4 after a crash returns `idempotent: true` without duplicating the write or charging extra credits.
 
 ### What if my API key hits its monthly budget during a retry?
 
-A retry on a key that reached its monthly budget returns `403 api_key_budget_reached`.
-Raise `monthlyBudgetCredits` on the dashboard before replaying.
+The API returns `403 api_key_budget_reached`; raise `monthlyBudgetCredits` on the dashboard before replaying.
 
 ### Can a guest wallet key or direct MPP bookmark a tweet?
 
-No. Bookmarking requires a connected X account under your Xquik account, so guest `paid_reads` keys and direct MPP do not apply.
+No. Bookmarking requires a connected X account, so guest `paid_reads` keys and direct MPP do not apply.
 
 </section>
 

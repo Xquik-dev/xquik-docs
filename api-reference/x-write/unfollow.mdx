@@ -60,281 +60,155 @@ Compare X's separate [Unfollow User endpoint](https://docs.x.com/x-api/users/unf
 
 ```bash cURL
 set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com}"
+KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+ID="44196397"
+KF="${XQUIK_IDEMPOTENCY_FILE:-./unfollow-${ID}.idem}"
+drop() { printf '%s' "$1" | jq -e '(.nextAction.requiresNewIdempotencyKey==true)or(.status=="failed" and .safeToRetry==true)' >/dev/null 2>&1 && rm -f "$KF"; }
 
-BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
-API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
-TARGET_ID="44196397"
-KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-./unfollow-${TARGET_ID}.idem}"
-
-if [ ! -s "$KEY_FILE" ]; then
+if [ ! -s "$KF" ]; then
   umask 077
-  if [ -r /proc/sys/kernel/random/uuid ]; then
-    cat /proc/sys/kernel/random/uuid > "$KEY_FILE"
-  else
-    python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE"
-  fi
+  ([ -r /proc/sys/kernel/random/uuid ] && cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())') > "$KF"
 fi
-chmod 600 "$KEY_FILE"
-IDEM_KEY="$(tr -d '[:space:]' < "$KEY_FILE")"
+chmod 600 "$KF"
 
-RAW="$(curl -sS -w '\n%{http_code}' -X DELETE "${BASE_URL}/api/v1/x/users/${TARGET_ID}/follow" \
-  -H "x-api-key: ${API_KEY}" \
-  -H "Idempotency-Key: ${IDEM_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"account":"myxaccount"}')"
-HTTP_CODE="${RAW##*$'\n'}"
-RESULT="${RAW%$'\n'*}"
+RAW="$(curl -sS -w '\n%{http_code}' -X DELETE "${BASE}/api/v1/x/users/${ID}/follow" \
+  -H "x-api-key: ${KEY}" -H "Idempotency-Key: $(tr -d '[:space:]' < "$KF")" \
+  -H "Content-Type: application/json" -d '{"account":"myxaccount"}')"
+CODE="${RAW##*$'\n'}"; RES="${RAW%$'\n'*}"
+if [ "$CODE" != "200" ] && [ "$CODE" != "202" ]; then drop "$RES"; printf '%s\n' "$RES" >&2; exit 1; fi
 
-if [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "202" ]; then
-  if printf '%s' "$RESULT" | jq -e '(.nextAction.requiresNewIdempotencyKey == true) or (.status == "failed" and .safeToRetry == true)' >/dev/null 2>&1; then
-    rm -f "$KEY_FILE"
-  fi
-  printf '%s\n' "$RESULT" >&2
-  exit 1
-fi
-
-POLLS=0
-while [ "$(printf '%s' "$RESULT" | jq -r '.terminal // false')" != "true" ]; do
-  POLLS=$((POLLS + 1))
-  if [ "$POLLS" -gt 60 ]; then
-    echo "Timed out waiting for terminal write status" >&2
-    exit 1
-  fi
-  STATUS_URL="$(printf '%s' "$RESULT" | jq -r '.statusUrl')"
-  POLL_MS="$(printf '%s' "$RESULT" | jq -r '.pollAfterMs // 2000')"
-  case "$STATUS_URL" in
-    http://*|https://*) NEXT_URL="$STATUS_URL" ;;
-    *) NEXT_URL="${BASE_URL}${STATUS_URL}" ;;
-  esac
-  sleep "$(awk -v ms="$POLL_MS" 'BEGIN { s = ms / 1000; if (s < 0.05) s = 0.05; if (s > 10) s = 10; printf "%.2f", s }')"
-  RESULT="$(curl -sS --fail-with-body "$NEXT_URL" -H "x-api-key: ${API_KEY}")"
+for _ in $(seq 1 60); do
+  [ "$(printf '%s' "$RES" | jq -r '.terminal // false')" = "true" ] && break
+  URL="$(printf '%s' "$RES" | jq -r '.statusUrl')"
+  case "$URL" in http://*|https://*) ;; *) URL="${BASE}${URL}" ;; esac
+  sleep "$(awk -v ms="$(printf '%s' "$RES" | jq -r '.pollAfterMs // 2000')" 'BEGIN{s=ms/1000;print(s<0.05?0.05:(s>10?10:s))}')"
+  RES="$(curl -sS --fail-with-body "$URL" -H "x-api-key: ${KEY}")"
 done
-
-STATUS="$(printf '%s' "$RESULT" | jq -r '.status')"
-if [ "$STATUS" != "success" ]; then
-  if [ "$STATUS" = "failed" ] && printf '%s' "$RESULT" | jq -e '(.safeToRetry == true) or (.nextAction.requiresNewIdempotencyKey == true)' >/dev/null 2>&1; then
-    rm -f "$KEY_FILE"
-  fi
-  printf '%s\n' "$RESULT" >&2
-  exit 1
+[ "$(printf '%s' "$RES" | jq -r '.terminal // false')" = "true" ] || { echo "Timed out" >&2; exit 1; }
+if [ "$(printf '%s' "$RES" | jq -r '.status')" != "success" ]; then
+  [ "$(printf '%s' "$RES" | jq -r '.status')" = "failed" ] && drop "$RES"
+  printf '%s\n' "$RES" >&2; exit 1
 fi
-
-rm -f "$KEY_FILE"
-printf '%s\n' "$RESULT" | jq '{
-  write_action_id: .id,
-  status,
-  terminal,
-  safe_to_retry: .safeToRetry,
-  charged_credits: (.billing.chargedCredits // .chargedCredits // null)
-}'
+rm -f "$KF"
+printf '%s\n' "$RES" | jq '{id,status,terminal,charged_credits:(.billing.chargedCredits//.chargedCredits//null)}'
 ```
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
-interface AccountResponse {
-  creditInfo?: { balance: string };
-}
-
-interface UnfollowAction {
+type W = {
   id: string;
   status: string;
   terminal: boolean;
   safeToRetry: boolean;
   statusUrl: string;
   pollAfterMs: number | null;
-  requestHash?: string | null;
-  billing?: { charged: boolean; chargedCredits: string } | null;
+  billing?: { chargedCredits: string } | null;
   chargedCredits?: string;
-  nextAction?: { requiresNewIdempotencyKey?: boolean; type?: string } | null;
-  error?: string;
-  message?: string;
-}
-
-const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
-const apiKey = process.env.XQUIK_API_KEY ?? "xq_YOUR_KEY_HERE";
-const targetId = "44196397";
-const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? `./unfollow-${targetId}.idem`;
-const headers = { "x-api-key": apiKey };
-
-const accountRes = await fetch(`${baseUrl}/api/v1/account`, {
-  headers,
-  signal: AbortSignal.timeout(30_000),
-});
-const accountBody = (await accountRes.json()) as AccountResponse & {
+  nextAction?: { requiresNewIdempotencyKey?: boolean } | null;
   error?: string;
   message?: string;
 };
-if (!accountRes.ok) {
-  throw new Error(
-    `${String(accountRes.status)} ${accountBody.error ?? ""} ${accountBody.message ?? ""}`,
-  );
-}
 
-const balance = BigInt(accountBody.creditInfo?.balance ?? "0");
-if (balance < 10n) {
-  throw new Error(`Insufficient credits: have ${balance.toString()}, need 10`);
-}
+const base = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
+const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "xq_YOUR_KEY_HERE" };
+const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? "./unfollow-44196397.idem";
+const drop = (w: W) =>
+  w.nextAction?.requiresNewIdempotencyKey || (w.status === "failed" && w.safeToRetry);
 
-let idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
-if (idempotencyKey === "") {
-  idempotencyKey = randomUUID();
-  writeFileSync(keyFile, `${idempotencyKey}\n`, { encoding: "utf8", mode: 0o600 });
+const accRes = await fetch(`${base}/api/v1/account`, {
+  headers,
+  signal: AbortSignal.timeout(30_000),
+});
+const acc = (await accRes.json()) as { creditInfo?: { balance: string }; error?: string };
+if (!accRes.ok) throw new Error(`${String(accRes.status)} ${acc.error ?? ""}`);
+if (BigInt(acc.creditInfo?.balance ?? "0") < 10n) throw new Error("Need 10 credits");
+
+let key = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+if (!key) {
+  key = randomUUID();
+  writeFileSync(keyFile, `${key}\n`, { encoding: "utf8", mode: 0o600 });
 }
 chmodSync(keyFile, 0o600);
 
-const response = await fetch(`${baseUrl}/api/v1/x/users/${encodeURIComponent(targetId)}/follow`, {
+const res = await fetch(`${base}/api/v1/x/users/44196397/follow`, {
   method: "DELETE",
-  headers: {
-    ...headers,
-    "Idempotency-Key": idempotencyKey,
-    "Content-Type": "application/json",
-  },
+  headers: { ...headers, "Idempotency-Key": key, "Content-Type": "application/json" },
   body: JSON.stringify({ account: "myxaccount" }),
   signal: AbortSignal.timeout(30_000),
 });
-let current = (await response.json()) as UnfollowAction;
-if (!response.ok) {
-  if (
-    current.nextAction?.requiresNewIdempotencyKey === true ||
-    (current.status === "failed" && current.safeToRetry === true)
-  ) {
-    rmSync(keyFile, { force: true });
-  }
-  throw new Error(JSON.stringify(current));
+let cur = (await res.json()) as W;
+if (!res.ok) {
+  if (drop(cur)) rmSync(keyFile, { force: true });
+  throw new Error(JSON.stringify(cur));
 }
-
-for (let attempt = 0; !current.terminal; attempt += 1) {
-  if (attempt >= 60) {
-    throw new Error(`Timed out waiting for write action ${current.id}`);
-  }
-  const waitMs = Math.min(Math.max(50, current.pollAfterMs ?? 2_000), 10_000);
-  await new Promise((resolve) => setTimeout(resolve, waitMs));
-  const pollUrl = current.statusUrl.startsWith("http")
-    ? current.statusUrl
-    : `${baseUrl}${current.statusUrl}`;
-  const poll = await fetch(pollUrl, {
-    headers,
-    signal: AbortSignal.timeout(30_000),
-  });
-  current = (await poll.json()) as UnfollowAction;
-  if (!poll.ok) {
-    throw new Error(`${String(poll.status)} ${current.error ?? ""} ${current.message ?? ""}`);
-  }
+for (let i = 0; !cur.terminal; i += 1) {
+  if (i >= 60) throw new Error(`Timed out: ${cur.id}`);
+  await new Promise((r) => setTimeout(r, Math.min(Math.max(50, cur.pollAfterMs ?? 2_000), 10_000)));
+  const u = cur.statusUrl.startsWith("http") ? cur.statusUrl : `${base}${cur.statusUrl}`;
+  const p = await fetch(u, { headers, signal: AbortSignal.timeout(30_000) });
+  cur = (await p.json()) as W;
+  if (!p.ok) throw new Error(`${String(p.status)} ${cur.error ?? ""}`);
 }
-
-if (current.status !== "success") {
-  if (
-    current.status === "failed" &&
-    (current.safeToRetry === true || current.nextAction?.requiresNewIdempotencyKey === true)
-  ) {
-    rmSync(keyFile, { force: true });
-  }
-  throw new Error(`Unfollow write ended with status ${current.status}`);
+if (cur.status !== "success") {
+  if (cur.status === "failed" && drop(cur)) rmSync(keyFile, { force: true });
+  throw new Error(`Write ended: ${cur.status}`);
 }
-
 rmSync(keyFile, { force: true });
-process.stdout.write(
-  `${JSON.stringify({
-    write_action_id: current.id,
-    status: current.status,
-    terminal: current.terminal,
-    safe_to_retry: current.safeToRetry,
-    charged_credits: current.billing?.chargedCredits ?? current.chargedCredits ?? null,
-  })}\n`,
+console.log(
+  JSON.stringify({
+    id: cur.id,
+    status: cur.status,
+    charged_credits: cur.billing?.chargedCredits ?? cur.chargedCredits ?? null,
+  }),
 );
 ```
 
 ```python Python
-import json
-import os
+import json, os, time, uuid
 from pathlib import Path
-import time
-import uuid
 import requests
 
-base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
-api_key = os.environ.get("XQUIK_API_KEY", "xq_YOUR_KEY_HERE")
-target_id = "44196397"
-key_path = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", f"./unfollow-{target_id}.idem"))
-headers = {"x-api-key": api_key}
+base = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
+headers = {"x-api-key": os.environ.get("XQUIK_API_KEY", "xq_YOUR_KEY_HERE")}
+kp = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", "./unfollow-44196397.idem"))
+drop = lambda w: (w.get("nextAction") or {}).get("requiresNewIdempotencyKey") is True or (w.get("status") == "failed" and w.get("safeToRetry") is True)
 
-account_res = requests.get(f"{base_url}/api/v1/account", headers=headers, timeout=30)
-account_body = account_res.json()
-if not account_res.ok:
-    raise RuntimeError(
-        f"{account_res.status_code} {account_body.get('error')} {account_body.get('message')}"
-    )
+acc_r = requests.get(f"{base}/api/v1/account", headers=headers, timeout=30)
+acc = acc_r.json()
+if not acc_r.ok:
+    raise RuntimeError(f"{acc_r.status_code} {acc.get('error')}")
+if int((acc.get("creditInfo") or {}).get("balance", "0")) < 10:
+    raise RuntimeError("Need 10 credits")
 
-balance = int((account_body.get("creditInfo") or {}).get("balance", "0"))
-if balance < 10:
-    raise RuntimeError(f"Insufficient credits: have {balance}, need 10")
+key = kp.read_text(encoding="utf-8").strip() if kp.exists() else ""
+if not key:
+    key = str(uuid.uuid4())
+    with os.fdopen(os.open(kp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        f.write(f"{key}\n")
+os.chmod(kp, 0o600)
 
-idem_key = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else ""
-if not idem_key:
-    idem_key = str(uuid.uuid4())
-    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(f"{idem_key}\n")
-os.chmod(key_path, 0o600)
-
-response = requests.delete(
-    f"{base_url}/api/v1/x/users/{target_id}/follow",
-    headers={**headers, "Idempotency-Key": idem_key},
-    json={"account": "myxaccount"},
-    timeout=30,
-)
-current = response.json()
-if not response.ok:
-    next_action = current.get("nextAction") or {}
-    if next_action.get("requiresNewIdempotencyKey") is True or (
-        current.get("status") == "failed" and current.get("safeToRetry") is True
-    ):
-        key_path.unlink(missing_ok=True)
-    raise RuntimeError(
-        f"{response.status_code} {current.get('error')} {current.get('message')}"
-    )
+r = requests.delete(f"{base}/api/v1/x/users/44196397/follow", headers={**headers, "Idempotency-Key": key}, json={"account": "myxaccount"}, timeout=30)
+cur = r.json()
+if not r.ok:
+    if drop(cur): kp.unlink(missing_ok=True)
+    raise RuntimeError(f"{r.status_code} {cur.get('error')}")
 
 for _ in range(60):
-    if current.get("terminal") is True:
-        break
-    wait_seconds = min(max(0.05, (current.get("pollAfterMs") or 2000) / 1000), 10.0)
-    time.sleep(wait_seconds)
-    status_url = current["statusUrl"]
-    poll_url = status_url if status_url.startswith("http") else f"{base_url}{status_url}"
-    poll = requests.get(poll_url, headers=headers, timeout=30)
-    current = poll.json()
-    if not poll.ok:
-        raise RuntimeError(
-            f"{poll.status_code} {current.get('error')} {current.get('message')}"
-        )
-
-if current.get("terminal") is not True:
-    raise RuntimeError(f"Timed out waiting for write action {current.get('id')}")
-
-if current.get("status") != "success":
-    next_action = current.get("nextAction") or {}
-    if current.get("status") == "failed" and (
-        current.get("safeToRetry") is True
-        or next_action.get("requiresNewIdempotencyKey") is True
-    ):
-        key_path.unlink(missing_ok=True)
-    raise RuntimeError(f"Unfollow write ended with status {current.get('status')}")
-
-key_path.unlink(missing_ok=True)
-billing = current.get("billing") or {}
-print(
-    json.dumps(
-        {
-            "write_action_id": current["id"],
-            "status": current["status"],
-            "terminal": current["terminal"],
-            "safe_to_retry": current["safeToRetry"],
-            "charged_credits": billing.get("chargedCredits") or current.get("chargedCredits"),
-        }
-    )
-)
+    if cur.get("terminal") is True: break
+    time.sleep(min(max(0.05, (cur.get("pollAfterMs") or 2000) / 1000), 10.0))
+    u = cur["statusUrl"]
+    p = requests.get(u if u.startswith("http") else f"{base}{u}", headers=headers, timeout=30)
+    cur = p.json()
+    if not p.ok: raise RuntimeError(f"{p.status_code} {cur.get('error')}")
+if cur.get("terminal") is not True: raise RuntimeError(f"Timed out: {cur.get('id')}")
+if cur.get("status") != "success":
+    if cur.get("status") == "failed" and drop(cur): kp.unlink(missing_ok=True)
+    raise RuntimeError(f"Write ended: {cur.get('status')}")
+kp.unlink(missing_ok=True)
+print(json.dumps({"id": cur["id"], "status": cur["status"], "charged_credits": (cur.get("billing") or {}).get("chargedCredits") or cur.get("chargedCredits")}))
 ```
 
 ```go Go
@@ -352,144 +226,73 @@ import (
 	"time"
 )
 
-type writeNextAction struct {
-	RequiresNewIdempotencyKey bool   `json:"requiresNewIdempotencyKey"`
-	Type                      string `json:"type"`
+type action struct {
+	ID, Status, StatusURL, Error string
+	Terminal, SafeToRetry        bool
+	PollAfterMs                  *int
+	NextAction                   *struct{ RequiresNewIdempotencyKey bool }
 }
 
-type writeAction struct {
-	ID          string           `json:"id"`
-	Status      string           `json:"status"`
-	Terminal    bool             `json:"terminal"`
-	SafeToRetry bool             `json:"safeToRetry"`
-	StatusURL   string           `json:"statusUrl"`
-	PollAfterMs *int             `json:"pollAfterMs"`
-	NextAction  *writeNextAction `json:"nextAction"`
-	Error       string           `json:"error"`
-	Message     string           `json:"message"`
+func env(k, d string) string {
+	if v := os.Getenv(k); v != "" { return v }
+	return d
 }
 
-func loadOrCreateKey(path string) string {
-	if raw, err := os.ReadFile(path); err == nil {
-		if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
-			_ = os.Chmod(path, 0o600)
-			return trimmed
-		}
+func keyFor(p string) string {
+	if raw, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(raw)) != "" {
+		_ = os.Chmod(p, 0o600)
+		return strings.TrimSpace(string(raw))
 	}
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		log.Fatal(err)
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	key := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-	if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
-		log.Fatal(err)
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		log.Fatal(err)
-	}
-	return key
+	if _, err := rand.Read(b[:]); err != nil { log.Fatal(err) }
+	b[6], b[8] = (b[6]&0x0f)|0x40, (b[8]&0x3f)|0x80
+	k := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+	if err := os.WriteFile(p, []byte(k+"\n"), 0o600); err != nil { log.Fatal(err) }
+	_ = os.Chmod(p, 0o600)
+	return k
 }
 
-func shouldDeleteKeyOnFailure(a writeAction) bool {
-	if a.NextAction != nil && a.NextAction.RequiresNewIdempotencyKey {
-		return true
-	}
-	return a.Status == "failed" && a.SafeToRetry
+func drop(a action) bool {
+	return (a.NextAction != nil && a.NextAction.RequiresNewIdempotencyKey) || (a.Status == "failed" && a.SafeToRetry)
 }
 
 func main() {
-	baseURL := strings.TrimRight(os.Getenv("XQUIK_BASE_URL"), "/")
-	if baseURL == "" {
-		baseURL = "https://xquik.com"
-	}
-	apiKey := os.Getenv("XQUIK_API_KEY")
-	if apiKey == "" {
-		apiKey = "xq_YOUR_KEY_HERE"
-	}
-	keyFile := os.Getenv("XQUIK_IDEMPOTENCY_FILE")
-	if keyFile == "" {
-		keyFile = "./unfollow-44196397.idem"
-	}
-	idemKey := loadOrCreateKey(keyFile)
-	body, _ := json.Marshal(map[string]any{"account": "myxaccount"})
-
-	req, err := http.NewRequest("DELETE", baseURL+"/api/v1/x/users/44196397/follow", bytes.NewReader(body))
-	if err != nil {
-		log.Fatal(err)
-	}
-	req.Header.Set("x-api-key", apiKey)
-	req.Header.Set("Idempotency-Key", idemKey)
+	base, key, kf := strings.TrimRight(env("XQUIK_BASE_URL", "https://xquik.com"), "/"), env("XQUIK_API_KEY", "xq_YOUR_KEY_HERE"), env("XQUIK_IDEMPOTENCY_FILE", "./unfollow-44196397.idem")
+	c := &http.Client{Timeout: 30 * time.Second}
+	req, _ := http.NewRequest("DELETE", base+"/api/v1/x/users/44196397/follow", bytes.NewReader([]byte(`{"account":"myxaccount"}`)))
+	req.Header.Set("x-api-key", key)
+	req.Header.Set("Idempotency-Key", keyFor(kf))
 	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Fatal(err)
-	}
-	var current writeAction
-	if err := json.NewDecoder(resp.Body).Decode(&current); err != nil {
-		resp.Body.Close()
-		log.Fatal(err)
-	}
+	resp, err := c.Do(req)
+	if err != nil { log.Fatal(err) }
+	var cur action
+	_ = json.NewDecoder(resp.Body).Decode(&cur)
 	resp.Body.Close()
-
 	if resp.StatusCode >= 400 {
-		if shouldDeleteKeyOnFailure(current) {
-			_ = os.Remove(keyFile)
-		}
-		log.Fatalf("HTTP %d %s %s", resp.StatusCode, current.Error, current.Message)
+		if drop(cur) { _ = os.Remove(kf) }
+		log.Fatalf("HTTP %d %s", resp.StatusCode, cur.Error)
 	}
-
-	for attempt := 0; !current.Terminal; attempt++ {
-		if attempt >= 60 {
-			log.Fatalf("timed out waiting for write action %s", current.ID)
-		}
-		waitMs := 2000
-		if current.PollAfterMs != nil && *current.PollAfterMs > 0 {
-			waitMs = *current.PollAfterMs
-		}
-		if waitMs < 50 {
-			waitMs = 50
-		}
-		if waitMs > 10000 {
-			waitMs = 10000
-		}
-		time.Sleep(time.Duration(waitMs) * time.Millisecond)
-
-		pollURL := current.StatusURL
-		if !strings.HasPrefix(pollURL, "http") {
-			pollURL = baseURL + pollURL
-		}
-		pollReq, err := http.NewRequest("GET", pollURL, nil)
-		if err != nil {
-			log.Fatal(err)
-		}
-		pollReq.Header.Set("x-api-key", apiKey)
-		pollResp, err := client.Do(pollReq)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if err := json.NewDecoder(pollResp.Body).Decode(&current); err != nil {
-			pollResp.Body.Close()
-			log.Fatal(err)
-		}
-		pollResp.Body.Close()
-		if pollResp.StatusCode >= 400 {
-			log.Fatalf("poll HTTP %d %s %s", pollResp.StatusCode, current.Error, current.Message)
-		}
+	for i := 0; !cur.Terminal; i++ {
+		if i >= 60 { log.Fatalf("timed out: %s", cur.ID) }
+		ms := 2000
+		if cur.PollAfterMs != nil && *cur.PollAfterMs > 0 { ms = *cur.PollAfterMs }
+		time.Sleep(time.Duration(min(max(ms, 50), 10000)) * time.Millisecond)
+		u := cur.StatusURL
+		if !strings.HasPrefix(u, "http") { u = base + u }
+		pr, _ := http.NewRequest("GET", u, nil)
+		pr.Header.Set("x-api-key", key)
+		p, err := c.Do(pr)
+		if err != nil { log.Fatal(err) }
+		_ = json.NewDecoder(p.Body).Decode(&cur)
+		p.Body.Close()
+		if p.StatusCode >= 400 { log.Fatalf("poll HTTP %d %s", p.StatusCode, cur.Error) }
 	}
-
-	if current.Status != "success" {
-		if shouldDeleteKeyOnFailure(current) {
-			_ = os.Remove(keyFile)
-		}
-		log.Fatalf("unfollow write ended with status %s", current.Status)
+	if cur.Status != "success" {
+		if drop(cur) { _ = os.Remove(kf) }
+		log.Fatalf("write ended: %s", cur.Status)
 	}
-
-	_ = os.Remove(keyFile)
-	fmt.Println(current.ID, current.Status)
+	_ = os.Remove(kf)
+	fmt.Println(cur.ID, cur.Status)
 }
 ```
 
@@ -501,16 +304,10 @@ func main() {
 
 ## Authenticate and select the relationship
 
-Send an Xquik API key or OAuth 2.1 bearer token.
-Never send an X password or session cookie.
-Guest wallet keys and direct MPP 402 do not cover unfollow writes because this route acts through a connected X account.
-The path ID names the profile that the acting account follows, and the body names the connected account that stops following it.
-
-{"\n"}
-
-Use the stable numeric user ID as the relationship key and keep the username and profile name as review labels.
-Show both profiles before a user approves the write action.
-The profile page and unfollow button are manual X controls, while this endpoint runs the same change from code after approval.
+Send an Xquik API key or OAuth 2.1 bearer token, never an X password or cookie.
+Guest wallet keys and direct MPP 402 do not cover unfollow writes.
+The path ID names the profile to unfollow, and the body names the connected acting account.
+Store the numeric user ID as the key, and show the profile page labels before approval instead of clicking the manual unfollow button.
 
 </section>
 
@@ -518,27 +315,14 @@ The profile page and unfollow button are manual X controls, while this endpoint 
 
 ## Unfollow Twitter accounts one request at a time
 
-Persist a dynamic UUID v4 `Idempotency-Key` to disk at mode `0600` before calling the endpoint.
-Never reuse the key from an earlier follow action, and reuse an unfollow key only after an interrupted network request.
-Idempotency protection lasts at least 90 days and returns `idempotent` set to `true` at 0 extra credits on exact replay.
+Persist a UUID v4 `Idempotency-Key` at mode `0600` before calling the route, and never reuse keys from earlier follow actions.
+Exact replays return `idempotent: true` for at least 90 days at 0 extra credits.
+Poll `statusUrl` while `terminal` is `false` without sending a second write.
 
 {"\n"}
 
-Store the returned action ID, request hash, and `statusUrl` from the response.
-Poll the same action while `terminal` remains `false`.
-Never submit a second write while the first action is active.
-
-{"\n"}
-
-The endpoint accepts 1 target user ID per request.
-It exposes no mass unfollow body or bulk unfollow feature.
-Queue approved targets separately when you unfollow Twitter accounts in bulk.
-Each row needs its own target, reason, approval, and persisted idempotency key so one failure never erases completed unfollow receipts.
-
-{"\n"}
-
-Respect X's terms of service and every returned rate limit.
-Unfollow people only after a clear user or workflow decision.
+This endpoint takes 1 target user ID per call and has no mass unfollow or bulk unfollow body.
+Queue approved targets separately when you unfollow Twitter accounts or unfollow people, keeping one key per target and respecting X's terms and rate limits.
 
 </section>
 
@@ -546,12 +330,10 @@ Unfollow people only after a clear user or workflow decision.
 
 ## Rate limits and billing
 
-Unfollow shares the follow-action limits of 20 requests per minute and 400 per day per account.
-The shared X write tier also caps accounts at 120 X actions per minute.
+Unfollow shares the 20/min and 400/day follow limits plus the 120 actions/min X write tier.
 Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
-Each unfollow costs 10 credits, or USD 0.0015 on PAYG top-ups and USD 0.00119 on Business.
-Starter costs USD 20 for 140,000 monthly credits, and Pro costs USD 99 for 770,000 credits.
-Business costs USD 199 for 1,670,000 credits, failed or refused writes cost 0 credits, and Xquik offers no free tier on xquik.com or marketplaces.
+Unfollowing costs 10 credits ($0.0015 PAYG, $0.00119 Business).
+Starter ($20/140k credits), Pro ($99/770k), and Business ($199/1.67M) offer no free tier, and failed or refused writes cost 0 credits.
 
 </section>
 
@@ -559,14 +341,8 @@ Business costs USD 199 for 1,670,000 credits, failed or refused writes cost 0 cr
 
 ## Select inactive users before unfollowing
 
-This write endpoint does not discover inactive users or non-followers.
-Read [Following](/api-reference/x/following) or [Get following IDs](/api-reference/x/following-ids) before selecting cleanup targets.
-Define inactivity from an approved timestamp or business rule rather than inferring it from a missing profile or stale export.
-
-{"\n"}
-
-Store the selection rule with the target user ID.
-Review the acting account and target as separate fields, then send 1 approved unfollow action per relationship.
+Read [Following](/api-reference/x/following) or [Get following IDs](/api-reference/x/following-ids) to find inactive users or non-followers before calling this route.
+Define inactivity from an approved timestamp rule, store the rule with the target user ID, and send 1 approved unfollow per relationship.
 
 </section>
 
@@ -574,9 +350,8 @@ Review the acting account and target as separate fields, then send 1 approved un
 
 ## Verify the Twitter unfollow API result
 
-Poll `statusUrl` until the action becomes terminal, and store the final status, billing fields, and request identifiers.
-Use [Check Follower](/api-reference/x/check-follower) when you need current proof, or check Following to confirm the target disappeared.
-No response field says whether X sent a notification, so verify only the relationship itself.
+Poll `statusUrl` until `terminal` is `true`, then record the status and billing fields.
+Use [Check Follower](/api-reference/x/check-follower) to confirm the change; no field reports whether X sent a notification.
 
 </section>
 
@@ -584,20 +359,16 @@ No response field says whether X sent a notification, so verify only the relatio
 
 ## Choose unfollow or remove follower
 
-Unfollow stops the connected account from following the target profile.
-[Remove Follower](/api-reference/x-write/remove-follower) ends one inbound relationship.
-Use Remove Follower when someone should stop following the connected account.
+Unfollow ends an outbound follow; [Remove Follower](/api-reference/x-write/remove-follower) ends an inbound one.
 
-| Relationship action | Route                                | Credits | Effect                                                  |
-| ------------------- | ------------------------------------ | ------- | ------------------------------------------------------- |
-| Stop following      | `DELETE /x/users/{id}/follow`        | 10      | Ends the outbound follow from your connected account.   |
-| Remove a follower   | `POST /x/users/{id}/remove-follower` | 10      | Ends the inbound follow from that user to your account. |
-| Start following     | `POST /x/users/{id}/follow`          | 10      | Adds an outbound follow using a new idempotency key.    |
-| Verify status       | `GET /x/followers/check`             | 1       | Confirms whether `source` follows `target`.             |
+| Action          | Route                                | Credits | Effect                       |
+| --------------- | ------------------------------------ | ------- | ---------------------------- |
+| Stop following  | `DELETE /x/users/{id}/follow`        | 10      | Ends outbound follow.        |
+| Remove follower | `POST /x/users/{id}/remove-follower` | 10      | Ends inbound follow.         |
+| Start following | `POST /x/users/{id}/follow`          | 10      | Adds outbound follow.        |
+| Verify status   | `GET /x/followers/check`             | 1       | Checks `source` -> `target`. |
 
-Unretweet removes one repost and changes no follow relationship.
-Delete Tweet removes one post and changes no follow relationship.
-Keep these write actions in separate steps.
+Unretweet and Delete Tweet do not change follows.
 
 </section>
 
@@ -605,18 +376,18 @@ Keep these write actions in separate steps.
 
 ## Handle X (Twitter) API unfollow errors
 
-| HTTP status | Error code                   | Credits | Client action                                                          |
-| ----------- | ---------------------------- | ------- | ---------------------------------------------------------------------- |
-| `400`       | `missing_idempotency_key`    | 0       | Persist a dynamic UUID v4 `Idempotency-Key` and fix invalid input.     |
-| `401`       | `unauthenticated`            | 0       | Replace the missing or invalid Xquik API key or bearer token.          |
-| `402`       | `insufficient_credits`       | 0       | Top up credits before sending another unfollow request.                |
-| `403`       | `api_key_paused`             | 0       | Resume the API key or reconnect the acting X account on the dashboard. |
-| `404`       | `account_not_found`          | 0       | Connect the missing X account before retrying.                         |
-| `409`       | `idempotency_conflict`       | 0       | Keep the original action, or generate a fresh key for a new target.    |
-| `422`       | `x_target_not_found`         | 0       | Verify the target username or numeric ID exists on X before retrying.  |
-| `429`       | `rate_limit_exceeded`        | 0       | Honor `Retry-After` and stay within 20/minute and 400/day limits.      |
-| `500`       | `x_write_failed`             | 0       | Poll `statusUrl` and check `safeToRetry` before generating a new key.  |
-| `503`       | `write_tracking_unavailable` | 0       | Retry safely with the same persisted `Idempotency-Key`.                |
+| Status | Error code                   | Credits | Action                                                  |
+| ------ | ---------------------------- | ------- | ------------------------------------------------------- |
+| `400`  | `missing_idempotency_key`    | 0       | Persist a UUID v4 `Idempotency-Key` and fix input.      |
+| `401`  | `unauthenticated`            | 0       | Fix the API key or bearer token.                        |
+| `402`  | `insufficient_credits`       | 0       | Top up credits before retrying.                         |
+| `403`  | `api_key_paused`             | 0       | Resume the API key or reconnect the acting X account.   |
+| `404`  | `account_not_found`          | 0       | Connect the acting X account before retrying.           |
+| `409`  | `idempotency_conflict`       | 0       | Keep the original action, or generate a new key.        |
+| `422`  | `x_target_not_found`         | 0       | Verify the target username or numeric ID exists on X.   |
+| `429`  | `rate_limit_exceeded`        | 0       | Honor `Retry-After` and stay within 20/min and 400/day. |
+| `500`  | `x_write_failed`             | 0       | Poll `statusUrl` and check `safeToRetry`.               |
+| `503`  | `write_tracking_unavailable` | 0       | Retry safely with the same `Idempotency-Key`.           |
 
 </section>
 
@@ -626,33 +397,27 @@ Keep these write actions in separate steps.
 
 ### How do I unfollow someone on Twitter with an API?
 
-Approve the target user ID and connected account.
-Send this DELETE request with a persisted UUID v4 `Idempotency-Key`, then poll the returned action until terminal.
+Send `DELETE /x/users/{id}/follow` with a persisted UUID v4 `Idempotency-Key` and connected account, then poll `statusUrl` until terminal.
 
 ### Can I mass unfollow or schedule unfollow actions?
 
-Use your scheduler to queue 1 approved target per request.
-Throttle the queue to both documented limits of 20 per minute and 400 per day.
+Queue 1 approved target per call within the 20/min and 400/day limits.
 
 ### Can I unfollow someone without them knowing?
 
-Xquik cannot confirm whether X sends a notification.
-Confirm only the outbound relationship change.
+Xquik cannot confirm X notifications; verify only the relationship change.
 
 ### Do I need unfollow tools or browser extensions?
 
-No. Use any HTTP client or the cURL, TypeScript, Python, and Go examples.
-A third-party service still needs an approved connected account.
+No. Use the cURL, TypeScript, Python, or Go examples with an approved connected account.
 
 ### How do I manage several connected accounts?
 
-Repeat approval for each acting account.
-Never reuse one action ID or idempotency key across accounts.
+Approve each acting account separately and never share idempotency keys across accounts.
 
 ### How do I get an API key?
 
-Create an Xquik API key in the dashboard.
-You can also send an OAuth 2.1 bearer token.
+Create one in the dashboard, or use an OAuth 2.1 bearer token.
 
 </section>
 
@@ -660,13 +425,13 @@ You can also send an OAuth 2.1 bearer token.
 
 ## Headers
 
-| Header            | Type     | Required | Description                                                                                          |
-| ----------------- | -------- | -------- | ---------------------------------------------------------------------------------------------------- |
-| `x-api-key`       | `string` | No       | Send your Xquik API key. Generate one from the [dashboard](https://dashboard.xquik.com/en/api-keys). |
-| `Authorization`   | `string` | No       | Send `Bearer <token>` instead of `x-api-key` when using OAuth 2.1.                                   |
-| `Idempotency-Key` | `string` | Yes      | Unique key for this intended write. Reuse it only for an exact network replay.                       |
-| `Content-Type`    | `string` | Yes      | Must be `application/json`.                                                                          |
-| `Prefer`          | `string` | No       | Send `wait=<seconds>` up to 85 to wait before `202` polling.                                         |
+| Header            | Type     | Required | Description                                                                  |
+| ----------------- | -------- | -------- | ---------------------------------------------------------------------------- |
+| `x-api-key`       | `string` | No       | Xquik API key from the [dashboard](https://dashboard.xquik.com/en/api-keys). |
+| `Authorization`   | `string` | No       | `Bearer <token>` for OAuth 2.1 instead of `x-api-key`.                       |
+| `Idempotency-Key` | `string` | Yes      | Unique UUID v4 per intended write; reuse only for an exact network replay.   |
+| `Content-Type`    | `string` | Yes      | Must be `application/json`.                                                  |
+| `Prefer`          | `string` | No       | `wait=<seconds>` up to 85 before `202` polling.                              |
 
 </section>
 
@@ -674,9 +439,9 @@ You can also send an OAuth 2.1 bearer token.
 
 ## Path parameters
 
-| Path parameter | Type     | Required | Description                                                                                                                                                                                                                            |
-| -------------- | -------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`           | `string` | Yes      | User to unfollow. Send a user ID or a username with or without `@`. A URL-encoded profile URL such as `x.com/nasa` also works. An unknown username returns `422 x_target_not_found`. See [path IDs](/api-reference/overview#path-ids). |
+| Path parameter | Type     | Required | Description                                                                                                                                                             |
+| -------------- | -------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`           | `string` | Yes      | Target user ID, username, or URL-encoded profile URL (`x.com/nasa`). Unknown targets return `422 x_target_not_found`. See [path IDs](/api-reference/overview#path-ids). |
 
 </section>
 
