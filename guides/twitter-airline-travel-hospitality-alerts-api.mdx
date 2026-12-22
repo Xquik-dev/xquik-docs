@@ -1,0 +1,589 @@
+---
+title: "Twitter airline, travel, and hotel alerts API"
+sidebarTitle: "Airline and travel API"
+description: "Monitor airline delays, airport outages, and hotel disruptions on X (Twitter) with 1-second keyword alerts, geo search, AI triage, and idempotent replies."
+keywords:
+  [
+    "Twitter airline alerts API",
+    "travel disruption monitoring API",
+    "airport delay alerts Twitter",
+    "hospitality guest care API",
+    "Twitter pointRadius search",
+    "Twitter boundingBox search",
+    "X places search API",
+    "passenger support reply API",
+    "Twitter keyword alerts",
+    "flight disruption webhook",
+    "airline customer care X API",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Detect airport ground stops, flight cancellations, baggage delays, and hotel disruptions on X (Twitter) in 1 second.
+Triage stranded travelers with AI and send approval-gated passenger-care replies over one REST API.
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+PAYG starts at USD 10 for 66,666 non-expiring credits (USD 0.00015 each, versus USD 0.005/post and USD 0.010/user on official X API).
+Starter is USD 20/month (140,000 credits) and Pro is USD 99 (770,000 credits).
+Business is USD 199/month (1,670,000 credits, USD 0.000119 each), and unused subscription credits carry over.
+Active 1-second keyword monitors cost 30 credits per active monitor-hour (720/day), including stored events and webhooks.
+AI urgency classification bills 2 credits per post, and text-only replies (`POST /api/v1/x/tweets`) bill 30 credits.
+Bad input, failed calls, empty searches, and HTTP `424` unsupported geo filters cost 0 credits.
+No free tier exists on xquik.com, Apify, or RapidAPI.
+You need no X account for public reads, place lookups, geo searches, monitors, or AI triage.
+Write actions such as approved passenger replies, plus account-scoped routes, need a connected X account.
+Official X API pricing was verified on 2026-12-22 at [docs.x.com/x-api/getting-started/pricing](https://docs.x.com/x-api/getting-started/pricing). See [pricing and billing](/guides/billing).
+
+<section>
+
+## Official X API, travel suites, and Xquik endpoints compared
+
+| Travel operations step        | Official X API          | Xquik endpoint, cost, and scope                                |
+| ----------------------------- | ----------------------- | -------------------------------------------------------------- |
+| Check credit balance          | Console portal          | `GET /api/v1/account` (0 cr, Full access key)                  |
+| Register & test ops webhook   | Custom relay            | `/webhooks` + `/webhooks/{id}/test` (0 cr, `monitors`)         |
+| Watch IATA and flight codes   | Filtered stream         | `POST /api/v1/monitors/keywords` (30 cr/active hr, `monitors`) |
+| Resolve airport or city place | Separate geo quota      | `GET /api/v1/x/places/search` (1 cr/place, read or guest)      |
+| Search local disruptions      | USD 0.005/post read     | `GET /api/v1/x/tweets/search` (1 cr/post, `pointRadius`)       |
+| Legacy `geocode` guard        | Can bill broken queries | Returns HTTP `424` at 0 credits (`boundingBox`, `near`)        |
+| Score passenger urgency       | External LLM queue      | `POST /api/v1/x/analysis/classify` (2 cr/post)                 |
+| Check connected support X     | Manual console          | `GET /api/v1/x/accounts` (0 cr, Full access key)               |
+| Send approved reply & poll    | Custom retry logic      | `/x/tweets` (30 cr text, UUID key) + `/x/write-actions/{id}`   |
+
+{"\n"}
+
+`GET /api/v1/account` and `GET /api/v1/x/accounts` require a Full access API key (`403 insufficient_scope` on scoped keys).
+Use `GET /api/v1/credits` for `billing`-scoped balance checks.
+`pointRadius` takes `lon lat radius` (`-73.7781 40.6413 15mi`), `boundingBox` takes `west south east north`, and legacy `geocode` returns HTTP `424` at 0 credits.
+Read [Geolocation and places search](/guides/twitter-geolocation-places-search-api) for geo filter details.
+
+</section>
+
+<section>
+
+## Verify signed disruption webhooks before starting airport monitors
+
+Use a Full access API key for `GET /api/v1/account` and verify at least 100 credits with `BigInt()` or `int()`.
+Register the webhook, save its non-blank secret mode-0600, verify signatures with 5-minute nonce tracking, and require `success: true` from `/test`.
+Start `POST /api/v1/monitors/keywords` only after the test passes so broken receivers never start a 30-credit-per-hour monitor.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+SECRET_FILE="${TRAVEL_WEBHOOK_SECRET_FILE:-./travel-webhook.secret}"
+
+BAL=$(curl -fsS "$BASE/account" -H "x-api-key: $XQUIK_API_KEY" | jq -r '.creditInfo.balance')
+python3 -c 'import sys; assert int(sys.argv[1]) >= 100' "$BAL"
+
+WH=$(curl -fsS -X POST "$BASE/webhooks" -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+  -d '{"url":"https://ops.example.com/webhooks/travel-alerts","eventTypes":["tweet.new","tweet.media"]}')
+WH_ID=$(printf '%s' "$WH" | jq -r '.id // ""')
+WH_SECRET=$(printf '%s' "$WH" | jq -r '.secret // ""')
+[ -n "$WH_ID" ] && [ -n "${WH_SECRET//[[:space:]]/}" ] || { echo "Blank secret" >&2; exit 1; }
+(umask 077; printf '%s' "$WH_SECRET" > "$SECRET_FILE")
+chmod 600 "$SECRET_FILE"
+
+TEST=$(curl -fsS -X POST "$BASE/webhooks/$WH_ID/test" -H "x-api-key: $XQUIK_API_KEY")
+printf '%s' "$TEST" | jq -e '.success == true' >/dev/null || { echo "Webhook test failed: $TEST" >&2; exit 1; }
+
+curl -fsS -X POST "$BASE/monitors/keywords" -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"(JFK OR LHR OR ORD) (\"ground stop\" OR \"flight canceled\" OR \"baggage delay\") -filter:nativeretweets","name":"Hub disruptions","eventTypes":["tweet.new","tweet.media"]}' | jq '{id, name, isActive}'
+```
+
+```typescript TypeScript
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { chmodSync, writeFileSync } from "node:fs";
+
+const BASE = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const KEY = process.env.XQUIK_API_KEY ?? "";
+if (KEY.trim() === "") throw new Error("XQUIK_API_KEY is required");
+const seenNonces = new Map<string, number>();
+
+export function verifySig(
+  raw: Buffer,
+  ts: string,
+  nonce: string,
+  sig: string,
+  secret: string,
+): void {
+  if (secret.trim() === "") throw new Error("Blank secret");
+  if (!/^\d+$/u.test(ts) || Math.abs(Date.now() - Number(ts)) > 300_000)
+    throw new Error("Stale timestamp");
+  const exp = `sha256=${createHmac("sha256", secret).update(`${ts}.${nonce}.`).update(raw).digest("hex")}`;
+  const a = Buffer.from(exp, "utf8");
+  const b = Buffer.from(sig, "utf8");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) throw new Error("Invalid signature");
+  const now = Date.now();
+  for (const [k, expAt] of seenNonces) if (expAt <= now) seenNonces.delete(k);
+  if (seenNonces.has(nonce)) throw new Error("Replayed nonce");
+  seenNonces.set(nonce, now + 300_000);
+}
+
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    ...init,
+    headers: { "x-api-key": KEY, "Content-Type": "application/json", ...(init?.headers ?? {}) },
+  });
+  if (!res.ok) throw new Error(`HTTP ${String(res.status)} on ${path}`);
+  return (await res.json()) as T;
+}
+
+const acct = await api<{ creditInfo: { balance: string } }>("/account");
+if (BigInt(acct.creditInfo.balance) < 100n) throw new Error("Insufficient credits");
+
+const wh = await api<{ id: string; secret: string }>("/webhooks", {
+  method: "POST",
+  body: JSON.stringify({
+    url: "https://ops.example.com/webhooks/travel-alerts",
+    eventTypes: ["tweet.new", "tweet.media"],
+  }),
+});
+if (wh.secret.trim() === "") throw new Error("Blank secret");
+const secretPath = process.env.TRAVEL_WEBHOOK_SECRET_FILE ?? "./travel-webhook.secret";
+writeFileSync(secretPath, wh.secret, { mode: 0o600 });
+chmodSync(secretPath, 0o600);
+
+const test = await api<{ success: boolean; error?: string | null }>(`/webhooks/${wh.id}/test`, {
+  method: "POST",
+});
+if (test.success !== true) throw new Error(`Webhook test failed: ${test.error ?? "unknown"}`);
+
+const ts = String(Date.now());
+const nonce = "abcdef0123456789abcdef0123456789";
+const body = Buffer.from('{"eventType":"webhook.test"}', "utf8");
+verifySig(
+  body,
+  ts,
+  nonce,
+  `sha256=${createHmac("sha256", wh.secret).update(`${ts}.${nonce}.`).update(body).digest("hex")}`,
+  wh.secret,
+);
+
+const mon = await api<{ id: string }>("/monitors/keywords", {
+  method: "POST",
+  body: JSON.stringify({
+    query:
+      '(JFK OR LHR OR ORD) ("ground stop" OR "flight canceled" OR "baggage delay") -filter:nativeretweets',
+    name: "Hub disruptions",
+    eventTypes: ["tweet.new", "tweet.media"],
+  }),
+});
+process.stdout.write(`${JSON.stringify({ webhookId: wh.id, monitorId: mon.id })}\n`);
+```
+
+```python Python
+import hashlib, hmac, json, os, time, requests
+
+BASE = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+KEY = os.environ["XQUIK_API_KEY"].strip()
+if not KEY:
+    raise RuntimeError("XQUIK_API_KEY is required")
+H = {"x-api-key": KEY}
+seen_nonces: dict[str, int] = {}
+
+
+def verify_sig(raw: bytes, ts: str, nonce: str, sig: str, secret: str) -> None:
+    if not secret or not secret.strip():
+        raise ValueError("Blank secret")
+    now = int(time.time() * 1000)
+    if not ts.isdigit() or abs(now - int(ts)) > 300_000:
+        raise ValueError("Stale timestamp")
+    exp = "sha256=" + hmac.new(secret.encode(), f"{ts}.{nonce}.".encode() + raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(exp, sig):
+        raise ValueError("Invalid signature")
+    for k in [k for k, v in seen_nonces.items() if v <= now]:
+        del seen_nonces[k]
+    if nonce in seen_nonces:
+        raise ValueError("Replayed nonce")
+    seen_nonces[nonce] = now + 300_000
+
+
+acct = requests.get(f"{BASE}/account", headers=H, timeout=30)
+acct.raise_for_status()
+if int(acct.json()["creditInfo"]["balance"]) < 100:
+    raise RuntimeError("Insufficient credits")
+
+wr = requests.post(f"{BASE}/webhooks", headers=H, json={"url": "https://ops.example.com/webhooks/travel-alerts", "eventTypes": ["tweet.new", "tweet.media"]}, timeout=30)
+wr.raise_for_status()
+wh = wr.json()
+secret = str(wh.get("secret") or "")
+if not secret.strip():
+    raise RuntimeError("Blank secret")
+path = os.environ.get("TRAVEL_WEBHOOK_SECRET_FILE", "./travel-webhook.secret")
+with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+    f.write(secret)
+os.chmod(path, 0o600)
+
+tr = requests.post(f"{BASE}/webhooks/{wh['id']}/test", headers=H, timeout=30)
+tr.raise_for_status()
+if tr.json().get("success") is not True:
+    raise RuntimeError(f"Webhook test failed: {tr.json().get('error')}")
+ts, nonce, raw = str(int(time.time() * 1000)), "abcdef0123456789abcdef0123456789", b'{"eventType":"webhook.test"}'
+verify_sig(raw, ts, nonce, "sha256=" + hmac.new(secret.encode(), f"{ts}.{nonce}.".encode() + raw, hashlib.sha256).hexdigest(), secret)
+
+mon = requests.post(
+    f"{BASE}/monitors/keywords", headers=H,
+    json={"query": '(JFK OR LHR OR ORD) ("ground stop" OR "flight canceled" OR "baggage delay") -filter:nativeretweets', "name": "Hub disruptions", "eventTypes": ["tweet.new", "tweet.media"]},
+    timeout=30,
+)
+mon.raise_for_status()
+print(json.dumps({"webhook_id": wh["id"], "monitor_id": mon.json()["id"]}))
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Locate regional disruptions with geo search and triage urgency with AI
+
+Resolve X place IDs with `GET /api/v1/x/places/search`, query local disruptions with `pointRadius` and `boundingBox`, and score urgency with `POST /api/v1/x/analysis/classify`.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+
+PLACE_ID=$(curl -fsS -G "$BASE/x/places/search" -H "x-api-key: $XQUIK_API_KEY" --data-urlencode "q=Queens" --data-urlencode "limit=3" | jq -r '.places[0].id // ""')
+
+curl -fsS -G "$BASE/x/tweets/search" -H "x-api-key: $XQUIK_API_KEY" \
+  --data-urlencode "q=(JFK OR terminal OR tarmac) (delay OR stranded)" \
+  --data-urlencode "pointRadius=-73.7781 40.6413 15mi" --data-urlencode "retweets=exclude" \
+  --data-urlencode "queryType=Latest" --data-urlencode "limit=25" | jq --arg place "$PLACE_ID" '{placeId: $place, radiusMatches: (.tweets | length)}'
+
+curl -fsS -G "$BASE/x/tweets/search" -H "x-api-key: $XQUIK_API_KEY" \
+  --data-urlencode "q=(hotel OR lobby) (outage OR evacuation)" \
+  --data-urlencode "boundingBox=-74.05 40.55 -73.70 40.85" \
+  --data-urlencode "mediaType=videos" --data-urlencode "retweets=exclude" --data-urlencode "limit=25" | jq '{boxVideos: (.tweets | length)}'
+
+curl -fsS -X POST "$BASE/x/analysis/classify" -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"(JFK OR LHR) (stranded OR canceled OR \"lost bag\") lang:en -filter:nativeretweets","limit":20,"analysis":{"questions":[{"id":"issue","type":"choice","version":"1","instructions":"Travel disruption category.","categories":{"flight_cancel":"Canceled flight.","baggage":"Lost luggage.","hotel":"Hotel outage.","chatter":"General mention."}},{"id":"urgency","type":"score","version":"1","instructions":"Care urgency.","levels":["Low.","Same-day.","Stranded now."]},{"id":"stranded","type":"probability","version":"1","instructions":"Author stranded now?"}]}}' \
+  | jq '{escalate: [.results[] | select(.answers.urgency >= 2 and .answers.stranded >= 0.7) | .tweet.id]}'
+```
+
+```typescript TypeScript
+const BASE = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const KEY = process.env.XQUIK_API_KEY ?? "";
+if (KEY.trim() === "") throw new Error("XQUIK_API_KEY is required");
+
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    ...init,
+    headers: { "x-api-key": KEY, "Content-Type": "application/json", ...(init?.headers ?? {}) },
+  });
+  if (!res.ok) throw new Error(`HTTP ${String(res.status)} on ${path}`);
+  return (await res.json()) as T;
+}
+
+const places = await api<{ places: Array<{ id: string }> }>(
+  `/x/places/search?${new URLSearchParams({ q: "Queens", limit: "3" })}`,
+);
+const rad = await api<{ tweets: Array<{ id: string }> }>(
+  `/x/tweets/search?${new URLSearchParams({ q: "(JFK OR terminal) (delay OR stranded)", pointRadius: "-73.7781 40.6413 15mi", retweets: "exclude", queryType: "Latest", limit: "25" })}`,
+);
+const box = await api<{ tweets: Array<{ id: string }> }>(
+  `/x/tweets/search?${new URLSearchParams({ q: "(hotel OR lobby) (outage OR evacuation)", boundingBox: "-74.05 40.55 -73.70 40.85", mediaType: "videos", retweets: "exclude", limit: "25" })}`,
+);
+const triage = await api<{ results: Array<{ answers: { urgency: number; stranded: number } }> }>(
+  "/x/analysis/classify",
+  {
+    method: "POST",
+    body: JSON.stringify({
+      query: '(JFK OR LHR) (stranded OR canceled OR "lost bag") lang:en -filter:nativeretweets',
+      limit: 20,
+      analysis: {
+        questions: [
+          {
+            id: "issue",
+            type: "choice",
+            version: "1",
+            instructions: "Travel disruption category.",
+            categories: {
+              flight_cancel: "Canceled flight.",
+              baggage: "Lost luggage.",
+              hotel: "Hotel outage.",
+              chatter: "General mention.",
+            },
+          },
+          {
+            id: "urgency",
+            type: "score",
+            version: "1",
+            instructions: "Care urgency.",
+            levels: ["Low.", "Same-day.", "Stranded now."],
+          },
+          {
+            id: "stranded",
+            type: "probability",
+            version: "1",
+            instructions: "Author stranded now?",
+          },
+        ],
+      },
+    }),
+  },
+);
+process.stdout.write(
+  `${JSON.stringify({ placeId: places.places[0]?.id ?? null, rad: rad.tweets.length, box: box.tweets.length, escalate: triage.results.filter((r) => r.answers.urgency >= 2 && r.answers.stranded >= 0.7).length })}\n`,
+);
+```
+
+```python Python
+import json, os, requests
+
+BASE = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+KEY = os.environ["XQUIK_API_KEY"].strip()
+if not KEY:
+    raise RuntimeError("XQUIK_API_KEY is required")
+H = {"x-api-key": KEY}
+
+pl = requests.get(f"{BASE}/x/places/search", params={"q": "Queens", "limit": 3}, headers=H, timeout=30)
+pl.raise_for_status()
+places = pl.json()["places"]
+rad = requests.get(f"{BASE}/x/tweets/search", params={"q": "(JFK OR terminal) (delay OR stranded)", "pointRadius": "-73.7781 40.6413 15mi", "retweets": "exclude", "queryType": "Latest", "limit": 25}, headers=H, timeout=30)
+rad.raise_for_status()
+box = requests.get(f"{BASE}/x/tweets/search", params={"q": "(hotel OR lobby) (outage OR evacuation)", "boundingBox": "-74.05 40.55 -73.70 40.85", "mediaType": "videos", "retweets": "exclude", "limit": 25}, headers=H, timeout=30)
+box.raise_for_status()
+cr = requests.post(
+    f"{BASE}/x/analysis/classify", headers=H, timeout=120,
+    json={"query": '(JFK OR LHR) (stranded OR canceled OR "lost bag") lang:en -filter:nativeretweets', "limit": 20, "analysis": {"questions": [{"id": "issue", "type": "choice", "version": "1", "instructions": "Travel disruption category.", "categories": {"flight_cancel": "Canceled flight.", "baggage": "Lost luggage.", "hotel": "Hotel outage.", "chatter": "General mention."}}, {"id": "urgency", "type": "score", "version": "1", "instructions": "Care urgency.", "levels": ["Low.", "Same-day.", "Stranded now."]}, {"id": "stranded", "type": "probability", "version": "1", "instructions": "Author stranded now?"}]}},
+)
+cr.raise_for_status()
+esc = [r for r in cr.json()["results"] if r["answers"]["urgency"] >= 2 and r["answers"]["stranded"] >= 0.7]
+print(json.dumps({"place_id": places[0]["id"] if places else None, "rad": len(rad.json()["tweets"]), "box": len(box.json()["tweets"]), "escalate": len(esc)}))
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Send approval-gated idempotent passenger-care replies
+
+Require explicit `REPLY_APPROVED=true` and `TARGET_TWEET_ID` before sending any reply.
+Use a Full access API key for `GET /api/v1/x/accounts` and pick a sender whose `status` is `"active"` and `health` is `"healthy"`.
+Save 1 UUID v4 `Idempotency-Key` before calling `POST /api/v1/x/tweets`, and wait `pollAfterMs` while polling.
+Delete the key file after a terminal result, and exit non-zero on failure.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+[ "${REPLY_APPROVED:-false}" = "true" ] || { echo "Set REPLY_APPROVED=true" >&2; exit 1; }
+TARGET_ID="${TARGET_TWEET_ID:-}"
+[ -n "${TARGET_ID//[[:space:]]/}" ] || { echo "Set TARGET_TWEET_ID" >&2; exit 1; }
+
+HANDLE=$(curl -fsS "$BASE/x/accounts?limit=50" -H "x-api-key: $XQUIK_API_KEY" \
+  | jq -r '.accounts[] | select(.status == "active" and .health == "healthy") | .xUsername' | head -n 1)
+[ -n "$HANDLE" ] || { echo "No healthy active X account" >&2; exit 1; }
+
+KEY_FILE="${REPLY_IDEM_KEY_FILE:-./reply-$TARGET_ID.idem-key}"
+if [ -s "$KEY_FILE" ]; then IDEM=$(tr -d '\r\n' < "$KEY_FILE"); else
+  IDEM=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  (umask 077; printf '%s' "$IDEM" > "$KEY_FILE")
+fi
+
+RAW=$(curl -sS -w '\n%{http_code}' -X POST "$BASE/x/tweets" -H "x-api-key: $XQUIK_API_KEY" -H "Idempotency-Key: $IDEM" -H "Content-Type: application/json" \
+  -d "$(jq -n --arg a "$HANDLE" --arg r "$TARGET_ID" '{account:$a, reply_to_tweet_id:$r, text:"We see the JFK delay. Share your booking code in our secure support portal for fast rebooking."}')")
+CODE="${RAW##*$'\n'}"
+RES="${RAW%$'\n'*}"
+if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then
+  if printf '%s' "$RES" | jq -e '.terminal == true or .nextAction.requiresNewIdempotencyKey == true' >/dev/null 2>&1; then
+    rm -f "$KEY_FILE"
+  fi
+  echo "Post HTTP $CODE: $RES" >&2
+  exit 1
+fi
+
+ACTION_ID=$(printf '%s' "$RES" | jq -r '.id')
+while [ "$(printf '%s' "$RES" | jq -r '.terminal')" != "true" ]; do
+  MS=$(printf '%s' "$RES" | jq -r '.pollAfterMs // 2000')
+  python3 -c 'import sys,time; time.sleep(max(int(sys.argv[1]), 1)/1000)' "$MS"
+  RES=$(curl -fsS "$BASE/x/write-actions/$ACTION_ID" -H "x-api-key: $XQUIK_API_KEY")
+done
+rm -f "$KEY_FILE"
+[ "$(printf '%s' "$RES" | jq -r '.status')" = "success" ] || { echo "Reply failed: $RES" >&2; exit 1; }
+printf '%s\n' "$RES" | jq '{id, status, tweetId: (.result.id // .tweetId)}'
+```
+
+```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+interface WriteAction {
+  id: string;
+  status: string;
+  terminal: boolean;
+  pollAfterMs?: number | null;
+  tweetId?: string;
+  result?: { id?: string };
+}
+
+const BASE = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const KEY = process.env.XQUIK_API_KEY ?? "";
+if (KEY.trim() === "") throw new Error("XQUIK_API_KEY is required");
+if (process.env.REPLY_APPROVED !== "true") throw new Error("Set REPLY_APPROVED=true");
+const targetId = (process.env.TARGET_TWEET_ID ?? "").trim();
+if (targetId === "") throw new Error("TARGET_TWEET_ID is required");
+
+const ar = await fetch(`${BASE}/x/accounts?limit=50`, { headers: { "x-api-key": KEY } });
+if (!ar.ok) throw new Error(`Accounts HTTP ${String(ar.status)}`);
+const { accounts } = (await ar.json()) as {
+  accounts: Array<{ xUsername: string; status: string; health: string }>;
+};
+const sender = accounts.find((a) => a.status === "active" && a.health === "healthy");
+if (!sender) throw new Error("No healthy active X account");
+
+const keyFile = process.env.REPLY_IDEM_KEY_FILE ?? `./reply-${targetId}.idem-key`;
+let idem = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+if (idem === "") {
+  idem = randomUUID();
+  writeFileSync(keyFile, `${idem}\n`, { mode: 0o600 });
+  chmodSync(keyFile, 0o600);
+}
+
+const pr = await fetch(`${BASE}/x/tweets`, {
+  method: "POST",
+  headers: { "x-api-key": KEY, "Idempotency-Key": idem, "Content-Type": "application/json" },
+  body: JSON.stringify({
+    account: sender.xUsername,
+    reply_to_tweet_id: targetId,
+    text: "We see the JFK delay. Share your booking code in our secure support portal for fast rebooking.",
+  }),
+});
+const raw = await pr.text();
+let body: Partial<WriteAction> & { nextAction?: { requiresNewIdempotencyKey?: boolean } } = {};
+try {
+  body = JSON.parse(raw) as typeof body;
+} catch {
+  body = {};
+}
+if (!pr.ok) {
+  if (body.terminal === true || body.nextAction?.requiresNewIdempotencyKey === true) {
+    rmSync(keyFile, { force: true });
+  }
+  throw new Error(`Post HTTP ${String(pr.status)}: ${raw}`);
+}
+let action = body as WriteAction;
+
+while (!action.terminal) {
+  await new Promise((r) =>
+    setTimeout(r, action.pollAfterMs && action.pollAfterMs > 0 ? action.pollAfterMs : 2000),
+  );
+  const sr = await fetch(`${BASE}/x/write-actions/${action.id}`, { headers: { "x-api-key": KEY } });
+  if (!sr.ok) throw new Error(`Poll HTTP ${String(sr.status)}`);
+  action = (await sr.json()) as WriteAction;
+}
+rmSync(keyFile, { force: true });
+if (action.status !== "success") throw new Error(`Reply ended with status ${action.status}`);
+process.stdout.write(
+  `${JSON.stringify({ id: action.id, status: action.status, tweetId: action.result?.id ?? action.tweetId ?? null })}\n`,
+);
+```
+
+```python Python
+import json, os, pathlib, time, uuid, requests
+
+BASE = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+KEY = os.environ["XQUIK_API_KEY"].strip()
+if not KEY:
+    raise RuntimeError("XQUIK_API_KEY is required")
+if os.environ.get("REPLY_APPROVED", "false").lower() != "true":
+    raise RuntimeError("Set REPLY_APPROVED=true")
+target_id = os.environ.get("TARGET_TWEET_ID", "").strip()
+if not target_id:
+    raise RuntimeError("TARGET_TWEET_ID is required")
+H = {"x-api-key": KEY}
+
+ar = requests.get(f"{BASE}/x/accounts", params={"limit": 50}, headers=H, timeout=30)
+ar.raise_for_status()
+ready = [a for a in ar.json()["accounts"] if a.get("status") == "active" and a.get("health") == "healthy"]
+if not ready:
+    raise RuntimeError("No healthy active X account")
+
+key_path = pathlib.Path(os.environ.get("REPLY_IDEM_KEY_FILE", f"./reply-{target_id}.idem-key"))
+idem = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else ""
+if not idem:
+    idem = str(uuid.uuid4())
+    with os.fdopen(os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        f.write(f"{idem}\n")
+    os.chmod(key_path, 0o600)
+
+pr = requests.post(
+    f"{BASE}/x/tweets", headers={**H, "Idempotency-Key": idem}, timeout=30,
+    json={"account": ready[0]["xUsername"], "reply_to_tweet_id": target_id, "text": "We see the JFK delay. Share your booking code in our secure support portal for fast rebooking."},
+)
+try:
+    body = pr.json()
+except ValueError:
+    body = {}
+if not pr.ok:
+    if body.get("terminal") is True or (body.get("nextAction") or {}).get("requiresNewIdempotencyKey") is True:
+        key_path.unlink(missing_ok=True)
+    pr.raise_for_status()
+action = body
+
+while not action.get("terminal", False):
+    time.sleep(max(action.get("pollAfterMs") or 2000, 1) / 1000)
+    sr = requests.get(f"{BASE}/x/write-actions/{action['id']}", headers=H, timeout=30)
+    sr.raise_for_status()
+    action = sr.json()
+
+key_path.unlink(missing_ok=True)
+if action.get("status") != "success":
+    raise RuntimeError(f"Reply ended with status {action.get('status')}")
+print(json.dumps({"id": action["id"], "status": action["status"], "tweet_id": (action.get("result") or {}).get("id") or action.get("tweetId")}))
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Never ask travelers to post booking codes publicly on X.
+Direct stranded travelers to your support portal and keep replies behind supervisor approval.
+Read [Create tweet](/api-reference/x-write/create-tweet) and [Error handling and idempotency](/guides/twitter-api-error-handling-idempotency) for retry recovery.
+
+</section>
+
+<section>
+
+## Cost sizing and FAQ
+
+Running 6 active monitors for 24 hours uses 4,320 credits a day.
+Adding 1,000 geo posts (1,000 credits), 300 AI checks (600 credits), and 40 replies (1,200 credits) totals 7,120 credits.
+That costs USD 1.07 PAYG or USD 0.85 Business.
+Connect an airline or hotel X account on [Xquik X accounts](https://dashboard.xquik.com/en/x-accounts) for write actions and account-scoped routes.
+Use a [guest wallet](/guides/guest-wallets) across 93 paid-read routes for accountless disruption searches.
+
+### Do airport monitors and geo searches require a connected X account?
+
+No. Public reads, place lookups, `pointRadius` or `boundingBox` search, monitors, and AI classification need no X account.
+Write actions such as approved passenger replies, plus account-scoped routes, need a connected X account.
+
+### Why does Xquik return HTTP `424` for `geocode` and `within` parameters?
+
+Modern X search drops legacy `geocode` and `within` filters, so Xquik returns HTTP `424` at 0 credits.
+Switch to `pointRadius` (`lon lat radius`), `boundingBox` (`west south east north`), `near`, or `place`.
+
+### How should I manage `Idempotency-Key` values and reply costs?
+
+Save 1 fresh UUID v4 per reply alongside your ticket ID and reuse it only on retries.
+Text-only replies cost 30 credits (USD 0.0045 PAYG or USD 0.0036 Business), plus 2 credits per started MB for attached media.
+
+## Next steps
+
+- Read [Geolocation search guide](/guides/twitter-geolocation-places-search-api) for `pointRadius`, `boundingBox`, `placeCountry`, and `GET /api/v1/x/places/search`.
+- Read [Create tweet reference](/api-reference/x-write/create-tweet) for `reply_to_tweet_id`, `Idempotency-Key`, and write confirmation polling.
+- Read [List X accounts reference](/api-reference/x-accounts/list) to check connected account `status` and `health` before posting replies.
+- Read [Customer support triage guide](/guides/twitter-customer-support-helpdesk-api) to connect X mentions, AI routing, and helpdesk ticket queues.
+
+</section>
