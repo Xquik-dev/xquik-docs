@@ -292,6 +292,7 @@ Remove the saved key file once the job reaches `completed`, `failed`, or `cancel
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 BASE="${XQUIK_BASE_URL:-https://xquik.com}"
 curl -fsS -X POST "$BASE/api/v1/monitors/keywords" -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" \
   -d '{"query":"#DevSummit2026 -filter:nativeretweets","name":"DevSummit 2026 live wall","eventTypes":["tweet.new","tweet.media","tweet.quote"]}' \
@@ -302,14 +303,26 @@ curl -fsS -X POST "$BASE/api/v1/monitors" -H "x-api-key: ${XQUIK_API_KEY}" -H "C
   | jq '{id, username, xUserId, isActive}'
 
 KEY_FILE="social-wall-archive.idempotency-key"
-if [ -s "$KEY_FILE" ]; then EXPORT_KEY=$(cat "$KEY_FILE"); else EXPORT_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())'); (umask 077 && printf '%s\n' "$EXPORT_KEY" > "${KEY_FILE}.tmp" && mv "${KEY_FILE}.tmp" "$KEY_FILE"); fi
+if [ -s "$KEY_FILE" ]; then
+  EXPORT_KEY=$(cat "$KEY_FILE")
+else
+  EXPORT_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  (
+    umask 077
+    printf '%s\n' "$EXPORT_KEY" > "${KEY_FILE}.tmp"
+    mv "${KEY_FILE}.tmp" "$KEY_FILE"
+  )
+fi
 JOB_ID=$(curl -fsS -X POST "$BASE/api/v1/extractions" -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" -H "Idempotency-Key: $EXPORT_KEY" \
-  -d '{"toolType":"tweet_search_extractor","searchQuery":"#DevSummit2026 -filter:nativeretweets","resultsLimit":2000}' | jq -r '.id')
+  -d '{"toolType":"tweet_search_extractor","searchQuery":"#DevSummit2026 -filter:nativeretweets","resultsLimit":2000}' | jq -r '.id // empty')
+[ -n "$JOB_ID" ] || { echo "Missing extraction job ID." >&2; exit 1; }
 while :; do
-  STATUS=$(curl -fsS "$BASE/api/v1/extractions/$JOB_ID?wait=10&limit=1&outputMode=compact" -H "x-api-key: ${XQUIK_API_KEY}" | jq -r '.job.status')
+  STATUS=$(curl -fsS "$BASE/api/v1/extractions/$JOB_ID?wait=10&limit=1&outputMode=compact" -H "x-api-key: ${XQUIK_API_KEY}" | jq -r '.job.status // empty')
+  [ -n "$STATUS" ] || { echo "Missing extraction status." >&2; exit 1; }
   case "$STATUS" in completed|failed|canceled) rm -f "$KEY_FILE"; break ;; esac
 done
 printf '{"id":"%s","status":"%s"}\n' "$JOB_ID" "$STATUS"
+[ "$STATUS" = "completed" ] || exit 1
 ```
 
 ```ts TypeScript
@@ -382,18 +395,20 @@ while (!terminalStatuses.has(extractionStatus)) {
   const polled = await pollRes.json();
   if (!pollRes.ok) throw new Error(JSON.stringify(polled));
   extractionStatus = String(polled.job?.status ?? "");
+  if (!extractionStatus) throw new Error("Missing extraction status");
 }
-fs.rmSync(keyFile, { force: true });
+if (extractionStatus !== "completed") {
+  fs.rmSync(keyFile, { force: true });
+  throw new Error(`Extraction ${job.id} ended with status ${extractionStatus}`);
+}
 
-let exportBytes = 0;
-if (extractionStatus === "completed") {
-  const fileRes = await fetch(
-    `${base}/api/v1/extractions/${encodeURIComponent(job.id)}/export?format=xlsx`,
-    { headers: { "x-api-key": headers["x-api-key"] } },
-  );
-  if (!fileRes.ok) throw new Error(`Export failed with HTTP ${fileRes.status}`);
-  exportBytes = (await fileRes.arrayBuffer()).byteLength;
-}
+const fileRes = await fetch(
+  `${base}/api/v1/extractions/${encodeURIComponent(job.id)}/export?format=xlsx`,
+  { headers: { "x-api-key": headers["x-api-key"] } },
+);
+if (!fileRes.ok) throw new Error(`Export failed with HTTP ${fileRes.status}`);
+const exportBytes = (await fileRes.arrayBuffer()).byteLength;
+fs.rmSync(keyFile, { force: true });
 process.stdout.write(
   `${JSON.stringify({ keywordMonitorId: kwMonitor.id, speakerMonitorId: speakerMonitor.id, extractionStatus, exportBytes })}\n`,
 );
@@ -441,15 +456,19 @@ status = ""
 while status not in terminal_statuses:
     poll_res = requests.get(f"{base}/api/v1/extractions/{job['id']}", params={"wait": 10, "limit": 1, "outputMode": "compact"}, headers=headers, timeout=30)
     poll_res.raise_for_status()
-    status = poll_res.json()["job"]["status"]
+    status = poll_res.json().get("job", {}).get("status", "")
+    if not status:
+        raise SystemExit("Missing extraction status")
+if status != "completed":
+    if os.path.exists(key_file):
+        os.remove(key_file)
+    raise SystemExit(f"Extraction {job['id']} ended with status {status}")
+
+file_res = requests.get(f"{base}/api/v1/extractions/{job['id']}/export", params={"format": "xlsx"}, headers={"x-api-key": headers["x-api-key"]}, timeout=60)
+file_res.raise_for_status()
+export_bytes = len(file_res.content)
 if os.path.exists(key_file):
     os.remove(key_file)
-
-export_bytes = 0
-if status == "completed":
-    file_res = requests.get(f"{base}/api/v1/extractions/{job['id']}/export", params={"format": "xlsx"}, headers={"x-api-key": headers["x-api-key"]}, timeout=60)
-    file_res.raise_for_status()
-    export_bytes = len(file_res.content)
 
 print(json.dumps({"keyword_monitor_id": kw_monitor["id"], "speaker_monitor_id": speaker_monitor["id"], "extraction_status": status, "export_bytes": export_bytes}))
 ```
