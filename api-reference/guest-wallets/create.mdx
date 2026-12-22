@@ -47,11 +47,23 @@ Ask the user to confirm the amount before calling this endpoint. Give the return
 <CodeGroup>
 
 ```bash cURL
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-response=$(curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+KEY_FILE="${XQUIK_GUEST_KEY_FILE:-.xquik-guest-wallet.key}"
+if [ ! -s "$KEY_FILE" ]; then
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
+fi
+idempotency_key=$(cat "$KEY_FILE")
+TMP_BODY=$(mktemp)
+trap 'rm -f "$TMP_BODY"' EXIT
+HTTP_CODE=$(curl -sS -o "$TMP_BODY" -w "%{http_code}" -X POST "$BASE_URL/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}')
+if [ "$HTTP_CODE" -ge 400 ]; then
+  cat "$TMP_BODY" >&2
+  exit 1
+fi
+response=$(cat "$TMP_BODY")
 api_key=$(jq -r '.api_key' <<<"$response")
 checkout_url=$(jq -r '.checkout_url' <<<"$response")
 wallet_id=$(jq -r '.wallet_id' <<<"$response")
@@ -61,9 +73,17 @@ printf 'Created guest wallet %s. Open %s\n' "$wallet_id" "$checkout_url"
 
 ```javascript Node.js
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
-const idempotencyKey = randomUUID();
-const response = await fetch("https://xquik.com/api/v1/guest-wallets", {
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+const keyFile = process.env.XQUIK_GUEST_KEY_FILE ?? ".xquik-guest-wallet-node.key";
+let idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+if (!idempotencyKey) {
+  idempotencyKey = randomUUID();
+  writeFileSync(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+}
+
+const response = await fetch(`${baseUrl}/api/v1/guest-wallets`, {
   method: "POST",
   headers: {
     "Content-Type": "application/json",
@@ -90,12 +110,22 @@ process.stdout.write(
 
 ```python Python
 import json
+import os
 from uuid import uuid4
 import requests
 
-idempotency_key = str(uuid4())
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+key_file = os.environ.get("XQUIK_GUEST_KEY_FILE", ".xquik-guest-wallet-py.key")
+if os.path.exists(key_file) and os.path.getsize(key_file) > 0:
+    with open(key_file, encoding="utf-8") as fh:
+        idempotency_key = fh.read().strip()
+else:
+    idempotency_key = str(uuid4())
+    with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+        fh.write(f"{idempotency_key}\n")
+
 response = requests.post(
-    "https://xquik.com/api/v1/guest-wallets",
+    f"{base_url}/api/v1/guest-wallets",
     headers={"Idempotency-Key": idempotency_key},
     json={"amount_minor": 1000, "currency": "usd"},
     timeout=30,
@@ -128,6 +158,7 @@ import (
   "log"
   "net/http"
   "os"
+  "strings"
 )
 
 type GuestWalletCreated struct {
@@ -150,9 +181,25 @@ func newUUIDv4() (string, error) {
 }
 
 func main() {
-  idempotencyKey, err := newUUIDv4()
-  if err != nil {
-    log.Fatal(err)
+  baseURL := os.Getenv("XQUIK_BASE_URL")
+  if baseURL == "" {
+    baseURL = "https://xquik.com"
+  }
+  keyFile := os.Getenv("XQUIK_GUEST_KEY_FILE")
+  if keyFile == "" {
+    keyFile = ".xquik-guest-wallet-go.key"
+  }
+  raw, _ := os.ReadFile(keyFile)
+  idempotencyKey := strings.TrimSpace(string(raw))
+  if idempotencyKey == "" {
+    var err error
+    idempotencyKey, err = newUUIDv4()
+    if err != nil {
+      log.Fatal(err)
+    }
+    if err := os.WriteFile(keyFile, []byte(idempotencyKey+"\n"), 0o600); err != nil {
+      log.Fatal(err)
+    }
   }
   body, err := json.Marshal(map[string]any{
     "amount_minor": 1000,
@@ -162,7 +209,7 @@ func main() {
     log.Fatal(err)
   }
 
-  req, err := http.NewRequest("POST", "https://xquik.com/api/v1/guest-wallets", bytes.NewReader(body))
+  req, err := http.NewRequest("POST", baseURL+"/api/v1/guest-wallets", bytes.NewReader(body))
   if err != nil {
     log.Fatal(err)
   }
@@ -234,6 +281,25 @@ Use this recovery table for creation and replay errors.
 | `413` or `415`                 | Body too large or missing `application/json` header | Send compact JSON with `Content-Type: application/json`.        |
 | `423 guest_wallet_unavailable` | Wallet cannot accept a new checkout                 | Stop automatic retries and create a new wallet after approval.  |
 | `429` or `503`                 | Rate limit reached or checkout provider busy        | Wait for `Retry-After` and replay with the same key.            |
+
+</section>
+
+<section>
+
+## Persist idempotency keys and recover after network drops
+
+Save the UUID v4 `Idempotency-Key` to a mode `0600` file or secret store before sending `POST`.
+Keep that key even after `201` because an exact replay returns the same `api_key`, `wallet_id`, and `checkout_url` with `Idempotent-Replayed: true`.
+
+{"\n"}
+
+Keep these operational boundaries in your agent or backend integration.
+
+- Never pipe the full response to stdout, chat messages, or shared logs.
+- Parse `credits` as a 64-bit integer (`BigInt` in JavaScript, `int` in Python, `math/big` in Go) rather than a floating-point number.
+- Poll `status_url` with `Authorization: Bearer <api_key>` every `poll_after_seconds` (2 seconds) until `latest_purchase.status` changes from `pending`.
+- Stop calling `POST /api/v1/guest-wallets` after `409 idempotency_conflict` or `410 checkout_unavailable` until the user confirms a fresh checkout.
+- Keep `Cache-Control: no-store, private` intact across internal proxies so no CDN or cache stores the secret-bearing payload.
 
 </section>
 

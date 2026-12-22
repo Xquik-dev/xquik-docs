@@ -39,8 +39,8 @@ Official X API v2 bills USD 5.00 per 1,000 post reads and USD 10.00 per 1,000 us
 Generating tweet drafts with `POST /api/v1/compose` costs 1 credit if drafts return and 0 credits if none return.
 Planning, scoring, saving private drafts with `POST /api/v1/drafts`, empty searches, and failed calls cost 0 credits.
 Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
-Public reads, searches, exports, and monitors run on Xquik's infrastructure without any connected X account.
-Write actions and account-scoped routes require a connected X account.
+Public reads, searches, exports, and monitors run on Xquik's own infrastructure and need only an API key.
+Connected X accounts serve only posting and write actions.
 
 <Info>
 
@@ -224,7 +224,7 @@ import os
 import httpx
 from anthropic import Anthropic
 
-BASE_URL = "https://xquik.com/api/v1"
+BASE_URL = f"{os.environ.get('XQUIK_BASE_URL', 'https://xquik.com')}/api/v1"
 XQUIK_HEADERS = {"x-api-key": os.environ["XQUIK_API_KEY"]}
 anthropic_client = Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
 
@@ -277,7 +277,23 @@ TOOLS = [
             "required": ["text"],
         },
     },
+    {
+        "name": "delete_private_draft",
+        "description": "Delete a discarded draft by ID (returns HTTP 204 No Content at 0 credits).",
+        "input_schema": {
+            "type": "object",
+            "properties": {"draft_id": {"type": "string"}},
+            "required": ["draft_id"],
+        },
+    },
 ]
+
+def assert_min_credits(min_credits: int) -> None:
+    with httpx.Client(timeout=30.0, headers=XQUIK_HEADERS) as http:
+        res = http.get(f"{BASE_URL}/credits")
+        res.raise_for_status()
+        if int(res.json()["balance"]) < min_credits:
+            raise RuntimeError(f"Need at least {min_credits} credits.")
 
 def run_tool(name: str, tool_input: dict) -> dict:
     with httpx.Client(timeout=30.0, headers=XQUIK_HEADERS) as http:
@@ -333,9 +349,16 @@ def run_tool(name: str, tool_input: dict) -> dict:
             res = http.post(f"{BASE_URL}/drafts", json=tool_input)
             res.raise_for_status()
             return res.json()
+        if name == "delete_private_draft":
+            res = http.delete(f"{BASE_URL}/drafts/{tool_input['draft_id']}")
+            res.raise_for_status()
+            if res.status_code == 204:
+                return {"deleted": True}
+            return res.json()
     raise ValueError(f"Unsupported tool: {name}")
 
 def run_claude_research(prompt: str) -> str:
+    assert_min_credits(20)
     messages: list[dict] = [{"role": "user", "content": prompt}]
     for _ in range(6):
         response = anthropic_client.messages.create(
@@ -377,7 +400,7 @@ print(
 ```typescript TypeScript native tool_use loop
 import Anthropic from "@anthropic-ai/sdk";
 
-const BASE_URL = "https://xquik.com/api/v1";
+const BASE_URL = `${process.env.XQUIK_BASE_URL ?? "https://xquik.com"}/api/v1`;
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
 async function xquikFetch(path: string, init?: RequestInit): Promise<unknown> {
@@ -396,7 +419,17 @@ async function xquikFetch(path: string, init?: RequestInit): Promise<unknown> {
   if (!response.ok) {
     throw new Error(`Xquik HTTP ${response.status}`);
   }
+  if (response.status === 204) {
+    return { deleted: true };
+  }
   return response.json();
+}
+
+async function assertMinCredits(minCredits: bigint): Promise<void> {
+  const credits = (await xquikFetch("/credits")) as { balance: string };
+  if (BigInt(credits.balance) < minCredits) {
+    throw new Error(`Insufficient balance (${credits.balance}) for Claude tool loop.`);
+  }
 }
 
 const tools: Anthropic.Tool[] = [
@@ -425,9 +458,19 @@ const tools: Anthropic.Tool[] = [
       required: ["text"],
     },
   },
+  {
+    name: "delete_private_draft",
+    description: "Delete a discarded draft by ID (returns HTTP 204 No Content at 0 credits).",
+    input_schema: {
+      type: "object",
+      properties: { draft_id: { type: "string" } },
+      required: ["draft_id"],
+    },
+  },
 ];
 
 async function runWorkflow(prompt: string): Promise<void> {
+  await assertMinCredits(20n);
   const messages: Anthropic.MessageParam[] = [{ role: "user", content: prompt }];
 
   for (let step = 0; step < 5; step += 1) {
@@ -449,15 +492,21 @@ async function runWorkflow(prompt: string): Promise<void> {
     for (const block of response.content) {
       if (block.type !== "tool_use") continue;
       const input = block.input as Record<string, string | number>;
-      const result =
-        block.name === "search_tweets"
-          ? await xquikFetch(
-              `/x/tweets/search?q=${encodeURIComponent(String(input.query))}&limit=${Math.min(Number(input.limit ?? 10), 20)}`,
-            )
-          : await xquikFetch("/drafts", {
-              method: "POST",
-              body: JSON.stringify(input),
-            });
+      let result: unknown;
+      if (block.name === "search_tweets") {
+        result = await xquikFetch(
+          `/x/tweets/search?q=${encodeURIComponent(String(input.query))}&limit=${Math.min(Number(input.limit ?? 10), 20)}`,
+        );
+      } else if (block.name === "delete_private_draft") {
+        result = await xquikFetch(`/drafts/${encodeURIComponent(String(input.draft_id))}`, {
+          method: "DELETE",
+        });
+      } else {
+        result = await xquikFetch("/drafts", {
+          method: "POST",
+          body: JSON.stringify(input),
+        });
+      }
       toolResults.push({
         type: "tool_result",
         tool_use_id: block.id,
@@ -469,7 +518,10 @@ async function runWorkflow(prompt: string): Promise<void> {
 }
 
 runWorkflow("Search 10 tweets on Rust async runtimes and save one draft summary.").catch(
-  console.error,
+  (error) => {
+    console.error(error);
+    process.exit(1);
+  },
 );
 ```
 
@@ -477,9 +529,10 @@ runWorkflow("Search 10 tweets on Rust async runtimes and save one draft summary.
 
 {"\n"}
 
-Notice that `POST /api/v1/drafts` has no idempotency key.
+Notice that `POST /api/v1/drafts` has no idempotency key and returns ISO 8601 `createdAt`, while `DELETE /api/v1/drafts/{id}` returns `204 No Content` with an empty body.
+Tweet reads (`GET /api/v1/x/tweets/{id}` and `/search`) return X's native `createdAt` string (`Wed Oct 10 20:19:24 +0000 2018`).
 Store the returned draft `id` after every `201` response, and call `GET /api/v1/drafts` to reconcile before retrying after a network timeout.
-Publish approved copy only after human review through `POST /api/v1/x/tweets` with a saved UUID v4 `Idempotency-Key`.
+Publish approved copy only after human review through `POST /api/v1/x/tweets` with a saved mode `0600` UUID v4 `Idempotency-Key`.
 A text-only post costs 30 credits, plus 2 credits per started MB of attached media.
 
 </section>
@@ -499,21 +552,31 @@ Guest wallets exclude `POST /api/v1/compose`, `POST /api/v1/drafts`, writes, and
 Ask the user to confirm USD 10 to USD 250 first, then save the returned `api_key` and UUID v4 `Idempotency-Key` under `umask 077`.
 
 ```bash Create a guest wallet key with 0600 file permissions
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-wallet=$(curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+KEY_FILE="${XQUIK_CLAUDE_WALLET_KEY:-$HOME/.xquik-claude-wallet.key}"
+WALLET_FILE="${XQUIK_CLAUDE_WALLET_FILE:-$HOME/.xquik-claude-wallet.json}"
+
+if [ ! -s "$KEY_FILE" ]; then
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
+fi
+idempotency_key=$(cat "$KEY_FILE")
+
+wallet=$(curl -fsS -X POST "$BASE_URL/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}')
 
-api_key=$(jq -r '.api_key' <<<"$wallet")
-checkout_url=$(jq -r '.checkout_url' <<<"$wallet")
+api_key=$(jq -r '.api_key // ""' <<<"$wallet")
+checkout_url=$(jq -r '.checkout_url // ""' <<<"$wallet")
+[ -n "$api_key" ] && [ -n "$checkout_url" ] || { echo "Missing api_key or checkout_url." >&2; exit 1; }
 
 (umask 077 && jq -n \
   --arg api_key "$api_key" \
   --arg idempotency_key "$idempotency_key" \
-  '{api_key: $api_key, idempotency_key: $idempotency_key}' > "$HOME/.xquik-claude-wallet.json")
+  '{api_key: $api_key, idempotency_key: $idempotency_key}' > "$WALLET_FILE")
+rm -f "$KEY_FILE"
 
-printf 'Open hosted checkout: %s\n' "$checkout_url"
+printf 'Open hosted checkout %s\n' "$checkout_url"
 ```
 
 {"\n"}
@@ -521,6 +584,15 @@ printf 'Open hosted checkout: %s\n' "$checkout_url"
 Poll `GET /api/v1/guest-wallets/status` until `usable` is `true` before passing that guest key to Claude's `mcp_servers` or REST tool loop.
 For single fixed-price REST lookups without an account or wallet, direct [MPP](/mpp/machine-payments-protocol) covers 21 fixed-price GET routes at USD 0.00015 each (USD 0.00075 for `GET /api/v1/x/articles/{tweetId}`).
 Direct MPP excludes `GET /api/v1/x/tweets/search`, timelines, and MCP calls.
+
+| Status and error code        | Route                                 | Credits | Recovery action                                                   |
+| ---------------------------- | ------------------------------------- | ------- | ----------------------------------------------------------------- |
+| `400 invalid_input`          | `/compose`, `/drafts`                 | `0`     | Check `step`, `goal`, `candidateCount` (1 to 8), and text limit.  |
+| `402 insufficient_credits`   | `/x/tweets/search`, `/compose`        | `0`     | Pre-check `GET /api/v1/credits` using `BigInt` and top up first.  |
+| `403 api_key_budget_reached` | Any metered route                     | `0`     | Raise or clear `monthlyBudgetCredits` in the dashboard.           |
+| `403 session_required`       | `/api/v1/api-keys`                    | `0`     | Use a same-origin dashboard session cookie for key updates.       |
+| `404 draft_not_found`        | `GET` or `DELETE /api/v1/drafts/{id}` | `0`     | List active IDs via `GET /api/v1/drafts` before retrying.         |
+| `429 rate_limit_exceeded`    | Any route                             | `0`     | Wait for `Retry-After` seconds before sending the next tool call. |
 
 </section>
 
@@ -547,8 +619,8 @@ By contrast, `GET /api/v1/x/tweets/search` returns an array in `tweets` with `ha
 ### Can Claude read public X posts without a connected X account?
 
 Yes.
-Public reads, searches, exports, and monitors run on Xquik's infrastructure without any connected X account.
-Write actions and account-scoped routes such as DMs, bookmarks, and home timelines require a connected X account.
+Public reads, searches, exports, and monitors run on Xquik's own infrastructure and need only an API key.
+Connected X accounts serve only posting and write actions.
 
 ### Can a guest wallet key call `POST /api/v1/compose` or `POST /api/v1/drafts`?
 
