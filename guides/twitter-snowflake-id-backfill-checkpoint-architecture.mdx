@@ -1,0 +1,491 @@
+---
+title: "Twitter snowflake ID backfill and checkpoint guide"
+sidebarTitle: "Snowflake backfill checkpoints"
+description: "Build high-throughput X (Twitter) API backfill pipelines with snowflake ID timestamps, cursor checkpoints, backoff, and 0-credit exports at USD 0.00015."
+keywords:
+  [
+    "x api snowflake id timestamp epoch 1288834974657",
+    "twitter historical data",
+    "historical twitter data",
+    "historical twitter search",
+    "historical tweets",
+    "tweets in chronological order",
+    "x api cursor pagination docs",
+    "twitter backfill pipeline",
+    "twitter cursor checkpoint",
+    "twitter deduplication",
+    "twitter extraction export",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build high-throughput X (Twitter) API historical backfill pipelines with snowflake ID timestamps, durable cursor checkpoints, and idempotent deduplication.
+Long backfills fail when workers lose progress mid-stream, drop 64-bit ID precision, or halt early on empty filtered pages.
+Combining X snowflake epoch timestamps with persistent cursor state and managed extraction exports keeps multi-day archives deterministic and resumable.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits (USD 0.00015 per standard read) and never expire.
+Starter costs USD 20 a month for 140,000 credits (USD 0.000143 per read).
+Pro costs USD 99 a month for 770,000 credits (USD 0.000129 per read).
+Business costs USD 199 a month for 1,670,000 credits (USD 0.000119 per read), and unused subscription credits carry over.
+AI post analysis costs 2 credits per post, and X Articles cost 5 credits per article.
+Standard write actions cost 10 credits, and text-only posts cost 30 credits plus 2 credits per started MB of media.
+Active 1-second monitors cost 30 credits per active monitor-hour (720 credits a day), with events and webhooks included.
+Bad input, failed calls, empty filtered pages, cost estimates, job polling, and file exports cost 0 credits.
+No free tier exists on xquik.com, Apify, RapidAPI, or any other marketplace.
+Public reads need only an API key and run without connecting any X account.
+Connected X accounts serve only posting, write actions, and account-scoped routes.
+
+<Info>
+
+Official X API pay-per-usage rates (USD 0.005 per post read and USD 0.01 per user read) were verified on 2026-12-22 at [docs.x.com/x-api/getting-started/pricing](https://docs.x.com/x-api/getting-started/pricing).
+Inspect live speed and completeness evidence on [Xquik benchmarks](https://xquik.com/en/benchmarks) and manage credentials in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+</Info>
+
+<section>
+
+## Decode snowflake IDs for UTC day bucketing and deduplication
+
+Every X post carries a 64-bit snowflake identifier serialized as a decimal string in `id`.
+Keep `id` as a string in JSON parsers because values exceed JavaScript's `Number.MAX_SAFE_INTEGER`.
+The upper 42 bits encode milliseconds elapsed since the Twitter epoch `1288834974657` (2010-11-04T01:42:54.657Z).
+
+{"\n"}
+
+Shift `BigInt(tweetId)` right by 22 bits and add `1288834974657n` to recover the exact creation timestamp in UTC milliseconds.
+Use that deterministic timestamp with `tweet.id` to partition archive files by UTC day.
+It also deduplicates replayed pages without extra API calls.
+
+| Backfill artifact      | Storage type or formula                              | Architectural guarantee                                  |
+| ---------------------- | ---------------------------------------------------- | -------------------------------------------------------- |
+| Raw `tweet.id`         | Store as `TEXT` or `String`, never IEEE-754 float    | Exact primary key across cursor resumes and exports      |
+| UTC creation timestamp | `(BigInt(id) >> 22n) + 1288834974657n`               | Partition storage by UTC date with zero clock skew       |
+| Time-window key        | `query_hash` + `since_utc` + `until_utc`             | Run independent workers across historical date ranges    |
+| Cursor checkpoint row  | `window_key`, `cursor`, `high_water_id`, `credits`   | Resume crashed workers at the exact next opaque cursor   |
+| Empty filtered page    | `tweets.length === 0` while `has_next_page === true` | Charge is 0 credits. Save `next_cursor` and keep looping |
+
+</section>
+
+<section>
+
+## Choose `limit`, `pageSize`, or async extractions per backfill lane
+
+Check the route page-size parameter before writing a shared backfill client.
+Search routes accept `limit` up to 10,000, while user timeline and follower routes accept `pageSize` up to 10,000.
+Offload multi-hour bulk archives to `POST /api/v1/extractions` so Xquik runs the loop server-side and serves 0-credit file exports.
+
+| Backfill workload               | Canonical Xquik route                 | Page control          | Max per page | Credit charge        |
+| ------------------------------- | ------------------------------------- | --------------------- | ------------ | -------------------- |
+| Time-sliced keyword archive     | `GET /api/v1/x/tweets/search`         | `limit` + `cursor`    | 10,000       | 1 credit per tweet   |
+| Single-account post history     | `GET /api/v1/x/users/{id}/tweets`     | `pageSize` + `cursor` | 10,000       | 1 credit per tweet   |
+| Account follower graph snapshot | `GET /api/v1/x/users/{id}/followers`  | `pageSize` + `cursor` | 10,000       | 1 credit per profile |
+| Known tweet ID re-hydration     | `GET /api/v1/x/tweets`                | `ids` list            | URL bound    | 1 credit per tweet   |
+| Durable bulk dataset export     | `POST /api/v1/extractions`            | `resultsLimit`        | Job ceiling  | 1 credit (5 article) |
+| Filtered CSV, JSON, XLSX file   | `GET /api/v1/extractions/{id}/export` | `format` + filters    | Full archive | 0 credits            |
+
+{"\n"}
+
+Compare December 2026 backfill budgets for 100,000 historical tweets.
+Official X API pay-per-usage bills USD 500.00 for 100,000 posts and USD 1,000.00 for 100,000 user rows.
+Xquik bills USD 15.00 on PAYG or USD 11.92 on Business for 100,000 unique tweets or profiles.
+Read [pagination and rate limits](/guides/twitter-api-pagination-cursors-rate-limits) for `xquik-api-contract: 2026-04-29` headers and [extraction jobs API](/guides/twitter-extraction-jobs-api) for all 24 tool types.
+
+</section>
+
+<section>
+
+## Handle backoff, empty pages, and `410` cursor recovery
+
+Design the worker loop around four deterministic recovery branches so transient responses never drop rows or double-bill credits.
+
+- **Empty filtered page (`200` with `tweets: []`).** Continue looping whenever `has_next_page` is `true` and `next_cursor` changes. Xquik bills 0 credits for empty filtered pages.
+- **Throttled or busy response (`429` or `503`).** Read `Retry-After`, add 10% to 25% random jitter, keep the exact saved `cursor`, and retry with a bounded cap.
+- **Expired cursor (`410`).** Drop `cursor`, restart the active date range from page one, and deduplicate against your stored `tweet.id` set.
+- **Low credit balance (`402 insufficient_credits`).** Persist the checkpoint immediately at 0 credits, fund the balance, and resume from that exact cursor.
+
+</section>
+
+<section>
+
+## Checkpointed backfill collector with snowflake deduplication
+
+Run this resumable search loop in TypeScript, Python, or cURL.
+Each example continues past empty filtered pages and decodes snowflake timestamps with 64-bit integer math.
+It also honors `Retry-After` on `429` or `503` and tracks exact charges from `X-Xquik-Credits-Charged`.
+
+<CodeGroup>
+
+```typescript TypeScript
+const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+const TWITTER_EPOCH_MS = 1288834974657n;
+
+interface SearchTweet {
+  readonly id: string;
+  readonly text: string;
+}
+
+interface SearchPage {
+  readonly tweets: readonly SearchTweet[];
+  readonly has_next_page?: boolean;
+  readonly next_cursor?: string;
+}
+
+function snowflakeToIso(tweetId: string): string {
+  const createdMs = Number((BigInt(tweetId) >> 22n) + TWITTER_EPOCH_MS);
+  return new Date(createdMs).toISOString();
+}
+
+async function fetchWithBackoff(url: string, maxAttempts = 3): Promise<Response> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const res = await fetch(url, { headers: { "x-api-key": apiKey } });
+    if (res.status !== 429 && res.status !== 503) return res;
+    if (attempt === maxAttempts) return res;
+    const retrySec = Number(res.headers.get("retry-after") ?? "1");
+    await new Promise((resolve) => setTimeout(resolve, Math.max(100, retrySec * 1000)));
+  }
+  throw new Error("Exhausted retry attempts");
+}
+
+async function runCheckpointedBackfill(query: string, maxPages: number) {
+  const seen = new Map<string, { text: string; snowflakeIso: string }>();
+  let cursor = "";
+  let totalCredits = 0;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const params = new URLSearchParams({ q: query, limit: "100", queryType: "Latest" });
+    if (cursor !== "") params.set("cursor", cursor);
+
+    const res = await fetchWithBackoff(`${baseUrl}/x/tweets/search?${params.toString()}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    totalCredits += Number(res.headers.get("x-xquik-credits-charged") ?? "0");
+    const body = (await res.json()) as SearchPage;
+
+    for (const tweet of body.tweets) {
+      if (!seen.has(tweet.id)) {
+        seen.set(tweet.id, { text: tweet.text, snowflakeIso: snowflakeToIso(tweet.id) });
+      }
+    }
+
+    const nextCursor = body.next_cursor ?? "";
+    if (!body.has_next_page || nextCursor === "" || nextCursor === cursor) break;
+    cursor = nextCursor;
+  }
+
+  const first = [...seen.values()][0];
+  return {
+    uniqueTweets: seen.size,
+    totalCredits,
+    lastCursor: cursor,
+    firstSnowflakeIso: first?.snowflakeIso ?? null,
+  };
+}
+
+const summary = await runCheckpointedBackfill("from:NASA", 3);
+process.stdout.write(`${JSON.stringify(summary)}\n`);
+```
+
+```python Python
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+API_KEY = os.environ["XQUIK_API_KEY"]
+TWITTER_EPOCH_MS = 1288834974657
+
+
+def snowflake_to_ms(tweet_id: str) -> int:
+    return (int(tweet_id) >> 22) + TWITTER_EPOCH_MS
+
+
+def fetch_page(url: str, max_attempts: int = 3) -> tuple[dict[str, object], dict[str, str]]:
+    for attempt in range(1, max_attempts + 1):
+        req = urllib.request.Request(url, headers={"x-api-key": API_KEY})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return json.loads(resp.read().decode("utf-8")), hdrs
+        except urllib.error.HTTPError as err:
+            if err.code not in (429, 503) or attempt == max_attempts:
+                raise
+            retry_after = float(err.headers.get("Retry-After", "1"))
+            time.sleep(max(0.1, retry_after))
+    raise RuntimeError("Exhausted retry attempts")
+
+
+def run_checkpointed_backfill(query: str, max_pages: int) -> dict[str, object]:
+    seen: dict[str, dict[str, object]] = {}
+    cursor = ""
+    total_credits = 0
+
+    for _ in range(max_pages):
+        params = {"q": query, "limit": "100", "queryType": "Latest"}
+        if cursor:
+            params["cursor"] = cursor
+        body, hdrs = fetch_page(f"{BASE_URL}/x/tweets/search?{urllib.parse.urlencode(params)}")
+        total_credits += int(hdrs.get("x-xquik-credits-charged", "0"))
+
+        for tweet in body.get("tweets", []):
+            tid = tweet["id"]
+            if tid not in seen:
+                seen[tid] = {"text": tweet["text"], "snowflake_ms": snowflake_to_ms(tid)}
+
+        next_cursor = str(body.get("next_cursor") or "")
+        if not body.get("has_next_page") or not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+
+    first_ms = next(iter(seen.values()))["snowflake_ms"] if seen else None
+    return {"unique_tweets": len(seen), "total_credits": total_credits, "first_snowflake_ms": first_ms}
+
+
+print(json.dumps(run_checkpointed_backfill("from:NASA", 3)))
+```
+
+```bash cURL
+BASE_URL="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+CURSOR=""
+PAGE=0
+
+while [ "$PAGE" -lt 3 ]; do
+  if [ -n "$CURSOR" ]; then
+    RESP=$(curl -fsS -G "$BASE_URL/x/tweets/search" \
+      -H "x-api-key: $XQUIK_API_KEY" \
+      --data-urlencode "q=from:NASA" \
+      --data-urlencode "limit=100" \
+      --data-urlencode "queryType=Latest" \
+      --data-urlencode "cursor=$CURSOR")
+  else
+    RESP=$(curl -fsS -G "$BASE_URL/x/tweets/search" \
+      -H "x-api-key: $XQUIK_API_KEY" \
+      --data-urlencode "q=from:NASA" \
+      --data-urlencode "limit=100" \
+      --data-urlencode "queryType=Latest")
+  fi
+
+  printf '%s\n' "$RESP" | jq -c '{count: (.tweets | length), has_next_page, next_cursor}'
+  HAS_MORE=$(printf '%s' "$RESP" | jq -r '.has_next_page // false')
+  NEXT_CURSOR=$(printf '%s' "$RESP" | jq -r '.next_cursor // ""')
+  if [ "$HAS_MORE" != "true" ] || [ -z "$NEXT_CURSOR" ] || [ "$NEXT_CURSOR" = "$CURSOR" ]; then
+    break
+  fi
+  CURSOR="$NEXT_CURSOR"
+  PAGE=$((PAGE + 1))
+done
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Offload deep archives to extractions and 0-credit exports
+
+Estimate credit usage with `POST /api/v1/extractions/estimate` before launching large historical runs.
+Generate a fresh UUID v4 `Idempotency-Key` and save it before calling `POST /api/v1/extractions`.
+Reuse that saved key only for identical retries.
+Once `GET /api/v1/extractions/{id}` reaches `completed`, download CSV, JSON, or XLSX through `GET /api/v1/extractions/{id}/export` at 0 credits.
+
+<CodeGroup>
+
+```typescript TypeScript
+const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+
+const estimateRes = await fetch(`${baseUrl}/extractions/estimate`, {
+  method: "POST",
+  headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
+  body: JSON.stringify({
+    toolType: "tweet_search_extractor",
+    searchQuery: "from:NASA",
+    resultsLimit: 500,
+  }),
+});
+if (!estimateRes.ok) throw new Error(`Estimate failed: ${estimateRes.status}`);
+const estimate = (await estimateRes.json()) as { allowed: boolean; creditsRequired: number };
+if (!estimate.allowed) throw new Error("Insufficient credits for extraction");
+
+const idempotencyKey = crypto.randomUUID();
+const createRes = await fetch(`${baseUrl}/extractions`, {
+  method: "POST",
+  headers: {
+    "x-api-key": apiKey,
+    "Content-Type": "application/json",
+    "Idempotency-Key": idempotencyKey,
+  },
+  body: JSON.stringify({
+    toolType: "tweet_search_extractor",
+    searchQuery: "from:NASA",
+    resultsLimit: 500,
+  }),
+});
+if (!createRes.ok) throw new Error(`Create failed: ${createRes.status}`);
+const created = (await createRes.json()) as { id: string; status: string };
+
+const statusRes = await fetch(`${baseUrl}/extractions/${created.id}?limit=100`, {
+  headers: { "x-api-key": apiKey },
+});
+if (!statusRes.ok) throw new Error(`Status failed: ${statusRes.status}`);
+const detail = (await statusRes.json()) as { job: { status: string; totalResults: number } };
+
+const exportRes = await fetch(`${baseUrl}/extractions/${created.id}/export?format=json`, {
+  headers: { "x-api-key": apiKey },
+});
+if (!exportRes.ok) throw new Error(`Export failed: ${exportRes.status}`);
+const exportedText = await exportRes.text();
+
+process.stdout.write(
+  `${JSON.stringify({ id: created.id, status: detail.job.status, totalResults: detail.job.totalResults, exportBytes: exportedText.length })}\n`,
+);
+```
+
+```python Python
+import json
+import os
+import urllib.request
+import uuid
+
+BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+API_KEY = os.environ["XQUIK_API_KEY"]
+
+payload = json.dumps({
+    "toolType": "tweet_search_extractor",
+    "searchQuery": "from:NASA",
+    "resultsLimit": 500,
+}).encode("utf-8")
+
+est_req = urllib.request.Request(
+    f"{BASE_URL}/extractions/estimate",
+    data=payload,
+    headers={"x-api-key": API_KEY, "Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(est_req, timeout=30) as resp:
+    estimate = json.loads(resp.read().decode("utf-8"))
+if not estimate.get("allowed"):
+    raise RuntimeError("Insufficient credits for extraction")
+
+idempotency_key = str(uuid.uuid4())
+create_req = urllib.request.Request(
+    f"{BASE_URL}/extractions",
+    data=payload,
+    headers={
+        "x-api-key": API_KEY,
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotency_key,
+    },
+    method="POST",
+)
+with urllib.request.urlopen(create_req, timeout=30) as resp:
+    created = json.loads(resp.read().decode("utf-8"))
+
+status_req = urllib.request.Request(
+    f"{BASE_URL}/extractions/{created['id']}?limit=100",
+    headers={"x-api-key": API_KEY},
+)
+with urllib.request.urlopen(status_req, timeout=30) as resp:
+    detail = json.loads(resp.read().decode("utf-8"))
+
+export_req = urllib.request.Request(
+    f"{BASE_URL}/extractions/{created['id']}/export?format=csv",
+    headers={"x-api-key": API_KEY},
+)
+with urllib.request.urlopen(export_req, timeout=30) as resp:
+    csv_bytes = resp.read()
+
+print(json.dumps({
+    "id": created["id"],
+    "status": detail["job"]["status"],
+    "total_results": detail["job"]["totalResults"],
+    "export_bytes": len(csv_bytes),
+}))
+```
+
+```bash cURL
+BASE_URL="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+IDEMPOTENCY_KEY=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen | tr '[:upper:]' '[:lower:]')
+
+curl -fsS -X POST "$BASE_URL/extractions/estimate" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"toolType":"tweet_search_extractor","searchQuery":"from:NASA","resultsLimit":500}' \
+  | jq '{allowed, creditsRequired}'
+
+JOB_ID=$(curl -fsS -X POST "$BASE_URL/extractions" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -d '{"toolType":"tweet_search_extractor","searchQuery":"from:NASA","resultsLimit":500}' \
+  | jq -r '.id')
+
+curl -fsS "$BASE_URL/extractions/$JOB_ID?limit=100" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  | jq '{id: .job.id, status: .job.status, totalResults: .job.totalResults}'
+
+curl -fsS "$BASE_URL/extractions/$JOB_ID/export?format=csv" \
+  -H "x-api-key: $XQUIK_API_KEY" | wc -c
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## FAQ
+
+### Why should I decode X snowflake IDs with `BigInt` instead of `Number`?
+
+Tweet IDs exceed JavaScript's `Number.MAX_SAFE_INTEGER` (`9007199254740991`), which rounds the low bits and corrupts deduplication.
+Parse tweet IDs with `BigInt` in TypeScript or `int` in Python before shifting right by 22 bits and adding `1288834974657`.
+
+### Should a backfill worker stop when a search page returns an empty `tweets` array?
+
+No. Filters can empty one intermediate page while later pages hold matching posts.
+Stop only when `has_next_page` (or `has_more`) is `false`, or when `next_cursor` is empty or repeats the previous cursor.
+
+### How do I recover safely if a saved cursor returns `410`?
+
+Drop the expired `cursor` for that active date range and restart from page one.
+Deduplicate incoming rows against your stored `tweet.id` set so warehouse tables never store duplicate records.
+
+### Do empty filtered pages, estimates, or file exports consume credits?
+
+No. Invalid parameters, failed requests, empty filtered search pages, extraction estimates, status polls, and file exports all cost 0 credits.
+
+<CardGroup cols={2}>
+
+  <Card title="Pagination and rate limits" icon="repeat" href="/guides/twitter-api-pagination-cursors-rate-limits">
+
+    Review cursor contracts, limit versus pageSize tables, and bucket headers.
+
+  </Card>
+  <Card title="Extraction jobs API" icon="archive" href="/guides/twitter-extraction-jobs-api">
+
+    Run all 24 asynchronous extraction tools with 0-credit file exports.
+
+  </Card>
+  <Card title="Error handling and idempotency" icon="shield-alert" href="/guides/twitter-api-error-handling-idempotency">
+
+    Route every HTTP status code and reuse UUID v4 keys safely.
+
+  </Card>
+  <Card title="Pricing and billing" icon="credit-card" href="/guides/billing">
+
+    Compare PAYG top-ups, Starter, Pro, and Business credit rates.
+
+  </Card>
+</CardGroup>
+
+</section>

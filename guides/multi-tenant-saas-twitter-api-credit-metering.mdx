@@ -1,0 +1,372 @@
+---
+title: "Multi-tenant SaaS Twitter API credit metering"
+sidebarTitle: "SaaS credit metering"
+description: "Meter multi-tenant SaaS X (Twitter) API spend with BigInt credits, scoped API keys, rotation plans, and budget guardrails from USD 0.000119 per result."
+keywords:
+  [
+    "multi-tenant twitter api",
+    "saas twitter api billing",
+    "x api credits",
+    "x api billing",
+    "twitter api quota",
+    "twitter api credits",
+    "twitter enterprise api",
+    "x api enterprise",
+    "twitter api key rotation",
+    "x-api-key",
+    "x api key",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Design a multi-tenant SaaS billing and key governance layer on top of Xquik's X (Twitter) API.
+B2B analytics apps, listening tools, and CRM platforms share one Xquik credit pool across hundreds of customer workspaces.
+Without exact BigInt balance checks, per-tenant credit attribution, and scoped key rotation, one runaway customer job can drain shared capacity.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits (USD 0.00015 per result) and never expire.
+Starter costs USD 20 a month for 140,000 credits (USD 0.000143 per result).
+Pro costs USD 99 a month for 770,000 credits (USD 0.000129 per result).
+Business costs USD 199 a month for 1,670,000 credits (USD 0.000119 per result), and unused credits carry over.
+AI post analysis costs 2 credits per post, and X Articles cost 5 credits per article.
+Standard write actions cost 10 credits, and text-only posts cost 30 credits plus 2 credits per started MB of media.
+Active 1-second monitors cost 30 credits per active monitor-hour (720 credits a day), with events and signed webhooks included.
+`GET /api/v1/account`, `GET /api/v1/credits`, `GET /api/v1/activity`, key governance routes, failed calls, and over-budget `403` refusals cost 0 credits.
+No free tier exists on xquik.com, Apify, RapidAPI, or any other marketplace.
+Public reads need only an API key and never touch any connected X account.
+Connected X accounts serve only posting, write actions, and account-scoped routes.
+
+<Info>
+
+Verify active plans and top-up settings in [Xquik billing](https://dashboard.xquik.com/en/billing) and manage scoped credentials in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+Read [API keys and OAuth 2.1](/guides/twitter-oauth2-api-keys-budgets-api) for IP allowlists and OAuth PKCE.
+Read [connect X accounts for your users](/guides/connect-x-accounts-for-your-users) for hosted tenant onboarding.
+
+</Info>
+
+<section>
+
+## Separate SaaS workloads with least-privilege API key scopes
+
+Never share one `full` API key across background search workers, webhook sync jobs, and customer publishing services.
+Create one scoped key per service role or high-spend enterprise tenant with a hard `monthlyBudgetCredits` ceiling and `expiresInDays` expiry.
+Remember that all `/api/v1/api-keys` management endpoints require a signed-in dashboard session cookie and same-origin headers, never an `x-api-key`.
+
+| SaaS service role        | Required `scopes`           | `connectsXAccounts` | Monthly budget policy                  |
+| ------------------------ | --------------------------- | ------------------- | -------------------------------------- |
+| Search and profile reads | `["read"]`                  | `false`             | Set `monthlyBudgetCredits` per tier    |
+| Bulk CSV and XLSX jobs   | `["read", "exports"]`       | `false`             | Pair with preflight `estimate` checks  |
+| Real-time alert workers  | `["monitors"]`              | `false`             | Budget `720` credits per monitor-day   |
+| Customer publishing API  | `["write"]`                 | `false`             | Enforce per-tenant daily post quotas   |
+| Tenant X onboarding      | `["full"]`                  | `true`              | Dedicated isolated backend service     |
+| Billing reconciliation   | `["billing"]` or `["full"]` | `false`             | Read-only ledger sync and alert worker |
+
+{"\n"}
+
+When a key hits 80% of `monthlyBudgetCredits`, Xquik sends a warning email.
+At 100%, Xquik rejects calls with `403 api_key_budget_reached` at 0 credits before reading X.
+Even a `full` key cannot create hosted connect links unless `connectsXAccounts` is explicitly `true`.
+
+</section>
+
+<section>
+
+## Parse BigInt credit strings safely from account and credits endpoints
+
+Both `GET /api/v1/account` and `GET /api/v1/credits` return credit balances and lifetime totals as decimal strings, never JSON numbers.
+JSON numbers lose integer precision above `Number.MAX_SAFE_INTEGER` (`9007199254740991`).
+Always parse those fields with `BigInt(...)` in TypeScript or `int(...)` in Python before comparing headroom or computing tenant allocations.
+
+| Preflight field                           | Endpoint               | Wire type     | Operational guardrail                                              |
+| ----------------------------------------- | ---------------------- | ------------- | ------------------------------------------------------------------ |
+| `balance` / `creditInfo.balance`          | `/credits`, `/account` | BigInt string | Parse with `BigInt()` or `int()` before admitting a tenant job     |
+| `lifetime_used` / `lifetimeUsed`          | `/credits`, `/account` | BigInt string | Reconcile total platform burn against summed tenant ledger entries |
+| `auto_topup_stopped` / `autoTopupStopped` | `/credits`, `/account` | Boolean       | Page ops when `true` because 3 consecutive card declines paused it |
+| `plan`                                    | `/account`             | String enum   | Do not block funded PAYG jobs when `plan` is `inactive`            |
+| `monitorBilling.activeHourlyBurn`         | `/account`             | BigInt string | Reserve 24 hours of monitor credits before admitting batch reads   |
+
+{"\n"}
+
+Notice that `GET /api/v1/credits` uses `snake_case` keys (`balance`, `lifetime_used`, `auto_topup_threshold`), while `GET /api/v1/account` nests `camelCase` keys under `creditInfo` and `monitorBilling`.
+Reserve at least `activeDailyEstimate` (`monitorsUsed * 720n`) before letting non-critical tenant exports run so live 1-second monitors never stall.
+
+</section>
+
+<section>
+
+## Preflight balance check and per-tenant credit attribution
+
+Measure exact request cost on every tenant call by reading the `X-Xquik-Credits-Charged` response header, then reconcile asynchronously against `GET /api/v1/activity?format=json`.
+Compute per-tenant billed amounts in exact integer micro-dollars (`150` micro-dollars per credit on PAYG, `119` on Business) so invoice rollups never drift from floating-point rounding.
+
+<CodeGroup>
+
+```typescript TypeScript
+const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+
+interface CreditsResponse {
+  readonly balance: string;
+  readonly lifetime_purchased: string;
+  readonly lifetime_used: string;
+  readonly auto_topup_enabled: boolean;
+  readonly auto_topup_stopped: boolean;
+  readonly auto_topup_threshold: string;
+}
+
+interface AccountResponse {
+  readonly plan: "active" | "inactive";
+  readonly monitorsUsed: number;
+  readonly monitorBilling: {
+    readonly activeHourlyBurn: string;
+    readonly activeDailyEstimate: string;
+  };
+}
+
+const MICRO_USD_PER_CREDIT = { payg: 150n, starter: 143n, pro: 129n, business: 119n } as const;
+
+async function meterTenantSearch(tenantId: string, query: string, tenantQuotaRemaining: bigint) {
+  const [creditsRes, accountRes] = await Promise.all([
+    fetch(`${baseUrl}/credits`, { headers: { "x-api-key": apiKey } }),
+    fetch(`${baseUrl}/account`, { headers: { "x-api-key": apiKey } }),
+  ]);
+  if (!creditsRes.ok || !accountRes.ok) throw new Error("Preflight check failed");
+
+  const credits = (await creditsRes.json()) as CreditsResponse;
+  const account = (await accountRes.json()) as AccountResponse;
+  if (credits.auto_topup_stopped) {
+    throw new Error("Alert billing owner to update the saved payment method");
+  }
+
+  const available = BigInt(credits.balance);
+  const monitorReserve = BigInt(account.monitorBilling.activeDailyEstimate);
+  const spendable = available > monitorReserve ? available - monitorReserve : 0n;
+  const allowedLimit = spendable < tenantQuotaRemaining ? spendable : tenantQuotaRemaining;
+  const pageLimit = allowedLimit > 100n ? 100n : allowedLimit;
+  if (pageLimit <= 0n) throw new Error(`Tenant ${tenantId} blocked by credit guardrail`);
+
+  const searchRes = await fetch(
+    `${baseUrl}/x/tweets/search?q=${encodeURIComponent(query)}&limit=${pageLimit.toString()}`,
+    { headers: { "x-api-key": apiKey } },
+  );
+  if (!searchRes.ok) throw new Error(`Search failed: ${searchRes.status}`);
+
+  const charged = BigInt(searchRes.headers.get("x-xquik-credits-charged") ?? "0");
+  const requestId = searchRes.headers.get("x-request-id") ?? "";
+  const paygMicroUsd = charged * MICRO_USD_PER_CREDIT.payg;
+  const businessMicroUsd = charged * MICRO_USD_PER_CREDIT.business;
+
+  return {
+    tenantId,
+    requestId,
+    plan: account.plan,
+    chargedCredits: charged.toString(),
+    remainingBalance: (available - charged).toString(),
+    paygUsd: (Number(paygMicroUsd) / 1_000_000).toFixed(6),
+    businessUsd: (Number(businessMicroUsd) / 1_000_000).toFixed(6),
+  };
+}
+
+const entry = await meterTenantSearch("tenant_acme", "from:NASA", 500n);
+process.stdout.write(`${JSON.stringify(entry)}\n`);
+```
+
+```python Python
+import json
+import os
+import urllib.parse
+import urllib.request
+
+BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+API_KEY = os.environ["XQUIK_API_KEY"]
+MICRO_USD_PER_CREDIT = {"payg": 150, "starter": 143, "pro": 129, "business": 119}
+
+
+def fetch_json(path: str) -> tuple[dict[str, object], dict[str, str]]:
+    req = urllib.request.Request(f"{BASE_URL}{path}", headers={"x-api-key": API_KEY})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        headers = {k.lower(): v for k, v in resp.headers.items()}
+        return json.loads(resp.read().decode("utf-8")), headers
+
+
+def meter_tenant_search(tenant_id: str, query: str, tenant_quota: int) -> dict[str, object]:
+    credits, _ = fetch_json("/credits")
+    account, _ = fetch_json("/account")
+    if credits["auto_topup_stopped"]:
+        raise RuntimeError("Alert billing owner to update payment method")
+
+    available = int(str(credits["balance"]))
+    monitor_reserve = int(str(account["monitorBilling"]["activeDailyEstimate"]))
+    spendable = max(0, available - monitor_reserve)
+    page_limit = min(100, spendable, tenant_quota)
+    if page_limit <= 0:
+        raise RuntimeError(f"Tenant {tenant_id} blocked by credit guardrail")
+
+    qs = urllib.parse.urlencode({"q": query, "limit": str(page_limit)})
+    _, search_headers = fetch_json(f"/x/tweets/search?{qs}")
+    charged = int(search_headers.get("x-xquik-credits-charged", "0"))
+    return {
+        "tenant_id": tenant_id,
+        "request_id": search_headers.get("x-request-id", ""),
+        "charged_credits": charged,
+        "remaining_balance": str(available - charged),
+        "payg_usd": f"{(charged * MICRO_USD_PER_CREDIT['payg']) / 1_000_000:.6f}",
+        "business_usd": f"{(charged * MICRO_USD_PER_CREDIT['business']) / 1_000_000:.6f}",
+    }
+
+
+print(json.dumps(meter_tenant_search("tenant_acme", "from:NASA", 500)))
+```
+
+```bash cURL
+BASE_URL="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+
+CREDITS=$(curl -fsS "$BASE_URL/credits" -H "x-api-key: $XQUIK_API_KEY")
+ACCOUNT=$(curl -fsS "$BASE_URL/account" -H "x-api-key: $XQUIK_API_KEY")
+
+jq -n --argjson c "$CREDITS" --argjson a "$ACCOUNT" '{
+  plan: $a.plan,
+  balance: $c.balance,
+  lifetime_used: $c.lifetime_used,
+  monitor_daily_reserve: $a.monitorBilling.activeDailyEstimate,
+  auto_topup_stopped: $c.auto_topup_stopped
+}'
+
+curl -fsS "$BASE_URL/activity?format=json&limit=20&category=all" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{activity_rows: length}'
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Zero-downtime API key rotation and top-up runbook
+
+Rotate production API keys on a fixed 90-day schedule using overlapping validity windows so in-flight tenant jobs never fail with `401 unauthenticated`.
+
+1. Issue a replacement key with identical `scopes`, `allowedIps`, `monthlyBudgetCredits`, and `expiresInDays` through `POST /api/v1/api-keys` using a signed-in dashboard session.
+2. Store the returned `fullKey` directly in your secret manager without printing it to logs.
+3. Roll out the new secret version across worker deployments and watch `GET /api/v1/api-keys` until the old key's `lastUsedAt` stops advancing.
+4. Pause the old key with `PATCH /api/v1/api-keys/{id}` (`{"paused": true}`) for 15 minutes as a reversible check.
+5. Permanently delete the drained key with `DELETE /api/v1/api-keys/{id}` or revoke a compromised batch with `POST /api/v1/api-keys/bulk-revoke`.
+
+{"\n"}
+
+For automated balance recovery, monitor `GET /api/v1/credits` on a 5-minute interval.
+Alert a billing owner when `balance` drops below your reserve threshold and `auto_topup_enabled` is `false`.
+Have them confirm a hosted checkout via `POST /api/v1/credits/topup` (USD 10 minimum).
+Never trigger payments without explicit human confirmation.
+On a dashboard session with a saved card, `POST /api/v1/credits/quick-topup` accepts USD 10 through USD 500 with a fresh UUID v4 `Idempotency-Key`.
+
+<CodeGroup>
+
+```typescript TypeScript
+const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+
+interface ActivityRow {
+  readonly id: string;
+  readonly category: string;
+  readonly status: string;
+  readonly credits: number | string;
+}
+
+const res = await fetch(`${baseUrl}/activity?format=json&limit=50&category=all`, {
+  headers: { "x-api-key": apiKey },
+});
+if (!res.ok) throw new Error(`Activity reconciliation failed: ${res.status}`);
+const rows = (await res.json()) as readonly ActivityRow[];
+
+const totalReconciledCredits = rows.reduce((sum, row) => sum + BigInt(row.credits ?? 0), 0n);
+
+process.stdout.write(
+  `${JSON.stringify({ rows: rows.length, reconciledCredits: totalReconciledCredits.toString() })}\n`,
+);
+```
+
+```python Python
+import json
+import os
+import urllib.request
+
+BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+API_KEY = os.environ["XQUIK_API_KEY"]
+
+req = urllib.request.Request(
+    f"{BASE_URL}/activity?format=json&limit=50&category=all",
+    headers={"x-api-key": API_KEY},
+)
+with urllib.request.urlopen(req, timeout=30) as resp:
+    rows = json.loads(resp.read().decode("utf-8"))
+
+reconciled_credits = sum(int(row.get("credits") or 0) for row in rows)
+print(json.dumps({"rows": len(rows), "reconciled_credits": str(reconciled_credits)}))
+```
+
+```bash cURL
+BASE_URL="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+
+curl -fsS "$BASE_URL/activity?format=json&limit=50&category=all" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  | jq '{rows: length, reconciled_credits: (map(.credits // 0 | tonumber) | add // 0)}'
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## FAQ
+
+### Why does `GET /api/v1/credits` return `balance` as a string instead of a number?
+
+Credit totals can exceed JavaScript's `Number.MAX_SAFE_INTEGER`.
+Returning decimal strings lets TypeScript parse exact integers with `BigInt(...)` and Python parse them with `int(...)` with zero rounding drift.
+
+### Can an API key rotate itself through `POST /api/v1/api-keys`?
+
+No. All `/api/v1/api-keys` routes return `403 session_required` when called with an API key or OAuth bearer token.
+Create, pause, and revoke API keys from [Xquik API keys](https://dashboard.xquik.com/en/api-keys) or an authenticated dashboard session.
+
+### Should I block PAYG tenants when `GET /api/v1/account` returns `plan: "inactive"`?
+
+No. `plan` reflects only recurring subscription status.
+Funded pay-as-you-go accounts continue serving reads and writes while `plan` is `inactive` as long as `creditInfo.balance` covers the call.
+
+### How much should I reserve for active 1-second monitors in a multi-tenant pool?
+
+Reserve 30 credits per active monitor-hour, or 720 credits per active monitor-day.
+Read `monitorBilling.activeDailyEstimate` from `GET /api/v1/account` and subtract it from `creditInfo.balance` before admitting non-urgent batch exports.
+
+<CardGroup cols={2}>
+
+  <Card title="API keys and OAuth 2.1" icon="key-round" href="/guides/twitter-oauth2-api-keys-budgets-api">
+
+    Configure IP allowlists, monthly caps, OAuth 2.1 PKCE, and guest wallets.
+
+  </Card>
+  <Card title="Connect users' accounts" icon="users" href="/guides/connect-x-accounts-for-your-users">
+
+    Onboard end-user X accounts for write actions via hosted connect links.
+
+  </Card>
+  <Card title="Get credits reference" icon="coins" href="/api-reference/credits/get">
+
+    Inspect every field on GET /api/v1/credits and auto top-up flags.
+
+  </Card>
+  <Card title="Cost calculator" icon="calculator" href="/guides/twitter-api-cost-calculator-guide">
+
+    Size monthly credits across PAYG, Starter, Pro, and Business tiers.
+
+  </Card>
+</CardGroup>
+
+</section>
