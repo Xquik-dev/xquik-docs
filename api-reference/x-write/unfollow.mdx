@@ -35,11 +35,8 @@ DELETE https://xquik.com/api/v1/x/users/{id}/follow
 
 Each request unfollows 1 target user ID.
 Each request names 1 connected X account.
-Verify the target user ID and acting account before approval.
-
-{"\n"}
-
-Compare X's separate [Unfollow User endpoint](https://docs.x.com/x-api/users/unfollow-user).
+Write actions and account-scoped routes need a connected X account.
+Compare X's [Unfollow User endpoint](https://docs.x.com/x-api/users/unfollow-user).
 
 <Callout icon="coins" color="#5c3327">
 
@@ -51,91 +48,201 @@ Compare X's separate [Unfollow User endpoint](https://docs.x.com/x-api/users/unf
 
 <Warning>
 
-**Action-specific rate limit.** Unfollow shares the follow-action limits of 20 requests per minute and 400 per day. The DELETE tier also applies. A breached limit returns `429 Too Many Requests`.
+**Action-specific rate limit.** Unfollow shares the 20 requests per minute and 400 per day follow limits plus the DELETE tier (`429 Too Many Requests`).
 
 </Warning>
 
 <CodeGroup>
 
 ```bash cURL
-curl -X DELETE https://xquik.com/api/v1/x/users/44196397/follow \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: unfollow-44196397-1895432178065391234" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "account": "myxaccount"
-  }' | jq
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com}"
+KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+KF="${XQUIK_IDEMPOTENCY_FILE:-./unfollow-44196397.idem}"
+drop() { printf '%s' "$1" | jq -e '(.nextAction.requiresNewIdempotencyKey==true)or(.status=="failed" and .safeToRetry==true)' >/dev/null 2>&1 && rm -f "$KF"; }
+[ -s "$KF" ] || (umask 077 && { cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid; print(uuid.uuid4())'; } > "$KF")
+chmod 600 "$KF"
+RAW="$(curl -sS -w '\n%{http_code}' -X DELETE "$BASE/api/v1/x/users/44196397/follow" -H "x-api-key: $KEY" -H "Idempotency-Key: $(tr -d '[:space:]' < "$KF")" -H "Content-Type: application/json" -d '{"account":"myxaccount"}')"
+CODE="${RAW##*$'\n'}"; RES="${RAW%$'\n'*}"
+if [ "$CODE" != "200" ] && [ "$CODE" != "202" ]; then drop "$RES"; printf '%s\n' "$RES" >&2; exit 1; fi
+for _ in $(seq 1 60); do
+  [ "$(printf '%s' "$RES" | jq -r '.terminal // false')" = "true" ] && break
+  U="$(printf '%s' "$RES" | jq -r '.statusUrl')"
+  case "$U" in http://*|https://*) ;; *) U="${BASE}${U}" ;; esac
+  sleep 0.1
+  RES="$(curl -sS --fail-with-body "$U" -H "x-api-key: $KEY")"
+done
+[ "$(printf '%s' "$RES" | jq -r '.terminal // false')" = "true" ] || { echo "Timed out" >&2; exit 1; }
+if [ "$(printf '%s' "$RES" | jq -r '.status')" != "success" ]; then
+  [ "$(printf '%s' "$RES" | jq -r '.status')" = "failed" ] && drop "$RES"
+  printf '%s\n' "$RES" >&2; exit 1
+fi
+rm -f "$KF"
+printf '%s\n' "$RES" | jq '{id,status,terminal}'
 ```
 
-```javascript Node.js
-const response = await fetch("https://xquik.com/api/v1/x/users/44196397/follow", {
+```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+type W = {
+  id: string;
+  status: string;
+  terminal: boolean;
+  safeToRetry?: boolean;
+  statusUrl: string;
+  pollAfterMs: number | null;
+  nextAction?: { requiresNewIdempotencyKey?: boolean } | null;
+  error?: string;
+};
+
+const base = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
+const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "xq_YOUR_KEY_HERE" };
+const kf = process.env.XQUIK_IDEMPOTENCY_FILE ?? "./unfollow-44196397.idem";
+const drop = (w: W) =>
+  w.nextAction?.requiresNewIdempotencyKey || (w.status === "failed" && w.safeToRetry);
+
+const accRes = await fetch(`${base}/api/v1/account`, { headers });
+const acc = (await accRes.json()) as { creditInfo?: { balance: string } };
+if (!accRes.ok || BigInt(acc.creditInfo?.balance ?? "0") < 10n) throw new Error("Need 10 credits");
+
+let key = existsSync(kf) ? readFileSync(kf, "utf8").trim() : "";
+if (!key) {
+  key = randomUUID();
+  writeFileSync(kf, `${key}\n`, { mode: 0o600 });
+}
+chmodSync(kf, 0o600);
+
+const response = await fetch(`${base}/api/v1/x/users/44196397/follow`, {
   method: "DELETE",
-  headers: {
-    "x-api-key": "xq_YOUR_KEY_HERE",
-    "Idempotency-Key": "unfollow-44196397-1895432178065391234",
-    "Content-Type": "application/json",
-  },
-  body: JSON.stringify({
-    account: "myxaccount",
-  }),
+  headers: { ...headers, "Idempotency-Key": key, "Content-Type": "application/json" },
+  body: JSON.stringify({ account: "myxaccount" }),
 });
 const unfollowReceipt = await response.json();
+let cur = unfollowReceipt as W;
 if (!response.ok) {
-  throw new Error(JSON.stringify(unfollowReceipt));
+  if (drop(cur)) rmSync(kf, { force: true });
+  throw new Error(JSON.stringify(cur));
 }
+for (let i = 0; !cur.terminal; i += 1) {
+  if (i >= 60) throw new Error(`Timed out: ${cur.id}`);
+  await new Promise((r) => setTimeout(r, Math.min(Math.max(50, cur.pollAfterMs ?? 2_000), 10_000)));
+  const p = await fetch(
+    cur.statusUrl.startsWith("http") ? cur.statusUrl : `${base}${cur.statusUrl}`,
+    { headers },
+  );
+  cur = (await p.json()) as W;
+  if (!p.ok) throw new Error(`HTTP ${String(p.status)}`);
+}
+if (cur.status !== "success") {
+  if (cur.status === "failed" && drop(cur)) rmSync(kf, { force: true });
+  throw new Error(cur.status);
+}
+rmSync(kf, { force: true });
+console.log(JSON.stringify({ id: cur.id, status: cur.status }));
 ```
 
 ```python Python
+import json, os, time, uuid
+from pathlib import Path
 import requests
 
-response = requests.delete(
-    "https://xquik.com/api/v1/x/users/44196397/follow",
-    headers={
-        "x-api-key": "xq_YOUR_KEY_HERE",
-        "Idempotency-Key": "unfollow-44196397-1895432178065391234",
-    },
-    json={
-        "account": "myxaccount",
-    },
-)
+base = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
+headers = {"x-api-key": os.environ.get("XQUIK_API_KEY", "xq_YOUR_KEY_HERE")}
+kp = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", "./unfollow-44196397.idem"))
+drop = lambda w: (w.get("nextAction") or {}).get("requiresNewIdempotencyKey") is True or (w.get("status") == "failed" and w.get("safeToRetry") is True)
+
+acc = requests.get(f"{base}/api/v1/account", headers=headers, timeout=30)
+acc.raise_for_status()
+if int((acc.json().get("creditInfo") or {}).get("balance", "0")) < 10: raise RuntimeError("Need 10 credits")
+
+key = kp.read_text(encoding="utf-8").strip() if kp.exists() else ""
+if not key:
+    key = str(uuid.uuid4())
+    with os.fdopen(os.open(kp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f: f.write(f"{key}\n")
+os.chmod(kp, 0o600)
+
+response = requests.delete(f"{base}/api/v1/x/users/44196397/follow", headers={**headers, "Idempotency-Key": key}, json={"account": "myxaccount"}, timeout=30)
 unfollow_receipt = response.json()
-response.raise_for_status()
+cur = unfollow_receipt
+if not response.ok:
+    if drop(cur): kp.unlink(missing_ok=True)
+    raise RuntimeError(f"{response.status_code} {cur.get('error')}")
+for _ in range(60):
+    if cur.get("terminal") is True: break
+    time.sleep(min(max(0.05, (cur.get("pollAfterMs") or 2000) / 1000), 10.0))
+    u = cur["statusUrl"]
+    p = requests.get(u if u.startswith("http") else f"{base}{u}", headers=headers, timeout=30)
+    cur = p.json()
+    if not p.ok: raise RuntimeError(f"{p.status_code} {cur.get('error')}")
+if cur.get("terminal") is not True: raise RuntimeError("Timed out")
+if cur.get("status") != "success":
+    if cur.get("status") == "failed" and drop(cur): kp.unlink(missing_ok=True)
+    raise RuntimeError(cur.get("status"))
+kp.unlink(missing_ok=True)
+print(json.dumps({"id": cur["id"], "status": cur["status"]}))
 ```
 
 ```go Go
 package main
 
 import (
-    "bytes"
-    "encoding/json"
-    "fmt"
-    "net/http"
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+	"time"
 )
 
+func env(k, d string) string {
+	if v := os.Getenv(k); v != "" { return v }
+	return d
+}
+func keyFor(p string) string {
+	if raw, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(raw)) != "" { _ = os.Chmod(p, 0o600); return strings.TrimSpace(string(raw)) }
+	var b [16]byte; _, _ = rand.Read(b[:]); b[6], b[8] = (b[6]&0x0f)|0x40, (b[8]&0x3f)|0x80
+	k := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+	if err := os.WriteFile(p, []byte(k+"\n"), 0o600); err != nil { log.Fatal(err) }
+	_ = os.Chmod(p, 0o600); return k
+}
+func drop(m map[string]interface{}) bool {
+	if na, ok := m["nextAction"].(map[string]interface{}); ok && na["requiresNewIdempotencyKey"] == true { return true }
+	return m["status"] == "failed" && m["safeToRetry"] == true
+}
+
 func main() {
-    body, _ := json.Marshal(map[string]interface{}{
-        "account": "myxaccount",
-    })
-
-    req, err := http.NewRequest("DELETE", "https://xquik.com/api/v1/x/users/44196397/follow", bytes.NewReader(body))
-    if err != nil {
-        panic(err)
-    }
-    req.Header.Set("x-api-key", "xq_YOUR_KEY_HERE")
-    req.Header.Set("Idempotency-Key", "unfollow-44196397-1895432178065391234")
-    req.Header.Set("Content-Type", "application/json")
-
-    resp, err := http.DefaultClient.Do(req)
-    if err != nil {
-        panic(err)
-    }
-    defer resp.Body.Close()
-
-    var unfollowReceipt map[string]interface{}
-    if err := json.NewDecoder(resp.Body).Decode(&unfollowReceipt); err != nil {
-        panic(err)
-    }
-    fmt.Println(unfollowReceipt)
+	base, key, kf := strings.TrimRight(env("XQUIK_BASE_URL", "https://xquik.com"), "/"), env("XQUIK_API_KEY", "xq_YOUR_KEY_HERE"), env("XQUIK_IDEMPOTENCY_FILE", "./unfollow-44196397.idem")
+	c := &http.Client{Timeout: 30 * time.Second}
+	req, _ := http.NewRequest("DELETE", base+"/api/v1/x/users/44196397/follow", bytes.NewReader([]byte(`{"account":"myxaccount"}`)))
+	req.Header.Set("x-api-key", key); req.Header.Set("Idempotency-Key", keyFor(kf)); req.Header.Set("Content-Type", "application/json")
+	resp, err := c.Do(req); if err != nil { log.Fatal(err) }
+	var unfollowReceipt map[string]interface{}
+	_ = json.NewDecoder(resp.Body).Decode(&unfollowReceipt); resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		if drop(unfollowReceipt) { _ = os.Remove(kf) }
+		log.Fatalf("HTTP %d %v", resp.StatusCode, unfollowReceipt["error"])
+	}
+	for i := 0; unfollowReceipt["terminal"] != true; i++ {
+		if i >= 60 { log.Fatal("timed out") }
+		time.Sleep(100 * time.Millisecond)
+		u, _ := unfollowReceipt["statusUrl"].(string)
+		if !strings.HasPrefix(u, "http") { u = base + u }
+		pr, _ := http.NewRequest("GET", u, nil); pr.Header.Set("x-api-key", key)
+		p, err := c.Do(pr); if err != nil { log.Fatal(err) }
+		unfollowReceipt = nil
+		_ = json.NewDecoder(p.Body).Decode(&unfollowReceipt); p.Body.Close()
+		if p.StatusCode >= 400 { log.Fatalf("poll HTTP %d", p.StatusCode) }
+	}
+	if unfollowReceipt["status"] != "success" {
+		if drop(unfollowReceipt) { _ = os.Remove(kf) }
+		log.Fatalf("write ended: %v", unfollowReceipt["status"])
+	}
+	_ = os.Remove(kf)
+	fmt.Println(unfollowReceipt["id"], unfollowReceipt["status"])
 }
 ```
 
@@ -148,20 +255,8 @@ func main() {
 ## Authenticate and select the relationship
 
 Send an Xquik API key or OAuth 2.1 bearer token.
-Never send an X password or session cookie.
-The path ID names the profile that the acting account follows.
-The body names the connected account that will stop following it.
-
-{"\n"}
-
-Use the stable numeric user ID as the relationship key.
-Keep the username and profile name as review labels.
-Show both profiles before a user approves the write action.
-
-{"\n"}
-
-The profile page and unfollow button are manual X controls.
-This endpoint does the same from code, after approval.
+Use the numeric user ID in the path and the connected acting account in the body.
+Show profile page labels before approval instead of clicking the manual unfollow button.
 
 </section>
 
@@ -169,34 +264,21 @@ This endpoint does the same from code, after approval.
 
 ## Unfollow Twitter accounts one request at a time
 
-Create a new idempotency key whenever the relationship changes.
-Never reuse the key from an earlier follow action.
-Reuse the unfollow key only after an interrupted network request.
-
-{"\n"}
-
+Persist a mode-`0600` UUID v4 `Idempotency-Key` before each call, and never reuse follow keys.
 Store the returned action ID, request hash, and `statusUrl` from the response.
-Poll the same action while `terminal` remains `false`.
-Never submit a second write while the first action is active.
-
-{"\n"}
-
-The endpoint accepts 1 target user ID per request.
+Exact replays return `idempotent: true` for 90+ days at 0 extra credits.
 It exposes no mass unfollow body or bulk unfollow feature.
-Queue approved targets separately when you unfollow Twitter accounts in bulk.
-Each row needs its own target, reason, approval, and idempotency key.
+Queue approved targets individually when you unfollow Twitter accounts or unfollow people within X's terms.
 
-{"\n"}
+</section>
 
-With separate rows, one failure does not affect other accounts.
-A failed row must not erase the record of successful unfollow actions.
-A team can stage approved rows for later processing.
-Store each acting account and target ID separately.
+<section>
 
-{"\n"}
+## Rate limits and billing
 
-Respect X's terms of service and every returned rate limit.
-Unfollow people only after a clear user or workflow decision.
+Limits are 20 requests per minute and 400 per day, plus 120 actions/min.
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+Unfollowing costs 10 credits ($0.0015 PAYG, $0.00119 Business), Starter $20, Pro $99, Business $199, 0 credits on failures, and no free tier.
 
 </section>
 
@@ -204,16 +286,8 @@ Unfollow people only after a clear user or workflow decision.
 
 ## Select inactive users before unfollowing
 
-This write endpoint does not discover inactive users or non-followers.
-Read [Following](/api-reference/x/following) before selecting cleanup targets.
-Define inactivity from an approved timestamp or business rule.
-Never infer inactivity from a missing profile or stale export.
-
-{"\n"}
-
-Store the selection rule with the target user ID.
-Review the acting account and target as separate fields.
-Then send 1 approved unfollow action for each relationship.
+Read [Following](/api-reference/x/following) or [Get following IDs](/api-reference/x/following-ids) to find inactive users or non-followers.
+Then unfollow 1 approved target per call.
 
 </section>
 
@@ -221,16 +295,7 @@ Then send 1 approved unfollow action for each relationship.
 
 ## Verify the Twitter unfollow API result
 
-Poll `statusUrl` until the action becomes terminal.
-Store the final status, billing fields, and request identifiers.
-Use [Check Follower](/api-reference/x/check-follower) when you need current proof.
-Check Following to confirm the target disappeared from the outbound list.
-
-{"\n"}
-
-No response field says whether X sent a notification.
-Do not claim whether X notified the target account.
-Verify the relationship itself.
+Poll `statusUrl` until `terminal: true`, or call [Check Follower](/api-reference/x/check-follower) (`GET /x/followers/check`).
 
 </section>
 
@@ -238,15 +303,16 @@ Verify the relationship itself.
 
 ## Choose unfollow or remove follower
 
-Unfollow stops the connected account from following the target profile.
 [Remove Follower](/api-reference/x-write/remove-follower) ends one inbound relationship.
-Use Remove Follower when someone should stop following the connected account.
 
-{"\n"}
+| Action          | Route                                | Credits | Effect                     |
+| --------------- | ------------------------------------ | ------- | -------------------------- |
+| Stop following  | `DELETE /x/users/{id}/follow`        | 10      | Ends outbound follow.      |
+| Remove follower | `POST /x/users/{id}/remove-follower` | 10      | Ends inbound follow.       |
+| Start following | `POST /x/users/{id}/follow`          | 10      | Adds outbound follow.      |
+| Verify status   | `GET /x/followers/check`             | 1       | Checks `source`->`target`. |
 
-Unretweet removes one repost and changes no follow relationship.
-Delete Tweet removes one post and changes no follow relationship.
-Keep these write actions in separate steps.
+Unretweet and Delete Tweet do not change follows.
 
 </section>
 
@@ -254,12 +320,9 @@ Keep these write actions in separate steps.
 
 ## Handle X (Twitter) API unfollow errors
 
-Fix the target user ID or acting account after `400`.
-Replace Xquik authentication after `401`. Reconnect after `403`. Connect a missing account after `404`.
-Add credits after `402`. Review rejected input after `422`.
-Keep the original action after an idempotency conflict at `409`.
-Honor `Retry-After` after `429`.
-After `500` or `503`, check `safeToRetry` before retrying.
+Errors cost 0 credits.
+Handle `400 missing_idempotency_key`, `401 unauthenticated`, `402 insufficient_credits`, `403 api_key_paused`, and `404 account_not_found`.
+Handle `409 idempotency_conflict`, `422 x_target_not_found`, `429 rate_limit_exceeded`, `500 x_write_failed`, and `503 write_tracking_unavailable`.
 
 </section>
 
@@ -269,33 +332,27 @@ After `500` or `503`, check `safeToRetry` before retrying.
 
 ### How do I unfollow someone on Twitter with an API?
 
-Approve the target user ID and connected account.
-Send this DELETE request, then poll the returned action until terminal.
+Send `DELETE /x/users/{id}/follow` with a persisted UUID v4 `Idempotency-Key` and connected account, then poll `statusUrl`.
 
 ### Can I mass unfollow or schedule unfollow actions?
 
-Use your scheduler to queue 1 approved target per request.
-Throttle the queue to both documented limits above.
+Queue 1 approved target per call within 20/min and 400/day limits.
 
 ### Can I unfollow someone without them knowing?
 
-Xquik cannot confirm whether X sends a notification.
-Confirm only the outbound relationship change.
+Xquik cannot confirm X notifications. Verify only the relationship change.
 
 ### Do I need unfollow tools or browser extensions?
 
-No. Use any HTTP client or the cURL, Node.js, Python, and Go examples.
-A third-party service still needs an approved connected account.
+No. Use the cURL, TypeScript, Python, or Go examples with a connected account.
 
 ### How do I manage several connected accounts?
 
-Repeat approval for each acting account.
-Never reuse one action ID across accounts.
+Approve each acting account separately and never share idempotency keys.
 
 ### How do I get an API key?
 
-Create an Xquik API key in the dashboard.
-You can also send an OAuth 2.1 bearer token.
+Create one in the dashboard or send an OAuth 2.1 bearer token.
 
 </section>
 
@@ -303,13 +360,13 @@ You can also send an OAuth 2.1 bearer token.
 
 ## Headers
 
-| Header            | Type     | Required | Description                                                                                          |
-| ----------------- | -------- | -------- | ---------------------------------------------------------------------------------------------------- |
-| `x-api-key`       | `string` | No       | Send your Xquik API key. Generate one from the [dashboard](https://dashboard.xquik.com/en/api-keys). |
-| `Authorization`   | `string` | No       | Send `Bearer <token>` instead of `x-api-key` when using OAuth 2.1.                                   |
-| `Idempotency-Key` | `string` | Yes      | Unique key for this intended write. Reuse it only for an exact network replay.                       |
-| `Content-Type`    | `string` | Yes      | Must be `application/json`.                                                                          |
-| `Prefer`          | `string` | No       | Send `wait=<seconds>` up to 85 to wait before `202` polling.                                         |
+| Header            | Type     | Required | Description                                                    |
+| ----------------- | -------- | -------- | -------------------------------------------------------------- |
+| `x-api-key`       | `string` | No       | Key from [dashboard](https://dashboard.xquik.com/en/api-keys). |
+| `Authorization`   | `string` | No       | OAuth 2.1 `Bearer <token>`.                                    |
+| `Idempotency-Key` | `string` | Yes      | Unique UUID v4 per write.                                      |
+| `Content-Type`    | `string` | Yes      | `application/json`.                                            |
+| `Prefer`          | `string` | No       | `wait=<seconds>` up to 85.                                     |
 
 </section>
 
@@ -317,9 +374,9 @@ You can also send an OAuth 2.1 bearer token.
 
 ## Path parameters
 
-| Path parameter | Type     | Required | Description                                                                                                                                                                                                                            |
-| -------------- | -------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`           | `string` | Yes      | User to unfollow. Send a user ID or a username with or without `@`. A URL-encoded profile URL such as `x.com/nasa` also works. An unknown username returns `422 x_target_not_found`. See [path IDs](/api-reference/overview#path-ids). |
+| Path parameter | Type     | Required | Description                                                                                                                                  |
+| -------------- | -------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`           | `string` | Yes      | User ID, username, or URL (`x.com/nasa`). Unknown targets return `422 x_target_not_found`. See [path IDs](/api-reference/overview#path-ids). |
 
 </section>
 
@@ -327,9 +384,9 @@ You can also send an OAuth 2.1 bearer token.
 
 ## Body
 
-| Body parameter | Type     | Required | Description                                                             |
-| -------------- | -------- | -------- | ----------------------------------------------------------------------- |
-| `account`      | `string` | Yes      | X (Twitter) username or account ID of your connected account to act as. |
+| Body parameter | Type     | Required | Description                                   |
+| -------------- | -------- | -------- | --------------------------------------------- |
+| `account`      | `string` | Yes      | Connected X (Twitter) username or account ID. |
 
 </section>
 
