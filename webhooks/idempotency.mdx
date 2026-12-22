@@ -68,6 +68,31 @@ Skip production event deduplication for the test request.
 
 <section>
 
+## Signing secret storage, billing, and monitor rules
+
+Public monitoring and webhook delivery run on Xquik's own infrastructure and need only an API key.
+You need no X account to receive monitor webhooks.
+Connected X accounts serve only posting and write actions.
+
+{"\n"}
+
+Save the one-time `secret` returned by [`POST /api/v1/webhooks`](/api-reference/webhooks/create) in a mode-0600 file or vault and keep it persisted on disk.
+Never delete the secret file after setup, because subsequent webhook routes never expose `secret` again.
+Reject blank or null secrets fail-closed before verifying `X-Xquik-Signature` or calling [`POST /api/v1/webhooks/{id}/test`](/api-reference/webhooks/test).
+Do not send an `Idempotency-Key` header on webhook or monitor API calls.
+
+{"\n"}
+
+Xquik is the cheapest X data provider, and there is no free tier on xquik.com or marketplaces.
+Active monitors bill 30 credits per monitor-hour, which equals USD 0.0045 on pay-as-you-go top-ups and USD 0.00357 on Business plans.
+Webhook deliveries, automatic retries, test probes, resumes, and replays cost 0 credits.
+Webhook management routes run under the `change` tier at 6,000 requests per minute.
+Delivery and event lookups use the `read` tier at 500 requests per second.
+
+</section>
+
+<section>
+
 ## Retry window, ordering, and recovery
 
 Xquik retries each failed delivery until your endpoint returns `2xx` or 30 days pass.
@@ -144,85 +169,207 @@ The receiver can then finish within the 10-second delivery timeout.
 
 ## Implementation examples
 
-Compare the minimal in-memory handlers with the PostgreSQL and Redis production patterns below.
+Compare the self-contained fail-closed receiver functions with the PostgreSQL and Redis production patterns below.
 
 <CodeGroup>
 
-```javascript Node.js
-const processedDeliveries = new Set();
-const processedEvents = new Set();
+```typescript TypeScript
+import { createHmac, timingSafeEqual } from "node:crypto";
 
-app.post("/webhook", express.raw({ type: "application/json" }), (req, res) => {
-  const payload = req.body.toString();
+interface SignedWebhookHeaders {
+  readonly nonce: string;
+  readonly signature: string;
+  readonly timestamp: string;
+}
 
-  if (!verifyWebhook(req, WEBHOOK_SECRET)) {
-    return res.status(401).send("Invalid signature");
+interface MonitorWebhookPayload {
+  readonly data?: Record<string, unknown>;
+  readonly deliveryId?: string;
+  readonly eventType?: string;
+  readonly streamEventId?: string;
+}
+
+interface HandleResult {
+  readonly body: string;
+  readonly status: number;
+}
+
+const MAX_SKEW_MS = 5 * 60 * 1000;
+
+export function verifyWebhook(
+  rawBody: Buffer,
+  headers: SignedWebhookHeaders,
+  secret: string,
+  seenNonces: Set<string>,
+): boolean {
+  if (
+    secret.trim() === "" ||
+    headers.timestamp === "" ||
+    headers.nonce === "" ||
+    headers.signature === ""
+  ) {
+    return false;
+  }
+  const tsMs = Number(headers.timestamp);
+  if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > MAX_SKEW_MS) {
+    return false;
+  }
+  if (seenNonces.has(headers.nonce)) {
+    return false;
+  }
+  const mac = createHmac("sha256", secret);
+  mac.update(`${headers.timestamp}.${headers.nonce}.`, "utf8");
+  mac.update(rawBody);
+  const expected = Buffer.from(`sha256=${mac.digest("hex")}`, "utf8");
+  const actual = Buffer.from(headers.signature, "utf8");
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+    return false;
+  }
+  seenNonces.add(headers.nonce);
+  return true;
+}
+
+export function handleSignedWebhook(
+  rawBody: Buffer,
+  headers: SignedWebhookHeaders,
+  secret: string,
+  stores: {
+    readonly onEvent: (event: MonitorWebhookPayload) => void;
+    readonly processedDeliveries: Set<string>;
+    readonly processedEvents: Set<string>;
+    readonly seenNonces: Set<string>;
+  },
+): HandleResult {
+  if (!verifyWebhook(rawBody, headers, secret, stores.seenNonces)) {
+    return { body: "Invalid signature", status: 401 };
   }
 
-  const event = JSON.parse(payload);
+  let event: MonitorWebhookPayload;
+  try {
+    event = JSON.parse(rawBody.toString("utf8")) as MonitorWebhookPayload;
+  } catch {
+    return { body: "Invalid JSON", status: 400 };
+  }
 
   if (event.eventType === "webhook.test") {
-    return res.status(200).send("Test accepted");
+    return { body: "Test accepted", status: 200 };
   }
 
-  if (typeof event.deliveryId !== "string" || typeof event.streamEventId !== "string") {
-    return res.status(400).send("Missing idempotency fields");
+  if (
+    typeof event.deliveryId !== "string" ||
+    event.deliveryId === "" ||
+    typeof event.streamEventId !== "string" ||
+    event.streamEventId === ""
+  ) {
+    return { body: "Missing idempotency fields", status: 400 };
   }
 
-  if (processedDeliveries.has(event.deliveryId)) {
-    return res.status(200).send("Delivery already processed");
+  if (stores.processedDeliveries.has(event.deliveryId)) {
+    return { body: "Delivery already processed", status: 200 };
   }
+  stores.processedDeliveries.add(event.deliveryId);
 
-  processedDeliveries.add(event.deliveryId);
-
-  if (processedEvents.has(event.streamEventId)) {
-    return res.status(200).send("Event already processed");
+  if (stores.processedEvents.has(event.streamEventId)) {
+    return { body: "Event already processed", status: 200 };
   }
+  stores.processedEvents.add(event.streamEventId);
 
-  processedEvents.add(event.streamEventId);
-  handleEvent(event);
-
-  res.status(200).send("OK");
-});
+  stores.onEvent(event);
+  return { body: "OK", status: 200 };
+}
 ```
 
 ```python Python
-processed_deliveries = set()
-processed_events = set()
+import hashlib
+import hmac
+import json
+import time
 
-@app.route("/webhook", methods=["POST"])
-def webhook():
-    payload = request.get_data()
 
-    if not verify_webhook(request, WEBHOOK_SECRET):
-        return "Invalid signature", 401
+def verify_webhook(
+    raw_body: bytes,
+    timestamp: str,
+    nonce: str,
+    signature: str,
+    secret: str,
+    seen_nonces: set[str],
+) -> bool:
+    if not secret.strip() or not timestamp or not nonce or not signature:
+        return False
+    try:
+        ts_ms = int(timestamp)
+    except ValueError:
+        return False
+    if abs(int(time.time() * 1000) - ts_ms) > 300_000:
+        return False
+    if nonce in seen_nonces:
+        return False
+    signed = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        return False
+    seen_nonces.add(nonce)
+    return True
 
-    event = request.get_json()
+
+def handle_signed_webhook(
+    raw_body: bytes,
+    headers: dict[str, str],
+    secret: str,
+    seen_nonces: set[str],
+    processed_deliveries: set[str],
+    processed_events: set[str],
+    on_event,
+) -> tuple[int, str]:
+    timestamp = headers.get("X-Xquik-Timestamp", "")
+    nonce = headers.get("X-Xquik-Nonce", "")
+    signature = headers.get("X-Xquik-Signature", "")
+    if not verify_webhook(raw_body, timestamp, nonce, signature, secret, seen_nonces):
+        return 401, "Invalid signature"
+
+    try:
+        event = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return 400, "Invalid JSON"
 
     if event.get("eventType") == "webhook.test":
-        return "Test accepted", 200
+        return 200, "Test accepted"
 
     delivery_id = event.get("deliveryId")
     stream_event_id = event.get("streamEventId")
-    if not isinstance(delivery_id, str) or not isinstance(stream_event_id, str):
-        return "Missing idempotency fields", 400
+    if not isinstance(delivery_id, str) or not delivery_id or not isinstance(stream_event_id, str) or not stream_event_id:
+        return 400, "Missing idempotency fields"
 
     if delivery_id in processed_deliveries:
-        return "Delivery already processed", 200
-
+        return 200, "Delivery already processed"
     processed_deliveries.add(delivery_id)
 
     if stream_event_id in processed_events:
-        return "Event already processed", 200
-
+        return 200, "Event already processed"
     processed_events.add(stream_event_id)
 
-    handle_event(event)
-
-    return "OK", 200
+    on_event(event)
+    return 200, "OK"
 ```
 
 ```go Go
+package webhookinbox
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
 type WebhookEvent struct {
 	Data          map[string]any `json:"data"`
 	DeliveryID    string         `json:"deliveryId"`
@@ -230,19 +377,48 @@ type WebhookEvent struct {
 	StreamEventID string         `json:"streamEventId"`
 }
 
-var (
+type Receiver struct {
+	Secret              string
+	seenNonces          sync.Map
 	processedDeliveries sync.Map
 	processedEvents     sync.Map
-)
+	OnEvent             func(WebhookEvent)
+}
 
-func processSignedWebhook(w http.ResponseWriter, r *http.Request) {
+func (rec *Receiver) verify(payload []byte, headers http.Header) bool {
+	if strings.TrimSpace(rec.Secret) == "" {
+		return false
+	}
+	timestamp := headers.Get("X-Xquik-Timestamp")
+	nonce := headers.Get("X-Xquik-Nonce")
+	signature := headers.Get("X-Xquik-Signature")
+	if timestamp == "" || nonce == "" || signature == "" {
+		return false
+	}
+	tsMs, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil || math.Abs(float64(time.Now().UnixMilli()-tsMs)) > 300000 {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(rec.Secret))
+	mac.Write([]byte(timestamp + "." + nonce + "."))
+	mac.Write(payload)
+	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(expected), []byte(signature)) {
+		return false
+	}
+	if _, replayed := rec.seenNonces.LoadOrStore(nonce, true); replayed {
+		return false
+	}
+	return true
+}
+
+func (rec *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	payload, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
 	}
-
-	if !verifyWebhook(payload, r.Header, webhookSecret) {
+	if !rec.verify(payload, r.Header) {
 		http.Error(w, "Invalid signature", http.StatusUnauthorized)
 		return
 	}
@@ -252,39 +428,30 @@ func processSignedWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
 	}
-
 	if event.EventType == "webhook.test" {
 		fmt.Fprint(w, "Test accepted")
 		return
 	}
-
 	if event.DeliveryID == "" || event.StreamEventID == "" {
 		http.Error(w, "Missing idempotency fields", http.StatusBadRequest)
 		return
 	}
-
-	if _, replayed := processedDeliveries.LoadOrStore(
-		event.DeliveryID,
-		true,
-	); replayed {
+	if _, replayed := rec.processedDeliveries.LoadOrStore(event.DeliveryID, true); replayed {
 		fmt.Fprint(w, "Delivery already processed")
 		return
 	}
-
-	if _, seen := processedEvents.LoadOrStore(
-		event.StreamEventID,
-		true,
-	); seen {
+	if _, seen := rec.processedEvents.LoadOrStore(event.StreamEventID, true); seen {
 		fmt.Fprint(w, "Event already processed")
 		return
 	}
-
-	handleEvent(event)
+	if rec.OnEvent != nil {
+		rec.OnEvent(event)
+	}
 	fmt.Fprint(w, "OK")
 }
 ```
 
-```sql PostgreSQL (durable table)
+```sql PostgreSQL durable table
 CREATE TABLE webhook_inbox (
   webhook_id TEXT NOT NULL,
   delivery_id TEXT NOT NULL,
@@ -308,7 +475,20 @@ ON CONFLICT DO NOTHING
 RETURNING delivery_id;
 ```
 
-```javascript Redis (30-day TTL)
+```typescript Redis 30-day TTL
+interface RedisEvalClient {
+  eval(
+    script: string,
+    options: { readonly arguments: readonly string[]; readonly keys: readonly string[] },
+  ): Promise<string>;
+}
+
+interface QueuedWebhookEvent {
+  readonly deliveryId: string;
+  readonly eventType: string;
+  readonly streamEventId: string;
+}
+
 const DELIVERY_TTL_SECONDS = 30 * 24 * 60 * 60;
 const CLAIM_AND_QUEUE_EVENT_SCRIPT = `
 if redis.call("EXISTS", KEYS[1]) == 1 then
@@ -324,13 +504,17 @@ redis.call("SET", KEYS[2], "1", "EX", ARGV[1])
 return "process"
 `;
 
-export async function claimAndQueueEvent(redis, webhookId, event) {
+export async function claimAndQueueEvent(
+  redis: RedisEvalClient,
+  webhookId: string,
+  event: QueuedWebhookEvent,
+): Promise<string> {
   const deliveryKey = `{webhooks}:${webhookId}:delivery:${event.deliveryId}`;
   const eventKey = `{webhooks}:event:${event.streamEventId}`;
   const queueKey = "{webhooks}:queue";
   return redis.eval(CLAIM_AND_QUEUE_EVENT_SCRIPT, {
-    keys: [deliveryKey, eventKey, queueKey],
     arguments: [String(DELIVERY_TTL_SECONDS), JSON.stringify(event)],
+    keys: [deliveryKey, eventKey, queueKey],
   });
 }
 ```
@@ -381,6 +565,11 @@ Skip the work when your receiver already processed that `deliveryId` or `streamE
 
 Return `200` or `202` after the HMAC signature check passes.
 Returning a `4xx` or `5xx` causes Xquik to keep retrying the already processed delivery.
+
+### What happens if the webhook signing secret is blank?
+
+A fail-closed receiver must reject every request with `401` whenever the signing secret is empty or missing.
+Keep the mode-0600 secret file persisted on disk so restarts never boot with an empty secret.
 
 </section>
 

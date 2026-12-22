@@ -42,13 +42,13 @@ from:NASA since:2012-01-01 until:2013-01-01
 from:NASA -filter:nativeretweets since:2015-01-01 until:2016-01-01
 ```
 
-Xquik is the cheapest X archive search API.
-Each returned tweet costs 1 credit (USD 0.15 per 1,000 PAYG).
+Xquik is the cheapest X data provider, and there is no free tier on xquik.com, Apify, RapidAPI, or other marketplaces.
+Each returned tweet costs 1 credit, which equals USD 0.15 per 1,000 tweets on pay-as-you-go top-ups.
 Starter costs USD 0.143 per 1,000, Pro costs USD 0.129, and Business costs USD 0.119.
-No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
 Empty searches, invalid queries, and protected accounts cost 0 credits.
-Public reads need only an API key.
-Write actions and account-scoped routes need a connected X account.
+Public reads run on Xquik's own infrastructure and need only an API key.
+You need no X account for archive reads.
+Connected X accounts serve only posting and write actions.
 Every date operator is tested in Xquik's
 [Twitter advanced search operators](https://github.com/Xquik-dev/x-twitter-advanced-search) list.
 
@@ -77,6 +77,7 @@ Paste these queries into [X (Twitter) Advanced Search](https://xquik.com/en/twit
 
 In Xquik REST search, `from:` includes reposts by default.
 Add `-filter:nativeretweets` to exclude button reposts while keeping quote posts.
+When filtering media through REST parameters instead of search operators, pass `mediaType=videos`, `images`, `gifs`, `media`, `links`, or `none`.
 Read [search tweets by date](/guides/search-tweets-by-date) for every date operator and time zone detail.
 
 </section>
@@ -127,40 +128,219 @@ Confirm your password and verification code, wait for the download email, and op
 
 ## Pull historical tweet archives with REST and MCP
 
-Use `GET /api/v1/x/tweets/search` for keyword and operator archive queries.
-Use `GET /api/v1/x/users/{id}/tweets` to page through one public profile's full dated timeline.
+Use `GET /api/v1/x/tweets/search` with `limit` for keyword and operator archive queries.
+Use `GET /api/v1/x/users/{id}/tweets` with `pageSize` to page through one public profile's full dated timeline.
 Use `POST /api/v1/extractions` with `post_extractor` for saved archive files.
 Create an API key on the [API keys page](https://dashboard.xquik.com/en/api-keys).
-Or fund a [guest wallet](/guides/guest-wallets) via `POST /api/v1/guest-wallets` with a UUID v4 `Idempotency-Key` for 93 eligible paid-read routes.
+Or fund a [guest wallet](/guides/guest-wallets) via `POST /api/v1/guest-wallets` with a persisted UUID v4 `Idempotency-Key` for eligible paid-read routes.
+Keep the returned `api_key` saved in a mode-0600 file on disk.
 Direct MPP HTTP `402` covers 21 fixed-price GET routes, not including search or timelines.
+
+{"\n"}
+
+Before starting a large historical export, check `creditInfo.balance` from Full-access [`GET /api/v1/account`](/api-reference/account/get) or `balance` from [`GET /api/v1/credits`](/api-reference/credits/get).
+Parse decimal-string balances with `BigInt` in TypeScript and `int` in Python.
+Persist a dynamic UUID v4 `Idempotency-Key` to disk before calling `POST /api/v1/extractions`, reuse it on dropped-connection reruns, and delete the key file only after `202` acceptance.
+Poll `waitUrl` honoring `pollAfterMs` until `job.status` reaches `completed`, and exit non-zero on `failed` or `canceled` before calling `/export`.
 
 <CodeGroup>
 
 ```bash REST archive search
-curl -G "https://xquik.com/api/v1/x/tweets/search" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
+
+curl -fsS -G "https://xquik.com/api/v1/x/tweets/search" \
+  -H "x-api-key: $XQUIK_API_KEY" \
   --data-urlencode "q=from:NASA -filter:nativeretweets since:2012-01-01 until:2013-01-01" \
   --data-urlencode "queryType=Latest" \
-  --data-urlencode "limit=100"
+  --data-urlencode "mediaType=videos" \
+  --data-urlencode "limit=100" \
+  | jq '{
+    count: (.tweets | length),
+    has_next_page,
+    next_cursor: (if .has_next_page then .next_cursor else null end),
+    tweets: [.tweets[] | {id, createdAt, likeCount, text}]
+  }'
 ```
 
 ```bash REST user timeline
-curl -G "https://xquik.com/api/v1/x/users/NASA/tweets" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
+
+curl -fsS -G "https://xquik.com/api/v1/x/users/NASA/tweets" \
+  -H "x-api-key: $XQUIK_API_KEY" \
   --data-urlencode "sinceTime=2012-01-01T00:00:00Z" \
   --data-urlencode "untilTime=2013-01-01T00:00:00Z" \
   --data-urlencode "retweets=exclude" \
-  --data-urlencode "pageSize=100"
+  --data-urlencode "pageSize=100" \
+  | jq '{
+    count: (.tweets | length),
+    has_next_page,
+    next_cursor: (if .has_next_page then .next_cursor else null end)
+  }'
+```
+
+```typescript TypeScript saved archive export
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+
+interface AccountPreflight {
+  readonly creditInfo?: {
+    readonly balance: string;
+  };
+}
+
+interface ExtractionCreateResponse {
+  readonly id: string;
+  readonly pollAfterMs: number;
+  readonly status: string;
+  readonly waitUrl: string;
+}
+
+interface ExtractionPollResponse {
+  readonly job: {
+    readonly completionReason?: string;
+    readonly id: string;
+    readonly status: "pending" | "running" | "completed" | "failed" | "canceled";
+    readonly totalResults: number;
+  };
+  readonly pollAfterMs: number;
+  readonly waitUrl: string;
+}
+
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before running.");
+}
+
+const keyFile = process.env["XQUIK_IDEMPOTENCY_FILE"] ?? "./archive-export.idem";
+const outFile = process.env["XQUIK_ARCHIVE_CSV"] ?? "./nasa-2012-archive.csv";
+const headers = { "x-api-key": apiKey };
+
+const accountResponse = await fetch("https://xquik.com/api/v1/account", {
+  headers,
+  signal: AbortSignal.timeout(30_000),
+});
+if (!accountResponse.ok) {
+  throw new Error(`Account check failed with HTTP ${String(accountResponse.status)}`);
+}
+const account = (await accountResponse.json()) as AccountPreflight;
+const balance = BigInt(account.creditInfo?.balance ?? "0");
+if (balance < 1n) {
+  throw new Error("Insufficient credits for archive extraction.");
+}
+
+let idempotencyKey: string;
+if (existsSync(keyFile)) {
+  idempotencyKey = readFileSync(keyFile, "utf8").trim();
+} else {
+  idempotencyKey = randomUUID();
+  writeFileSync(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+}
+
+const createResponse = await fetch("https://xquik.com/api/v1/extractions", {
+  method: "POST",
+  headers: {
+    ...headers,
+    "Content-Type": "application/json",
+    "Idempotency-Key": idempotencyKey,
+  },
+  body: JSON.stringify({
+    resultsLimit: 1000,
+    sinceDate: "2012-01-01",
+    targetUsername: "NASA",
+    toolType: "post_extractor",
+    untilDate: "2012-12-31",
+  }),
+  signal: AbortSignal.timeout(30_000),
+});
+if (!createResponse.ok) {
+  throw new Error(`Extraction create failed with HTTP ${String(createResponse.status)}`);
+}
+const created = (await createResponse.json()) as ExtractionCreateResponse;
+unlinkSync(keyFile);
+
+let waitUrl = created.waitUrl;
+let pollAfterMs = created.pollAfterMs;
+let totalResults = 0;
+
+for (;;) {
+  if (pollAfterMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, pollAfterMs));
+  }
+  const pollResponse = await fetch(new URL(waitUrl, "https://xquik.com"), {
+    headers,
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!pollResponse.ok) {
+    throw new Error(`Extraction poll failed with HTTP ${String(pollResponse.status)}`);
+  }
+  const polled = (await pollResponse.json()) as ExtractionPollResponse;
+  if (polled.job.status === "completed") {
+    totalResults = polled.job.totalResults;
+    break;
+  }
+  if (polled.job.status === "failed" || polled.job.status === "canceled") {
+    throw new Error(
+      `Archive extraction ended with status ${polled.job.status} ${polled.job.completionReason ?? ""}`,
+    );
+  }
+  waitUrl = polled.waitUrl;
+  pollAfterMs = polled.pollAfterMs;
+}
+
+const exportResponse = await fetch(
+  `https://xquik.com/api/v1/extractions/${encodeURIComponent(created.id)}/export?format=csv`,
+  {
+    headers,
+    signal: AbortSignal.timeout(60_000),
+  },
+);
+if (!exportResponse.ok) {
+  throw new Error(`Export download failed with HTTP ${String(exportResponse.status)}`);
+}
+const csvBytes = Buffer.from(await exportResponse.arrayBuffer());
+writeFileSync(outFile, csvBytes);
+process.stdout.write(
+  `${JSON.stringify({ balance: balance.toString(), bytes: csvBytes.length, job_id: created.id, total_results: totalResults })}\n`,
+);
 ```
 
 ```python Python saved archive export
+import json
 import os
 import time
+from pathlib import Path
+from urllib.parse import quote
 from uuid import uuid4
 import requests
 
-idempotency_key = str(uuid4())  # Save with the job; reuse only on retry of the same request.
-headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise RuntimeError("Set XQUIK_API_KEY before running.")
+
+key_file = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", "./archive-export.idem"))
+out_file = Path(os.environ.get("XQUIK_ARCHIVE_CSV", "./nasa-2012-archive.csv"))
+headers = {"x-api-key": api_key}
+
+account_response = requests.get(
+    "https://xquik.com/api/v1/account",
+    headers=headers,
+    timeout=30,
+)
+account_response.raise_for_status()
+balance = int((account_response.json().get("creditInfo") or {}).get("balance", "0"))
+if balance < 1:
+    raise RuntimeError("Insufficient credits for archive extraction.")
+
+if key_file.is_file() and key_file.read_text(encoding="utf-8").strip():
+    idempotency_key = key_file.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid4())
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{idempotency_key}\n")
+
 create = requests.post(
     "https://xquik.com/api/v1/extractions",
     headers={**headers, "Idempotency-Key": idempotency_key},
@@ -174,32 +354,49 @@ create = requests.post(
     timeout=30,
 )
 create.raise_for_status()
-job_id = create.json()["id"]
+created = create.json()
+key_file.unlink(missing_ok=True)
+job_id = created["id"]
+wait_url = created["waitUrl"]
+poll_after_ms = int(created.get("pollAfterMs", 1000))
 
 while True:
+    if poll_after_ms > 0:
+        time.sleep(poll_after_ms / 1000.0)
     poll = requests.get(
-        f"https://xquik.com/api/v1/extractions/{job_id}",
-        params={"wait": "10", "limit": "1"},
+        f"https://xquik.com{wait_url}",
         headers=headers,
         timeout=30,
     )
     poll.raise_for_status()
-    status = poll.json()["job"]["status"]
+    polled = poll.json()
+    status = polled["job"]["status"]
     if status == "completed":
+        total_results = polled["job"]["totalResults"]
         break
-    if status == "failed":
-        raise RuntimeError("Archive extraction failed")
-    time.sleep(2)
+    if status in ("failed", "canceled"):
+        raise RuntimeError(f"Archive extraction ended with status {status}")
+    wait_url = polled["waitUrl"]
+    poll_after_ms = int(polled.get("pollAfterMs", 1000))
 
 export = requests.get(
-    f"https://xquik.com/api/v1/extractions/{job_id}/export",
+    f"https://xquik.com/api/v1/extractions/{quote(job_id, safe='')}/export",
     params={"format": "csv"},
     headers=headers,
     timeout=60,
 )
 export.raise_for_status()
-with open("nasa-2012-archive.csv", "wb") as handle:
-    handle.write(export.content)
+out_file.write_bytes(export.content)
+print(
+    json.dumps(
+        {
+            "balance": str(balance),
+            "job_id": job_id,
+            "total_results": total_results,
+            "bytes": len(export.content),
+        }
+    )
+)
 ```
 
 ```javascript MCP execute
@@ -215,7 +412,7 @@ async () => {
 
   return {
     count: result.tweets.length,
-    has_more: result.has_more,
+    has_next_page: result.has_next_page,
     next_cursor: result.next_cursor,
     tweets: result.tweets.slice(0, 10),
   };
@@ -230,17 +427,42 @@ Finished extraction downloads cost 0 credits across CSV, Excel, JSON, Markdown, 
 
 ### Choose the right archive endpoint
 
-| Archive workflow                     | Endpoint or tool                                                            | Billing rate                                  |
-| ------------------------------------ | --------------------------------------------------------------------------- | --------------------------------------------- |
-| Keyword or operator historical query | [`GET /x/tweets/search`](/api-reference/x/search-tweets)                    | 1 credit per tweet, 0 credits on empty search |
-| Full timeline of one public account  | [`GET /x/users/{id}/tweets`](/api-reference/x/user-tweets)                  | 1 credit per tweet, 0 credits on `403`        |
-| Saved CSV, Excel, JSON, or PDF file  | [`POST /extractions`](/api-reference/extractions/create) (`post_extractor`) | 1 credit per row, free file download          |
-| Track future new and deleted posts   | [`POST /monitors`](/api-reference/monitors/create)                          | 30 credits per active monitor-hour            |
+| Archive workflow                     | Endpoint or tool                                                          | Billing rate                                  |
+| ------------------------------------ | ------------------------------------------------------------------------- | --------------------------------------------- |
+| Keyword or operator historical query | [`GET /x/tweets/search`](/api-reference/x/search-tweets)                  | 1 credit per tweet, 0 credits on empty search |
+| Full timeline of one public account  | [`GET /x/users/{id}/tweets`](/api-reference/x/user-tweets)                | 1 credit per tweet, 0 credits on `403`        |
+| Saved CSV, Excel, JSON, or PDF file  | [`POST /extractions`](/api-reference/extractions/create) `post_extractor` | 1 credit per row, free file download          |
+| Track future new and deleted posts   | [`POST /monitors`](/api-reference/monitors/create)                        | 30 credits per active monitor-hour            |
 
-Xquik bills USD 0.15 per 1,000 tweets on PAYG.
-Official X API bills USD 5.00 per 1,000 post reads.
+Xquik bills USD 0.15 per 1,000 tweets on PAYG and USD 0.119 per 1,000 on Business.
+Official X API bills USD 5.00 per 1,000 post reads and caps pay-per-usage at 3 million post reads per monthly cycle.
 Compare every tier on [pricing and billing](/guides/billing).
 Manage credits and subscriptions on [Xquik billing](https://dashboard.xquik.com/en/billing).
+
+</section>
+
+<section>
+
+## Timestamp format, rate limits, and error recovery
+
+Tweet `createdAt` strings returned by `GET /api/v1/x/tweets/search` and `GET /api/v1/x/users/{id}/tweets` use X's native timestamp format such as `Tue Jul 14 14:22:01 +0000 2026`, not ISO 8601.
+Parse them with an RFC 2822 or X date parser before loading into SQL timestamp columns.
+Extraction job metadata fields such as `job.createdAt` and `job.completedAt` use ISO 8601 UTC strings.
+
+{"\n"}
+
+Archive read endpoints run on the `read` tier at 500 requests per second with `RateLimit-Policy: "read";q=500;w=1`.
+Creating saved archive jobs with `POST /api/v1/extractions` uses the `change` tier at 6,000 requests per minute and requires the `exports` scope or a Full access key.
+
+| HTTP status | Error code             | Credits charged | Next step                                                              |
+| ----------- | ---------------------- | --------------- | ---------------------------------------------------------------------- |
+| `400`       | `invalid_input`        | 0               | Check `limit`, `pageSize`, `mediaType`, or ISO date parameter names.   |
+| `401`       | `unauthenticated`      | 0               | Send a valid `x-api-key`, OAuth token, or guest wallet bearer key.     |
+| `402`       | `insufficient_credits` | 0               | Top up account or guest wallet credits before retrying.                |
+| `403`       | `x_account_protected`  | 0               | Skip protected accounts because X restricts their historical tweets.   |
+| `403`       | `insufficient_scope`   | 0               | Add `exports` for extractions or use a Full access key for `/account`. |
+| `409`       | `idempotency_conflict` | 0               | Generate a new UUID v4 `Idempotency-Key` for a different export job.   |
+| `429`       | `rate_limit_exceeded`  | 0               | Wait `Retry-After` seconds before sending the next request.            |
 
 </section>
 

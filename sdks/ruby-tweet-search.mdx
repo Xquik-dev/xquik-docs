@@ -35,10 +35,11 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 <LlmsDirective />
 
 Search X (Twitter) posts in Ruby 3.2+ and Rails with `client.x.tweets.search` through `GET /x/tweets/search`.
-Public tweet search requires no X developer account, OAuth app approval, or connected X account.
+Public reads run on Xquik's own infrastructure and need only an API key.
+You need no X account or X developer approval.
 Connected X accounts serve only posting and write actions.
-Xquik is the cheapest X (Twitter) API service.
-Each unique, delivered, filter-matching tweet costs 1 credit, or USD 0.00015 on PAYG (USD 0.15 per 1,000).
+Xquik is the cheapest X data provider, and there is no free tier on xquik.com or marketplaces.
+Each unique, delivered, filter-matching tweet costs 1 credit, or USD 0.00015 on PAYG at USD 0.15 per 1,000 tweets.
 Business plans lower that rate to USD 0.119 per 1,000 tweets.
 Empty, failed, and filtered calls cost 0 credits.
 Create a key on the [API keys page](https://dashboard.xquik.com/en/api-keys) after reading [Ruby SDK setup](/sdks/ruby).
@@ -50,18 +51,80 @@ Create a key on the [API keys page](https://dashboard.xquik.com/en/api-keys) aft
 Xquik bills only delivered, unique, filter-matching tweets from `GET /x/tweets/search`.
 Compare December 2026 tweet search volumes against [Xquik billing](/guides/billing) and [Xquik benchmarks](https://xquik.com/en/benchmarks).
 
-| Tweet search volume | Credits   | Xquik PAYG (USD 0.15 per 1,000) | Xquik Business (USD 0.119 per 1,000) | Official X API (USD 5.00 per 1,000) |
-| ------------------- | --------- | ------------------------------- | ------------------------------------ | ----------------------------------- |
-| 10,000 tweets       | 10,000    | USD 1.50                        | USD 1.19                             | USD 50.00                           |
-| 100,000 tweets      | 100,000   | USD 15.00                       | USD 11.92                            | USD 500.00                          |
-| 1,000,000 tweets    | 1,000,000 | USD 150.00                      | USD 119.16                           | USD 5,000.00                        |
+| Tweet search volume | Credits   | Xquik PAYG USD 0.15 per 1,000 | Xquik Business USD 0.119 per 1,000 | Official X API USD 5.00 per 1,000 |
+| ------------------- | --------- | ----------------------------- | ---------------------------------- | --------------------------------- |
+| 10,000 tweets       | 10,000    | USD 1.50                      | USD 1.19                           | USD 50.00                         |
+| 100,000 tweets      | 100,000   | USD 15.00                     | USD 11.92                          | USD 500.00                        |
+| 1,000,000 tweets    | 1,000,000 | USD 150.00                    | USD 119.16                         | USD 5,000.00                      |
 
-PAYG top-ups start at USD 10 for 66,666 non-expiring credits (USD 0.00015 per credit).
+PAYG top-ups start at USD 10 for 66,666 non-expiring credits at USD 0.00015 per credit.
 Starter costs USD 20 for 140,000 monthly credits, Pro costs USD 99 for 770,000, and Business costs USD 199 for 1,670,000.
+Official X API charges USD 0.005 per post read and caps pay-per-usage at 3 million post reads per monthly cycle.
 Unused credits carry over across billing periods.
 Active monitors cost 30 credits per monitor-hour.
-For accountless tweet search, use a prepaid [guest wallet](/guides/guest-wallets).
+For accountless tweet search, use a prepaid [guest wallet](/guides/guest-wallets) and keep the returned `api_key` persisted in a mode-0600 file.
 Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` covers only 21 fixed-price GET routes, never `GET /api/v1/x/tweets/search` or timelines.
+
+</section>
+
+<section>
+
+## Credit preflight and X native timestamp parsing
+
+Before scheduling large Sidekiq or Rake search exports, verify `creditInfo.balance` from Full-access [`GET /api/v1/account`](/api-reference/account/get) or `balance` from [`GET /api/v1/credits`](/api-reference/credits/get).
+Both endpoints serialize credit balances as decimal strings so values above `Number.MAX_SAFE_INTEGER` stay exact.
+Ruby `Integer(value, 10)` handles arbitrary-precision integers natively, matching `BigInt` in TypeScript and `int` in Python.
+
+{"\n"}
+
+Tweet `createdAt` strings returned by `GET /api/v1/x/tweets/search` use X's native timestamp format such as `Tue Jul 14 14:22:01 +0000 2026`, not ISO 8601.
+Parse them with `Time.strptime(value, "%a %b %d %H:%M:%S %z %Y").utc.iso8601` before writing to PostgreSQL or Parquet.
+
+```ruby Ruby Net HTTP preflight and search
+require "json"
+require "net/http"
+require "set"
+require "time"
+require "uri"
+
+api_key = ENV["XQUIK_API_KEY"].to_s.strip
+raise "Set XQUIK_API_KEY before running." if api_key.empty?
+
+def fetch_json(url, api_key)
+  uri = URI.parse(url)
+  request = Net::HTTP::Get.new(uri)
+  request["x-api-key"] = api_key
+  response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", read_timeout: 30) do |http|
+    http.request(request)
+  end
+  raise "HTTP #{response.code} #{response.body}" unless response.is_a?(Net::HTTPSuccess)
+
+  JSON.parse(response.body)
+end
+
+account = fetch_json("https://xquik.com/api/v1/account", api_key)
+balance = Integer(account.dig("creditInfo", "balance").to_s, 10)
+raise "Insufficient credits for tweet search." if balance < 1
+
+query = URI.encode_www_form(
+  "q" => "from:nasa webhook OR SDK",
+  "queryType" => "Latest",
+  "mediaType" => "videos",
+  "limit" => "20"
+)
+page = fetch_json("https://xquik.com/api/v1/x/tweets/search?#{query}", api_key)
+rows = page.fetch("tweets", []).map do |tweet|
+  created = tweet["createdAt"].to_s
+  iso_time = created.empty? ? nil : Time.strptime(created, "%a %b %d %H:%M:%S %z %Y").utc.iso8601
+  {
+    "tweet_id" => tweet["id"],
+    "created_at_iso" => iso_time,
+    "like_count" => tweet["likeCount"]
+  }
+end
+
+puts(JSON.generate("balance" => balance.to_s, "count" => rows.length, "rows" => rows))
+```
 
 </section>
 
@@ -175,6 +238,7 @@ bounded = client.x.tweets.search(
   since_time: "2026-12-01T00:00:00Z",
   until_time: "2026-12-21T00:00:00Z",
   min_likes: 10,
+  media_type: :videos,
   query_type: :Latest,
   limit: 50
 )
@@ -301,6 +365,24 @@ Review [rate limits](/guides/rate-limits) and [error handling](/guides/error-han
 
 <section>
 
+## Rate limits and error recovery
+
+`GET /api/v1/x/tweets/search` runs on the `read` tier at 500 requests per second with `RateLimit-Policy: "read";q=500;w=1`.
+Partner keys receive 5,000 reads per second under the `partner-read` policy.
+
+| HTTP status  | Error code             | Credits charged | Ruby recovery rule                                            |
+| ------------ | ---------------------- | --------------- | ------------------------------------------------------------- |
+| `400`        | `invalid_input`        | 0               | Check `limit`, `media_type: :videos`, and ISO filter strings. |
+| `401`        | `unauthenticated`      | 0               | Confirm `X_TWITTER_SCRAPER_API_KEY` or `XQUIK_API_KEY`.       |
+| `402`        | `insufficient_credits` | 0               | Check `Integer` balance and top up before resuming Sidekiq.   |
+| `403`        | `api_key_paused`       | 0               | Resume the key on the API keys dashboard page.                |
+| `429`        | `rate_limit_exceeded`  | 0               | Rescue `RateLimitError` and wait `Retry-After` seconds.       |
+| `502`, `503` | `x_api_unavailable`    | 0               | Retry with backoff while keeping the saved `next_cursor`.     |
+
+</section>
+
+<section>
+
 ## Ruby tweet search FAQ
 
 ### Ruby pagination and cursor resumption
@@ -318,8 +400,8 @@ Empty searches, invalid queries, and failed calls cost 0 credits.
 
 ### Do I need an X developer account for tweet search?
 
-No. Public search runs on Xquik's infrastructure using your Xquik API key.
-Create a key on the [API keys page](https://dashboard.xquik.com/en/api-keys).
+No. Public reads run on Xquik's own infrastructure and need only an API key from the [API keys page](https://dashboard.xquik.com/en/api-keys).
+You need no X account.
 
 ### When should I switch from live search to an extraction job?
 
