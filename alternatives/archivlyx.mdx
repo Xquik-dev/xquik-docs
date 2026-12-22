@@ -120,9 +120,12 @@ Xquik brings server-side follower exports, archive reads, bookmarks, and AI anal
 
 Replace open-tab ArchivlyX exports and manual batch removals with server-side `POST /api/v1/extractions`, signed webhooks, and idempotent write calls.
 Check `GET /api/v1/account` at 0 credits and parse `creditInfo.balance` as an exact integer or `BigInt`.
-Save one dynamic UUID v4 `Idempotency-Key` to disk before each write and reuse it across retries and reruns.
+Save one UUID v4 `Idempotency-Key` to disk before each extraction or write and reuse it across retries and reruns.
+Delete an extraction key on `failed`, `canceled`, or after the final step succeeds.
+Delete a write key on failure only when `terminal` is `true` and `safeToRetry` is `true`.
 When a write returns `202`, poll `statusUrl` until `terminal` is `true`.
 Keep every webhook secret in a mode-`0600` file outside temp folders and create a monitor on `POST /api/v1/monitors` after the test passes.
+If the webhook test fails, delete the unused webhook before rerunning.
 Public follower exports, profile lookups, and monitors run on Xquik's own infrastructure and need only an API key.
 Connected X accounts serve only posting and write actions such as bookmark removal.
 
@@ -148,6 +151,7 @@ fi
 RESP_FILE="$(mktemp)"
 trap 'rm -f "${RESP_FILE}"' EXIT
 for attempt in 1 2 3; do
+  : > "${RESP_FILE}"
   STATUS="$(curl -sS --max-time 30 -o "${RESP_FILE}" -w '%{http_code}' -X POST "${BASE}/extractions" \
     -H "${AUTH}" \
     -H "Content-Type: application/json" \
@@ -155,8 +159,13 @@ for attempt in 1 2 3; do
     -d '{"toolType":"follower_explorer","targetUsername":"nasa","resultsLimit":50}')" || STATUS="000"
   if [ "${STATUS}" = "200" ] || [ "${STATUS}" = "202" ]; then
     if python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert "id" in d' "${RESP_FILE}" 2>/dev/null; then
+      EXTRACT_STATUS="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status", "pending"))' "${RESP_FILE}")" || exit 1
+      if [ "${EXTRACT_STATUS}" = "failed" ] || [ "${EXTRACT_STATUS}" = "canceled" ]; then
+        rm -f "${EXTRACT_KEY_FILE}"
+        echo "extraction ended with status ${EXTRACT_STATUS}" >&2
+        exit 1
+      fi
       cat "${RESP_FILE}"
-      rm -f "${EXTRACT_KEY_FILE}"
       break
     fi
     STATUS="000"
@@ -176,6 +185,7 @@ else
 fi
 
 for attempt in 1 2 3; do
+  : > "${RESP_FILE}"
   STATUS="$(curl -sS --max-time 30 -o "${RESP_FILE}" -w '%{http_code}' -X DELETE "${BASE}/x/tweets/2102882545427714266/bookmark" \
     -H "${AUTH}" \
     -H "Content-Type: application/json" \
@@ -187,14 +197,24 @@ for attempt in 1 2 3; do
     fi
     STATUS="000"
   fi
-  if [ "${attempt}" -eq 3 ] || { [ "${STATUS}" != "000" ] && [ "${STATUS}" -lt 500 ]; }; then
+  WRITE_TERM="$(python3 -c 'import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    d = {}
+print("true" if isinstance(d, dict) and d.get("terminal") is True else "false", "true" if isinstance(d, dict) and d.get("safeToRetry") is True else "false")' "${RESP_FILE}")"
+  read -r IS_TERM IS_SAFE <<< "${WRITE_TERM}"
+  if [ "${IS_TERM}" = "true" ] || [ "${attempt}" -eq 3 ] || { [ "${STATUS}" != "000" ] && [ "${STATUS}" -lt 500 ]; }; then
+    if [ "${IS_TERM}" = "true" ] && [ "${IS_SAFE}" = "true" ]; then
+      rm -f "${UNBOOKMARK_KEY_FILE}"
+    fi
     echo "unbookmark failed with HTTP ${STATUS}" >&2
     exit 1
   fi
 done
 
-WRITE_INFO="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("\t".join([str(d["id"]), str(d.get("status", "success")), "true" if d.get("terminal", True) else "false", str(d.get("pollAfterMs") or 0), str(d.get("statusUrl") or "")]))' "${RESP_FILE}")" || exit 1
-IFS=$'\t' read -r WRITE_ID WRITE_STATUS WRITE_TERMINAL POLL_MS STATUS_URL <<< "${WRITE_INFO}"
+WRITE_INFO="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("\t".join([str(d["id"]), str(d.get("status", "success")), "true" if d.get("terminal", True) else "false", "true" if d.get("terminal") is True else "false", "true" if d.get("safeToRetry") is True else "false", str(d.get("pollAfterMs") or 0), str(d.get("statusUrl") or "")]))' "${RESP_FILE}")" || exit 1
+IFS=$'\t' read -r WRITE_ID WRITE_STATUS WRITE_TERMINAL WRITE_EXPLICIT_TERMINAL WRITE_SAFE_RETRY POLL_MS STATUS_URL <<< "${WRITE_INFO}"
 
 while [ "${WRITE_TERMINAL}" = "false" ]; do
   if [ "${POLL_MS}" -gt 0 ]; then
@@ -202,17 +222,20 @@ while [ "${WRITE_TERMINAL}" = "false" ]; do
   fi
   POLL_TARGET="$(python3 -c 'import sys, urllib.parse; base, url, wid = sys.argv[1:4]; print(urllib.parse.urljoin(base, url) if url else f"{base}/x/write-actions/{wid}")' "${BASE}" "${STATUS_URL}" "${WRITE_ID}")" || exit 1
   curl -fsS --max-time 30 -o "${RESP_FILE}" "${POLL_TARGET}" -H "${AUTH}" || exit 1
-  WRITE_INFO="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("\t".join([str(d["id"]), str(d.get("status", "success")), "true" if d.get("terminal", True) else "false", str(d.get("pollAfterMs") or 0), str(d.get("statusUrl") or "")]))' "${RESP_FILE}")" || exit 1
-  IFS=$'\t' read -r WRITE_ID WRITE_STATUS WRITE_TERMINAL POLL_MS STATUS_URL <<< "${WRITE_INFO}"
+  WRITE_INFO="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("\t".join([str(d["id"]), str(d.get("status", "success")), "true" if d.get("terminal", True) else "false", "true" if d.get("terminal") is True else "false", "true" if d.get("safeToRetry") is True else "false", str(d.get("pollAfterMs") or 0), str(d.get("statusUrl") or "")]))' "${RESP_FILE}")" || exit 1
+  IFS=$'\t' read -r WRITE_ID WRITE_STATUS WRITE_TERMINAL WRITE_EXPLICIT_TERMINAL WRITE_SAFE_RETRY POLL_MS STATUS_URL <<< "${WRITE_INFO}"
 done
 
 if [ "${WRITE_STATUS}" != "success" ]; then
+  if [ "${WRITE_EXPLICIT_TERMINAL}" = "true" ] && [ "${WRITE_SAFE_RETRY}" = "true" ]; then
+    rm -f "${UNBOOKMARK_KEY_FILE}"
+  fi
   echo "unbookmark ended with status ${WRITE_STATUS}" >&2
   exit 1
 fi
 
 cat "${RESP_FILE}"
-rm -f "${UNBOOKMARK_KEY_FILE}"
+rm -f "${UNBOOKMARK_KEY_FILE}" "${EXTRACT_KEY_FILE}"
 ```
 
 ```python Python (idempotent extraction and signed webhook)
@@ -270,7 +293,10 @@ for attempt in range(1, 4):
         if attempt == 3:
             raise
 
-os.remove(key_path)
+if job.get("status") in ("failed", "canceled"):
+    if os.path.exists(key_path):
+        os.remove(key_path)
+    raise RuntimeError(f"Extraction ended with status {job.get('status')}")
 
 wh_body = json.dumps({
     "url": "https://hooks.example.com/xquik-archive",
@@ -296,6 +322,9 @@ with urllib.request.urlopen(req_test, timeout=30) as resp:
 
 if not test_result.get("success"):
     raise RuntimeError(f"Webhook test failed with status {test_result.get('statusCode')}")
+
+if os.path.exists(key_path):
+    os.remove(key_path)
 
 print(balance, job["id"], test_result["success"], secret_path)
 ```
@@ -381,6 +410,9 @@ while (status === "pending" || status === "running") {
   }
 }
 
+if (status === "failed" || status === "canceled") {
+  fs.rmSync(extractKeyPath, { force: true });
+}
 if (status !== "completed") {
   throw new Error(`extraction ended with status ${status}`);
 }
@@ -388,7 +420,6 @@ if (status !== "completed") {
 const exportRes = await fetch(`${base}/extractions/${job.id}/export?format=csv`, { headers });
 if (!exportRes.ok) throw new Error(`export ${exportRes.status}`);
 const csv = await exportRes.text();
-fs.rmSync(extractKeyPath, { force: true });
 
 const unbookmarkKeyPath = path.join(stateDir, "archivlyx-unbookmark.key");
 const unbookmarkKey = loadOrCreateKey(unbookmarkKeyPath);
@@ -414,7 +445,16 @@ for (let attempt = 1; attempt <= 3; attempt += 1) {
       continue;
     }
   }
-  if (res.status < 500 || attempt === 3) {
+  let errBody = null;
+  try {
+    errBody = await res.json();
+  } catch {
+    errBody = null;
+  }
+  if (errBody?.terminal === true || res.status < 500 || attempt === 3) {
+    if (errBody?.terminal === true && errBody?.safeToRetry === true) {
+      fs.rmSync(unbookmarkKeyPath, { force: true });
+    }
     throw new Error(`unbookmark ${res.status}`);
   }
 }
@@ -433,10 +473,14 @@ while (writeAction.terminal === false) {
 }
 
 if (writeAction.status && writeAction.status !== "success") {
+  if (writeAction.terminal === true && writeAction.safeToRetry === true) {
+    fs.rmSync(unbookmarkKeyPath, { force: true });
+  }
   throw new Error(`unbookmark ended with status ${writeAction.status}`);
 }
 
 fs.rmSync(unbookmarkKeyPath, { force: true });
+fs.rmSync(extractKeyPath, { force: true });
 console.log(balance.toString(), job.id, csv.split("\n").length, writeAction.id);
 ```
 
