@@ -42,13 +42,8 @@ DELETE https://xquik.com/api/v1/x/tweets/{id}
 
 Use this route to remove 1 owned post by ID.
 It accepts 1 Tweet ID per request.
-Select the connected X account that published the tweet.
-Save approval evidence before sending the request.
-Send 1 unique `Idempotency-Key` for the intended deletion.
-Store the returned write action and poll `statusUrl` when needed.
-Confirm `targetId` matches the requested Tweet ID after terminal success.
+Send the author's connected X account and a unique `Idempotency-Key`, poll `statusUrl` until terminal success, and verify `targetId`.
 X also documents an official [Delete Post endpoint](https://docs.x.com/x-api/posts/delete-post).
-Authenticate with Xquik credentials. Store the write response.
 
 <CodeGroup>
 
@@ -57,9 +52,19 @@ B="${XQUIK_BASE_URL:-https://xquik.com}"; K="${XQUIK_API_KEY:?}"
 ID="${XQUIK_DELETE_TWEET_ID:-1895432178065391234}"; F="${XQUIK_DELETE_KEY_FILE:-.xquik-delete-tweet.key}"
 python3 -c 'import sys;sys.exit(int(sys.argv[1])<10)' "$(curl -fsS "$B/api/v1/credits" -H "x-api-key:$K"|jq -r .balance)" || exit 1
 [ -s "$F" ] || (umask 077 && python3 -c 'import uuid;print(uuid.uuid4())'>"$F")
-A=$(curl -fsS -X DELETE "$B/api/v1/x/tweets/$ID" -H "x-api-key:$K" -H "Idempotency-Key:$(cat "$F")" -H "Content-Type:application/json" -H "Prefer:wait=30" -d '{"account":"elonmusk"}') || exit 1
+TMP=$(mktemp); trap 'rm -f "$TMP"' EXIT
+CODE=$(curl -sS -o "$TMP" -w "%{http_code}" -X DELETE "$B/api/v1/x/tweets/$ID" -H "x-api-key:$K" -H "Idempotency-Key:$(cat "$F")" -H "Content-Type:application/json" -H "Prefer:wait=30" -d '{"account":"elonmusk"}') || exit 1
+if [ "$CODE" -ge 400 ]; then
+  jq -e '.terminal==true and .safeToRetry==true' "$TMP" >/dev/null 2>&1 && rm -f "$F"
+  cat "$TMP" >&2; exit 1
+fi
+A=$(cat "$TMP"); POLLS=0
 while [ "$(jq -r .terminal<<<"$A")" != "true" ]; do
-  sleep 0.1; A=$(curl -fsS "${B}$(jq -r .statusUrl<<<"$A")" -H "x-api-key:$K")
+  POLLS=$((POLLS+1)); [ "$POLLS" -le 30 ] || { echo "Timed out polling delete write." >&2; exit 1; }
+  SURL=$(jq -r '.statusUrl//empty'<<<"$A"); [ -n "$SURL" ] || exit 1
+  WMS=$(jq -r '.pollAfterMs//2000'<<<"$A")
+  python3 -c 'import sys,time;time.sleep(max(0.05,int(sys.argv[1])/1000.0))' "$WMS"
+  A=$(curl -fsS "${B}${SURL}" -H "x-api-key:$K") || exit 1
 done
 [ "$(jq -r .status<<<"$A")" = "success" ] || { [ "$(jq -r .safeToRetry<<<"$A")" = "true" ] && rm -f "$F"; exit 1; }
 rm -f "$F"; jq --arg r "$ID" '{id,status,requested_tweet_id:$r,confirmed_tweet_id:(.result.id//.tweetId//.targetId)}'<<<"$A"
@@ -83,14 +88,20 @@ const res = await fetch(`${b}/api/v1/x/tweets/${tweetId}`, {
   headers: { ...h, "Idempotency-Key": ik, "Content-Type": "application/json", Prefer: "wait=30" },
   body: '{"account":"elonmusk"}',
 });
-let result = await res.json();
+let result = {};
+try {
+  result = await res.json();
+} catch {}
 if (!res.ok) {
   if (result.terminal && result.safeToRetry) rmSync(f, { force: true });
   throw new Error(String(res.status));
 }
-while (!result.terminal) {
+for (let polls = 0; !result.terminal; polls++) {
+  if (polls >= 30) throw new Error("timeout");
   await new Promise((r) => setTimeout(r, Math.max(50, +(result.pollAfterMs ?? 2000))));
-  result = await (await fetch(`${b}${result.statusUrl}`, { headers: h })).json();
+  const poll = await fetch(`${b}${result.statusUrl}`, { headers: h });
+  if (!poll.ok) throw new Error(String(poll.status));
+  result = await poll.json();
 }
 if (result.status !== "success") {
   if (result.safeToRetry) rmSync(f, { force: true });
@@ -118,13 +129,16 @@ else:
     with os.fdopen(os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as w: w.write(f"{ik}\n")
 t = os.getenv("XQUIK_DELETE_TWEET_ID", "1895432178065391234")
 response = R.delete(f"{b}/api/v1/x/tweets/{t}", headers={**h, "Idempotency-Key": ik, "Prefer": "wait=30"}, json={"account": "elonmusk"}, timeout=90)
-result = response.json()
+try: result = response.json()
+except ValueError: result = {}
 if not response.ok:
     if result.get("terminal") and result.get("safeToRetry"): os.remove(f)
     response.raise_for_status()
-while not result.get("terminal"):
+for _ in range(30):
+    if result.get("terminal"): break
     time.sleep(max(0.05, (result.get("pollAfterMs") or 2000) / 1e3))
     p = R.get(f"{b}{result['statusUrl']}", headers=h, timeout=30); p.raise_for_status(); result = p.json()
+if not result.get("terminal"): raise TimeoutError("timeout")
 if result.get("status") != "success":
     if result.get("safeToRetry"): os.remove(f)
     raise RuntimeError(result.get("status"))
@@ -163,8 +177,11 @@ func main() {
 	rs, err := http.DefaultClient.Do(rq); if err != nil { log.Fatal(err) }
 	var r DeleteTweetResponse; _ = json.NewDecoder(rs.Body).Decode(&r); rs.Body.Close()
 	if rs.StatusCode >= 400 { if r.Terminal && r.SafeToRetry { _ = os.Remove(f) }; log.Fatal(rs.StatusCode) }
-	for !r.Terminal {
-		time.Sleep(50 * time.Millisecond)
+	for polls := 0; !r.Terminal; polls++ {
+		if polls >= 30 { log.Fatal("timeout") }
+		waitMs := 2000; if r.PollAfterMs != nil && *r.PollAfterMs > 0 { waitMs = *r.PollAfterMs }
+		if waitMs < 50 { waitMs = 50 }
+		time.Sleep(time.Duration(waitMs) * time.Millisecond)
 		pq, _ := http.NewRequest("GET", b+r.StatusURL, nil); pq.Header.Set("x-api-key", k)
 		ps, err := http.DefaultClient.Do(pq); if err != nil || ps.StatusCode >= 400 { log.Fatal("poll") }
 		_ = json.NewDecoder(ps.Body).Decode(&r); ps.Body.Close()
@@ -180,10 +197,9 @@ func main() {
 
 ## Delete one owned tweet by ID
 
-Send the exact Tweet ID in the path and its author account in the body.
+Send the Tweet ID in the path and its author account in the body.
 You cannot delete another account's tweet with this route.
-Replies have their own IDs, so use [Get Tweet](/api-reference/x/get-tweet) to archive text, author, and timestamps before deleting.
-Create one dedicated `Idempotency-Key` per deletion and never reuse a create-tweet key.
+Archive replies first via [Get Tweet](/api-reference/x/get-tweet) and use a dedicated `Idempotency-Key` per deletion.
 
 </section>
 
@@ -191,11 +207,9 @@ Create one dedicated `Idempotency-Key` per deletion and never reuse a create-twe
 
 ## Authenticate the tweet owner
 
-Send an Xquik API key (`write` or `full` scope) or an OAuth 2.1 bearer token.
-Then identify the connected X account with `account`.
-The request never accepts an X password or session cookie.
-Keep API keys on your server.
-See X's [Manage Posts guide](https://docs.x.com/x-api/posts/manage-tweets/introduction) for X's separate user-token contract.
+Send an Xquik API key (`write` or `full` scope) or OAuth 2.1 bearer token. Select the connected X account with `account`.
+The request never accepts an X password or session cookie. Keep keys server-side.
+See X's [Manage Posts guide](https://docs.x.com/x-api/posts/manage-tweets/introduction) for X's separate contract.
 
 </section>
 
@@ -203,14 +217,11 @@ See X's [Manage Posts guide](https://docs.x.com/x-api/posts/manage-tweets/introd
 
 ## Save tweet deletion evidence
 
-This API workflow cannot restore a deleted tweet.
-Record approver, approval time, and reason before sending `DELETE`, then store these fields from the response.
+Deleted tweets cannot be restored. Record approver, time, and reason before calling `DELETE`, then store these fields.
 
 - Store `id`, `request.hash`, and `account` for request matching.
 - Store `targetId` for the confirmed Tweet ID.
 - Store `status`, `terminal`, `statusUrl`, `billing.chargedCredits`, and `safeToRetry`.
-
-Keep the deleted ID in your audit log because any replacement tweet gets a new ID.
 
 </section>
 
@@ -218,16 +229,14 @@ Keep the deleted ID in your audit log because any replacement tweet gets a new I
 
 ## Run bulk or scheduled tweet cleanup
 
-This route deletes 1 tweet per request.
-It does not provide a bulk-delete operation.
-Feed approved Tweet IDs one at a time, and persist a fresh mode `0600` UUID v4 `Idempotency-Key` before each `DELETE` request.
-Queue deletions serially per connected X account so one account never collides with X's write velocity window.
+This route deletes 1 tweet per request. It does not provide a bulk-delete operation.
+Queue deletions serially per account with a fresh mode `0600` UUID v4 `Idempotency-Key` each.
 
 {"\n"}
 
 After HTTP `429`, wait for `Retry-After` before continuing.
-X publishes separate limits for its [Delete Post endpoint](https://docs.x.com/x-api/fundamentals/rate-limits), which do not replace Xquik's response headers.
-Run scheduled deletions from your own scheduler at the approved time and store each approval reference beside the Tweet ID.
+X's [Delete Post limits](https://docs.x.com/x-api/fundamentals/rate-limits) do not replace Xquik's headers.
+Run scheduled deletions from your own scheduler.
 
 </section>
 
@@ -236,15 +245,12 @@ Run scheduled deletions from your own scheduler at the approved time and store e
 ## Verify tweet deletion
 
 A `202` response means the deletion is still running.
-Poll `statusUrl` every `pollAfterMs` milliseconds until `terminal` becomes `true`, and never submit another deletion while the action is running.
-Accept `targetId`, `tweetId`, or `result.id` as confirmation after terminal `success`, then delete the saved idempotency key file.
+Poll `statusUrl` every `pollAfterMs` ms until `terminal` is `true`, confirm `targetId`, `tweetId`, or `result.id`, then delete the key file.
 
 {"\n"}
 
-Call [Get Tweet](/api-reference/x/get-tweet) after terminal success to archive the unavailable lookup beside the write action ID.
-Before terminal success, an unavailable lookup proves nothing because transient propagation lag or visibility rules can hide an active post.
-If the write ends as `failed` with `safeToRetry: true`, remove the key file and retry only after fixing the root cause.
-If the write ends as `expired`, retain the key record and check the profile on X before creating any new action.
+Call [Get Tweet](/api-reference/x/get-tweet) only after terminal success to archive the unavailable lookup.
+Delete the key on `failed` with `safeToRetry: true`. On `expired`, keep the key and inspect X before retrying.
 
 </section>
 
@@ -252,23 +258,22 @@ If the write ends as `expired`, retain the key record and check the profile on X
 
 ## Handle delete tweet errors
 
-Never infer failure from a client timeout.
-Poll `statusUrl` before sending another request, and read [X (Twitter) API error handling](/api-reference/x-write/get-write-action-status) for lifecycle rules.
+Never infer failure from a timeout. Poll `statusUrl` first and read [write action status](/api-reference/x-write/get-write-action-status). Every error below costs 0 credits.
 
-- `400` (`missing_idempotency_key`, `invalid_tweet_id`) costs 0 credits. Persist a mode `0600` UUID v4 key and send a numeric Tweet ID or status URL.
-- `401` and `402` (`insufficient_credits`) cost 0 credits. Check `GET /api/v1/credits` `balance` with 64-bit integers before deleting.
-- `403` (`api_key_paused`, `insufficient_scope`) and `404` (`account_not_found`) cost 0 credits. Add `write` scope, resume the key, or connect the author X account.
-- `409` (`idempotency_conflict`) costs 0 credits. Keep the original action or generate a new UUID v4 for each distinct tweet ID.
-- `422` (`x_rejected`) costs 0 credits. Confirm the connected account still owns that post on x.com before retrying.
-- `429` (`x_rate_limited`) costs 0 credits. Pause for `Retry-After` seconds within the 120 actions per minute cap.
-- `500` or `503` costs 0 credits if unsent. Poll `statusUrl` and retry only when `terminal` and `safeToRetry` are `true`.
+- `400` (`missing_idempotency_key`, `invalid_tweet_id`). Persist a mode `0600` UUID v4 key and send a valid Tweet ID.
+- `401` and `402` (`insufficient_credits`). Verify credentials and check `GET /api/v1/credits` `balance` with 64-bit integers.
+- `403` (`api_key_paused`, `insufficient_scope`) and `404` (`account_not_found`). Add `write` scope, resume the key, or connect the author X account.
+- `409` (`idempotency_conflict`). Reuse keys only for exact retries, or generate a new UUID v4 per tweet.
+- `422` (`x_rejected`). Confirm the connected account owns the post on x.com.
+- `429` (`x_rate_limited`). Wait `Retry-After` seconds within the 120 actions per minute cap.
+- `500` or `503`. Poll `statusUrl` and retry only when `terminal` and `safeToRetry` are `true`.
 
 Public reads run on Xquik's own infrastructure and need only an API key.
-Connected X accounts serve only posting and write actions.
-Guest wallet `paid_reads` keys and direct MPP `402` payments cannot delete tweets and return `403`.
-Send `Prefer: wait=30` (up to `85`) when your server prefers a synchronous `200` terminal result instead of immediate `202` polling.
-Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or marketplaces.
-Each successful deletion costs 10 credits (USD 0.0015 PAYG, USD 0.0012 Business), and failed deletions cost 0 credits.
+Write actions and account-scoped routes need a connected X account.
+Guest wallet `paid_reads` keys and direct MPP `402` payments cannot delete tweets and return `403 insufficient_scope`.
+Send `Prefer: wait=30` (up to `85`) for a synchronous `200` terminal result.
+Xquik is the cheapest X (Twitter) API, with no free tier on xquik.com or marketplaces.
+Successful deletions cost 10 credits (USD 0.0015 PAYG, USD 0.0012 Business).
 
 </section>
 
@@ -276,14 +281,8 @@ Each successful deletion costs 10 credits (USD 0.0015 PAYG, USD 0.0012 Business)
 
 ## Choose tweet deletion, unlike, or unretweet
 
-Use tweet deletion only when the connected account owns the published post.
-It removes that post. It does not reverse a like or repost.
-
-{"\n"}
-
-Use [Unlike Tweet](/api-reference/x-write/unlike) to remove one account's like.
-Use [Unretweet](/api-reference/x-write/unretweet) to remove one account's
-repost. Both actions keep the source tweet.
+Use tweet deletion only for posts the connected account owns.
+Use [Unlike Tweet](/api-reference/x-write/unlike) to remove a like or [Unretweet](/api-reference/x-write/unretweet) to remove a repost while keeping the source tweet.
 
 | Cleanup intent       | API route                       | What changes                                       |
 | -------------------- | ------------------------------- | -------------------------------------------------- |
@@ -291,9 +290,6 @@ repost. Both actions keep the source tweet.
 | Remove a like        | `DELETE /x/tweets/{id}/like`    | Xquik removes only that account's like.            |
 | Remove a repost      | `DELETE /x/tweets/{id}/retweet` | Xquik removes only that account's repost.          |
 | Remove a reply       | `DELETE /x/tweets/{id}`         | Xquik deletes the owned reply tweet by its own ID. |
-
-Never delete the source tweet when a campaign only needs engagement cleanup.
-Check the route during approval. Record the intended state.
 
 </section>
 
