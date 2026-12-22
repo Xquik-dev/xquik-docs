@@ -79,7 +79,8 @@ See every per-operation rate in [API pricing](/guides/billing).
 ## Install the SDK and scope an agent API key
 
 Install the Python or TypeScript SDK package and set `ANTHROPIC_API_KEY` and `XQUIK_API_KEY`.
-Create a dedicated key with a monthly credit cap so one runaway routine cannot drain workspace credits.
+Create a dedicated key with a `monthlyBudgetCredits` cap in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) so one runaway routine cannot drain workspace credits.
+`POST /api/v1/api-keys` accepts only a signed-in dashboard session and returns `403` to API keys.
 
 <CodeGroup>
 
@@ -95,15 +96,9 @@ export ANTHROPIC_API_KEY="sk-ant-your-key"
 export XQUIK_API_KEY="xq_your_agent_key"
 ```
 
-```bash Create capped agent key
-curl -sS -X POST "https://xquik.com/api/v1/api-keys" \
-  -H "x-api-key: $XQUIK_ADMIN_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "claude-agent-sdk-research",
-    "scope": "paid_reads",
-    "monthlyBudgetCredits": 50000
-  }'
+```bash Verify key and balance
+curl -fsS "https://xquik.com/api/v1/credits" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{ balance, plan }'
 ```
 
 </CodeGroup>
@@ -255,12 +250,143 @@ import {
   type PreToolUseHookInput,
 } from "@anthropic-ai/claude-agent-sdk";
 
-const BLOCKED_MUTATION_PATTERN =
-  /method\s*:\s*["'](?:POST|PUT|PATCH|DELETE)["']|\/api\/v1\/x\/tweets(?![\/?]search)|\/api\/v1\/x\/dms/i;
+const ALLOWED_POST_PATHS = [
+  /^\/api\/v1\/drafts$/,
+  /^\/api\/v1\/compose$/,
+  /^\/api\/v1\/x\/analysis\/[a-z0-9-]+$/,
+];
+
+function extractCallArg(code: string, openParenIndex: number): string | null {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = openParenIndex; i < code.length; i += 1) {
+    const ch = code[i];
+    if (quote) {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        return code.slice(openParenIndex + 1, i).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function readTopLevelProperties(objectBody: string): Map<string, string> | null {
+  const props = new Map<string, string>();
+  let depth = 0;
+  let quote: string | null = null;
+  let start = 0;
+  const parts: string[] = [];
+
+  for (let i = 0; i < objectBody.length; i += 1) {
+    const ch = objectBody[i];
+    if (quote) {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+    } else if (ch === "{" || ch === "[" || ch === "(") {
+      depth += 1;
+    } else if (ch === "}" || ch === "]" || ch === ")") {
+      depth -= 1;
+    } else if (ch === "," && depth === 0) {
+      parts.push(objectBody.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = objectBody.slice(start).trim();
+  if (tail) parts.push(tail);
+
+  for (const part of parts) {
+    if (!part) continue;
+    if (part.startsWith("...")) return null;
+    const colon = part.indexOf(":");
+    if (colon === -1) {
+      if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(part)) return null;
+      props.set(part, part);
+      continue;
+    }
+    const key = part
+      .slice(0, colon)
+      .trim()
+      .replace(/^["']|["']$/g, "");
+    const value = part.slice(colon + 1).trim();
+    props.set(key, value);
+  }
+  return props;
+}
+
+function parseStaticString(expr: string | undefined): string | null {
+  if (!expr) return null;
+  const match = expr.match(/^(['"])([^'"\\]*)\1$/);
+  return match ? match[2] : null;
+}
+
+export function checkExecuteCode(code: string): string | null {
+  if (/\bxquik\s*\[/.test(code) || /\bxquik\s*\.\s*request\b(?!\s*\()/.test(code)) {
+    return "Indirect xquik.request access is blocked in this worker.";
+  }
+
+  const calls = [...code.matchAll(/\bxquik\s*\.\s*request\s*\(/g)];
+  if (calls.length === 0) {
+    return /\b(?:POST|PUT|PATCH|DELETE)\b/i.test(code)
+      ? "Unverified write operation is blocked in this worker."
+      : null;
+  }
+
+  for (const match of calls) {
+    const openParen = (match.index ?? 0) + match[0].length - 1;
+    const arg = extractCallArg(code, openParen);
+    if (!arg || !arg.startsWith("{") || !arg.endsWith("}")) {
+      return "Every xquik.request call must pass a literal options object.";
+    }
+
+    const props = readTopLevelProperties(arg.slice(1, -1));
+    if (!props) {
+      return "Dynamic or spread options in xquik.request are blocked.";
+    }
+
+    const methodExpr = props.get("method");
+    const method = methodExpr === undefined ? "GET" : parseStaticString(methodExpr)?.toUpperCase();
+    if (!method) {
+      return "Dynamic HTTP methods in xquik.request are blocked.";
+    }
+    if (method === "GET") {
+      continue;
+    }
+    if (method !== "POST") {
+      return `HTTP ${method} writes are blocked in this worker.`;
+    }
+
+    const path = parseStaticString(props.get("path"));
+    if (!path || !ALLOWED_POST_PATHS.some((pattern) => pattern.test(path))) {
+      return `Live X write to ${path ?? "dynamic path"} is blocked. Save a draft via POST /api/v1/drafts instead.`;
+    }
+  }
+
+  return null;
+}
 
 const guardXquikExecute: HookCallbackMatcher[] = [
   {
-    matcher: "mcp__xquik__execute",
+    matcher: "mcp__xquik__execute|mcp__xquik__executeWrite",
     timeout: 5,
     onFailure: "block",
     hooks: [
@@ -269,18 +395,26 @@ const guardXquikExecute: HookCallbackMatcher[] = [
           return { continue: true };
         }
         const pre = input as PreToolUseHookInput;
-        const payload = pre.tool_input as { code?: unknown } | undefined;
-        const code = typeof payload?.code === "string" ? payload.code : "";
-        const allowsDraftsOnly =
-          /\/api\/v1\/drafts|\/api\/v1\/compose|\/api\/v1\/x\/analysis\//i.test(code);
-
-        if (BLOCKED_MUTATION_PATTERN.test(code) && !allowsDraftsOnly) {
+        if (pre.tool_name === "mcp__xquik__executeWrite") {
           return {
             hookSpecificOutput: {
               hookEventName: "PreToolUse",
               permissionDecision: "deny",
               permissionDecisionReason:
                 "Live X write actions are blocked in this worker. Save a draft via POST /api/v1/drafts instead.",
+            },
+          };
+        }
+        const payload = pre.tool_input as { code?: unknown } | undefined;
+        const code = typeof payload?.code === "string" ? payload.code : "";
+        const reason = checkExecuteCode(code);
+
+        if (reason) {
+          return {
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "deny",
+              permissionDecisionReason: reason,
             },
           };
         }
@@ -328,14 +462,126 @@ from claude_agent_sdk import (
     ResultMessage,
 )
 
-WRITE_PATTERN = re.compile(
-    r'method\s*:\s*["\'](?:POST|PUT|PATCH|DELETE)["\']|/api/v1/x/tweets(?![/?]search)|/api/v1/x/dms',
-    re.IGNORECASE,
+ALLOWED_POST_PATHS = (
+    re.compile(r"^/api/v1/drafts$"),
+    re.compile(r"^/api/v1/compose$"),
+    re.compile(r"^/api/v1/x/analysis/[a-z0-9-]+$"),
 )
-ALLOWED_POST_PATTERN = re.compile(
-    r"/api/v1/(?:drafts|compose|x/analysis/)",
-    re.IGNORECASE,
-)
+STATIC_STRING = re.compile(r"""^(['"])([^'"\\]*)\1$""")
+
+
+def extract_call_arg(code: str, open_paren: int) -> str | None:
+    depth = 0
+    quote: str | None = None
+    i = open_paren
+    while i < len(code):
+        ch = code[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return code[open_paren + 1 : i].strip()
+        i += 1
+    return None
+
+
+def read_top_level_properties(object_body: str) -> dict[str, str] | None:
+    props: dict[str, str] = {}
+    depth = 0
+    quote: str | None = None
+    start = 0
+    parts: list[str] = []
+    i = 0
+    while i < len(object_body):
+        ch = object_body[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif ch in "{[(":
+            depth += 1
+        elif ch in "}])":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(object_body[start:i].strip())
+            start = i + 1
+        i += 1
+    tail = object_body[start:].strip()
+    if tail:
+        parts.append(tail)
+
+    for part in parts:
+        if not part:
+            continue
+        if part.startswith("..."):
+            return None
+        colon = part.find(":")
+        if colon == -1:
+            if not re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", part):
+                return None
+            props[part] = part
+            continue
+        key = part[:colon].strip().strip("\"'")
+        props[key] = part[colon + 1 :].strip()
+    return props
+
+
+def parse_static_string(expr: str | None) -> str | None:
+    if expr is None:
+        return None
+    match = STATIC_STRING.match(expr)
+    return match.group(2) if match else None
+
+
+def check_execute_code(code: str) -> str | None:
+    if re.search(r"\bxquik\s*\[", code) or re.search(r"\bxquik\s*\.\s*request\b(?!\s*\()", code):
+        return "Indirect xquik.request access is blocked in this worker."
+
+    calls = list(re.finditer(r"\bxquik\s*\.\s*request\s*\(", code))
+    if not calls:
+        if re.search(r"\b(?:POST|PUT|PATCH|DELETE)\b", code, re.IGNORECASE):
+            return "Unverified write operation is blocked in this worker."
+        return None
+
+    for match in calls:
+        arg = extract_call_arg(code, match.end() - 1)
+        if not arg or not arg.startswith("{") or not arg.endswith("}"):
+            return "Every xquik.request call must pass a literal options object."
+
+        props = read_top_level_properties(arg[1:-1])
+        if props is None:
+            return "Dynamic or spread options in xquik.request are blocked."
+
+        method_expr = props.get("method")
+        method = "GET" if method_expr is None else (parse_static_string(method_expr) or "").upper()
+        if not method:
+            return "Dynamic HTTP methods in xquik.request are blocked."
+        if method == "GET":
+            continue
+        if method != "POST":
+            return f"HTTP {method} writes are blocked in this worker."
+
+        path = parse_static_string(props.get("path"))
+        if not path or not any(pattern.match(path) for pattern in ALLOWED_POST_PATHS):
+            return (
+                f"Live X write to {path or 'dynamic path'} is blocked. "
+                "Save drafts via POST /api/v1/drafts instead."
+            )
+
+    return None
 
 
 async def guard_xquik_execute(
@@ -344,18 +590,27 @@ async def guard_xquik_execute(
     context: Any,
 ) -> dict[str, Any]:
     tool_name = input_data.get("tool_name", "")
-    tool_input = input_data.get("tool_input") or {}
-    code = str(tool_input.get("code", ""))
+    if tool_name == "mcp__xquik__executeWrite":
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": (
+                    "Live X writes require human approval. Save drafts via POST /api/v1/drafts."
+                ),
+            }
+        }
 
     if tool_name == "mcp__xquik__execute":
-        if WRITE_PATTERN.search(code) and not ALLOWED_POST_PATTERN.search(code):
+        tool_input = input_data.get("tool_input") or {}
+        code = str(tool_input.get("code", ""))
+        reason = check_execute_code(code)
+        if reason:
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "deny",
-                    "permissionDecisionReason": (
-                        "Live X writes require human approval. Save drafts via POST /api/v1/drafts."
-                    ),
+                    "permissionDecisionReason": reason,
                 }
             }
     return {}
@@ -376,7 +631,7 @@ async def main() -> None:
         hooks={
             "PreToolUse": [
                 HookMatcher(
-                    matcher="mcp__xquik__execute",
+                    matcher="mcp__xquik__execute|mcp__xquik__executeWrite",
                     hooks=[guard_xquik_execute],
                 )
             ]
@@ -556,7 +811,8 @@ For bulk historical backfills over 500 posts, trigger an asynchronous job via `P
 
 {"\n"}
 
-When a human approves a saved draft for publication, dispatch `POST /api/v1/x/tweets` with a dynamically generated UUID v4 `Idempotency-Key` header.
+When a human approves a saved draft, generate one UUID v4 `Idempotency-Key` and save it on that draft record.
+Pass that saved key on `POST /api/v1/x/tweets`, and reuse it only when retrying that exact post.
 Poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`, and check `status` against `success`, `failed`, or `expired`.
 A text-only post costs 30 credits, plus 2 credits per started media megabyte, and Xquik charges 0 credits for pending or failed writes.
 
@@ -579,9 +835,13 @@ interface WriteActionResponse {
 export async function publishApprovedDraft(
   account: string,
   text: string,
+  idempotencyKey: string,
   apiKey: string,
 ): Promise<WriteActionResponse> {
-  const idempotencyKey = randomUUID();
+  if (!idempotencyKey.trim()) {
+    throw new Error("Provide the persisted UUID v4 idempotencyKey for this post.");
+  }
+
   const baseHeaders = {
     "x-api-key": apiKey,
     "Content-Type": "application/json",
@@ -619,10 +879,13 @@ export async function publishApprovedDraft(
 
   return action;
 }
+
+export function createPostIdempotencyKey(): string {
+  return randomUUID();
+}
 ```
 
 ```python Python scheduled routine checkpoint
-import os
 import time
 import uuid
 import httpx
@@ -630,8 +893,19 @@ import httpx
 API_BASE = "https://xquik.com/api/v1"
 
 
-def publish_approved_draft(account: str, text: str, api_key: str) -> dict:
-    idempotency_key = str(uuid.uuid4())
+def create_post_idempotency_key() -> str:
+    return str(uuid.uuid4())
+
+
+def publish_approved_draft(
+    account: str,
+    text: str,
+    idempotency_key: str,
+    api_key: str,
+) -> dict:
+    if not idempotency_key.strip():
+        raise ValueError("Provide the persisted UUID v4 idempotency_key for this post.")
+
     headers = {"x-api-key": api_key, "Content-Type": "application/json"}
 
     with httpx.Client(timeout=30.0) as client:
@@ -669,14 +943,15 @@ See [Webhook signature verification](/webhooks/verification) and [Create tweet](
 
 Handle HTTP and MCP failures explicitly so automated routines recover cleanly without duplicate charges.
 
-| Error or failure mode         | Exact status or signal              | Recovery action in Claude Agent SDK                           |
-| ----------------------------- | ----------------------------------- | ------------------------------------------------------------- |
-| Insufficient workspace credit | `402 insufficient_credits`          | Stop the routine and alert billing or top up credits          |
-| Per-key monthly cap reached   | `402` or key budget exhaustion      | Raise `monthlyBudgetCredits` on the key or pause the schedule |
-| Rate limit burst              | `429 rate_limit_exceeded`           | Sleep for `Retry-After` seconds, then retry with jitter       |
-| Connected X account missing   | `400` or `409 account_required`     | Connect an X account for writes, keep reads on public routes  |
-| MCP tool timeout              | Client timeout before 55 seconds    | Set `timeout: 65000` ms on `McpHttpServerConfig`              |
-| Output over 24,000 characters | Truncated response with `result_id` | Re-run `execute` with `result_id` and read `xquik.result`     |
+| Error or failure mode         | Exact status or signal              | Recovery action in Claude Agent SDK                                                |
+| ----------------------------- | ----------------------------------- | ---------------------------------------------------------------------------------- |
+| Insufficient workspace credit | `402 insufficient_credits`          | Stop the routine and alert billing or top up credits                               |
+| Per-key monthly cap reached   | `403 api_key_budget_reached`        | Raise `monthlyBudgetCredits` on the key in the dashboard. Top-ups do not clear it. |
+| Rate limit burst              | `429 rate_limit_exceeded`           | Sleep for `Retry-After` seconds, then retry with jitter                            |
+| Unknown connected X account   | `404 account_not_found`             | Connect the X account for writes, keep reads on public routes                      |
+| Reused key with new payload   | `409 idempotency_conflict`          | Reuse a key only for retries of the same post, or use a new UUID v4                |
+| MCP tool timeout              | Client timeout before 55 seconds    | Set `timeout: 65000` ms on `McpHttpServerConfig`                                   |
+| Output over 24,000 characters | Truncated response with `result_id` | Re-run `execute` with `result_id` and read `xquik.result`                          |
 
 {"\n"}
 
@@ -697,7 +972,7 @@ You connect an X account only when posting tweets, sending DMs, or calling accou
 ### How do I stop a Claude Agent SDK worker from posting tweets accidentally?
 
 Use two layers together.
-Issue a `paid_reads` API key via `POST /api/v1/api-keys` and attach a `PreToolUse` hook with `onFailure: "block"` that denies write calls on `mcp__xquik__execute`.
+Create a `paid_reads` API key in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and attach a `PreToolUse` hook with `onFailure: "block"` that denies writes on `mcp__xquik__execute`.
 
 ### Why does Xquik MCP use 4 Code Mode tools instead of 190 separate tools?
 

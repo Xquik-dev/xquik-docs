@@ -127,17 +127,24 @@ Paste the JavaScript function below.
 <CodeGroup>
 
 ```javascript Flowise Custom Tool search tweets
+const fetch = require("node-fetch");
+const { URLSearchParams } = require("url");
+
 const rawQuery = typeof $query === "string" ? $query.trim() : "";
 if (!rawQuery) {
   return JSON.stringify({ error: "Provide a non-empty search query." });
 }
 
-const apiKey = $vars?.xquikApiKey;
+const apiKey = typeof $vars === "object" && $vars ? $vars.xquikApiKey : "";
 if (!apiKey) {
   return JSON.stringify({ error: "Missing Flowise variable xquikApiKey." });
 }
 
-const cappedLimit = Math.min(Math.max(Number($limit) || 10, 1), 25);
+const rawLimit = typeof $limit === "undefined" ? 10 : Number($limit);
+const cappedLimit = Math.min(
+  Math.max(Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 10, 1),
+  25,
+);
 const params = new URLSearchParams({
   q: rawQuery,
   queryType: "Latest",
@@ -179,8 +186,11 @@ return JSON.stringify({
 ```
 
 ```javascript Flowise Custom Tool sentiment and draft
-const tweetIds = Array.isArray($tweetIds) ? $tweetIds.slice(0, 10) : [];
-const apiKey = $vars?.xquikApiKey;
+const fetch = require("node-fetch");
+
+const tweetIds =
+  typeof $tweetIds !== "undefined" && Array.isArray($tweetIds) ? $tweetIds.slice(0, 10) : [];
+const apiKey = typeof $vars === "object" && $vars ? $vars.xquikApiKey : "";
 
 if (!apiKey || tweetIds.length === 0) {
   return JSON.stringify({ error: "Provide xquikApiKey and 1 to 10 tweetIds." });
@@ -227,26 +237,32 @@ Read [Sentiment analysis](/api-reference/x/sentiment-analysis) and [Search tweet
 
 Combine Xquik 1-second keyword monitors with Flowise's **Prediction API** for event-driven brand monitoring, support triage, and lead alerts.
 First create a keyword monitor and register a webhook receiver, then verify Xquik's HMAC-SHA256 signature before forwarding events to Flowise.
+Save `secret` from the `POST /api/v1/webhooks` response as `XQUIK_WEBHOOK_SECRET` before you start the bridge.
+Xquik returns `secret` once.
 
 <CodeGroup>
 
 ```bash Create monitor and webhook
-curl -sS -X POST "https://xquik.com/api/v1/monitors/keywords" \
+curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "flowise-brand-mentions",
     "query": "xquik OR \"twitter api\"",
     "eventTypes": ["tweet.new", "tweet.reply"]
-  }'
+  }' | jq '{ id, name, isActive }'
 
-curl -sS -X POST "https://xquik.com/api/v1/webhooks" \
+webhook=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://hooks.example.com/xquik-to-flowise",
     "eventTypes": ["tweet.new", "tweet.reply"]
-  }'
+  }')
+webhook_secret=$(printf '%s' "$webhook" | jq -r '.secret')
+: "${webhook_secret:?Missing webhook signing secret}"
+printf '%s\n' "$webhook" | jq '{ id, url, eventTypes, createdAt }'
+# Save "$webhook_secret" as XQUIK_WEBHOOK_SECRET before starting the bridge.
 ```
 
 ```typescript TypeScript HMAC bridge with flowise-sdk
@@ -319,9 +335,8 @@ app.post("/xquik-to-flowise", express.raw({ type: "application/json" }), async (
     data?: { tweetId?: string; text?: string; authorUsername?: string };
   };
 
-  res.status(202).json({ received: true, streamEventId: payload.streamEventId ?? null });
-
   if (payload.eventType === "webhook.test") {
+    res.status(200).json({ received: true, streamEventId: payload.streamEventId ?? null });
     return;
   }
 
@@ -333,11 +348,16 @@ app.post("/xquik-to-flowise", express.raw({ type: "application/json" }), async (
     "Save a suggested reply draft via POST /api/v1/drafts.",
   ].join(" ");
 
-  await flowise.createPrediction({
-    chatflowId: FLOWISE_CHATFLOW_ID,
-    question,
-    streaming: false,
-  });
+  try {
+    await flowise.createPrediction({
+      chatflowId: FLOWISE_CHATFLOW_ID,
+      question,
+      streaming: false,
+    });
+    res.status(200).json({ received: true, streamEventId: payload.streamEventId ?? null });
+  } catch {
+    res.status(502).json({ error: "flowise_unavailable" });
+  }
 });
 ```
 
@@ -367,7 +387,9 @@ for chunk in completion:
 
 </CodeGroup>
 
-Acknowledge valid webhook deliveries quickly before calling `flowise.createPrediction`, and claim the nonce only after `timingSafeEqual` succeeds.
+Return `502` when Flowise fails so Xquik retries delivery instead of dropping the event.
+For long-running flows, enqueue verified events to a durable queue before answering `202`.
+Claim the nonce only after `timingSafeEqual` succeeds.
 Read [Webhook signature verification](/webhooks/verification) and [Create keyword monitor](/api-reference/monitors/create-keyword) for replay and delivery status details.
 
 </section>
@@ -378,17 +400,23 @@ Read [Webhook signature verification](/webhooks/verification) and [Create keywor
 
 Place a Flowise **Human Input** node between your drafting **Agent** node and any live X publishing step.
 Save candidate copy to Xquik first with `POST /api/v1/drafts` (0 credits).
-After a reviewer approves the reply, execute `POST /api/v1/x/tweets` with a dynamically generated `crypto.randomUUID()` `Idempotency-Key` header and poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`.
+When a reviewer approves the draft, generate one UUID v4 `idempotencyKey` and persist it in workflow state.
+Define `account`, `text`, and `idempotencyKey` inputs on the Custom Tool, and reuse that exact key only on retries of that post.
+Poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`.
 
 ```javascript Flowise approved write Custom Tool
-const { randomUUID } = require("node:crypto");
+const fetch = require("node-fetch");
 
-const apiKey = $vars?.xquikApiKey;
+const apiKey = typeof $vars === "object" && $vars ? $vars.xquikApiKey : "";
 const account = typeof $account === "string" ? $account.trim() : "";
 const text = typeof $text === "string" ? $text.trim() : "";
+const idempotencyKey = typeof $idempotencyKey === "string" ? $idempotencyKey.trim() : "";
+const uuidV4Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-if (!apiKey || !account || !text) {
-  return JSON.stringify({ error: "Provide xquikApiKey, account, and text." });
+if (!apiKey || !account || !text || !uuidV4Pattern.test(idempotencyKey)) {
+  return JSON.stringify({
+    error: "Provide xquikApiKey, account, text, and a persisted UUID v4 idempotencyKey.",
+  });
 }
 
 const createRes = await fetch("https://xquik.com/api/v1/x/tweets", {
@@ -396,7 +424,7 @@ const createRes = await fetch("https://xquik.com/api/v1/x/tweets", {
   headers: {
     "x-api-key": apiKey,
     "Content-Type": "application/json",
-    "Idempotency-Key": randomUUID(),
+    "Idempotency-Key": idempotencyKey,
   },
   body: JSON.stringify({ account, text }),
 });
@@ -438,13 +466,15 @@ For bulk exports over 500 posts, run `POST /api/v1/extractions` and poll `GET /a
 
 Use this checklist when a Flowise Agentflow tool call or webhook bridge fails.
 
-| Symptom in Flowise                | Likely cause                                     | Fix                                                                            |
-| --------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------ |
-| **Refresh** loads 0 MCP tools     | Invalid `{{$vars.xquikApiKey}}` or missing space | Verify `Bearer {{$vars.xquikApiKey}}` and check Flowise Variables              |
-| `401 invalid_signature` on bridge | JSON body middleware parsed before raw verify    | Mount `express.raw({ type: "application/json" })` on the route                 |
-| `402 insufficient_credits`        | Workspace balance or key monthly cap exhausted   | Top up credits or increase `monthlyBudgetCredits` on the API key               |
-| `429 rate_limit_exceeded`         | Concurrent Agentflow runs burst past limits      | Add retry backoff using `Retry-After` and cap `limit` per tool call            |
-| `account_required` on tweet write | No connected X account matches `account`         | Connect the account via [Connect X account](/api-reference/x-accounts/connect) |
+| Symptom in Flowise                | Likely cause                                     | Fix                                                                                |
+| --------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------- |
+| **Refresh** loads 0 MCP tools     | Invalid `{{$vars.xquikApiKey}}` or missing space | Verify `Bearer {{$vars.xquikApiKey}}` and check Flowise Variables                  |
+| `401 invalid_signature` on bridge | JSON body middleware parsed before raw verify    | Mount `express.raw({ type: "application/json" })` on the route                     |
+| `402 insufficient_credits`        | Workspace credit balance exhausted               | Top up workspace credits in the dashboard                                          |
+| `403 api_key_budget_reached`      | API key reached its `monthlyBudgetCredits` cap   | Raise `monthlyBudgetCredits` on the key in the dashboard. Top-ups do not clear it. |
+| `429 rate_limit_exceeded`         | Concurrent Agentflow runs burst past limits      | Add retry backoff using `Retry-After` and cap `limit` per tool call                |
+| `404 account_not_found` on write  | No connected X account matches `account`         | Connect the account via [Connect X account](/api-reference/x-accounts/connect)     |
+| `409 idempotency_conflict`        | Key reused with a different post payload         | Reuse one UUID v4 `Idempotency-Key` only for retries of the same post              |
 
 {"\n"}
 
@@ -472,7 +502,8 @@ Connected X accounts are required only for posting, replies, DMs, and account-sc
 
 ### How can I cap Xquik spending per Flowise workflow?
 
-Create a separate Xquik API key per Agentflow with `monthlyBudgetCredits` via `POST /api/v1/api-keys`.
+Create a separate Xquik API key per Agentflow with `monthlyBudgetCredits` in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+`POST /api/v1/api-keys` accepts only a signed-in dashboard session and returns `403` to API keys.
 Store the key in a Flowise Variable and enforce a maximum `limit` inside Custom Tools.
 
 </section>
