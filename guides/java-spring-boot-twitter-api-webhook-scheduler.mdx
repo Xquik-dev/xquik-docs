@@ -1,0 +1,702 @@
+---
+title: "Spring Boot X (Twitter) API webhooks and scheduler"
+sidebarTitle: "Spring Boot X (Twitter) webhook worker"
+description: "Build a Java 21 Spring Boot X (Twitter) API service with x-twitter-scraper-java. Verify HMAC webhooks, schedule searches, and check credits at USD 0.15/1k."
+keywords:
+  [
+    "Spring Boot Twitter API",
+    "Java Twitter API",
+    "Twitter API Java",
+    "Twitter API Java SDK",
+    "Java REST API",
+    "RESTful API Spring",
+    "web scraping Java",
+    "web scraping with Java",
+    "Java web scraper",
+    "Twitter4J alternative",
+    "Spring Boot webhook HMAC",
+    "Java Twitter webhook",
+    "x-twitter-scraper-java",
+    "Xquik Java SDK",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a Java 21 and Spring Boot 3.4 service for X (Twitter) webhooks, scheduled keyword collection, and credit health checks with `com.xquik.api:x-twitter-scraper-java:0.10.3`.
+You wire one singleton `XTwitterScraperClient` bean, verify raw-body HMAC-SHA256 webhooks into PostgreSQL atomically, and run virtual-thread `@Scheduled` searches.
+Public reads, search, and 1-second monitors run on Xquik's own infrastructure with only an API key.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) API service per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits that never expire, or USD 0.00015 per standard read (USD 0.15 per 1,000).
+Starter costs USD 20 a month for 140,000 credits (USD 0.143 per 1,000).
+Pro costs USD 99 for 770,000 credits (USD 0.129 per 1,000), and Business costs USD 199 for 1,670,000 (USD 0.119 per 1,000).
+Unused subscription credits carry over between billing cycles.
+AI post analysis costs 2 credits per post, and X Articles cost 5 credits.
+Active 1-second monitors cost 30 credits per monitor-hour (720 credits a day, USD 0.108 PAYG).
+Standard writes cost 10 credits, and text-only posts or replies cost 30 credits plus 2 credits per started MB of media.
+Failed calls, invalid inputs, empty filtered searches, webhook deliveries, stored event queries, and Actuator credit checks cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Create an API key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) or check live speed on [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+<section>
+
+## Spring Boot service architecture and cost math
+
+This architecture fits teams migrating from Twitter4J or running high-throughput JVM backends without proxies or X developer approval.
+One singleton `XTwitterScraperClient` reuses its OkHttp connection pool across `@Scheduled` jobs, Actuator probes, and REST controllers.
+
+| Spring Boot component       | Xquik REST endpoint                 | Java SDK `0.10.3` method              | Credit cost (PAYG)          |
+| --------------------------- | ----------------------------------- | ------------------------------------- | --------------------------- |
+| Actuator health indicator   | `GET /api/v1/account`               | `client.account().retrieve()`         | 0 credits                   |
+| Monitor provisioner         | `POST /api/v1/monitors/keywords`    | `client.monitors().keywords().create` | 30 credits per monitor-hour |
+| Webhook registrar           | `POST /api/v1/webhooks`             | `client.webhooks().create(...)`       | 0 credits                   |
+| Delivery verification probe | `POST /api/v1/webhooks/{id}/test`   | `client.webhooks().test(...)`         | 0 credits                   |
+| Outage recovery trigger     | `POST /api/v1/webhooks/{id}/resume` | `client.webhooks().resume(...)`       | 0 credits                   |
+| Event backfill service      | `GET /api/v1/events`                | `client.events().list(...)`           | 0 credits                   |
+| Scheduled search collector  | `GET /api/v1/x/tweets/search`       | `client.x().tweets().search(...)`     | 1 credit per returned tweet |
+| Raw-body HMAC controller    | Incoming `POST` delivery            | `Mac` plus `MessageDigest.isEqual`    | 0 credits                   |
+
+{"\n"}
+
+Compare December 2026 JVM backend costs against Official X API pay-per-usage.
+Official X API bills USD 5.00 per 1,000 posts and USD 10.00 per 1,000 user reads.
+These rates were verified on 2026-12-21 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
+
+| Monthly JVM workload          | Official X API pay-per-usage | Xquik PAYG (USD 0.15/1k) | Xquik Business (USD 0.119/1k) |
+| ----------------------------- | ---------------------------- | ------------------------ | ----------------------------- |
+| 10,000 searched tweets        | USD 50.00                    | USD 1.50                 | USD 1.19                      |
+| 100,000 searched tweets       | USD 500.00                   | USD 15.00                | USD 11.92                     |
+| 1,000,000 searched tweets     | USD 5,000.00                 | USD 150.00               | USD 119.16                    |
+| 1 active 1s monitor (30 days) | Stream or polling            | USD 3.24 (21,600 cr)     | USD 2.57 (21,600 cr)          |
+
+{"\n"}
+
+Monitors, webhooks, and `GET /api/v1/account` require an Xquik account API key.
+For accountless public reads, [guest wallets](/guides/guest-wallets) cover all 93 eligible paid-read routes.
+Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` covers only the 21 fixed-price GET lookup routes carrying `x-payment-info` in `openapi.yaml`.
+
+</section>
+
+<section>
+
+## Step 1. Pin dependencies and wire the Spring client bean
+
+Pin `com.fasterxml.jackson:jackson-bom:2.22.3` alongside `com.xquik.api:x-twitter-scraper-java:0.10.3`.
+That resolves all 7 Jackson `2.22.1` advisories listed on [OSV](https://osv.dev/list?ecosystem=Maven&q=com.fasterxml.jackson.core).
+Enable Java 21 virtual threads in `application.yml` so scheduled jobs and webhook handlers never starve platform threads.
+
+<CodeGroup>
+
+```xml pom.xml
+<dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>com.fasterxml.jackson</groupId>
+      <artifactId>jackson-bom</artifactId>
+      <version>2.22.3</version>
+      <type>pom</type>
+      <scope>import</scope>
+    </dependency>
+  </dependencies>
+</dependencyManagement>
+
+<dependencies>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-web</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-jdbc</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-actuator</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>com.xquik.api</groupId>
+    <artifactId>x-twitter-scraper-java</artifactId>
+    <version>0.10.3</version>
+  </dependency>
+</dependencies>
+```
+
+```yaml application.yml
+spring:
+  threads:
+    virtual:
+      enabled: true
+
+xquik:
+  api-key: ${X_TWITTER_SCRAPER_API_KEY}
+  webhook-secret: ${XQUIK_WEBHOOK_SECRET}
+  min-balance-credits: 500
+  timeout-seconds: 30
+  max-retries: 2
+```
+
+```java XquikConfiguration.java
+package com.example.xquik.config;
+
+import com.x_twitter_scraper.api.client.XTwitterScraperClient;
+import com.x_twitter_scraper.api.client.okhttp.XTwitterScraperOkHttpClient;
+import java.time.Duration;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.annotation.EnableAsync;
+import org.springframework.scheduling.annotation.EnableScheduling;
+
+@Configuration
+@EnableAsync
+@EnableScheduling
+@EnableConfigurationProperties(XquikConfiguration.XquikProperties.class)
+public class XquikConfiguration {
+
+  @ConfigurationProperties(prefix = "xquik")
+  public record XquikProperties(
+    String apiKey,
+    String webhookSecret,
+    long minBalanceCredits,
+    long timeoutSeconds,
+    int maxRetries
+  ) {}
+
+  @Bean(destroyMethod = "close")
+  public XTwitterScraperClient xquikClient(XquikProperties props) {
+    if (props.apiKey() == null || props.apiKey().isBlank()) {
+      throw new IllegalStateException("Set X_TWITTER_SCRAPER_API_KEY before starting.");
+    }
+    return XTwitterScraperOkHttpClient.builder()
+      .apiKey(props.apiKey())
+      .timeout(Duration.ofSeconds(props.timeoutSeconds()))
+      .maxRetries(props.maxRetries())
+      .build();
+  }
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+`@Bean(destroyMethod = "close")` releases the OkHttp thread pool cleanly during Spring Boot graceful shutdown.
+
+</section>
+
+<section>
+
+## Step 2. Add a cached Actuator credit health indicator
+
+Call `client.account().retrieve()` inside a Spring Boot Actuator `HealthIndicator` to monitor remaining credits and active hourly burn at 0 credits.
+Cache the response for 60 seconds so Kubernetes readiness probes never hammer the account route.
+
+```java XquikCreditHealthIndicator.java
+package com.example.xquik.health;
+
+import com.example.xquik.config.XquikConfiguration.XquikProperties;
+import com.x_twitter_scraper.api.client.XTwitterScraperClient;
+import com.x_twitter_scraper.api.models.account.AccountRetrieveResponse;
+import java.time.Instant;
+import java.util.concurrent.atomic.AtomicReference;
+import org.springframework.boot.actuate.health.Health;
+import org.springframework.boot.actuate.health.HealthIndicator;
+import org.springframework.stereotype.Component;
+
+@Component("xquikCredits")
+public class XquikCreditHealthIndicator implements HealthIndicator {
+  private static final long CACHE_TTL_SECONDS = 60L;
+
+  private record Snapshot(Instant fetchedAt, Health health) {}
+
+  private final XTwitterScraperClient client;
+  private final XquikProperties props;
+  private final AtomicReference<Snapshot> cache = new AtomicReference<>();
+
+  public XquikCreditHealthIndicator(XTwitterScraperClient client, XquikProperties props) {
+    this.client = client;
+    this.props = props;
+  }
+
+  @Override
+  public Health health() {
+    Instant now = Instant.now();
+    Snapshot current = cache.get();
+    if (current != null && now.isBefore(current.fetchedAt().plusSeconds(CACHE_TTL_SECONDS))) {
+      return current.health();
+    }
+
+    try {
+      AccountRetrieveResponse account = client.account().retrieve();
+      String rawBalance = account.creditInfo()
+        .map(AccountRetrieveResponse.CreditInfo::balance)
+        .orElse("0");
+      long balance = Long.parseLong(rawBalance);
+      Health.Builder builder = balance >= props.minBalanceCredits() ? Health.up() : Health.down();
+      Health fresh = builder
+        .withDetail("plan", account.plan().asString())
+        .withDetail("balance", balance)
+        .withDetail("monitorsUsed", account.monitorsUsed())
+        .withDetail("activeHourlyBurn", account.monitorBilling().activeHourlyBurn())
+        .build();
+      cache.set(new Snapshot(now, fresh));
+      return fresh;
+    } catch (Exception error) {
+      return Health.down(error).build();
+    }
+  }
+}
+```
+
+{"\n"}
+
+Set per-key `monthlyBudgetCredits` caps in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) alongside this health check.
+The `/api/v1/api-keys` routes accept only dashboard sessions (`cookieSession`), never API keys.
+
+</section>
+
+<section>
+
+## Step 3. Verify signed webhooks atomically in PostgreSQL
+
+Accept raw `byte[]` bodies in your Spring `@RestController` so Jackson never alters whitespace or field ordering before signature checks.
+Xquik computes HMAC-SHA256 over `<timestamp>.<nonce>.<rawBody>` and sends `X-Xquik-Signature` (`sha256=<hex>`), `X-Xquik-Timestamp` (Unix milliseconds), and `X-Xquik-Nonce`.
+Reject empty secrets, verify the 5-minute window, compare digests with `MessageDigest.isEqual`, and insert the nonce only after verification succeeds.
+
+<CodeGroup>
+
+```sql schema.sql
+CREATE TABLE IF NOT EXISTS xquik_webhook_nonces (
+  webhook_id TEXT NOT NULL,
+  nonce_hash TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (webhook_id, nonce_hash)
+);
+
+CREATE TABLE IF NOT EXISTS xquik_webhook_inbox (
+  webhook_id TEXT NOT NULL,
+  delivery_id TEXT NOT NULL,
+  stream_event_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  payload JSONB NOT NULL,
+  received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (webhook_id, delivery_id),
+  UNIQUE (stream_event_id)
+);
+
+CREATE TABLE IF NOT EXISTS xquik_search_checkpoints (
+  job_key TEXT PRIMARY KEY,
+  since_id TEXT,
+  cursor TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+```java XquikWebhookController.java
+package com.example.xquik.webhook;
+
+import com.example.xquik.config.XquikConfiguration.XquikProperties;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.HexFormat;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class XquikWebhookController {
+  private static final long REPLAY_WINDOW_MS = 300_000L;
+
+  public record VerifiedXquikEvent(String webhookId, String streamEventId, String eventType, JsonNode payload) {}
+
+  private final XquikProperties props;
+  private final JdbcTemplate jdbc;
+  private final ObjectMapper mapper;
+  private final ApplicationEventPublisher publisher;
+
+  public XquikWebhookController(
+    XquikProperties props,
+    JdbcTemplate jdbc,
+    ObjectMapper mapper,
+    ApplicationEventPublisher publisher
+  ) {
+    this.props = props;
+    this.jdbc = jdbc;
+    this.mapper = mapper;
+    this.publisher = publisher;
+  }
+
+  @PostMapping("/webhooks/xquik/{webhookId}")
+  @Transactional
+  public ResponseEntity<String> receive(
+    @PathVariable String webhookId,
+    @RequestHeader(value = "X-Xquik-Timestamp", required = false) String timestamp,
+    @RequestHeader(value = "X-Xquik-Nonce", required = false) String nonce,
+    @RequestHeader(value = "X-Xquik-Signature", required = false) String signature,
+    @RequestBody byte[] rawBody
+  ) {
+    if (!verifySignature(rawBody, timestamp, nonce, signature, props.webhookSecret())) {
+      return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("invalid signature");
+    }
+
+    String nonceHash = sha256Hex(nonce);
+    OffsetDateTime expiresAt = Instant.now().plusMillis(REPLAY_WINDOW_MS).atOffset(ZoneOffset.UTC);
+    int claimedNonce = jdbc.update(
+      "INSERT INTO xquik_webhook_nonces (webhook_id, nonce_hash, expires_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+      webhookId, nonceHash, expiresAt
+    );
+    if (claimedNonce == 0) {
+      return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("replayed nonce");
+    }
+
+    JsonNode body;
+    try {
+      body = mapper.readTree(rawBody);
+    } catch (Exception ignored) {
+      return ResponseEntity.badRequest().body("invalid json");
+    }
+
+    String eventType = body.path("eventType").asText("");
+    if ("webhook.test".equals(eventType)) {
+      return ResponseEntity.ok("test accepted");
+    }
+
+    String deliveryId = body.path("deliveryId").asText("");
+    String streamEventId = body.path("streamEventId").asText("");
+    if (deliveryId.isBlank() || streamEventId.isBlank()) {
+      return ResponseEntity.badRequest().body("missing idempotency fields");
+    }
+
+    int inserted = jdbc.update(
+      "INSERT INTO xquik_webhook_inbox (webhook_id, delivery_id, stream_event_id, event_type, payload) "
+        + "VALUES (?, ?, ?, ?, CAST(? AS jsonb)) ON CONFLICT DO NOTHING",
+      webhookId, deliveryId, streamEventId, eventType, new String(rawBody, StandardCharsets.UTF_8)
+    );
+    if (inserted == 0) {
+      return ResponseEntity.ok("duplicate ignored");
+    }
+
+    publisher.publishEvent(new VerifiedXquikEvent(webhookId, streamEventId, eventType, body));
+    return ResponseEntity.accepted().body("queued");
+  }
+
+  private static boolean verifySignature(
+    byte[] rawBody, String timestamp, String nonce, String signature, String secret
+  ) {
+    if (secret == null || secret.isBlank()) return false;
+    if (timestamp == null || nonce == null || nonce.isBlank() || signature == null) return false;
+    if (!signature.startsWith("sha256=")) return false;
+
+    long tsMs;
+    try {
+      tsMs = Long.parseLong(timestamp);
+    } catch (NumberFormatException ignored) {
+      return false;
+    }
+    if (Math.abs(System.currentTimeMillis() - tsMs) > REPLAY_WINDOW_MS) return false;
+
+    try {
+      Mac mac = Mac.getInstance("HmacSHA256");
+      mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+      mac.update((timestamp + "." + nonce + ".").getBytes(StandardCharsets.UTF_8));
+      String expected = "sha256=" + HexFormat.of().formatHex(mac.doFinal(rawBody));
+      return MessageDigest.isEqual(
+        expected.getBytes(StandardCharsets.UTF_8),
+        signature.getBytes(StandardCharsets.UTF_8)
+      );
+    } catch (Exception ignored) {
+      return false;
+    }
+  }
+
+  private static String sha256Hex(String value) {
+    try {
+      MessageDigest md = MessageDigest.getInstance("SHA-256");
+      return HexFormat.of().formatHex(md.digest(value.getBytes(StandardCharsets.UTF_8)));
+    } catch (Exception error) {
+      throw new IllegalStateException(error);
+    }
+  }
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Return HTTP `200` or `202` within 10 seconds and handle enrichment in a `@TransactionalEventListener` with `@Async`.
+Xquik retries failed deliveries for up to 30 days.
+After fixing receiver downtime, call `client.webhooks().resume(webhookId)` at 0 credits to flush waiting deliveries.
+
+</section>
+
+<section>
+
+## Step 4. Schedule incremental searches and event backfill
+
+Use `@Scheduled` for quieter queries under 30 tweets per hour where search costs less than a 1-second monitor.
+Persist `since_id` and `cursor` in PostgreSQL `xquik_search_checkpoints` so pod restarts never repeat billed pages.
+In `x-twitter-scraper-java:0.10.3`, `SearchTweet` returns primitive `long` counters and `Optional<UserProfile>` for `author()`.
+
+```java XquikCollectorJob.java
+package com.example.xquik.scheduler;
+
+import com.x_twitter_scraper.api.client.XTwitterScraperClient;
+import com.x_twitter_scraper.api.errors.RateLimitException;
+import com.x_twitter_scraper.api.errors.XTwitterScraperServiceException;
+import com.x_twitter_scraper.api.models.Event;
+import com.x_twitter_scraper.api.models.PaginatedTweets;
+import com.x_twitter_scraper.api.models.SearchTweet;
+import com.x_twitter_scraper.api.models.UserProfile;
+import com.x_twitter_scraper.api.models.events.EventListParams;
+import com.x_twitter_scraper.api.models.x.tweets.TweetSearchParams;
+import com.x_twitter_scraper.api.models.x.tweets.TweetSearchParams.QueryType;
+import java.util.List;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+
+@Service
+public class XquikCollectorJob {
+  private static final Logger LOG = LoggerFactory.getLogger(XquikCollectorJob.class);
+  private static final String JOB_KEY = "spring-mentions";
+
+  private final XTwitterScraperClient client;
+  private final JdbcTemplate jdbc;
+
+  public XquikCollectorJob(XTwitterScraperClient client, JdbcTemplate jdbc) {
+    this.client = client;
+    this.jdbc = jdbc;
+  }
+
+  @Scheduled(fixedDelayString = "PT5M")
+  public void collectMentions() {
+    String sinceId = loadColumn("since_id");
+    String cursor = loadColumn("cursor");
+    String newestId = sinceId;
+
+    for (int pageNum = 0; pageNum < 5; pageNum++) {
+      var params = TweetSearchParams.builder()
+        .q("\"Spring Boot\" -is:retweet")
+        .queryType(QueryType.LATEST)
+        .language("en")
+        .minFaves(5L)
+        .limit(100L);
+      if (sinceId != null && !sinceId.isBlank()) params.sinceId(sinceId);
+      if (cursor != null && !cursor.isBlank()) params.cursor(cursor);
+
+      PaginatedTweets page;
+      try {
+        page = client.x().tweets().search(params.build()).asPaginatedTweets();
+      } catch (RateLimitException rateLimit) {
+        List<String> retryAfter = rateLimit.headers().values("Retry-After");
+        LOG.warn("rate limited, pausing until next run retryAfter={}", retryAfter);
+        return;
+      } catch (XTwitterScraperServiceException apiError) {
+        if (apiError.statusCode() == 402) {
+          LOG.error("insufficient credits, stopping search collection");
+          return;
+        }
+        throw apiError;
+      }
+
+      for (SearchTweet tweet : page.tweets()) {
+        if (newestId == null || isNewerId(tweet.id(), newestId)) {
+          newestId = tweet.id();
+        }
+        String author = tweet.author().map(UserProfile::username).orElse("");
+        LOG.info("collected tweetId={} author={} likes={} views={}",
+          tweet.id(), author, tweet.likeCount(), tweet.viewCount());
+      }
+
+      cursor = page.hasNextPage() && !page.nextCursor().isEmpty() ? page.nextCursor() : null;
+      saveCheckpoint(newestId, cursor);
+      if (cursor == null) break;
+    }
+  }
+
+  public int backfillMonitorEvents(String cursor, int maxPages) {
+    int count = 0;
+    String next = cursor;
+    for (int i = 0; i < maxPages; i++) {
+      var builder = EventListParams.builder().limit(100L);
+      if (next != null && !next.isBlank()) builder.cursor(next);
+      var response = client.events().list(builder.build());
+      for (Event ev : response.events()) {
+        LOG.info("replayed eventId={} type={} monitorId={}", ev.id(), ev.type().asString(), ev.monitorId());
+        count++;
+      }
+      if (!response.hasMore() || response.nextCursor().isEmpty()) break;
+      next = response.nextCursor().get();
+    }
+    return count;
+  }
+
+  private String loadColumn(String column) {
+    List<String> values = jdbc.query(
+      "SELECT " + column + " FROM xquik_search_checkpoints WHERE job_key = ?",
+      (rs, rowNum) -> rs.getString(1),
+      JOB_KEY
+    );
+    return values.isEmpty() ? null : values.get(0);
+  }
+
+  private void saveCheckpoint(String sinceId, String cursor) {
+    jdbc.update(
+      "INSERT INTO xquik_search_checkpoints (job_key, since_id, cursor, updated_at) "
+        + "VALUES (?, ?, ?, now()) "
+        + "ON CONFLICT (job_key) DO UPDATE SET since_id = EXCLUDED.since_id, cursor = EXCLUDED.cursor, updated_at = now()",
+      JOB_KEY, sinceId, cursor
+    );
+  }
+
+  private static boolean isNewerId(String candidate, String current) {
+    return Long.compareUnsigned(Long.parseUnsignedLong(candidate), Long.parseUnsignedLong(current)) > 0;
+  }
+}
+```
+
+{"\n"}
+
+Keep `q`, `queryType`, `language`, `minFaves`, and `limit` unchanged when continuing from a saved `cursor`.
+Call `backfillMonitorEvents` after long maintenance windows to recover stored monitor events up to 30 days back at 0 credits.
+
+</section>
+
+<section>
+
+## Step 5. Provision monitors and test webhooks from Spring
+
+Register your 1-second keyword monitor and webhook destination once during bootstrap, then verify delivery with `client.webhooks().test(...)`.
+
+```java XquikBootstrapService.java
+package com.example.xquik.setup;
+
+import com.x_twitter_scraper.api.client.XTwitterScraperClient;
+import com.x_twitter_scraper.api.models.EventType;
+import com.x_twitter_scraper.api.models.monitors.keywords.KeywordCreateParams;
+import com.x_twitter_scraper.api.models.webhooks.WebhookCreateParams;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+@Service
+public class XquikBootstrapService {
+  private static final Logger LOG = LoggerFactory.getLogger(XquikBootstrapService.class);
+  private final XTwitterScraperClient client;
+
+  public XquikBootstrapService(XTwitterScraperClient client) {
+    this.client = client;
+  }
+
+  public void setupKeywordAlerts(String query, String webhookUrl) {
+    var monitor = client.monitors().keywords().create(
+      KeywordCreateParams.builder()
+        .query(query)
+        .addEventType(EventType.TWEET_NEW)
+        .addEventType(EventType.TWEET_MENTION)
+        .build()
+    );
+    var webhook = client.webhooks().create(
+      WebhookCreateParams.builder()
+        .url(webhookUrl)
+        .addEventType(EventType.TWEET_NEW)
+        .addEventType(EventType.TWEET_MENTION)
+        .build()
+    );
+
+    LOG.info("created monitorId={} webhookId={} (store webhook.secret() in vault, never log it)",
+      monitor.id(), webhook.id());
+
+    var probe = client.webhooks().test(webhook.id());
+    if (!probe.success()) {
+      throw new IllegalStateException("Webhook test failed with HTTP " + probe.statusCode());
+    }
+  }
+}
+```
+
+{"\n"}
+
+Store `webhook.secret()` in your secret manager immediately after creation because Xquik returns it once.
+Never print `webhook.secret()` in application logs or startup banners.
+
+</section>
+
+<section>
+
+## Frequently asked questions
+
+### Why inject XTwitterScraperClient as a Spring singleton bean?
+
+Each `XTwitterScraperClient` owns an OkHttp connection pool and dispatcher.
+Sharing one `@Bean(destroyMethod = "close")` instance avoids socket exhaustion and keeps TLS connections warm across requests.
+
+### Why accept byte[] instead of a DTO in the webhook controller?
+
+Spring's Jackson message converter reformats JSON whitespace and field order when deserializing a DTO.
+Verifying `X-Xquik-Signature` requires the exact raw request bytes sent by Xquik before JSON parsing.
+
+### Why pin jackson-bom 2.22.3 in your Maven build?
+
+`x-twitter-scraper-java:0.10.3` depends on Jackson `2.22.1`, which carries 7 OSV advisories.
+Pinning `com.fasterxml.jackson:jackson-bom:2.22.3` in `<dependencyManagement>` fixes all 7 without code changes.
+
+### Does Xquik use a connected X account for search or monitors?
+
+No. Public reads, search, and 1-second monitors run on Xquik's own infrastructure with only an API key.
+Connected X accounts serve only posting and write actions.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Java SDK reference" icon="code" href="/sdks/java">
+
+    Review every sync and async service in `x-twitter-scraper-java`.
+
+  </Card>
+  <Card title="Java scraper tutorial" icon="terminal" href="/guides/twitter-scraper-java-tutorial">
+
+    Run standalone `CompletableFuture` timelines, bulk exports, and CSV builders.
+
+  </Card>
+  <Card title="Webhook signature verification" icon="shield-check" href="/webhooks/verification">
+
+    Review every header, timestamp window, and replay defense requirement.
+
+  </Card>
+  <Card title="Pricing and billing" icon="coins" href="/guides/billing">
+
+    Compare PAYG top-ups, monthly plans, and per-operation credit rates.
+
+  </Card>
+</CardGroup>
+
+</section>
