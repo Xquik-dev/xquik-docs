@@ -26,7 +26,8 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 <LlmsDirective />
 
 Migrate an X (Twitter) social graph to a new handle without brittle browser extensions or cookie-scraping scripts.
-Public reads need only an API key. Account-scoped routes need a connected X account.
+Public reads run on Xquik's own infrastructure and need only an API key.
+Write actions and account-scoped routes need a connected X account.
 Export public following IDs and Lists, then re-follow targets safely on a connected destination handle and remove unwanted followers without blocking.
 
 Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
@@ -55,7 +56,9 @@ X's [Activity API](https://docs.x.com/x-api/activity/introduction) bills USD 0.0
 ## Account migration endpoints and connected-account rules
 
 X lets you transfer who you follow (your following graph) and your Lists to a new handle, never your existing followers.
-Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
+Public reads run on Xquik's own infrastructure and need only an API key.
+Write actions and account-scoped routes need a connected X account.
+Private account-scoped bookmarks return `424 account_required` if no connected X account is linked.
 
 | Migration step                        | Xquik REST endpoint                         | Credit cost (PAYG)                 | Connected X account rule                              |
 | ------------------------------------- | ------------------------------------------- | ---------------------------------- | ----------------------------------------------------- |
@@ -88,13 +91,42 @@ Account-scoped routes need a connected X account. Handle `424 account_required` 
 <CodeGroup>
 
 ```bash cURL
-curl -sS "https://xquik.com/api/v1/x/users/old_handle/following-ids?pageSize=5000" \
-  -H "x-api-key: xq_your_api_key_here"
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+KEY_FILE="${XQUIK_MIGRATION_EXT_KEY:-.xquik-following-export.key}"
 
-curl -sS -X POST "https://xquik.com/api/v1/extractions" \
-  -H "x-api-key: xq_your_api_key_here" \
+curl -fsS "$BASE_URL/api/v1/x/users/old_handle/following-ids?pageSize=5000" \
+  -H "x-api-key: $API_KEY" || exit 1
+
+if [ ! -s "$KEY_FILE" ]; then
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
+fi
+EXT_KEY=$(cat "$KEY_FILE")
+CREATED=$(curl -fsS -X POST "$BASE_URL/api/v1/extractions" \
+  -H "x-api-key: $API_KEY" \
+  -H "Idempotency-Key: $EXT_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"toolType":"following_explorer","targetUsername":"old_handle","resultsLimit":5000}'
+  -d '{"toolType":"following_explorer","targetUsername":"old_handle","resultsLimit":5000}') || exit 1
+JOB_ID=$(jq -r '.id // empty' <<<"$CREATED")
+[ -n "$JOB_ID" ] || { echo "Missing extraction job ID." >&2; exit 1; }
+
+STATUS=""
+for _ in $(seq 1 120); do
+  JOB_JSON=$(curl -fsS "$BASE_URL/api/v1/extractions/$JOB_ID?wait=10&limit=1&outputMode=compact" \
+    -H "x-api-key: $API_KEY") || exit 1
+  STATUS=$(jq -r '.job.status' <<<"$JOB_JSON")
+  [ "$STATUS" = "completed" ] && break
+  if [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then
+    rm -f "$KEY_FILE"
+    echo "Extraction ended as $STATUS" >&2
+    exit 1
+  fi
+  WAIT_MS=$(jq -r '.pollAfterMs // 1000' <<<"$JOB_JSON")
+  python3 -c 'import sys, time; time.sleep(max(0.05, int(sys.argv[1]) / 1000.0))' "$WAIT_MS"
+done
+[ "$STATUS" = "completed" ] || { echo "Extraction did not finish before export." >&2; exit 1; }
+rm -f "$KEY_FILE"
+curl -fsS "$BASE_URL/api/v1/extractions/$JOB_ID/export?format=csv" -H "x-api-key: $API_KEY" | head -n 5
 ```
 
 ```typescript TypeScript
@@ -260,15 +292,17 @@ Read [Get following IDs](/api-reference/x/following-ids) and [Twitter bookmarks 
 
 ## Step 2. Re-follow accounts and remove followers with crash-safe idempotency
 
-X enforces daily follow velocity ceilings of up to 400 follows per day, and Xquik limits follow writes to 20 requests per minute.
-Accounts that exceed those ceilings receive temporary follow holds.
-When X rate-limits follows, `POST /api/v1/x/users/{id}/follow` returns HTTP `429` at 0 credits with `Retry-After` and `nextAction.afterMs` so your worker pauses cleanly.
-Persist one UUID v4 `Idempotency-Key` per target user ID, and drop the saved key only on a non-success response where `terminal === true && safeToRetry === true`.
+X enforces daily follow velocity ceilings of up to 400 follows per day.
+Xquik shares one `follow` action quota across `follow` and `remove-follower` at 20 actions per minute and 400 per 24 hours per account.
+When X or Xquik rate-limits follows, `POST /api/v1/x/users/{id}/follow` returns HTTP `429` at 0 credits with `Retry-After` and `nextAction.afterMs`.
+Persist one mode `0600` UUID v4 `Idempotency-Key` per target user ID before sending `POST`.
+Remove the saved key after terminal `success` or a non-success response where `terminal === true && safeToRetry === true`.
 
 <CodeGroup>
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
@@ -287,18 +321,27 @@ export async function runSafeGraphWrite(
   action: "follow" | "remove-follower",
   account: string,
   targetUserId: string,
-  keyStore: Map<string, string>,
+  keyFile: string,
 ): Promise<{
   httpStatus: number;
   actionRecord: WriteActionRecord | null;
   keyRetained: boolean;
   retryAfterMs: number | null;
 }> {
-  const storeKey = `${action}:${account}:${targetUserId}`;
-  let idempotencyKey = keyStore.get(storeKey);
+  if (!API_KEY) throw new Error("Set XQUIK_API_KEY before running graph writes.");
+  const creditRes = await fetch(`${BASE_URL}/api/v1/credits`, {
+    headers: { "x-api-key": API_KEY },
+  });
+  if (!creditRes.ok) throw new Error(`Credits check failed (${creditRes.status})`);
+  const credits = (await creditRes.json()) as { balance: string };
+  if (BigInt(credits.balance) < 10n) {
+    throw new Error(`Need at least 10 credits, balance is ${credits.balance}`);
+  }
+
+  let idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
   if (!idempotencyKey) {
     idempotencyKey = randomUUID();
-    keyStore.set(storeKey, idempotencyKey);
+    writeFileSync(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
   }
 
   const endpoint = `${BASE_URL}/api/v1/x/users/${encodeURIComponent(targetUserId)}/${action}`;
@@ -325,47 +368,91 @@ export async function runSafeGraphWrite(
     };
   }
 
-  if (res.status === 202) {
+  if (!res.ok) {
+    if (record.terminal === true && record.safeToRetry === true) rmSync(keyFile, { force: true });
+    const afterMs =
+      record.nextAction?.afterMs ??
+      (Number.isFinite(retryHeader) && retryHeader > 0 ? retryHeader * 1000 : null);
     return {
       httpStatus: res.status,
       actionRecord: record,
-      keyRetained: true,
-      retryAfterMs: record.pollAfterMs ?? 2000,
+      keyRetained: existsSync(keyFile),
+      retryAfterMs: afterMs,
     };
   }
 
-  const canDropKey = !res.ok && record.terminal === true && record.safeToRetry === true;
-  if (canDropKey) {
-    keyStore.delete(storeKey);
+  for (let poll = 0; record && record.terminal !== true; poll += 1) {
+    if (poll >= 30) throw new Error(`Timed out polling ${action} action.`);
+    const waitMs = Math.max(50, Number(record.pollAfterMs ?? 2000));
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    const pollRes = await fetch(`${BASE_URL}${record.statusUrl}`, {
+      headers: { "x-api-key": API_KEY },
+    });
+    if (!pollRes.ok) throw new Error(`Poll failed (${pollRes.status})`);
+    record = (await pollRes.json()) as WriteActionRecord;
   }
 
-  const afterMs =
-    record.nextAction?.afterMs ??
-    (Number.isFinite(retryHeader) && retryHeader > 0 ? retryHeader * 1000 : null);
+  if (record?.status !== "success") {
+    if (record?.safeToRetry === true) rmSync(keyFile, { force: true });
+    throw new Error(`${action} ended as ${record?.status ?? "unknown"}`);
+  }
+  rmSync(keyFile, { force: true });
 
   return {
     httpStatus: res.status,
     actionRecord: record,
-    keyRetained: keyStore.has(storeKey),
-    retryAfterMs: afterMs,
+    keyRetained: existsSync(keyFile),
+    retryAfterMs: null,
   };
 }
 ```
 
 ```bash cURL
-FOLLOW_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -sS -X POST "https://xquik.com/api/v1/x/users/11348282/follow" \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: $FOLLOW_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"account":"@new_handle"}'
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 
-REMOVE_FOLLOWER_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -sS -X POST "https://xquik.com/api/v1/x/users/11348282/remove-follower" \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: $REMOVE_FOLLOWER_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"account":"@new_handle"}'
+run_write() {
+  local action="$1" target="$2" key_file="$3"
+  if [ ! -s "$key_file" ]; then
+    (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$key_file")
+  fi
+  local key body code polls wait_ms status_url
+  key=$(cat "$key_file")
+  body=$(mktemp)
+  code=$(curl -sS -o "$body" -w "%{http_code}" -X POST "$BASE_URL/api/v1/x/users/$target/$action" \
+    -H "x-api-key: $API_KEY" \
+    -H "Idempotency-Key: $key" \
+    -H "Content-Type: application/json" \
+    -d '{"account":"@new_handle"}')
+  if [ "$code" -ge 400 ]; then
+    jq -e '.terminal == true and .safeToRetry == true' "$body" >/dev/null 2>&1 && rm -f "$key_file"
+    cat "$body" >&2
+    rm -f "$body"
+    return 1
+  fi
+  local action_json
+  action_json=$(cat "$body")
+  rm -f "$body"
+  polls=0
+  while [ "$(jq -r '.terminal' <<<"$action_json")" != "true" ]; do
+    polls=$((polls + 1))
+    [ "$polls" -le 30 ] || { echo "Timed out polling $action." >&2; return 1; }
+    wait_ms=$(jq -r '.pollAfterMs // 2000' <<<"$action_json")
+    status_url=$(jq -r '.statusUrl' <<<"$action_json")
+    python3 -c 'import sys, time; time.sleep(max(0.05, int(sys.argv[1]) / 1000.0))' "$wait_ms"
+    action_json=$(curl -fsS "${BASE_URL}${status_url}" -H "x-api-key: $API_KEY") || return 1
+  done
+  if [ "$(jq -r '.status' <<<"$action_json")" != "success" ]; then
+    [ "$(jq -r '.safeToRetry' <<<"$action_json")" = "true" ] && rm -f "$key_file"
+    echo "$action_json" >&2
+    return 1
+  fi
+  rm -f "$key_file"
+  jq '{id, status, terminal}' <<<"$action_json"
+}
+
+run_write follow 11348282 "${XQUIK_FOLLOW_KEY_FILE:-.xquik-follow-11348282.key}" || exit 1
+run_write remove-follower 11348282 "${XQUIK_REMOVE_KEY_FILE:-.xquik-remove-11348282.key}" || exit 1
 ```
 
 </CodeGroup>
@@ -438,16 +525,38 @@ export function verifyMigrationWebhook(
 ```
 
 ```bash cURL
-curl -sS "https://xquik.com/api/v1/x/followers/check?source=new_handle&target=11348282" \
-  -H "x-api-key: xq_your_api_key_here"
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+curl -fsS "$BASE_URL/api/v1/x/followers/check?source=new_handle&target=11348282" \
+  -H "x-api-key: $API_KEY"
 ```
 
 </CodeGroup>
 
 {"\n"}
 
+Before creating a transition monitor on `POST /api/v1/monitors`, verify your webhook receiver with `POST /api/v1/webhooks/{id}/test` and abort if `success` is `false`.
 If your webhook consumer goes offline during a migration window, call `POST /api/v1/webhooks/{id}/replay` with `status` set to `exhausted`, `delivered`, or `all` within 30 days.
 Read [Check follower](/api-reference/x/check-follower) and [Remove follower](/api-reference/x-write/remove-follower) for complete response schemas.
+
+</section>
+
+<section>
+
+## Handle migration and follow write errors
+
+Inspect error codes before retrying writes or deleting saved idempotency keys.
+Every error status below costs 0 credits.
+
+| Status and error code      | Route                                         | Recovery action                                                                            |
+| -------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `400 invalid_user_id`      | `/following-ids`, `/follow`                   | Send a numeric user ID or valid handle without spaces.                                     |
+| `402 insufficient_credits` | Any paid read or graph write                  | Top up credits. Compare `GET /api/v1/credits` `balance` with `BigInt`.                     |
+| `403 insufficient_scope`   | `/x/bookmarks`, `/follow`, writes             | Guest `paid_reads` keys cover public reads only. Use an account key.                       |
+| `404 account_not_found`    | `/follow`, `/remove-follower`                 | Connect the destination handle in [X accounts](https://dashboard.xquik.com/en/x-accounts). |
+| `409 idempotency_conflict` | `/follow`, `/remove-follower`, `/extractions` | Generate a fresh UUID v4 for each distinct target or payload.                              |
+| `424 account_required`     | `GET /api/v1/x/bookmarks`                     | Link your X account before exporting private bookmarks.                                    |
+| `429 rate_limit_exceeded`  | `/follow`, `/remove-follower`                 | Shared cap is 20 per minute and 400 per 24 hours. Wait `Retry-After`.                      |
 
 </section>
 
@@ -473,9 +582,9 @@ You can also curate private X Lists instead of following accounts publicly.
 
 ### Why did `GET /api/v1/x/bookmarks` return `424 account_required` during migration?
 
-Account-scoped routes need a connected X account.
-Link an account in [X accounts](https://dashboard.xquik.com/en/x-accounts) before calling `GET /api/v1/x/bookmarks`.
-Public reads like `GET /api/v1/x/users/{id}/following-ids` and `GET /api/v1/x/users/{id}/lists` need only an API key.
+Private account-scoped routes such as `GET /api/v1/x/bookmarks` return `424 account_required` when no connected X account is linked.
+Public reads like `GET /api/v1/x/users/{id}/following-ids` and `GET /api/v1/x/users/{id}/lists` run on Xquik's own infrastructure and need only an API key.
+Write actions and account-scoped routes need a connected X account.
 
 ### How many accounts can a migration script follow per day?
 
