@@ -7034,7 +7034,7 @@ const REQUIRED_UPLOAD_MEDIA_API_HANDOFF_SNIPPETS = [
   "Use a public URL.",
   "Xquik rejects private and reserved addresses.",
   "The download timeout is 30 seconds.",
-  "15,728,640 bytes",
+  "95 MB",
   "Xquik handles the chunked upload and media category.",
   "Upload each file separately.",
   "Collect up to 20 `mediaId` values.",
