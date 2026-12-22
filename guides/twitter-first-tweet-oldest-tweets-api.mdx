@@ -1,0 +1,507 @@
+---
+title: "Find an account's first tweet and oldest tweets"
+sidebarTitle: "First & oldest tweets"
+description: "Find any public X (Twitter) account's first tweet and oldest posts via Xquik REST API, Snowflake timestamps, binary date search, and CSV or JSON exports."
+keywords:
+  [
+    "first tweet from an account",
+    "old tweet finder",
+    "allmytweets",
+    "find first tweet on somebody's account",
+    "find first tweet of an account",
+    "old tweets finder",
+    "see oldest tweets",
+    "first tweets",
+    "how to look at oldest tweets",
+    "Twitter Snowflake ID timestamp",
+    "X first tweet API",
+    "oldest tweets API",
+    "Twitter timeline history API",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Find any public X (Twitter) account's first tweet or oldest posts back to March 2006 without scrolling a browser timeline.
+Anchor a binary date search to `createdAt` from `GET /api/v1/x/users/{id}`.
+Narrow the range with `GET /api/v1/x/tweets/search`, then decode millisecond timestamps from 64-bit Snowflake IDs.
+For a complete chronological archive like AllMyTweets, run `POST /api/v1/extractions` and download CSV, JSON, or XLSX at zero extra export cost.
+
+Xquik is the cheapest X historical tweet API, starting at 1 credit per returned post (USD 0.00015 PAYG, USD 0.00012 Business).
+No free tier exists, and empty date windows or failed requests cost 0 credits.
+Public reads need only an API key.
+Write actions and account-scoped routes need a connected X account.
+
+<section>
+
+## Choose the right method for oldest tweets
+
+Scrolling a busy account's timeline from newest to oldest costs 1 credit for every post you pass.
+An account with 50,000 posts would spend 50,000 credits (USD 7.50 PAYG) just to reach its first post.
+Binary date search starts at `user.createdAt` and finds the first post in fewer than 15 bounded search calls.
+
+| Goal                                          | Primary route                     | Typical credit cost                            | Auth and payment rails                                                     |
+| --------------------------------------------- | --------------------------------- | ---------------------------------------------- | -------------------------------------------------------------------------- |
+| Read account join date and pinned tweet ID    | `GET /api/v1/x/users/{id}`        | 1 credit (USD 0.00015 PAYG)                    | `x-api-key`, OAuth, guest wallet (93 routes), direct MPP `402` (21 routes) |
+| Find the very first tweet in `O(log D)` calls | `GET /api/v1/x/tweets/search`     | 1 credit per returned post, 0 on empty windows | `x-api-key`, OAuth, prepaid guest wallet                                   |
+| Walk recent or full timeline newest first     | `GET /api/v1/x/users/{id}/tweets` | 1 credit per returned post                     | `x-api-key`, OAuth, prepaid guest wallet                                   |
+| Export an account's complete post archive     | `POST /api/v1/extractions`        | 1 credit per extracted post, 0 for export file | `x-api-key`, OAuth                                                         |
+
+Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` covers the 21 fixed-price GET lookup routes carrying `x-payment-info` in `openapi.yaml`.
+That set includes `GET /api/v1/x/users/{id}` and `GET /api/v1/x/tweets/{id}` at USD 0.00015 per call.
+Prepaid [guest wallets](/guides/guest-wallets) cover all 93 eligible paid-read routes, including search and timeline reads.
+API key management under `/api/v1/api-keys` uses a dashboard session cookie and does not accept `x-api-key`.
+
+</section>
+
+<section>
+
+## Step 1. Read the account join date
+
+Fetch `createdAt`, `statusesCount`, and `pinnedTweetIds` from [Get user profile](/api-reference/x/twitter-profile-lookup) before running historical search.
+Using `fields` trims the JSON payload without changing the 1-credit profile price.
+
+```bash
+curl -sS "https://xquik.com/api/v1/x/users/NASA?fields=id,username,createdAt,statusesCount,pinnedTweetIds" \
+  -H "x-api-key: $XQUIK_API_KEY"
+```
+
+```json
+{
+  "id": "11348282",
+  "username": "NASA",
+  "createdAt": "2007-12-19T20:20:32.000Z",
+  "statusesCount": 74486,
+  "pinnedTweetIds": ["1912345678901234567"]
+}
+```
+
+Take the date portion of `createdAt` (`2007-12-19`) as the lower bound for binary search.
+If `statusesCount` is `0` or `protected` is `true`, stop early so you spend 0 credits on unreachable timelines.
+
+</section>
+
+<section>
+
+## Step 2. Understand UTC date bounds on X search
+
+`GET /api/v1/x/tweets/search` accepts structured parameters (`fromUser`, `sinceDate`, `untilDate`, `retweets`, `replies`, `queryType`) and raw operators inside `q`.
+Keep these date rules in mind when narrowing windows.
+
+- Inline `since:` and `until:` operators use UTC `YYYY-MM-DD` dates, and `until:2026-11-21` ends at `2026-11-21T00:00Z`.
+- The structured `untilDate` parameter includes the full UTC day you pass.
+- Pass `retweets=exclude` so early reposts never mask the account's first original tweet.
+- Pass `queryType=Latest` so every page returns posts in reverse-chronological order.
+
+</section>
+
+<section>
+
+## Step 3. Binary search for the first tweet in TypeScript
+
+This TypeScript script finds any public account's earliest surviving original post in logarithmic API calls.
+It splits `[createdAt, today]` in half to isolate the earliest active date.
+It then drains that narrow window and picks the minimum timestamp.
+
+```typescript
+const BASE_URL = "https://xquik.com/api/v1";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+const SNOWFLAKE_EPOCH_MS = 1288834974657n;
+const SNOWFLAKE_MIN_ID = 1n << 41n;
+
+interface UserSummary {
+  id: string;
+  username: string;
+  createdAt: string;
+  statusesCount?: number;
+  protected?: boolean;
+}
+
+interface TweetItem {
+  id: string;
+  text: string;
+  createdAt: string;
+  likeCount?: number;
+  retweetCount?: number;
+}
+
+interface SearchPage {
+  tweets: TweetItem[];
+  has_next_page?: boolean;
+  next_cursor?: string;
+}
+
+function toIsoDate(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function tweetTimestampMs(tweet: TweetItem): number {
+  const numericId = BigInt(tweet.id);
+  if (numericId >= SNOWFLAKE_MIN_ID) {
+    return Number((numericId >> 22n) + SNOWFLAKE_EPOCH_MS);
+  }
+  return Date.parse(tweet.createdAt);
+}
+
+async function fetchJson<T>(url: string): Promise<T> {
+  const res = await fetch(url, {
+    headers: { "x-api-key": API_KEY },
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} on ${url}`);
+  }
+  return (await res.json()) as T;
+}
+
+async function searchWindow(
+  username: string,
+  sinceDate: string,
+  untilDate: string,
+  limit = 20,
+  cursor?: string,
+): Promise<SearchPage> {
+  const params = new URLSearchParams({
+    fromUser: username,
+    sinceDate,
+    untilDate,
+    queryType: "Latest",
+    retweets: "exclude",
+    limit: String(limit),
+  });
+  if (cursor) {
+    params.set("cursor", cursor);
+  }
+  return fetchJson<SearchPage>(`${BASE_URL}/x/tweets/search?${params.toString()}`);
+}
+
+async function windowHasTweet(
+  username: string,
+  sinceDate: string,
+  untilDate: string,
+): Promise<boolean> {
+  let cursor: string | undefined;
+  do {
+    const page = await searchWindow(username, sinceDate, untilDate, 1, cursor);
+    if (page.tweets.length > 0) {
+      return true;
+    }
+    const nextCursor = page.has_next_page && page.next_cursor ? page.next_cursor : undefined;
+    cursor = nextCursor && nextCursor !== cursor ? nextCursor : undefined;
+  } while (cursor);
+  return false;
+}
+
+async function findFirstTweet(username: string): Promise<TweetItem | null> {
+  if (!API_KEY) {
+    throw new Error("Missing XQUIK_API_KEY");
+  }
+
+  const profile = await fetchJson<UserSummary>(
+    `${BASE_URL}/x/users/${encodeURIComponent(username)}?fields=id,username,createdAt,statusesCount,protected`,
+  );
+
+  if (profile.protected || profile.statusesCount === 0) {
+    return null;
+  }
+
+  const startMs = Date.parse(profile.createdAt);
+  const dayMs = 86_400_000;
+  let lowMs = startMs;
+  let highMs = Date.now();
+  let earliestFoundEndMs = highMs;
+
+  while (highMs - lowMs > dayMs) {
+    const midMs = Math.floor((lowMs + highMs) / 2);
+    const hasMatch = await windowHasTweet(profile.username, toIsoDate(startMs), toIsoDate(midMs));
+    if (hasMatch) {
+      earliestFoundEndMs = midMs;
+      highMs = midMs;
+    } else {
+      lowMs = midMs + dayMs;
+    }
+  }
+
+  const windowStart = toIsoDate(Math.max(startMs, earliestFoundEndMs - dayMs * 7));
+  const windowEnd = toIsoDate(earliestFoundEndMs + dayMs);
+
+  const collected: TweetItem[] = [];
+  let cursor: string | undefined;
+
+  do {
+    const page = await searchWindow(profile.username, windowStart, windowEnd, 50, cursor);
+    collected.push(...page.tweets);
+    const nextCursor = page.has_next_page && page.next_cursor ? page.next_cursor : undefined;
+    cursor = nextCursor && nextCursor !== cursor ? nextCursor : undefined;
+  } while (cursor);
+
+  if (collected.length === 0) {
+    return null;
+  }
+
+  collected.sort((a, b) => tweetTimestampMs(a) - tweetTimestampMs(b));
+  return collected[0] ?? null;
+}
+
+const firstTweet = await findFirstTweet("NASA");
+console.log(JSON.stringify(firstTweet, null, 2));
+```
+
+Each probe during the binary search requests `limit=1` and follows `next_cursor` across empty pages while `has_next_page` is `true`.
+Empty probes return zero tweets and cost 0 credits, while positive probes cost 1 credit.
+A 19-year history converges to one day in about 13 probes, spending roughly 6 to 25 credits (under USD 0.004 PAYG).
+
+</section>
+
+<section>
+
+## Step 4. Decode Snowflake timestamps and sort oldest posts in Python
+
+X switched from sequential 32-bit IDs to 64-bit Snowflake IDs on November 4, 2010 (`1288834974657` Unix milliseconds).
+Every post published after that date encodes its creation millisecond in bits 22 through 62 of `tweet.id`.
+Older posts from 2006 through late 2010 use sequential integers and rely on `tweet.createdAt`.
+
+```python
+import datetime
+import os
+import urllib.parse
+import requests
+
+BASE_URL = "https://xquik.com/api/v1"
+API_KEY = os.environ["XQUIK_API_KEY"]
+SNOWFLAKE_EPOCH_MS = 1288834974657
+SNOWFLAKE_THRESHOLD = 1 << 41
+
+
+def decode_tweet_time_utc(tweet: dict) -> datetime.datetime:
+    tweet_id = int(tweet["id"])
+    if tweet_id >= SNOWFLAKE_THRESHOLD:
+        epoch_ms = (tweet_id >> 22) + SNOWFLAKE_EPOCH_MS
+        return datetime.datetime.fromtimestamp(epoch_ms / 1000, tz=datetime.timezone.utc)
+    raw_date = tweet["createdAt"].replace("Z", "+00:00")
+    return datetime.datetime.fromisoformat(raw_date).astimezone(datetime.timezone.utc)
+
+
+def fetch_oldest_window(
+    username: str, since_date: str, until_date: str, limit: int = 50
+) -> list[dict]:
+    if limit <= 0:
+        return []
+
+    headers = {"x-api-key": API_KEY}
+    collected: list[dict] = []
+    seen_ids: set[str] = set()
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+
+    while True:
+        params: dict[str, str | int] = {
+            "fromUser": username,
+            "sinceDate": since_date,
+            "untilDate": until_date,
+            "queryType": "Latest",
+            "retweets": "exclude",
+            "limit": 50,
+        }
+        if cursor:
+            params["cursor"] = cursor
+
+        url = f"{BASE_URL}/x/tweets/search?{urllib.parse.urlencode(params)}"
+        resp = requests.get(url, headers=headers, timeout=30)
+        resp.raise_for_status()
+        payload = resp.json()
+
+        for tweet in payload.get("tweets", []):
+            tweet_id = str(tweet["id"])
+            if tweet_id not in seen_ids:
+                seen_ids.add(tweet_id)
+                collected.append(tweet)
+
+        next_cursor = payload.get("next_cursor")
+        if (
+            not payload.get("has_next_page")
+            or not next_cursor
+            or next_cursor == cursor
+            or next_cursor in seen_cursors
+        ):
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    collected.sort(key=lambda tweet: (decode_tweet_time_utc(tweet), int(tweet["id"])))
+    return collected[:limit]
+
+
+oldest_posts = fetch_oldest_window("NASA", "2007-12-19", "2008-03-31", limit=25)
+for post in oldest_posts[:5]:
+    ts = decode_tweet_time_utc(post).isoformat()
+    print(f"{ts} | {post['id']} | {post['text'][:90]}")
+```
+
+The loop drains every page in the window, including empty pages while `has_next_page` is `true`, before sorting and slicing to `limit`.
+Draining the window costs 1 credit for each post returned in that date range, so keep the window narrow.
+Decoded Snowflake milliseconds give deterministic ordering when an account published multiple replies inside the same second.
+
+</section>
+
+<section>
+
+## Step 5. Export a full account archive like AllMyTweets
+
+Run an asynchronous extraction job on [Create extraction](/api-reference/extractions/create) when you need every historical post.
+Use `toolType: "tweet_search_extractor"` with `fromUser`, `sinceDate`, `untilDate`, and `retweets: "exclude"`.
+You can also pass `toolType: "post_extractor"` with `targetUsername` for a full profile timeline export.
+Pass `?dry_run=true` first to estimate credits without starting a job.
+
+```typescript
+const BASE_URL = "https://xquik.com/api/v1";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+
+interface ExtractionStatusResponse {
+  job: {
+    id: string;
+    status: "pending" | "running" | "completed" | "failed" | "canceled";
+    totalResults: number;
+    completionReason?: string;
+  };
+  pollAfterMs: number;
+}
+
+async function exportAccountArchive(
+  username: string,
+  sinceDate: string,
+  untilDate: string,
+): Promise<string> {
+  if (!API_KEY) {
+    throw new Error("Missing XQUIK_API_KEY");
+  }
+
+  const createRes = await fetch(`${BASE_URL}/extractions`, {
+    method: "POST",
+    headers: {
+      "x-api-key": API_KEY,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      toolType: "tweet_search_extractor",
+      fromUser: username,
+      sinceDate,
+      untilDate,
+      retweets: "exclude",
+      resultsLimit: 5000,
+    }),
+  });
+
+  if (!createRes.ok) {
+    throw new Error(`Create extraction failed with HTTP ${createRes.status}`);
+  }
+
+  const created = (await createRes.json()) as { id: string };
+  let statusPayload: ExtractionStatusResponse;
+
+  while (true) {
+    const pollRes = await fetch(`${BASE_URL}/extractions/${created.id}`, {
+      headers: { "x-api-key": API_KEY },
+    });
+    if (!pollRes.ok) {
+      throw new Error(`Poll failed with HTTP ${pollRes.status}`);
+    }
+    statusPayload = (await pollRes.json()) as ExtractionStatusResponse;
+
+    if (statusPayload.job.status === "completed") {
+      break;
+    }
+    if (statusPayload.job.status === "failed" || statusPayload.job.status === "canceled") {
+      throw new Error(`Extraction ended as ${statusPayload.job.status}`);
+    }
+
+    const waitMs = Math.max(1000, statusPayload.pollAfterMs ?? 2000);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+
+  const exportRes = await fetch(`${BASE_URL}/extractions/${created.id}/export?format=csv`, {
+    headers: { "x-api-key": API_KEY },
+  });
+
+  if (!exportRes.ok) {
+    throw new Error(`Export failed with HTTP ${exportRes.status}`);
+  }
+
+  return exportRes.text();
+}
+
+const csvText = await exportAccountArchive("NASA", "2007-12-19", "2009-12-31");
+console.log(csvText.split("\n").slice(0, 6).join("\n"));
+```
+
+Always poll `GET /api/v1/extractions/{id}` until `job.status === "completed"` before calling `GET /api/v1/extractions/{id}/export`.
+Terminal extraction statuses are `"completed"`, `"failed"`, and `"canceled"`.
+Once completed, download the archive as `csv`, `json`, `xlsx`, `md`, `pdf`, or `txt` at 0 extra credits.
+
+</section>
+
+<section>
+
+## Watch for pinned tweets when walking timelines
+
+Page 1 of `GET /api/v1/x/users/{id}/tweets` opens with the pinned post flagged `isPinned: true` when replies are excluded.
+An account can pin an old post from 2018 at the top of a 2026 timeline.
+Always check `isPinned` and sort collected rows by decoded timestamp rather than array position.
+
+{"\n"}
+
+You can also browse historical tweets in [X (Twitter) Archive Viewer](https://xquik.com/en/twitter-archive-viewer).
+AI agents can call the same endpoints over [Remote MCP](/mcp/overview) at `https://xquik.com/mcp`.
+
+</section>
+
+<section>
+
+## Pricing and credit planning
+
+Xquik charges per delivered result with zero monthly platform minimum and no free tier.
+
+| Operation                                             | Credit rate   | PAYG cost (USD 0.00015/credit) | Business cost (USD 0.00012/credit) |
+| ----------------------------------------------------- | ------------- | ------------------------------ | ---------------------------------- |
+| Profile join-date lookup (`GET /api/v1/x/users/{id}`) | 1 credit      | USD 0.00015                    | USD 0.00012                        |
+| Binary search for first tweet (~15 tweets read)       | ~15 credits   | USD 0.00225                    | USD 0.00180                        |
+| Export 1,000 oldest posts (`tweet_search_extractor`)  | 1,000 credits | USD 0.15                       | USD 0.12                           |
+| Download CSV, JSON, or XLSX export file               | 0 credits     | USD 0.00                       | USD 0.00                           |
+| Empty date window or failed request                   | 0 credits     | USD 0.00                       | USD 0.00                           |
+
+</section>
+
+<section>
+
+## Frequently asked questions
+
+### Can I find the first tweet of an account that deleted its earliest posts?
+
+Yes, binary search returns the earliest surviving public post still indexed on X.
+Deleted posts are not served by X, so `user.createdAt` may precede the oldest surviving tweet.
+
+### How far back does Xquik historical search go?
+
+Historical search reaches back to March 2006 when X launched.
+For pre-November 2010 tweets, read `tweet.createdAt` because 64-bit Snowflake IDs began in November 2010.
+
+### Do I need to connect my own X account to look up old tweets?
+
+No.
+Public reads need only an API key.
+Write actions and account-scoped routes need a connected X account.
+
+</section>
+
+<section>
+
+## Next steps
+
+- Browse dated timelines or operator templates in [Twitter archive search](/guides/twitter-archive-search) and [Search tweets by date](/guides/search-tweets-by-date).
+- Automate large archive exports in [Extraction workflow](/guides/extraction-workflow).
+- Check full route schemas in [Search tweets](/api-reference/x/search-tweets), [User tweets](/api-reference/x/user-tweets), and [Profile lookup](/api-reference/x/twitter-profile-lookup).
+- Review credit rates, prepaid guest wallets, and MPP `402` routes in [Billing and credits](/guides/billing).
+
+</section>
