@@ -258,6 +258,7 @@ process.stdout.write(`${JSON.stringify(summary)}\n`);
 
 ```python Python
 import datetime
+import email.utils
 import json
 import os
 import random
@@ -274,15 +275,33 @@ TWITTER_EPOCH_MS = 1288834974657
 MIN_SNOWFLAKE_ID = 100_000_000_000
 
 
+def parse_created_at_iso(created_at: str) -> str:
+    raw = created_at.strip()
+    if not raw:
+        raise ValueError("createdAt must not be empty")
+    try:
+        iso_candidate = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+        dt = datetime.datetime.fromisoformat(iso_candidate)
+    except ValueError:
+        dt = email.utils.parsedate_to_datetime(raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return (
+        dt.astimezone(datetime.timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
 def tweet_timestamp_iso(tweet_id: str, created_at: str | None = None) -> str:
     numeric_id = int(tweet_id)
     if numeric_id < MIN_SNOWFLAKE_ID:
-        if created_at:
-            return created_at
+        if created_at and created_at.strip():
+            return parse_created_at_iso(created_at)
         raise ValueError(f"Pre-snowflake post {tweet_id} requires createdAt")
     ts_ms = (numeric_id >> 22) + TWITTER_EPOCH_MS
     dt = datetime.datetime.fromtimestamp(ts_ms / 1000, tz=datetime.timezone.utc)
-    return dt.isoformat().replace("+00:00", "Z")
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def load_seen_ids(path: str) -> set[str]:
@@ -401,8 +420,16 @@ BASE_URL="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
 BASE_URL="${BASE_URL%/}"
 CHECKPOINT_FILE="${XQUIK_CHECKPOINT_FILE:-backfill-checkpoint.json}"
 ROWS_FILE="${XQUIK_ROWS_FILE:-backfill-rows.ndjson}"
+MAX_RETRIES="${XQUIK_MAX_RETRIES:-5}"
 TMP_BODY=$(mktemp)
-trap 'rm -f "$TMP_BODY"' EXIT
+TMP_HEADERS=$(mktemp)
+TMP_SEEN=$(mktemp)
+trap 'rm -f "$TMP_BODY" "$TMP_HEADERS" "$TMP_SEEN" "${CHECKPOINT_FILE}.tmp"' EXIT
+
+save_checkpoint() {
+  jq -n --arg cursor "$1" '{cursor: $cursor}' > "${CHECKPOINT_FILE}.tmp"
+  mv "${CHECKPOINT_FILE}.tmp" "$CHECKPOINT_FILE"
+}
 
 touch "$ROWS_FILE"
 CURSOR=""
@@ -411,9 +438,10 @@ if [ -s "$CHECKPOINT_FILE" ]; then
 fi
 PAGE=0
 RESETS=0
+RETRIES=0
 
 while [ "$PAGE" -lt 3 ]; do
-  ARGS=(-sS -o "$TMP_BODY" -w '%{http_code}' -G "$BASE_URL/x/tweets/search"
+  ARGS=(-sS -D "$TMP_HEADERS" -o "$TMP_BODY" -w '%{http_code}' -G "$BASE_URL/x/tweets/search"
     -H "x-api-key: $XQUIK_API_KEY"
     --data-urlencode "q=from:NASA"
     --data-urlencode "limit=100"
@@ -422,37 +450,56 @@ while [ "$PAGE" -lt 3 ]; do
 
   STATUS=$(curl "${ARGS[@]}")
   if [ "$STATUS" -eq 402 ]; then
-    jq -n --arg cursor "$CURSOR" '{cursor: $cursor}' > "$CHECKPOINT_FILE"
+    save_checkpoint "$CURSOR"
     echo "HTTP 402 insufficient credits. Saved rows and cursor." >&2
     exit 1
   fi
   if [ "$STATUS" -eq 410 ]; then
     [ "$RESETS" -ge 1 ] && { echo "HTTP 410 cursor expired twice." >&2; exit 1; }
     RESETS=$((RESETS + 1))
+    RETRIES=0
     CURSOR=""
-    jq -n --arg cursor "" '{cursor: $cursor}' > "$CHECKPOINT_FILE"
+    save_checkpoint ""
     continue
   fi
   if [ "$STATUS" -eq 429 ] || [ "$STATUS" -eq 503 ]; then
-    sleep 1
+    RETRIES=$((RETRIES + 1))
+    if [ "$RETRIES" -gt "$MAX_RETRIES" ]; then
+      echo "Search failed with HTTP $STATUS after $MAX_RETRIES retries." >&2
+      exit 1
+    fi
+    RETRY_AFTER=$(awk 'tolower($1) == "retry-after:" {gsub(/\r/, "", $2); val=$2} END {print val}' "$TMP_HEADERS")
+    case "$RETRY_AFTER" in
+      ''|*[!0-9]*) WAIT_SEC=1 ;;
+      *) WAIT_SEC="$RETRY_AFTER" ;;
+    esac
+    [ "$WAIT_SEC" -lt 1 ] && WAIT_SEC=1
+    sleep "$WAIT_SEC"
     continue
   fi
   if [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 300 ]; then
     echo "Search failed with HTTP $STATUS" >&2
     exit 1
   fi
+  RETRIES=0
 
-  SEEN=$(jq -r '.id' "$ROWS_FILE")
-  jq -c --arg seen "$SEEN" '($seen | split("\n")) as $ids | .tweets[] | select(.id as $i | ($ids | index($i)) == null) | {id, text, createdAt}' "$TMP_BODY" >> "$ROWS_FILE"
+  jq -r '.id // empty' "$ROWS_FILE" > "$TMP_SEEN"
+  jq -c --rawfile seen "$TMP_SEEN" '
+    ($seen | split("\n") | reduce .[] as $id ({}; if $id == "" then . else .[$id] = true end)) as $lookup
+    | (.tweets // [])
+    | unique_by(.id)[]
+    | select(($lookup[.id] // false) | not)
+    | {id, text, createdAt}
+  ' "$TMP_BODY" >> "$ROWS_FILE"
   HAS_MORE=$(jq -r '.has_next_page // false' "$TMP_BODY")
   NEXT_CURSOR=$(jq -r '.next_cursor // ""' "$TMP_BODY")
   if [ "$HAS_MORE" = "true" ] && [ -n "$NEXT_CURSOR" ] && [ "$NEXT_CURSOR" != "$CURSOR" ]; then
     CURSOR="$NEXT_CURSOR"
-    jq -n --arg cursor "$CURSOR" '{cursor: $cursor}' > "$CHECKPOINT_FILE"
+    save_checkpoint "$CURSOR"
     PAGE=$((PAGE + 1))
   else
     CURSOR=""
-    jq -n --arg cursor "" '{cursor: $cursor}' > "$CHECKPOINT_FILE"
+    save_checkpoint ""
     break
   fi
 done
