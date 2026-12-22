@@ -1,0 +1,623 @@
+---
+title: "Elixir and Phoenix Twitter API OTP monitor tutorial"
+sidebarTitle: "Elixir tutorial"
+description: "Build an Elixir and Phoenix X (Twitter) API worker with Req, Finch, OTP GenServer cursor pagination, and Plug HMAC webhooks from USD 0.00015 per result."
+keywords:
+  [
+    "Elixir Twitter API",
+    "Phoenix Twitter API",
+    "Elixir X API tutorial",
+    "Elixir OTP GenServer Twitter scraper",
+    "Phoenix Plug HMAC webhook",
+    "Req Finch X API Elixir",
+    "Elixir Twitter keyword monitor",
+    "Elixir webhook signature verification",
+    "Twitter API BEAM OTP",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build fault-tolerant Elixir and Phoenix integrations against `https://xquik.com/api/v1` with `Req`, `Finch`, OTP `GenServer` workers, and raw-body `Plug` HMAC verification.
+Public reads and 1-second keyword monitors need only an API key.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits that never expire.
+One PAYG credit costs USD 0.00015, or USD 0.15 per 1,000 standard reads.
+Analyzed posts cost 2 credits (USD 0.0003 PAYG), and X Articles cost 5 credits (USD 0.00075 PAYG).
+Standard write actions cost 10 credits (USD 0.0015 PAYG).
+Text-only tweets and replies cost 30 credits (USD 0.0045 PAYG), plus 2 credits per started MB for attached media.
+Active 1-second monitors cost 30 credits per active monitor hour (720 credits, or USD 0.108 per day PAYG).
+Compose planning and checks cost 0 credits.
+Draft generation via `POST /api/v1/compose` costs 1 credit when verified drafts return and 0 credits when none return.
+Starter costs USD 20 per month for 140,000 credits (USD 0.000143 per result).
+Pro costs USD 99 per month for 770,000 credits (USD 0.000129 per result).
+Business costs USD 199 per month for 1,670,000 credits (USD 0.000119 per result).
+Unused subscription credits carry over between billing periods, and failed or empty calls cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Create an API key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+<section>
+
+## Supervision tree and endpoint map
+
+Supervise a dedicated `Finch` HTTP pool alongside your cursor paginator `GenServer` and replay-nonce ETS table.
+Isolating each concern under `Supervisor` keeps webhook ingestion responsive when external reads back off.
+
+| Elixir workflow task          | Xquik REST endpoint                   | OTP or Phoenix module           | Cost per unit (PAYG)        |
+| ----------------------------- | ------------------------------------- | ------------------------------- | --------------------------- |
+| Credit balance preflight      | `GET /api/v1/account`                 | `Req` + `Finch`                 | 0 credits                   |
+| Cursor-paginated tweet search | `GET /api/v1/x/tweets/search`         | `GenServer` (`limit`)           | 1 credit (USD 0.00015)      |
+| User timeline pagination      | `GET /api/v1/x/users/{id}/tweets`     | `Req` (`pageSize`)              | 1 credit per tweet          |
+| Cost estimate before extract  | `POST /api/v1/extractions/estimate`   | `Req` + `Finch`                 | 0 credits                   |
+| Async bulk extraction job     | `POST /api/v1/extractions`            | `Req` + UUID v4 key             | 1 credit per extracted row  |
+| Download CSV, JSON, or XLSX   | `GET /api/v1/extractions/{id}/export` | `Req` streaming sink            | 0 credits                   |
+| Register webhook endpoint     | `POST /api/v1/webhooks`               | Mix release task                | 0 credits                   |
+| Test signed delivery          | `POST /api/v1/webhooks/{id}/test`     | Mix release task                | 0 credits                   |
+| 1-second keyword monitor      | `POST /api/v1/monitors/keywords`      | `Req` provisioning call         | 30 credits per monitor hour |
+| Verify raw-body webhooks      | Incoming `POST /hooks/xquik`          | `Plug` body reader + `:crypto`  | 0 credits                   |
+| Style-matched draft compose   | `POST /api/v1/compose`                | `Req` (`styleUsername`)         | 1 credit when drafts return |
+| Idempotent tweet publish      | `POST /api/v1/x/tweets`               | `GenServer` + `Idempotency-Key` | 30 credits text-only        |
+
+</section>
+
+<section>
+
+## Configure `Req`, `Finch`, and preflight checks
+
+Add `req`, `finch`, `jason`, and `plug_crypto` in `mix.exs`, and export `X_TWITTER_SCRAPER_API_KEY` on your server.
+
+```bash
+export X_TWITTER_SCRAPER_API_KEY="xq_your_api_key_here"
+export XQUIK_BASE_URL="https://xquik.com/api/v1"
+```
+
+Verify your balance and check a search response with `curl -fsS`.
+`GET /api/v1/account` serializes `creditInfo.balance` as a JSON string, so parse it with `String.to_integer/1` before comparing numerically.
+
+```bash
+curl -fsS "$XQUIK_BASE_URL/account" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Accept: application/json" | jq '{plan, balance: .creditInfo.balance}'
+
+curl -fsS "$XQUIK_BASE_URL/x/tweets/search?q=%23ElixirLang&queryType=Latest&mediaType=videos&limit=20" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Accept: application/json" | jq '{count: (.tweets | length), has_next_page, next_cursor}'
+```
+
+### Accountless guest wallets, `MPP`, and remote MCP
+
+Elixir services can query all 93 prepaid paid-read routes without an Xquik account through [guest wallets](/guides/guest-wallets).
+Ask the user to confirm USD 10 to USD 250 first, then call `POST /api/v1/guest-wallets` with a lowercase UUID v4 `Idempotency-Key`.
+Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` Tempo payments cover only the 21 fixed-price `x-payment-info` GET routes, such as `GET /api/v1/x/tweets/{id}`, `GET /api/v1/x/users/{id}`, and `GET /api/v1/x/articles/{tweetId}`.
+Direct MPP never covers `GET /api/v1/x/tweets/search`, timelines, or feeds.
+Use a prepaid guest wallet or an account API key for search and timelines.
+Connect coding agents to Xquik remote MCP at `https://xquik.com/mcp`.
+
+</section>
+
+<section>
+
+## Build an OTP `GenServer` cursor paginator with `Req` and `Finch`
+
+Start a dedicated `Finch` pool named `Xquik.Finch` inside your application supervisor.
+Keep `q` and `limit` identical across every cursor page on `GET /api/v1/x/tweets/search`.
+Continue paginating when a filtered page returns zero tweets if `has_next_page` is `true` and `next_cursor` is non-empty.
+When reading user timelines on `GET /api/v1/x/users/{id}/tweets`, send `pageSize` (`1` to `10,000`) instead of `limit`.
+
+```elixir lib/xquik/client.ex
+defmodule Xquik.Client do
+  @default_base "https://xquik.com/api/v1"
+
+  def new(opts \\ []) do
+    api_key =
+      opts
+      |> Keyword.get(:api_key, System.get_env("X_TWITTER_SCRAPER_API_KEY", ""))
+      |> String.trim()
+
+    if api_key == "" do
+      raise ArgumentError, "Set X_TWITTER_SCRAPER_API_KEY before calling Xquik."
+    end
+
+    base_url =
+      opts
+      |> Keyword.get(:base_url, System.get_env("XQUIK_BASE_URL", @default_base))
+      |> String.trim_trailing("/")
+
+    Req.new(
+      base_url: base_url,
+      finch: Keyword.get(opts, :finch, Xquik.Finch),
+      receive_timeout: 30_000,
+      retry: :transient,
+      max_retries: 3,
+      headers: [
+        {"x-api-key", api_key},
+        {"accept", "application/json"}
+      ]
+    )
+  end
+
+  def credit_balance(req) do
+    with {:ok, %Req.Response{status: status, body: body}} when status in 200..299 <-
+           Req.get(req, url: "/account"),
+         balance_str when is_binary(balance_str) <- get_in(body, ["creditInfo", "balance"]),
+         {balance, ""} <- Integer.parse(balance_str) do
+      {:ok, balance}
+    else
+      {:ok, %Req.Response{status: status, body: body}} -> {:error, {:http_error, status, body}}
+      error -> {:error, error}
+    end
+  end
+
+  def search_page(req, query, opts \\ []) do
+    limit = Keyword.get(opts, :limit, 20)
+    cursor = Keyword.get(opts, :cursor, "")
+    media_type = Keyword.get(opts, :media_type)
+
+    params =
+      [q: query, queryType: "Latest", limit: limit]
+      |> maybe_put(:mediaType, media_type)
+      |> maybe_put(:cursor, if(cursor == "", do: nil, else: cursor))
+
+    case Req.get(req, url: "/x/tweets/search", params: params) do
+      {:ok, %Req.Response{status: status, body: body}} when status in 200..299 ->
+        {:ok, body}
+
+      {:ok, %Req.Response{status: status, body: body, headers: headers}} ->
+        {:error, {:http_error, status, body, retry_after_ms(headers)}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  def user_timeline_page(req, user_id, opts \\ []) do
+    page_size = Keyword.get(opts, :page_size, 20)
+    cursor = Keyword.get(opts, :cursor, "")
+
+    params =
+      [pageSize: page_size]
+      |> maybe_put(:cursor, if(cursor == "", do: nil, else: cursor))
+
+    Req.get(req, url: "/x/users/#{URI.encode(user_id)}/tweets", params: params)
+  end
+
+  defp maybe_put(list, _key, nil), do: list
+  defp maybe_put(list, key, value), do: Keyword.put(list, key, value)
+
+  defp retry_after_ms(headers) do
+    case Map.get(headers, "retry-after") do
+      [seconds | _] ->
+        case Integer.parse(seconds) do
+          {n, ""} when n > 0 -> n * 1_000
+          _ -> 2_000
+        end
+
+      _ ->
+        2_000
+    end
+  end
+end
+```
+
+### Drive cursor pagination inside an OTP `GenServer`
+
+The `GenServer` below checks `credit_balance/1` as an integer before polling and tracks seen tweet IDs in a `MapSet`.
+It advances cursors with `Retry-After` backoff on `429`, `502`, or `503`.
+
+```elixir lib/xquik/search_worker.ex
+defmodule Xquik.SearchWorker do
+  use GenServer
+
+  defstruct [:req, :query, :limit, :media_type, :max_pages, :on_batch, cursor: "", page: 0, seen: MapSet.new()]
+
+  def start_link(opts) do
+    GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
+  end
+
+  @impl true
+  def init(opts) do
+    state = %__MODULE__{
+      req: Keyword.fetch!(opts, :req),
+      query: Keyword.fetch!(opts, :query),
+      limit: Keyword.get(opts, :limit, 20),
+      media_type: Keyword.get(opts, :media_type),
+      max_pages: Keyword.get(opts, :max_pages, 5),
+      on_batch: Keyword.fetch!(opts, :on_batch)
+    }
+
+    send(self(), :preflight)
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_info(:preflight, state) do
+    case Xquik.Client.credit_balance(state.req) do
+      {:ok, balance} when balance >= state.limit ->
+        send(self(), :next_page)
+        {:noreply, state}
+
+      {:ok, balance} ->
+        {:stop, {:insufficient_credits, balance}, state}
+
+      {:error, reason} ->
+        {:stop, reason, state}
+    end
+  end
+
+  @impl true
+  def handle_info(:next_page, %{page: page, max_pages: max_pages} = state) when page >= max_pages do
+    {:stop, :normal, state}
+  end
+
+  @impl true
+  def handle_info(:next_page, state) do
+    opts = [limit: state.limit, cursor: state.cursor, media_type: state.media_type]
+
+    case Xquik.Client.search_page(state.req, state.query, opts) do
+      {:ok, body} ->
+        tweets = Map.get(body, "tweets", [])
+        {fresh, updated_seen} = dedupe_tweets(tweets, state.seen)
+        if fresh != [], do: state.on_batch.(fresh)
+
+        has_next = Map.get(body, "has_next_page", false) == true
+        next_cursor = Map.get(body, "next_cursor", "") || ""
+
+        if has_next and next_cursor != "" do
+          send(self(), :next_page)
+          {:noreply, %{state | cursor: next_cursor, page: state.page + 1, seen: updated_seen}}
+        else
+          {:stop, :normal, %{state | seen: updated_seen}}
+        end
+
+      {:error, {:http_error, status, _body, wait_ms}} when status in [429, 502, 503] ->
+        Process.send_after(self(), :next_page, wait_ms)
+        {:noreply, state}
+
+      {:error, reason} ->
+        {:stop, reason, state}
+    end
+  end
+
+  defp dedupe_tweets(tweets, seen) do
+    Enum.reduce(tweets, {[], seen}, fn tweet, {acc, set} ->
+      id = Map.get(tweet, "id", "")
+
+      if id != "" and not MapSet.member?(set, id) do
+        {[tweet | acc], MapSet.put(set, id)}
+      else
+        {acc, set}
+      end
+    end)
+    |> then(fn {fresh, set} -> {Enum.reverse(fresh), set} end)
+  end
+end
+```
+
+</section>
+
+<section>
+
+## Verify raw-body webhooks in `Plug` and Phoenix
+
+Phoenix's default `Plug.Parsers` consumes the request body before controllers run.
+Configure a custom `:body_reader` on `Plug.Parsers` in your endpoint so the exact raw UTF-8 bytes stay in `conn.assigns[:raw_body]`.
+
+```elixir lib/xquik_web/cache_body_reader.ex
+defmodule XquikWeb.CacheBodyReader do
+  def read_body(conn, opts) do
+    case Plug.Conn.read_body(conn, opts) do
+      {:ok, body, conn} ->
+        existing = conn.assigns[:raw_body] || []
+        {:ok, body, Plug.Conn.assign(conn, :raw_body, [existing | body])}
+
+      {:more, chunk, conn} ->
+        existing = conn.assigns[:raw_body] || []
+        {:more, chunk, Plug.Conn.assign(conn, :raw_body, [existing | chunk])}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+end
+```
+
+Pass `body_reader: {XquikWeb.CacheBodyReader, :read_body, []}` to `Plug.Parsers` in `lib/xquik_web/endpoint.ex`.
+
+### Verify `HMAC-SHA256`, replay nonces, and delivery dedupe
+
+Reject empty `XQUIK_WEBHOOK_SECRET` values before calling `:crypto.mac/4`.
+Validate the 5-minute window on `x-xquik-timestamp`, compare `"sha256=" <> hex` using `Plug.Crypto.secure_compare/2`, and claim `x-xquik-nonce` only after signature verification passes.
+Deduplicate `deliveryId` and `streamEventId`, and answer `200` or `202` within 10 seconds because Xquik retries failed deliveries for up to 30 days.
+
+```elixir lib/xquik_web/webhook_verifier.ex
+defmodule XquikWeb.WebhookVerifier do
+  @window_ms 5 * 60 * 1_000
+
+  def verify_and_claim(raw_body, headers, secret, replay_table) when is_binary(raw_body) do
+    trimmed = String.trim(secret || "")
+
+    with true <- trimmed != "",
+         timestamp when is_binary(timestamp) and timestamp != "" <- headers["x-xquik-timestamp"],
+         nonce when is_binary(nonce) and nonce != "" <- headers["x-xquik-nonce"],
+         signature when is_binary(signature) and signature != "" <- headers["x-xquik-signature"],
+         {ts_ms, ""} <- Integer.parse(timestamp),
+         now_ms = System.system_time(:millisecond),
+         true <- abs(now_ms - ts_ms) <= @window_ms,
+         signing_iodata = [timestamp, ".", nonce, ".", raw_body],
+         digest = :crypto.mac(:hmac, :sha256, trimmed, signing_iodata) |> Base.encode16(case: :lower),
+         expected = "sha256=" <> digest,
+         true <- Plug.Crypto.secure_compare(expected, signature),
+         true <- claim_nonce(replay_table, nonce, now_ms) do
+      :ok
+    else
+      _ -> {:error, :invalid_signature}
+    end
+  end
+
+  def claim_event(dedupe_table, delivery_id, stream_event_id) do
+    d_ok = delivery_id in [nil, ""] or :ets.insert_new(dedupe_table, {{:delivery, delivery_id}, true})
+    s_ok = stream_event_id in [nil, ""] or :ets.insert_new(dedupe_table, {{:event, stream_event_id}, true})
+    d_ok and s_ok
+  end
+
+  defp claim_nonce(table, nonce, now_ms) do
+    expires_at = now_ms + @window_ms
+
+    case :ets.lookup(table, {:nonce, nonce}) do
+      [{{:nonce, ^nonce}, exp}] when exp > now_ms ->
+        false
+
+      _ ->
+        :ets.insert(table, {{:nonce, nonce}, expires_at})
+        true
+    end
+  end
+end
+```
+
+For multi-node BEAM clusters, store nonces and delivery IDs in PostgreSQL or Redis instead of node-local ETS.
+
+### Register webhooks before testing and creating keyword monitors
+
+Create the webhook first and store its one-time `secret` in your runtime secret manager before calling `POST /api/v1/webhooks/{id}/test`.
+Check that the test response returns `success` equal to `true`, then create 1-second keyword monitors via `POST /api/v1/monitors/keywords`.
+Keyword monitors support the 10 tweet event types only (`tweet.new`, `tweet.reply`, `tweet.quote`, `tweet.retweet`, `tweet.media`, `tweet.link`, `tweet.poll`, `tweet.mention`, `tweet.hashtag`, `tweet.longform`).
+
+```bash
+WEBHOOK=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://api.example.com/hooks/xquik",
+    "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]
+  }') || exit 1
+
+export WEBHOOK_ID=$(echo "$WEBHOOK" | jq -r '.id')
+echo "$WEBHOOK" | jq '{id, url, secret}'
+```
+
+Deploy `XQUIK_WEBHOOK_SECRET` to Phoenix, verify delivery with `POST /api/v1/webhooks/{id}/test`, and then start the 1-second keyword monitor.
+
+```bash
+WEBHOOK_ID="${WEBHOOK_ID:?Set WEBHOOK_ID from webhook creation before testing}"
+TEST_RESULT=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY") || exit 1
+
+echo "$TEST_RESULT" | jq -e '.success == true' > /dev/null || {
+  echo "Webhook test failed. Verify Plug raw-body reader and XQUIK_WEBHOOK_SECRET." >&2
+  exit 1
+}
+
+curl -fsS -X POST "$XQUIK_BASE_URL/monitors/keywords" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "\"Elixir\" OR \"Phoenix Framework\"",
+    "name": "elixir-ecosystem-watch",
+    "eventTypes": ["tweet.new", "tweet.quote"]
+  }' | jq '{id, query, isActive}'
+```
+
+</section>
+
+<section>
+
+## Run async extractions, style compose, and idempotent writes
+
+Estimate credits via `POST /api/v1/extractions/estimate` at 0 credits before creating bulk jobs.
+Generate a dynamic lowercase UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions` or `POST /api/v1/x/tweets`, and reuse that key across retries of the same request.
+Poll `GET /api/v1/extractions/{id}` until `job.status` is `"completed"`, abort immediately on `"failed"` or `"canceled"` (one `l`), and export via `GET /api/v1/extractions/{id}/export` only after `completed`.
+
+```elixir lib/xquik/writes.ex
+defmodule Xquik.Writes do
+  import Bitwise
+
+  def uuid_v4 do
+    <<b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15>> =
+      :crypto.strong_rand_bytes(16)
+
+    v4 = (b6 &&& 0x0F) ||| 0x40
+    variant = (b8 &&& 0x3F) ||| 0x80
+    bytes = <<b0, b1, b2, b3, b4, b5, v4, b7, variant, b9, b10, b11, b12, b13, b14, b15>>
+    hex = Base.encode16(bytes, case: :lower)
+
+    [
+      binary_part(hex, 0, 8),
+      binary_part(hex, 8, 4),
+      binary_part(hex, 12, 4),
+      binary_part(hex, 16, 4),
+      binary_part(hex, 20, 12)
+    ]
+    |> Enum.join("-")
+  end
+
+  def compose_drafts(req, topic, style_username) do
+    Req.post(req,
+      url: "/compose",
+      json: %{
+        step: "compose",
+        generate: true,
+        topic: topic,
+        goal: "engagement",
+        styleUsername: style_username
+      }
+    )
+  end
+
+  def publish_tweet_idempotent(req, account, text, key_path) do
+    idem_key = load_or_persist_key(key_path)
+
+    with {:ok, %Req.Response{status: status, body: action}} when status in 200..299 <-
+           Req.post(req,
+             url: "/x/tweets",
+             headers: [{"idempotency-key", idem_key}],
+             json: %{account: account, text: text}
+           ) do
+      maybe_clear_key(action, key_path)
+      poll_write_action(req, action, key_path, 0)
+    end
+  end
+
+  defp poll_write_action(_req, %{"terminal" => true} = action, key_path, _attempt) do
+    maybe_clear_key(action, key_path)
+    {:ok, action}
+  end
+
+  defp poll_write_action(_req, action, _key_path, attempt) when attempt >= 15 do
+    {:error, {:poll_timeout, action}}
+  end
+
+  defp poll_write_action(req, action, key_path, attempt) do
+    action_id = action["writeActionId"] || action["id"]
+    wait_ms = max(1_000, action["pollAfterMs"] || 2_000)
+    Process.sleep(wait_ms)
+
+    case Req.get(req, url: "/x/write-actions/#{URI.encode(action_id)}") do
+      {:ok, %Req.Response{status: status, body: next_action}} when status in 200..299 ->
+        poll_write_action(req, next_action, key_path, attempt + 1)
+
+      {:ok, %Req.Response{status: status, body: body}} ->
+        {:error, {:http_error, status, body}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp load_or_persist_key(path) do
+    case File.read(path) do
+      {:ok, existing} when byte_size(existing) > 0 ->
+        String.trim(existing)
+
+      _ ->
+        key = uuid_v4()
+        File.write!(path, key)
+        key
+    end
+  end
+
+  defp maybe_clear_key(%{"terminal" => true} = action, path) do
+    if action["success"] == true or action["safeToRetry"] == true do
+      File.rm(path)
+    end
+  end
+
+  defp maybe_clear_key(_action, _path), do: :ok
+end
+```
+
+Pass `styleUsername` to `POST /api/v1/compose` when generating drafts in a cached writing style.
+Keep the saved `Idempotency-Key` if a write ends unconfirmed with `safeToRetry` equal to `false`, and verify the post on X before deleting the key file.
+
+</section>
+
+<section>
+
+## Credit pricing and API key boundaries
+
+Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result.
+Check balances anytime via `GET /api/v1/account` at 0 credits, and manage plans at [Xquik billing](https://dashboard.xquik.com/en/billing).
+
+| Plan or top-up | Price             | Included credits  | Per delivered result | Carry-over                |
+| -------------- | ----------------- | ----------------- | -------------------- | ------------------------- |
+| PAYG top-up    | USD 10 minimum    | 66,666 credits    | USD 0.00015          | Credits never expire      |
+| Starter        | USD 20 per month  | 140,000 credits   | USD 0.000143         | Unused credits carry over |
+| Pro            | USD 99 per month  | 770,000 credits   | USD 0.000129         | Unused credits carry over |
+| Business       | USD 199 per month | 1,670,000 credits | USD 0.000119         | Unused credits carry over |
+
+| Operation                                                        | Credit cost                        | PAYG cost         |
+| ---------------------------------------------------------------- | ---------------------------------- | ----------------- |
+| Standard read (tweet, profile, follower, search row)             | 1 credit per delivered result      | USD 0.00015       |
+| AI post analysis                                                 | 2 credits per analyzed post        | USD 0.0003        |
+| X Article lookup (`GET /api/v1/x/articles/{tweetId}`)            | 5 credits per article              | USD 0.00075       |
+| Standard write (like, repost, follow, DM, media upload)          | 10 credits per call                | USD 0.0015        |
+| Create tweet or reply (text-only, plus 2 credits per started MB) | 30 credits base                    | USD 0.0045 base   |
+| Active 1-second monitor (account, keyword, or post)              | 30 credits per active monitor hour | USD 0.108 per day |
+| Webhooks, exports, connection links, invalid inputs, failures    | 0 credits                          | USD 0             |
+
+API keys cannot call dashboard session-only key creation or spending cap endpoints, which return `403 session_required`.
+Configure scopes and spending caps inside [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+Review speed and row completeness proofs on [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+</section>
+
+<section>
+
+## FAQ
+
+### Why does Phoenix need a custom `Plug.Parsers` body reader for Xquik webhooks?
+
+`Plug.Parsers` decodes JSON into Elixir maps and drops the original request bytes.
+Xquik signs `<timestamp>.<nonce>.<rawBody>`, so re-encoding a map changes key order and breaks `HMAC-SHA256` verification.
+
+### Which event types do 1-second keyword monitors accept?
+
+`POST /api/v1/monitors/keywords` accepts the 10 tweet event types only (`tweet.new`, `tweet.reply`, `tweet.quote`, `tweet.retweet`, `tweet.media`, `tweet.link`, `tweet.poll`, `tweet.mention`, `tweet.hashtag`, `tweet.longform`).
+Use `POST /api/v1/monitors` for profile changes or `POST /api/v1/monitors/posts` with `post` for single-post tracking.
+
+### How does the `GenServer` avoid missing pages on filtered searches?
+
+It keeps `q` and `limit` identical across requests and checks `has_next_page` plus a non-empty `next_cursor`.
+An empty `tweets` list on one filtered page never ends pagination while `has_next_page` is `true`.
+
+### Should multi-node Elixir clusters keep webhook nonces in local ETS?
+
+No.
+When traffic hits multiple Phoenix nodes behind a load balancer, store 5-minute nonces and 30-day `deliveryId` and `streamEventId` keys in shared PostgreSQL or Redis.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Webhooks overview" icon="webhook" href="/webhooks/overview">
+
+    Inspect all account, keyword, and post monitor event types and payloads.
+
+  </Card>
+  <Card title="Webhook security and signing" icon="shield-check" href="/guides/twitter-webhook-security-signing">
+
+    Review constant-time HMAC verification, replay windows, and 30-day retries.
+
+  </Card>
+  <Card title="Create keyword monitor" icon="search" href="/api-reference/monitors/create-keyword">
+
+    Configure 1-second keyword monitors at 30 credits per active monitor hour.
+
+  </Card>
+  <Card title="Pricing and billing" icon="coins" href="/guides/billing">
+
+    Compare PAYG top-ups, monthly plans, guest wallets, and MPP.
+
+  </Card>
+</CardGroup>
+
+</section>
