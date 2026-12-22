@@ -50,7 +50,7 @@ Official X API v2 timelines stop at your newest 3,200 posts.
 Older cleanup on official X API requires an archive ZIP taking 24 hours.
 Official X API bills USD 0.005 per delete and USD 0.010 per unlike.
 Consumer cleanup tools charge monthly subscriptions and expose no REST API or MCP server.
-Public reads need only an API key, so `GET /api/v1/x/tweets/search` finds old posts past 3,200 with zero archive upload.
+`GET /api/v1/x/tweets/search` runs on Xquik's own infrastructure and finds old public posts past 3,200 with zero archive upload.
 Write actions and account-scoped routes need a connected X account.
 Delete each post via `DELETE /api/v1/x/tweets/{id}` at 10 credits (USD 0.0015 PAYG).
 No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
@@ -126,49 +126,170 @@ Read [Direct message workflow](/guides/direct-message-workflow) for DM history l
 
 ## Back up old posts, bulk delete tweets, and undo likes
 
-First back up matching posts, replies, and reposts with `POST /api/v1/extractions`.
-Next search older posts by date window with `GET /api/v1/x/tweets/search`.
-Send a unique `Idempotency-Key` per target and poll `statusUrl` on HTTP `202`.
+Preflight `GET /api/v1/credits` using arbitrary-precision integers before starting a backup or cleanup sweep.
+Persist a mode `0600` UUID v4 `Idempotency-Key` file before each extraction or `DELETE` write call.
+Poll extractions until `completed`, `failed`, or `canceled`, delete the extraction key on any final status, and exit non-zero on failure without calling `/export`.
+Poll write actions until `terminal` is `true`, and remove the key file only on confirmed `success` or `safeToRetry: true`.
 
 <CodeGroup>
 
 ```bash cURL
-curl -s -X POST "https://xquik.com/api/v1/extractions" \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: backup-posts-2024" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "toolType": "tweet_search_extractor",
-    "fromUser": "myxaccount",
-    "untilDate": "2024-12-31",
-    "resultsLimit": 500
-  }' | jq '{id, status, statusUrl}'
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+ACCOUNT="${XQUIK_ACCOUNT:-myxaccount}"
+TWEET_ID="${XQUIK_TWEET_ID:-1895432178065391234}"
+DM_USER_ID="${XQUIK_DM_USER_ID:-44196397}"
+DM_MESSAGE_ID="${XQUIK_DM_MESSAGE_ID:-1893726451029384192}"
+RESP_FILE=$(mktemp)
+trap 'rm -f "$RESP_FILE"' EXIT
 
-curl -s -X DELETE "https://xquik.com/api/v1/x/tweets/1895432178065391234" \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: delete-tweet-1895432178065391234" \
-  -H "Content-Type: application/json" \
-  -d '{"account":"myxaccount"}' \
-  | jq '{id, status, terminal, charged: .billing.chargedCredits, statusUrl}'
+BALANCE=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/credits" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
+python3 - "$BALANCE" <<'PY'
+import sys
+if int(sys.argv[1]) < 40:
+    raise SystemExit(f"Need at least 40 credits for backup and delete, found {sys.argv[1]}")
+PY
 
-curl -s -X DELETE "https://xquik.com/api/v1/x/tweets/1895432178065391234/like" \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: unlike-1895432178065391234" \
-  -H "Content-Type: application/json" \
-  -d '{"account":"myxaccount"}' | jq '{status, terminal}'
+BACKUP_KEY_FILE="${XQUIK_BACKUP_KEY_FILE:-backup-posts-${ACCOUNT}.key}"
+if [ -s "$BACKUP_KEY_FILE" ]; then
+  BACKUP_KEY=$(tr -d '\r\n' < "$BACKUP_KEY_FILE")
+else
+  BACKUP_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  (umask 077 && printf '%s\n' "$BACKUP_KEY" > "$BACKUP_KEY_FILE")
+fi
 
-curl -s -X DELETE "https://xquik.com/api/v1/x/dm/44196397/messages/1893726451029384192?account=myxaccount" \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: delete-dm-1893726451029384192" | jq '{status, terminal}'
+HTTP_CODE=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X POST "${BASE_URL}/api/v1/extractions" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Idempotency-Key: $BACKUP_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"toolType\":\"tweet_search_extractor\",\"fromUser\":\"${ACCOUNT}\",\"untilDate\":\"2024-12-31\",\"resultsLimit\":500}")
+if [ "$HTTP_CODE" -ne 200 ] && [ "$HTTP_CODE" -ne 202 ]; then
+  if [ "$HTTP_CODE" -eq 400 ] || [ "$HTTP_CODE" -eq 402 ]; then
+    rm -f "$BACKUP_KEY_FILE"
+  fi
+  cat "$RESP_FILE" >&2
+  exit 1
+fi
+JOB=$(cat "$RESP_FILE")
+
+JOB_ID=$(printf '%s' "$JOB" | jq -r '.id // empty')
+[ -n "$JOB_ID" ] || { printf 'Backup extraction response missing id\n' >&2; exit 1; }
+JOB_STATUS=$(printf '%s' "$JOB" | jq -r '.status // empty')
+POLLS=0
+while [ "$JOB_STATUS" != "completed" ] && [ "$JOB_STATUS" != "failed" ] && [ "$JOB_STATUS" != "canceled" ]; do
+  POLLS=$((POLLS + 1))
+  if [ "$POLLS" -gt 60 ]; then
+    printf 'Backup extraction %s timed out\n' "$JOB_ID" >&2
+    exit 1
+  fi
+  POLL_MS=$(printf '%s' "$JOB" | jq -r '.pollAfterMs // 2000')
+  python3 -c "import time; time.sleep(max(0.2, int('${POLL_MS}') / 1000.0))"
+  JOB=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/extractions/${JOB_ID}?limit=1&outputMode=compact" \
+    -H "x-api-key: $XQUIK_API_KEY")
+  JOB_STATUS=$(printf '%s' "$JOB" | jq -r '.job.status // .status')
+done
+rm -f "$BACKUP_KEY_FILE"
+if [ "$JOB_STATUS" != "completed" ]; then
+  printf 'Backup extraction %s ended with status %s\n' "$JOB_ID" "$JOB_STATUS" >&2
+  exit 1
+fi
+
+BACKUP_TMP="backup-${JOB_ID}.csv.tmp"
+curl -sS --fail-with-body "${BASE_URL}/api/v1/extractions/${JOB_ID}/export?format=csv" \
+  -H "x-api-key: $XQUIK_API_KEY" -o "$BACKUP_TMP"
+mv -f "$BACKUP_TMP" "backup-${JOB_ID}.csv"
+
+run_delete_write() {
+  local path="$1"
+  local key_file="$2"
+  local body="${3:-}"
+  local key http_code action polls status safe_to_retry status_url poll_ms
+
+  if [ -s "$key_file" ]; then
+    key=$(tr -d '\r\n' < "$key_file")
+  else
+    key=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    (umask 077 && printf '%s\n' "$key" > "$key_file")
+  fi
+
+  if [ -n "$body" ]; then
+    http_code=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X DELETE "${BASE_URL}${path}" \
+      -H "x-api-key: $XQUIK_API_KEY" \
+      -H "Idempotency-Key: $key" \
+      -H "Prefer: wait=30" \
+      -H "Content-Type: application/json" \
+      -d "$body")
+  else
+    http_code=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X DELETE "${BASE_URL}${path}" \
+      -H "x-api-key: $XQUIK_API_KEY" \
+      -H "Idempotency-Key: $key" \
+      -H "Prefer: wait=30")
+  fi
+
+  safe_to_retry=$(jq -r 'if .safeToRetry == true then "true" else "false" end' "$RESP_FILE" 2>/dev/null || echo "false")
+  if [ "$http_code" -ne 200 ] && [ "$http_code" -ne 202 ]; then
+    if [ "$http_code" -eq 402 ] || [ "$safe_to_retry" = "true" ]; then
+      rm -f "$key_file"
+    fi
+    cat "$RESP_FILE" >&2
+    return 1
+  fi
+  action=$(cat "$RESP_FILE")
+
+  polls=0
+  while [ "$(printf '%s' "$action" | jq -r '.terminal // false')" != "true" ]; do
+    polls=$((polls + 1))
+    if [ "$polls" -gt 30 ]; then
+      printf 'Delete action timed out\n' >&2
+      return 1
+    fi
+    status_url=$(printf '%s' "$action" | jq -r '.statusUrl // empty')
+    [ -n "$status_url" ] || { printf 'Pending delete action missing statusUrl\n' >&2; return 1; }
+    poll_ms=$(printf '%s' "$action" | jq -r '.pollAfterMs // 2000')
+    python3 -c "import time; time.sleep(max(0.2, int('${poll_ms}') / 1000.0))"
+    action=$(curl -sS --fail-with-body "${BASE_URL}${status_url}" \
+      -H "x-api-key: $XQUIK_API_KEY")
+  done
+
+  status=$(printf '%s' "$action" | jq -r '.status // empty')
+  safe_to_retry=$(printf '%s' "$action" | jq -r 'if .safeToRetry == true then "true" else "false" end')
+  if [ "$status" = "success" ] || [ "$safe_to_retry" = "true" ]; then
+    rm -f "$key_file"
+  fi
+  printf '%s\n' "$action" | jq -c '{writeActionId: .id, status, terminal, charged: .billing.chargedCredits}'
+  [ "$status" = "success" ]
+}
+
+run_delete_write "/api/v1/x/tweets/${TWEET_ID}" \
+  "${XQUIK_DELETE_KEY_FILE:-delete-tweet-${TWEET_ID}.key}" \
+  "{\"account\":\"${ACCOUNT}\"}"
+
+run_delete_write "/api/v1/x/tweets/${TWEET_ID}/like" \
+  "${XQUIK_UNLIKE_KEY_FILE:-unlike-tweet-${TWEET_ID}.key}" \
+  "{\"account\":\"${ACCOUNT}\"}"
+
+run_delete_write "/api/v1/x/dm/${DM_USER_ID}/messages/${DM_MESSAGE_ID}?account=${ACCOUNT}" \
+  "${XQUIK_DELETE_DM_KEY_FILE:-delete-dm-${DM_MESSAGE_ID}.key}"
 ```
 
 ```ts TypeScript
-const apiKey = process.env.XQUIK_API_KEY ?? "";
-const account = "myxaccount";
-const headers = {
-  "x-api-key": apiKey,
-  "Content-Type": "application/json",
-};
+import { randomUUID } from "node:crypto";
+import { readFile, rm, writeFile } from "node:fs/promises";
+
+const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY before running.");
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+const account = process.env.XQUIK_ACCOUNT?.trim() || "myxaccount";
+const headers = { "x-api-key": apiKey };
+
+const creditsRes = await fetch(`${baseUrl}/api/v1/credits`, { headers });
+const credits = await creditsRes.json();
+if (!creditsRes.ok) throw new Error(`${creditsRes.status} ${JSON.stringify(credits)}`);
+if (BigInt(credits.balance ?? "0") < 40n) {
+  throw new Error(`Need at least 40 credits for cleanup, found ${credits.balance}.`);
+}
 
 const searchParams = new URLSearchParams({
   q: `from:${account}`,
@@ -176,11 +297,9 @@ const searchParams = new URLSearchParams({
   queryType: "Latest",
   limit: "20",
 });
-const searchRes = await fetch(`https://xquik.com/api/v1/x/tweets/search?${searchParams}`, {
-  headers,
-});
+const searchRes = await fetch(`${baseUrl}/api/v1/x/tweets/search?${searchParams}`, { headers });
 const searchBody = await searchRes.json();
-if (!searchRes.ok) throw new Error(JSON.stringify(searchBody));
+if (!searchRes.ok) throw new Error(`${searchRes.status} ${JSON.stringify(searchBody)}`);
 
 const results: Array<{ tweetId: string; status: string; chargedCredits: string }> = [];
 
@@ -188,24 +307,55 @@ for (const tweet of searchBody.tweets ?? []) {
   const sourceId = tweet.retweeted_tweet?.id;
   const targetId = sourceId ?? tweet.id;
   const path = sourceId
-    ? `https://xquik.com/api/v1/x/tweets/${sourceId}/retweet`
-    : `https://xquik.com/api/v1/x/tweets/${tweet.id}`;
+    ? `${baseUrl}/api/v1/x/tweets/${sourceId}/retweet`
+    : `${baseUrl}/api/v1/x/tweets/${tweet.id}`;
+  const keyFile = `${sourceId ? "unretweet" : "delete"}-${targetId}.key`;
+
+  let idempotencyKey = "";
+  try {
+    idempotencyKey = (await readFile(keyFile, "utf8")).trim();
+  } catch {
+    idempotencyKey = randomUUID();
+    await writeFile(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+  }
 
   const delRes = await fetch(path, {
     method: "DELETE",
     headers: {
       ...headers,
-      "Idempotency-Key": sourceId ? `unretweet-${sourceId}` : `delete-${tweet.id}`,
+      "Idempotency-Key": idempotencyKey,
+      Prefer: "wait=30",
+      "Content-Type": "application/json",
     },
     body: JSON.stringify({ account }),
   });
-  let action = await delRes.json();
-  if (!delRes.ok) throw new Error(JSON.stringify(action));
+  const delRaw = await delRes.text();
+  let action: Record<string, any> = {};
+  try {
+    action = JSON.parse(delRaw) as Record<string, any>;
+  } catch {
+    action = {};
+  }
+  if (!delRes.ok && delRes.status !== 202) {
+    if (delRes.status === 402 || action.safeToRetry === true) {
+      await rm(keyFile, { force: true });
+    }
+    throw new Error(`${delRes.status} ${action.error ?? "error"}: ${action.message ?? delRaw}`);
+  }
 
-  while (!action.terminal && action.statusUrl) {
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    const pollRes = await fetch(`https://xquik.com${action.statusUrl}`, { headers });
+  for (let polls = 0; !action.terminal; polls += 1) {
+    if (polls >= 30) throw new Error(`Cleanup write ${action.id} timed out.`);
+    await new Promise((resolve) => setTimeout(resolve, Math.max(200, action.pollAfterMs ?? 2000)));
+    const pollRes = await fetch(`${baseUrl}${action.statusUrl}`, { headers });
     action = await pollRes.json();
+    if (!pollRes.ok) throw new Error(`${pollRes.status} ${action.error}: ${action.message}`);
+  }
+
+  if (action.status === "success" || action.safeToRetry === true) {
+    await rm(keyFile, { force: true });
+  }
+  if (action.status !== "success") {
+    throw new Error(`Cleanup write ${action.id} ended with status ${action.status}.`);
   }
 
   results.push({
@@ -219,16 +369,27 @@ process.stdout.write(`${JSON.stringify({ cleaned: results.length, results })}\n`
 ```
 
 ```python Python
+import json
 import os
 import time
+import uuid
+from pathlib import Path
 import requests
 
-api_key = os.environ["XQUIK_API_KEY"]
-account = "myxaccount"
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise SystemExit("Set XQUIK_API_KEY before running.")
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+account = os.environ.get("XQUIK_ACCOUNT", "myxaccount")
 headers = {"x-api-key": api_key}
 
+credits_res = requests.get(f"{base_url}/api/v1/credits", headers=headers, timeout=30)
+credits_res.raise_for_status()
+if int(credits_res.json().get("balance", "0")) < 40:
+    raise SystemExit("Need at least 40 credits for cleanup.")
+
 search_res = requests.get(
-    "https://xquik.com/api/v1/x/tweets/search",
+    f"{base_url}/api/v1/x/tweets/search",
     params={
         "q": f"from:{account}",
         "untilDate": "2024-12-31",
@@ -247,29 +408,50 @@ for tweet in tweets:
     source_id = retweeted.get("id") if isinstance(retweeted, dict) else None
     target_id = source_id or tweet["id"]
     endpoint = (
-        f"https://xquik.com/api/v1/x/tweets/{source_id}/retweet"
+        f"{base_url}/api/v1/x/tweets/{source_id}/retweet"
         if source_id
-        else f"https://xquik.com/api/v1/x/tweets/{tweet['id']}"
+        else f"{base_url}/api/v1/x/tweets/{tweet['id']}"
     )
-    idem_key = f"unretweet-{source_id}" if source_id else f"delete-{tweet['id']}"
+    key_path = Path(f"{'unretweet' if source_id else 'delete'}-{target_id}.key")
+    if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+        idem_key = key_path.read_text(encoding="utf-8").strip()
+    else:
+        idem_key = str(uuid.uuid4())
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{idem_key}\n")
+
     res = requests.delete(
         endpoint,
-        headers={**headers, "Idempotency-Key": idem_key},
+        headers={**headers, "Idempotency-Key": idem_key, "Prefer": "wait=30"},
         json={"account": account},
         timeout=60,
     )
-    res.raise_for_status()
-    action = res.json()
-    while not action.get("terminal") and action.get("statusUrl"):
-        time.sleep(1.5)
-        action = requests.get(
-            f"https://xquik.com{action['statusUrl']}",
-            headers=headers,
-            timeout=30,
-        ).json()
-    deleted.append((target_id, action["status"]))
+    try:
+        action = res.json()
+    except ValueError:
+        action = {}
+    if not res.ok and res.status_code != 202:
+        if res.status_code == 402 or action.get("safeToRetry") is True:
+            key_path.unlink(missing_ok=True)
+        res.raise_for_status()
+    for _ in range(30):
+        if action.get("terminal") is True:
+            break
+        time.sleep(max(0.2, (action.get("pollAfterMs") or 2000) / 1000.0))
+        poll = requests.get(f"{base_url}{action['statusUrl']}", headers=headers, timeout=30)
+        poll.raise_for_status()
+        action = poll.json()
+    else:
+        raise SystemExit(f"Cleanup write {action.get('id')} timed out.")
 
-print(len(deleted), deleted[:3])
+    if action.get("status") == "success" or action.get("safeToRetry") is True:
+        key_path.unlink(missing_ok=True)
+    if action.get("status") != "success":
+        raise SystemExit(f"Cleanup write {action.get('id')} ended with status {action.get('status')}.")
+    deleted.append({"tweetId": target_id, "status": action["status"]})
+
+print(json.dumps({"cleaned": len(deleted), "results": deleted[:3]}))
 ```
 
 </CodeGroup>
@@ -279,6 +461,25 @@ print(len(deleted), deleted[:3])
 Check `safeToRetry` before replaying any non-terminal or `503` write error.
 Reuse the exact same `Idempotency-Key` only when replaying the same target ID.
 Read [Delete tweet reference](/api-reference/x-write/delete-tweet) and [Write action status reference](/api-reference/x-write/get-write-action-status) for full schemas.
+
+</section>
+
+<section>
+
+## Cleanup error codes and recovery
+
+| HTTP status | Error code                   | Credit cost | Meaning                                                | Recovery action                                                                    |
+| ----------- | ---------------------------- | ----------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`              | 0 credits   | Missing `account` body or query parameter, or bad ID   | Pass `account` in JSON body (or `?account=` for DM deletes)                        |
+| `401`       | `unauthenticated`            | 0 credits   | Missing, revoked, or malformed API key or OAuth token  | Send a valid `x-api-key` or refresh OAuth                                          |
+| `402`       | `insufficient_credits`       | 0 credits   | Balance cannot cover 10 credits plus sign-in reserve   | Fund credits before resuming the delete queue                                      |
+| `403`       | `account_needs_reauth`       | 0 credits   | Connected X account needs fresh login confirmation     | Reconnect via [Re-authenticate](/api-reference/x-accounts/reauth)                  |
+| `403`       | `account_restricted`         | 0 credits   | Connected X account is locked, suspended, or cooling   | Pause cleanup for that handle until X lifts the restriction                        |
+| `404`       | `account_not_found`          | 0 credits   | Named X account is not connected to your Xquik account | Connect the handle first at [Connect X account](/api-reference/x-accounts/connect) |
+| `409`       | `idempotency_conflict`       | 0 credits   | Same `Idempotency-Key` reused for another Tweet ID     | Poll original `statusUrl` or create a new UUID v4 key for the new target           |
+| `422`       | `x_dm_not_deleted`           | 0 credits   | X kept the target DM or rejected the deletion          | Verify the message belongs to the connected account before retrying                |
+| `429`       | `x_rate_limited`             | 0 credits   | Exceeded X or Xquik 120 actions/min rate bucket        | Wait `Retry-After` seconds before sending the next `DELETE` request                |
+| `500`/`503` | `write_tracking_unavailable` | 0 credits   | Write tracking service temporarily unavailable         | Check `safeToRetry` and `terminal`, or replay the exact saved key                  |
 
 </section>
 
