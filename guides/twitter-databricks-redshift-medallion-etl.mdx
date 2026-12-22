@@ -1,0 +1,747 @@
+---
+title: "Databricks and Redshift medallion ETL for Twitter"
+sidebarTitle: "Databricks medallion ETL"
+description: "Load X (Twitter) datasets into Databricks Delta Lake and Amazon Redshift with Xquik extractions, cursor checkpoints, and medallion tables at USD 0.15/1k."
+keywords:
+  [
+    "medallion data architecture",
+    "what is medallion architecture",
+    "databricks medallion architecture bronze silver gold",
+    "databricks bronze silver gold",
+    "databricks deltatable",
+    "data medallion architecture",
+    "twitter ads to redshift",
+    "medallion architecture data warehouse",
+    "data pipeline bronze silver gold",
+    "data warehouse gold silver bronze",
+    "etl pipeline",
+    "etl pipelines",
+    "elt pipeline",
+    "elt pipelines",
+    "warehouse dataset",
+    "Xquik extractions",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Ingest X (Twitter) posts, engagement metrics, and profile datasets into Databricks Delta Lake and Amazon Redshift using bronze, silver, and gold medallion tables.
+Submit asynchronous jobs on `POST /api/v1/extractions`, page up to `10000` rows per call with persisted `nextCursor` checkpoints, and stage Parquet or NDJSON files in S3.
+Public reads and bulk extractions run on Xquik's own infrastructure using only an API key.
+Connected X accounts serve only posting, write actions, and account-scoped routes.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits (USD 0.00015 per credit, or USD 0.15 per 1,000 standard reads) and never expire.
+Starter costs USD 20 a month for 140,000 credits (USD 0.143 per 1,000), and Pro costs USD 99 for 770,000 (USD 0.129 per 1,000).
+Business costs USD 199 for 1,670,000 credits (USD 0.119 per 1,000), and unused subscription credits carry over between billing periods.
+Cost estimates on `POST /api/v1/extractions/estimate`, paginated reads on `GET /api/v1/extractions/{id}`, file exports, failed calls, and empty searches cost 0 credits.
+No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
+Manage keys on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and review live latency on [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+<Info>
+
+Using ClickHouse, Google BigQuery, or Snowflake instead?
+Read [Twitter data pipeline for ClickHouse and BigQuery](/guides/twitter-data-pipeline-clickhouse-bigquery) for `ReplacingMergeTree`, BigQuery `MERGE`, and Snowflake `VARIANT` schemas.
+Bulk extractions require an account API key or OAuth token with `exports` or Full access, not a guest wallet.
+
+</Info>
+
+<section>
+
+## Medallion bronze, silver, and gold architecture
+
+Medallion architecture separates raw ingestion from deduplicated business entities and aggregated BI views.
+Every stage stays replayable because Xquik retains extraction payloads and your S3 landing zone holds immutable batch files.
+
+```text
+Stage 1. Incremental extraction and S3 landing (1 credit per unique row)
+  POST /api/v1/extractions/estimate (0 credits)
+    -> POST /api/v1/extractions (saved UUID v4 Idempotency-Key)
+    -> GET /api/v1/extractions/{id}?limit=10000&fieldStyle=snake_case&cursor=... (0 credits)
+    -> Upload NDJSON chunk to s3://bucket/bronze/x_tweets/dt=YYYY-MM-DD/part-NNNN.ndjson
+    -> Commit nextCursor checkpoint only after S3 PutObject succeeds
+
+Stage 2. Warehouse medallion promotion (0 extra Xquik credits)
+  Bronze -> Append-only raw JSON or SUPER records with extraction_id and ingested_at
+  Silver -> Deduplicated x_tweets_silver keyed on tweet_id via DeltaTable or Redshift MERGE
+  Gold   -> Daily topic, campaign, and author metrics grouped by x_user_id and UTC day
+```
+
+{"\n"}
+
+Compare how each cloud warehouse promotes staged Xquik NDJSON or Parquet files from bronze to gold.
+
+| Warehouse target      | Bronze landing pattern               | Silver deduplication mechanism           | Gold serving pattern                 | Reference guide                                                                  |
+| --------------------- | ------------------------------------ | ---------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------- |
+| Databricks Delta Lake | Auto Loader or `spark.read.json` S3  | `DeltaTable` `MERGE INTO` on `tweet_id`  | Materialized Delta gold tables       | This guide                                                                       |
+| Amazon Redshift       | `COPY` from S3 into `SUPER` or stage | Transactional `MERGE INTO` silver table  | Materialized views and BI aggregates | This guide                                                                       |
+| ClickHouse / BigQuery | `JSONEachRow` or GCS NDJSON load     | `ReplacingMergeTree` or BigQuery `MERGE` | Clustered analytical views           | [ClickHouse & BigQuery guide](/guides/twitter-data-pipeline-clickhouse-bigquery) |
+| Local DuckDB          | Local NDJSON to partitioned Parquet  | `QUALIFY ROW_NUMBER()` over Parquet      | Ad-hoc SQL and ZSTD Parquet extracts | [DuckDB SQL analytics](/guides/twitter-duckdb-parquet-sql-analytics)             |
+
+</section>
+
+<section>
+
+## Step 1. Stage extraction pages to S3 with cursor checkpoints
+
+Store your `Idempotency-Key`, `job_id`, `page_index`, and `next_cursor` in durable storage before uploading each chunk.
+Commit the next cursor only after `put_object` finishes so retries never skip a page or lose rows.
+Never pass `offset` to `GET /api/v1/extractions/{id}` because Xquik rejects `offset` with HTTP `400`.
+
+<CodeGroup>
+
+```python Python S3 Loader
+from datetime import datetime, timezone
+import json
+import os
+import time
+import uuid
+import boto3
+import requests
+
+API_BASE = "https://xquik.com/api/v1"
+API_KEY = os.environ["XQUIK_API_KEY"]
+S3_BUCKET = os.environ["XQUIK_LANDING_BUCKET"]
+CHECKPOINT_KEY = "checkpoints/x_tweets_medallion.json"
+
+s3 = boto3.client("s3")
+HEADERS = {"x-api-key": API_KEY, "Content-Type": "application/json"}
+
+
+def read_s3_checkpoint() -> dict:
+    try:
+        obj = s3.get_object(Bucket=S3_BUCKET, Key=CHECKPOINT_KEY)
+        return json.loads(obj["Body"].read().decode("utf-8"))
+    except s3.exceptions.NoSuchKey:
+        return {}
+
+
+def write_s3_checkpoint(state: dict) -> None:
+    s3.put_object(
+        Bucket=S3_BUCKET,
+        Key=CHECKPOINT_KEY,
+        Body=json.dumps(state, indent=2).encode("utf-8"),
+        ContentType="application/json",
+    )
+
+
+def run_incremental_extraction(since_date: str, until_date: str) -> str:
+    state = read_s3_checkpoint()
+    payload = {
+        "toolType": "tweet_search_extractor",
+        "searchQueries": ["\"databricks\" OR \"delta lake\"", "\"amazon redshift\""],
+        "dedupeAcrossTargets": True,
+        "language": "en",
+        "sinceDate": since_date,
+        "untilDate": until_date,
+        "retweets": "exclude",
+        "resultsLimit": 50000,
+    }
+
+    if state.get("until_date") != until_date or not state.get("job_id"):
+        est = requests.post(
+            f"{API_BASE}/extractions/estimate",
+            headers=HEADERS,
+            json=payload,
+            timeout=30,
+        )
+        est.raise_for_status()
+        est_body = est.json()
+        if not est_body.get("allowed"):
+            raise RuntimeError(f"Insufficient credits, required={est_body.get('creditsRequired')}")
+
+        idem_key = state.get("pending_idempotency_key") or str(uuid.uuid4())
+        state = {
+            "since_date": since_date,
+            "until_date": until_date,
+            "pending_idempotency_key": idem_key,
+            "page_index": 0,
+            "next_cursor": None,
+            "completed": False,
+        }
+        write_s3_checkpoint(state)
+
+        created = requests.post(
+            f"{API_BASE}/extractions",
+            headers={**HEADERS, "Idempotency-Key": idem_key},
+            json=payload,
+            timeout=30,
+        )
+        created.raise_for_status()
+        state["job_id"] = created.json()["id"]
+        write_s3_checkpoint(state)
+
+    job_id = state["job_id"]
+    while True:
+        poll = requests.get(
+            f"{API_BASE}/extractions/{job_id}",
+            headers={"x-api-key": API_KEY},
+            params={"wait": 10, "limit": 1, "outputMode": "compact"},
+            timeout=30,
+        )
+        poll.raise_for_status()
+        body = poll.json()
+        status = body["job"]["status"]
+        if status == "completed":
+            break
+        if status in {"failed", "canceled"}:
+            raise RuntimeError(f"Extraction {job_id} ended with status={status}")
+        time.sleep(max(body.get("pollAfterMs", 1000) / 1000.0, 1.0))
+
+    if state.get("completed"):
+        return job_id
+
+    ingested_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    cursor = state.get("next_cursor")
+    page_index = int(state.get("page_index", 0))
+
+    while True:
+        params: dict[str, object] = {"limit": 10000, "fieldStyle": "snake_case"}
+        if cursor:
+            params["cursor"] = cursor
+        page_resp = requests.get(
+            f"{API_BASE}/extractions/{job_id}",
+            headers={"x-api-key": API_KEY},
+            params=params,
+            timeout=60,
+        )
+        page_resp.raise_for_status()
+        page = page_resp.json()
+        rows = page.get("results", [])
+
+        if rows:
+            ndjson_lines = [
+                json.dumps(
+                    {
+                        "extraction_id": job_id,
+                        "result_id": str(row.get("id") or ""),
+                        "tweet_id": str(row.get("tweet_id") or ""),
+                        "x_user_id": str(row.get("x_user_id") or ""),
+                        "x_username": str(row.get("x_username") or ""),
+                        "x_display_name": str(row.get("x_display_name") or ""),
+                        "x_followers_count": int(row.get("x_followers_count") or 0),
+                        "x_verified": bool(row.get("x_verified") or False),
+                        "tweet_text": str(row.get("tweet_text") or ""),
+                        "tweet_url": str(row.get("tweet_url") or ""),
+                        "tweet_created_at": row.get("tweet_created_at"),
+                        "like_count": int(row.get("like_count") or 0),
+                        "retweet_count": int(row.get("retweet_count") or 0),
+                        "reply_count": int(row.get("reply_count") or 0),
+                        "quote_count": int(row.get("quote_count") or 0),
+                        "view_count": int(row.get("view_count") or 0),
+                        "bookmark_count": int(row.get("bookmark_count") or 0),
+                        "ingested_at": ingested_at,
+                    },
+                    ensure_ascii=False,
+                )
+                for row in rows
+            ]
+            s3_key = f"bronze/x_tweets/dt={until_date}/job={job_id}/part-{page_index:05d}.ndjson"
+            s3.put_object(
+                Bucket=S3_BUCKET,
+                Key=s3_key,
+                Body=("\n".join(ndjson_lines) + "\n").encode("utf-8"),
+                ContentType="application/x-ndjson",
+            )
+            page_index += 1
+
+        has_next = bool(page.get("hasMore") and page.get("nextCursor"))
+        state["page_index"] = page_index
+        state["next_cursor"] = page.get("nextCursor") if has_next else None
+        state["completed"] = not has_next
+        write_s3_checkpoint(state)
+
+        if not has_next:
+            return job_id
+        cursor = page["nextCursor"]
+```
+
+```typescript TypeScript S3 Loader
+import { randomUUID } from "node:crypto";
+import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+
+const API_BASE = "https://xquik.com/api/v1";
+const API_KEY = process.env["XQUIK_API_KEY"] ?? "";
+const BUCKET = process.env["XQUIK_LANDING_BUCKET"] ?? "";
+const s3 = new S3Client({});
+
+export async function stageExtractionToS3(
+  sinceDate: string,
+  untilDate: string,
+  savedIdempotencyKey = randomUUID(),
+): Promise<{ jobId: string; chunksUploaded: number }> {
+  const headers = { "x-api-key": API_KEY, "Content-Type": "application/json" };
+  const payload = {
+    toolType: "tweet_search_extractor",
+    searchQueries: ['"databricks" OR "delta lake"', '"amazon redshift"'],
+    dedupeAcrossTargets: true,
+    language: "en",
+    sinceDate,
+    untilDate,
+    retweets: "exclude",
+    resultsLimit: 50000,
+  };
+
+  const estRes = await fetch(`${API_BASE}/extractions/estimate`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (!estRes.ok) throw new Error(`Estimate failed with HTTP ${estRes.status}`);
+  const estimate = (await estRes.json()) as { allowed?: boolean };
+  if (!estimate.allowed) throw new Error("Insufficient credits for scheduled backfill.");
+
+  const createRes = await fetch(`${API_BASE}/extractions`, {
+    method: "POST",
+    headers: { ...headers, "Idempotency-Key": savedIdempotencyKey },
+    body: JSON.stringify(payload),
+  });
+  if (!createRes.ok) throw new Error(`Create extraction failed with HTTP ${createRes.status}`);
+  const created = (await createRes.json()) as { id: string };
+  const jobId = created.id;
+
+  while (true) {
+    const pollRes = await fetch(
+      `${API_BASE}/extractions/${jobId}?wait=10&limit=1&outputMode=compact`,
+      { headers: { "x-api-key": API_KEY } },
+    );
+    if (!pollRes.ok) throw new Error(`Poll failed with HTTP ${pollRes.status}`);
+    const poll = (await pollRes.json()) as { job: { status: string }; pollAfterMs?: number };
+    if (poll.job.status === "completed") break;
+    if (poll.job.status === "failed" || poll.job.status === "canceled") {
+      throw new Error(`Extraction ended with status=${poll.job.status}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.max(poll.pollAfterMs ?? 1000, 1000)));
+  }
+
+  let cursor: string | undefined;
+  let chunksUploaded = 0;
+  const ingestedAt = new Date().toISOString();
+
+  while (true) {
+    const qs = new URLSearchParams({ limit: "10000", fieldStyle: "snake_case" });
+    if (cursor) qs.set("cursor", cursor);
+    const pageRes = await fetch(`${API_BASE}/extractions/${jobId}?${qs}`, {
+      headers: { "x-api-key": API_KEY },
+    });
+    if (!pageRes.ok) throw new Error(`Page read failed with HTTP ${pageRes.status}`);
+    const page = (await pageRes.json()) as {
+      results?: Array<Record<string, unknown>>;
+      hasMore?: boolean;
+      nextCursor?: string;
+    };
+
+    const lines = (page.results ?? []).map((row) =>
+      JSON.stringify({
+        extraction_id: jobId,
+        result_id: String(row["id"] ?? ""),
+        tweet_id: String(row["tweet_id"] ?? ""),
+        x_user_id: String(row["x_user_id"] ?? ""),
+        x_username: String(row["x_username"] ?? ""),
+        x_display_name: String(row["x_display_name"] ?? ""),
+        x_followers_count: Number(row["x_followers_count"] ?? 0),
+        x_verified: Boolean(row["x_verified"]),
+        tweet_text: String(row["tweet_text"] ?? ""),
+        tweet_url: String(row["tweet_url"] ?? ""),
+        tweet_created_at: row["tweet_created_at"] ?? null,
+        like_count: Number(row["like_count"] ?? 0),
+        retweet_count: Number(row["retweet_count"] ?? 0),
+        reply_count: Number(row["reply_count"] ?? 0),
+        quote_count: Number(row["quote_count"] ?? 0),
+        view_count: Number(row["view_count"] ?? 0),
+        bookmark_count: Number(row["bookmark_count"] ?? 0),
+        ingested_at: ingestedAt,
+      }),
+    );
+
+    if (lines.length > 0) {
+      const part = String(chunksUploaded).padStart(5, "0");
+      await s3.send(
+        new PutObjectCommand({
+          Bucket: BUCKET,
+          Key: `bronze/x_tweets/dt=${untilDate}/job=${jobId}/part-${part}.ndjson`,
+          Body: `${lines.join("\n")}\n`,
+          ContentType: "application/x-ndjson",
+        }),
+      );
+      chunksUploaded += 1;
+    }
+
+    if (!page.hasMore || !page.nextCursor) break;
+    cursor = page.nextCursor;
+  }
+
+  return { jobId, chunksUploaded };
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Passing `dedupeAcrossTargets: true` across multiple `searchQueries` or `targetUsernames` prevents Xquik from billing the same tweet twice inside one batch.
+Pair scheduled incremental jobs with the [Prefect ETL guide](/guides/prefect) if your team orchestrates Python tasks on a cron deployment.
+
+</section>
+
+<section>
+
+## Step 2. Build Databricks bronze, silver, and gold DeltaTable layers
+
+Land raw NDJSON batches into a bronze Delta table, upsert deduplicated tweets into silver with `DeltaTable.merge`, and materialize gold daily aggregates for dashboards.
+Store `tweet_id` and `x_user_id` as `STRING` across every layer so Spark and BI clients never truncate 64-bit IDs.
+
+<CodeGroup>
+
+```sql Databricks SQL
+CREATE TABLE IF NOT EXISTS analytics.x_tweets_bronze (
+  extraction_id STRING,
+  result_id STRING,
+  tweet_id STRING,
+  x_user_id STRING,
+  x_username STRING,
+  x_display_name STRING,
+  x_followers_count BIGINT,
+  x_verified BOOLEAN,
+  tweet_text STRING,
+  tweet_url STRING,
+  tweet_created_at TIMESTAMP,
+  like_count BIGINT,
+  retweet_count BIGINT,
+  reply_count BIGINT,
+  quote_count BIGINT,
+  view_count BIGINT,
+  bookmark_count BIGINT,
+  ingested_at TIMESTAMP
+)
+USING DELTA;
+
+CREATE TABLE IF NOT EXISTS analytics.x_tweets_silver (
+  tweet_id STRING NOT NULL,
+  x_user_id STRING NOT NULL,
+  x_username STRING,
+  x_display_name STRING,
+  x_followers_count BIGINT,
+  x_verified BOOLEAN,
+  tweet_text STRING,
+  tweet_url STRING,
+  tweet_created_at TIMESTAMP,
+  like_count BIGINT,
+  retweet_count BIGINT,
+  reply_count BIGINT,
+  quote_count BIGINT,
+  view_count BIGINT,
+  bookmark_count BIGINT,
+  extraction_id STRING,
+  ingested_at TIMESTAMP NOT NULL
+)
+USING DELTA;
+
+CREATE TABLE IF NOT EXISTS analytics.x_daily_author_gold (
+  utc_day DATE NOT NULL,
+  x_user_id STRING NOT NULL,
+  latest_username STRING,
+  post_count BIGINT,
+  total_likes BIGINT,
+  total_retweets BIGINT,
+  total_views BIGINT,
+  refreshed_at TIMESTAMP
+)
+USING DELTA;
+
+MERGE INTO analytics.x_tweets_silver AS target
+USING (
+  SELECT *
+  FROM analytics.x_tweets_bronze
+  WHERE tweet_id IS NOT NULL AND tweet_id <> ''
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY tweet_id
+    ORDER BY ingested_at DESC, result_id DESC
+  ) = 1
+) AS src
+ON target.tweet_id = src.tweet_id
+WHEN MATCHED AND src.ingested_at >= target.ingested_at THEN
+  UPDATE SET
+    x_username = COALESCE(src.x_username, target.x_username),
+    x_followers_count = COALESCE(src.x_followers_count, target.x_followers_count),
+    like_count = COALESCE(src.like_count, target.like_count),
+    retweet_count = COALESCE(src.retweet_count, target.retweet_count),
+    reply_count = COALESCE(src.reply_count, target.reply_count),
+    quote_count = COALESCE(src.quote_count, target.quote_count),
+    view_count = COALESCE(src.view_count, target.view_count),
+    bookmark_count = COALESCE(src.bookmark_count, target.bookmark_count),
+    extraction_id = src.extraction_id,
+    ingested_at = src.ingested_at
+WHEN NOT MATCHED THEN
+  INSERT (
+    tweet_id, x_user_id, x_username, x_display_name, x_followers_count,
+    x_verified, tweet_text, tweet_url, tweet_created_at, like_count,
+    retweet_count, reply_count, quote_count, view_count, bookmark_count,
+    extraction_id, ingested_at
+  )
+  VALUES (
+    src.tweet_id, src.x_user_id, src.x_username, src.x_display_name, src.x_followers_count,
+    src.x_verified, src.tweet_text, src.tweet_url, src.tweet_created_at, src.like_count,
+    src.retweet_count, src.reply_count, src.quote_count, src.view_count, src.bookmark_count,
+    src.extraction_id, src.ingested_at
+  );
+
+OPTIMIZE analytics.x_tweets_silver ZORDER BY (x_user_id, tweet_created_at);
+```
+
+```python PySpark DeltaTable
+from delta.tables import DeltaTable
+from pyspark.sql import SparkSession, Window
+from pyspark.sql import functions as F
+
+spark = SparkSession.builder.getOrCreate()
+landing_path = "s3://your-landing-bucket/bronze/x_tweets/dt=2026-12-21/*"
+
+bronze_df = (
+    spark.read.json(landing_path)
+    .withColumn("tweet_created_at", F.to_timestamp("tweet_created_at"))
+    .withColumn("ingested_at", F.to_timestamp("ingested_at"))
+    .filter(F.col("tweet_id").isNotNull() & (F.col("tweet_id") != ""))
+)
+
+bronze_df.write.format("delta").mode("append").saveAsTable("analytics.x_tweets_bronze")
+
+dedupe_window = Window.partitionBy("tweet_id").orderBy(
+    F.col("ingested_at").desc(), F.col("result_id").desc()
+)
+silver_batch = (
+    bronze_df.withColumn("rn", F.row_number().over(dedupe_window))
+    .filter(F.col("rn") == 1)
+    .drop("rn", "result_id")
+)
+
+silver_table = DeltaTable.forName(spark, "analytics.x_tweets_silver")
+(
+    silver_table.alias("t")
+    .merge(silver_batch.alias("s"), "t.tweet_id = s.tweet_id")
+    .whenMatchedUpdate(
+        condition="s.ingested_at >= t.ingested_at",
+        set={
+            "x_username": "coalesce(s.x_username, t.x_username)",
+            "x_followers_count": "coalesce(s.x_followers_count, t.x_followers_count)",
+            "like_count": "coalesce(s.like_count, t.like_count)",
+            "retweet_count": "coalesce(s.retweet_count, t.retweet_count)",
+            "reply_count": "coalesce(s.reply_count, t.reply_count)",
+            "quote_count": "coalesce(s.quote_count, t.quote_count)",
+            "view_count": "coalesce(s.view_count, t.view_count)",
+            "bookmark_count": "coalesce(s.bookmark_count, t.bookmark_count)",
+            "extraction_id": "s.extraction_id",
+            "ingested_at": "s.ingested_at",
+        },
+    )
+    .whenNotMatchedInsertAll()
+    .execute()
+)
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Run `OPTIMIZE analytics.x_tweets_silver ZORDER BY (x_user_id, tweet_created_at)` after large backfills to compact small files and speed up range filters.
+Refresh `analytics.x_daily_author_gold` from `analytics.x_tweets_silver` so downstream BI tools never scan raw bronze files.
+
+</section>
+
+<section>
+
+## Step 3. Load and merge staged extracts in AWS Redshift
+
+Amazon Redshift ingests the same S3 NDJSON files in parallel across slices with `COPY ... FORMAT AS JSON 'auto'`.
+Load each batch into a staging table inside a single transaction, deduplicate by `tweet_id`, and run `MERGE INTO` to refresh engagement counters idempotently.
+
+```sql Amazon Redshift SQL
+CREATE TABLE IF NOT EXISTS analytics.x_tweets_silver (
+  tweet_id VARCHAR(32) NOT NULL ENCODE zstd,
+  x_user_id VARCHAR(32) NOT NULL ENCODE zstd,
+  x_username VARCHAR(64) ENCODE zstd,
+  x_display_name VARCHAR(256) ENCODE zstd,
+  x_followers_count BIGINT ENCODE az64,
+  x_verified BOOLEAN,
+  tweet_text VARCHAR(65535) ENCODE zstd,
+  tweet_url VARCHAR(512) ENCODE zstd,
+  tweet_created_at TIMESTAMPTZ ENCODE az64,
+  like_count BIGINT ENCODE az64,
+  retweet_count BIGINT ENCODE az64,
+  reply_count BIGINT ENCODE az64,
+  quote_count BIGINT ENCODE az64,
+  view_count BIGINT ENCODE az64,
+  bookmark_count BIGINT ENCODE az64,
+  extraction_id VARCHAR(64) ENCODE zstd,
+  ingested_at TIMESTAMPTZ NOT NULL ENCODE az64,
+  PRIMARY KEY (tweet_id)
+)
+DISTSTYLE KEY
+DISTKEY (x_user_id)
+SORTKEY (tweet_created_at, tweet_id);
+
+CREATE TABLE IF NOT EXISTS analytics.x_tweets_stage (
+  LIKE analytics.x_tweets_silver
+);
+
+BEGIN TRANSACTION;
+
+TRUNCATE TABLE analytics.x_tweets_stage;
+
+COPY analytics.x_tweets_stage
+FROM 's3://your-landing-bucket/bronze/x_tweets/dt=2026-12-21/'
+IAM_ROLE 'arn:aws:iam::123456789012:role/RedshiftS3ReadRole'
+FORMAT AS JSON 'auto'
+TIMEFORMAT 'auto'
+IGNOREBLANKLINES;
+
+MERGE INTO analytics.x_tweets_silver
+USING (
+  SELECT
+    tweet_id,
+    x_user_id,
+    x_username,
+    x_display_name,
+    x_followers_count,
+    x_verified,
+    tweet_text,
+    tweet_url,
+    tweet_created_at,
+    like_count,
+    retweet_count,
+    reply_count,
+    quote_count,
+    view_count,
+    bookmark_count,
+    extraction_id,
+    ingested_at
+  FROM (
+    SELECT
+      *,
+      ROW_NUMBER() OVER (
+        PARTITION BY tweet_id
+        ORDER BY ingested_at DESC
+      ) AS rn
+    FROM analytics.x_tweets_stage
+    WHERE tweet_id IS NOT NULL AND tweet_id <> ''
+  ) deduped
+  WHERE rn = 1
+) AS src
+ON analytics.x_tweets_silver.tweet_id = src.tweet_id
+WHEN MATCHED THEN UPDATE SET
+  x_username = COALESCE(src.x_username, analytics.x_tweets_silver.x_username),
+  x_followers_count = COALESCE(src.x_followers_count, analytics.x_tweets_silver.x_followers_count),
+  like_count = COALESCE(src.like_count, analytics.x_tweets_silver.like_count),
+  retweet_count = COALESCE(src.retweet_count, analytics.x_tweets_silver.retweet_count),
+  reply_count = COALESCE(src.reply_count, analytics.x_tweets_silver.reply_count),
+  quote_count = COALESCE(src.quote_count, analytics.x_tweets_silver.quote_count),
+  view_count = COALESCE(src.view_count, analytics.x_tweets_silver.view_count),
+  bookmark_count = COALESCE(src.bookmark_count, analytics.x_tweets_silver.bookmark_count),
+  extraction_id = src.extraction_id,
+  ingested_at = GREATEST(src.ingested_at, analytics.x_tweets_silver.ingested_at)
+WHEN NOT MATCHED THEN INSERT (
+  tweet_id, x_user_id, x_username, x_display_name, x_followers_count,
+  x_verified, tweet_text, tweet_url, tweet_created_at, like_count,
+  retweet_count, reply_count, quote_count, view_count, bookmark_count,
+  extraction_id, ingested_at
+) VALUES (
+  src.tweet_id, src.x_user_id, src.x_username, src.x_display_name, src.x_followers_count,
+  src.x_verified, src.tweet_text, src.tweet_url, src.tweet_created_at, src.like_count,
+  src.retweet_count, src.reply_count, src.quote_count, src.view_count, src.bookmark_count,
+  src.extraction_id, src.ingested_at
+);
+
+END TRANSACTION;
+```
+
+{"\n"}
+
+When ingesting 1-second monitor webhooks into the silver table, preserve `like_count` with `COALESCE`.
+Null webhook counters then never erase backfilled engagement metrics.
+
+</section>
+
+<section>
+
+## Monthly ETL cost comparison
+
+Compare December 2026 monthly medallion warehouse costs between Official X API pay-per-usage and Xquik plans.
+Official X API rates were verified on 2026-12-22 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
+X bills USD 5.00 per 1,000 post reads and requires Enterprise above 3,000,000 monthly reads.
+
+| Monthly medallion ETL volume                    | Monthly credits | Official X API cost | Xquik PAYG value | Optimal Xquik plan                     |
+| ----------------------------------------------- | --------------- | ------------------- | ---------------- | -------------------------------------- |
+| 100,000 extracted tweets (daily incremental)    | 100,000         | USD 500.00          | USD 15.00        | PAYG USD 15.00                         |
+| 1,000,000 extracted tweets + 5 active monitors  | 1,108,000       | USD 5,000.00+       | USD 166.20       | Pro USD 99 + PAYG top-ups (USD 149.70) |
+| 5,000,000 extracted tweets + 15 active monitors | 5,324,000       | Enterprise required | USD 798.60       | Business USD 199 + PAYG top-ups        |
+
+{"\n"}
+
+Set `monthlyBudgetCredits` on a dedicated ETL key in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) to bound runaway backfills.
+Check [Twitter API cost calculator](/guides/twitter-api-cost-calculator-guide) for exact plan crossover math across PAYG, Starter, Pro, and Business.
+
+</section>
+
+<section>
+
+## FAQ
+
+### How does incremental extraction avoid duplicate billing across retries?
+
+Persist one UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions` and reuse that exact key only on retry of the same request.
+Save each `nextCursor` returned by `GET /api/v1/extractions/{id}` after uploading the S3 chunk because reading stored pages always costs 0 credits.
+
+### Why store raw Xquik extracts in a bronze layer before silver MERGE?
+
+Keeping immutable NDJSON chunks in S3 bronze lets you re-run Databricks or Redshift schema migrations without paying to re-scrape X.
+You can rebuild silver and gold tables any number of times at 0 extra Xquik credits.
+
+### Should I use Redshift DISTKEY on tweet_id or x_user_id?
+
+Distribute `x_tweets_silver` by `x_user_id` if most analytical joins aggregate author cohorts or join against a follower dimension table.
+Sort by `(tweet_created_at, tweet_id)` so date-range BI queries skip old storage blocks cleanly.
+
+### Can Databricks and Redshift pipelines ingest real-time 1-second alerts too?
+
+Yes. Create 1-second monitors via `POST /api/v1/monitors` or `POST /api/v1/monitors/keywords` at 30 credits per active monitor-hour.
+Stream events via `GET /api/v1/events/stream` or signed webhooks into S3 micro-batches.
+Deduplicate webhook retries on `deliveryId` and `streamEventId` across the 30-day retry window.
+
+### Do Databricks or Redshift extractions require a connected X account?
+
+No. Public reads, bulk extractions, and 1-second monitors run on Xquik's own infrastructure using only an API key.
+Connected X accounts serve only posting, write actions, and account-scoped routes.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="ClickHouse, BigQuery, and Snowflake" icon="database" href="/guides/twitter-data-pipeline-clickhouse-bigquery">
+
+    Deploy schemas and loaders for ClickHouse, Google BigQuery, and Snowflake warehouses.
+
+  </Card>
+  <Card title="DuckDB SQL analytics" icon="table" href="/guides/twitter-duckdb-parquet-sql-analytics">
+
+    Query exported Xquik Parquet datasets locally with DuckDB SQL before loading a cloud warehouse.
+
+  </Card>
+  <Card title="PostgreSQL real-time archive" icon="archive" href="/guides/twitter-postgresql-realtime-archive-pipeline">
+
+    Stream live 1-second monitor events and extraction backfills into full-text indexed PostgreSQL.
+
+  </Card>
+  <Card title="Prefect ETL guide" icon="workflow" href="/guides/prefect">
+
+    Schedule recurring Python extraction flows with retries and artifact checkpoints in Prefect.
+
+  </Card>
+</CardGroup>
+
+</section>
