@@ -115,49 +115,127 @@ When Xquik returns `202` with `terminal: false`, poll `statusUrl` until `termina
 <CodeGroup>
 
 ```bash cURL
-IDEMPOTENCY_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
-ACTION=$(curl -sS -X POST "https://xquik.com/api/v1/x/tweets/1895432178065391234/retweet" \
-  -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+KEY_FILE="retweet-1895432178065391234.idempotency-key"
+
+umask 077
+if [ -e "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+  [ -n "$IDEMPOTENCY_KEY" ] || { echo "Empty $KEY_FILE" >&2; exit 1; }
+else
+  IDEMPOTENCY_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
+  [ -n "$IDEMPOTENCY_KEY" ] || { echo "Failed to generate UUID" >&2; exit 1; }
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "${KEY_FILE}.tmp"
+  chmod 600 "${KEY_FILE}.tmp"
+  mv "${KEY_FILE}.tmp" "$KEY_FILE"
+fi
+
+ACTION=$(curl -sS --fail-with-body -X POST "${BASE_URL}/x/tweets/1895432178065391234/retweet" \
+  -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" \
+  -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
   -H "Content-Type: application/json" \
   -d '{"account": "my_connected_handle"}')
-echo "$ACTION" | jq '{id, status, terminal, safeToRetry, statusUrl, charged: .billing.chargedCredits}'
 
-ACTION_ID=$(jq -r '.id' <<<"$ACTION")
-curl -sS "https://xquik.com/api/v1/x/write-actions/$ACTION_ID" \
-  -H "x-api-key: $XQUIK_API_KEY" | jq '{id, status, terminal, safeToRetry, nextAction}'
+ACTION_ID=$(jq -r '.id // empty' <<<"$ACTION")
+[ -n "$ACTION_ID" ] || { echo "Missing write action id" >&2; exit 1; }
 
-UNDO_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -sS -X DELETE "https://xquik.com/api/v1/x/tweets/1895432178065391234/retweet" \
-  -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Idempotency-Key: $UNDO_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"account": "my_connected_handle"}' | jq '{id, status, terminal}'
+MAX_POLLS="${XQUIK_MAX_POLLS:-30}"
+for _ in $(seq 1 "$MAX_POLLS"); do
+  TERMINAL=$(jq -r '.terminal' <<<"$ACTION")
+  [ "$TERMINAL" = "true" ] && break
+  DELAY_MS=$(jq -r '.pollAfterMs // 2000' <<<"$ACTION")
+  sleep "$(( (DELAY_MS + 999) / 1000 ))"
+  ACTION=$(curl -sS --fail-with-body --retry 3 --retry-all-errors \
+    "${BASE_URL}/x/write-actions/${ACTION_ID}" \
+    -H "x-api-key: ${XQUIK_API_KEY}")
+done
+
+TERMINAL=$(jq -r '.terminal' <<<"$ACTION")
+STATUS=$(jq -r '.status' <<<"$ACTION")
+SAFE=$(jq -r '.safeToRetry' <<<"$ACTION")
+
+if [ "$TERMINAL" != "true" ]; then
+  echo "Write action ${ACTION_ID} timed out while non-terminal" >&2
+  exit 1
+fi
+if [ "$STATUS" = "success" ]; then
+  rm -f "$KEY_FILE"
+  jq '{id, status, terminal, chargedCredits: .billing.chargedCredits}' <<<"$ACTION"
+else
+  [ "$SAFE" = "true" ] && rm -f "$KEY_FILE"
+  echo "Write action ${ACTION_ID} ended with status=${STATUS} safeToRetry=${SAFE}" >&2
+  exit 1
+fi
 ```
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
+import { chmod, readFile, rename, unlink, writeFile } from "node:fs/promises";
 
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
+if (!API_KEY.trim()) throw new Error("Set XQUIK_API_KEY before running writes.");
 
 interface WriteActionRecord {
   id: string;
-  status: string;
+  status: "accepted" | "dispatching" | "pending_confirmation" | "success" | "failed" | "expired";
   terminal: boolean;
-  safeToRetry?: boolean;
+  safeToRetry: boolean;
   statusUrl?: string;
-  pollAfterMs?: number;
-  billing?: { chargedCredits?: number };
+  pollAfterMs?: number | null;
+  billing?: { chargedCredits?: string };
   nextAction?: { type?: string };
+}
+
+async function loadOrPersistKey(keyFile: string): Promise<string> {
+  try {
+    const existing = (await readFile(keyFile, "utf8")).trim();
+    if (!existing) throw new Error(`Empty idempotency key file ${keyFile}.`);
+    return existing;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const key = randomUUID();
+  const tmpFile = `${keyFile}.${process.pid}.tmp`;
+  await writeFile(tmpFile, `${key}\n`, { encoding: "utf8", mode: 0o600 });
+  await chmod(tmpFile, 0o600);
+  await rename(tmpFile, keyFile);
+  return key;
+}
+
+async function pollWriteAction(
+  actionId: string,
+  initial: WriteActionRecord,
+): Promise<WriteActionRecord> {
+  let record = initial;
+  const maxPolls = Number(process.env.XQUIK_MAX_POLLS ?? "30");
+  for (let poll = 0; !record.terminal && poll < maxPolls; poll += 1) {
+    await new Promise((resolve) => setTimeout(resolve, record.pollAfterMs ?? 2000));
+    const pollRes = await fetch(`${BASE_URL}/x/write-actions/${encodeURIComponent(actionId)}`, {
+      headers: { "x-api-key": API_KEY },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (pollRes.status === 429 || pollRes.status === 502 || pollRes.status === 503) {
+      const retryAfter = Number(pollRes.headers.get("retry-after"));
+      const delayMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 2000;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      continue;
+    }
+    const polled = (await pollRes.json()) as WriteActionRecord;
+    if (!pollRes.ok) throw new Error(`Poll failed (${pollRes.status}) ${JSON.stringify(polled)}`);
+    record = polled;
+  }
+  return record;
 }
 
 export async function runEngagementAction(
   method: "POST" | "DELETE",
   path: string,
   account: string,
-  idempotencyKey = randomUUID(),
-): Promise<WriteActionRecord> {
-  const response = await fetch(`https://xquik.com/api/v1${path}`, {
+  keyFile: string,
+): Promise<{ record: WriteActionRecord; chargedCredits: bigint }> {
+  const idempotencyKey = await loadOrPersistKey(keyFile);
+  const response = await fetch(`${BASE_URL}${path}`, {
     method,
     headers: {
       "x-api-key": API_KEY,
@@ -165,78 +243,143 @@ export async function runEngagementAction(
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ account }),
+    signal: AbortSignal.timeout(45_000),
   });
 
-  let record = (await response.json()) as WriteActionRecord;
+  const initial = (await response.json()) as WriteActionRecord;
   if (!response.ok && response.status !== 202) {
-    throw new Error(`Write failed (${response.status}): ${JSON.stringify(record)}`);
+    throw new Error(`Write failed (${response.status}) ${JSON.stringify(initial)}`);
   }
 
-  while (!record.terminal && record.statusUrl) {
-    await new Promise((resolve) => setTimeout(resolve, record.pollAfterMs ?? 2000));
-    const pollRes = await fetch(`https://xquik.com${record.statusUrl}`, {
-      headers: { "x-api-key": API_KEY },
-    });
-    record = (await pollRes.json()) as WriteActionRecord;
+  const record = await pollWriteAction(initial.id, initial);
+  if (!record.terminal) {
+    throw new Error(`Write action ${initial.id} timed out before reaching terminal state.`);
   }
-
-  return record;
+  if (record.status === "success") {
+    await unlink(keyFile).catch(() => undefined);
+    const chargedCredits = BigInt(record.billing?.chargedCredits ?? "0");
+    return { record, chargedCredits };
+  }
+  if (record.status === "failed" && record.safeToRetry) {
+    await unlink(keyFile).catch(() => undefined);
+  }
+  throw new Error(
+    `Write action ${record.id} ended as ${record.status} safeToRetry=${String(record.safeToRetry)}`,
+  );
 }
 
 const followResult = await runEngagementAction(
   "POST",
   "/x/users/44196397/follow",
   "my_connected_handle",
+  "follow-44196397.idempotency-key",
 );
 const bookmarkResult = await runEngagementAction(
   "POST",
   "/x/tweets/1895432178065391234/bookmark",
   "my_connected_handle",
+  "bookmark-1895432178065391234.idempotency-key",
 );
-process.stdout.write(`${JSON.stringify({ followResult, bookmarkResult }, null, 2)}\n`);
+process.stdout.write(
+  `${JSON.stringify({
+    followStatus: followResult.record.status,
+    followCredits: followResult.chargedCredits.toString(),
+    bookmarkStatus: bookmarkResult.record.status,
+    bookmarkCredits: bookmarkResult.chargedCredits.toString(),
+  })}\n`,
+);
 ```
 
 ```python Python
 import os
 import time
+from pathlib import Path
 from uuid import uuid4
 import requests
 
-API_KEY = os.environ["XQUIK_API_KEY"]
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+API_KEY = os.environ["XQUIK_API_KEY"].strip()
+if not API_KEY:
+    raise RuntimeError("Set XQUIK_API_KEY before running writes.")
 
 
-def run_engagement_action(method: str, path: str, account: str, idempotency_key: str | None = None) -> dict:
-    key = idempotency_key or str(uuid4())
+def load_or_persist_key(key_file: Path) -> str:
+    if key_file.exists():
+        value = key_file.read_text(encoding="utf-8").strip()
+        if not value:
+            raise RuntimeError(f"Empty idempotency key file {key_file}.")
+        return value
+    key = str(uuid4())
+    tmp_path = key_file.with_suffix(".tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, f"{key}\n".encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, key_file)
+    return key
+
+
+def run_engagement_action(method: str, path: str, account: str, key_file: Path) -> dict:
+    key = load_or_persist_key(key_file)
     res = requests.request(
         method,
-        f"https://xquik.com/api/v1{path}",
+        f"{BASE_URL}{path}",
         headers={
             "x-api-key": API_KEY,
             "Idempotency-Key": key,
             "Content-Type": "application/json",
         },
         json={"account": account},
-        timeout=30,
+        timeout=45,
     )
     record = res.json()
     if res.status_code not in (200, 201, 202):
-        raise RuntimeError(f"Write failed ({res.status_code}): {record}")
+        raise RuntimeError(f"Write failed ({res.status_code}) {record}")
 
-    while not record.get("terminal") and record.get("statusUrl"):
-        time.sleep((record.get("pollAfterMs") or 2000) / 1000)
+    max_polls = int(os.environ.get("XQUIK_MAX_POLLS", "30"))
+    action_id = record["id"]
+    for _ in range(max_polls):
+        if record.get("terminal"):
+            break
+        time.sleep(max(0.05, (record.get("pollAfterMs") or 2000) / 1000))
         poll = requests.get(
-            f"https://xquik.com{record['statusUrl']}",
+            f"{BASE_URL}/x/write-actions/{action_id}",
             headers={"x-api-key": API_KEY},
             timeout=30,
         )
+        if poll.status_code in (429, 502, 503):
+            retry_after = poll.headers.get("Retry-After")
+            time.sleep(int(retry_after) if retry_after and retry_after.isdigit() else 2)
+            continue
         poll.raise_for_status()
         record = poll.json()
 
-    return record
+    if not record.get("terminal"):
+        raise RuntimeError(f"Write action {action_id} timed out before terminal state.")
+    if record.get("status") == "success":
+        key_file.unlink(missing_ok=True)
+        return record
+    if record.get("status") == "failed" and record.get("safeToRetry") is True:
+        key_file.unlink(missing_ok=True)
+    raise RuntimeError(
+        f"Write action {action_id} ended as {record.get('status')} safeToRetry={record.get('safeToRetry')}"
+    )
 
 
-liked = run_engagement_action("POST", "/x/tweets/1895432178065391234/like", "my_connected_handle")
-unliked = run_engagement_action("DELETE", "/x/tweets/1895432178065391234/like", "my_connected_handle")
+liked = run_engagement_action(
+    "POST",
+    "/x/tweets/1895432178065391234/like",
+    "my_connected_handle",
+    Path("like-1895432178065391234.idempotency-key"),
+)
+unliked = run_engagement_action(
+    "DELETE",
+    "/x/tweets/1895432178065391234/like",
+    "my_connected_handle",
+    Path("unlike-1895432178065391234.idempotency-key"),
+)
 print({"liked": liked["status"], "unliked": unliked["status"]})
 ```
 
@@ -262,40 +405,49 @@ It does not accept OAuth tokens.
 <CodeGroup>
 
 ```bash cURL
-curl -sS -X POST "https://xquik.com/api/v1/x/account-connection-links" \
-  -H "x-api-key: $XQUIK_API_KEY" \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+
+curl -sS --fail-with-body -X POST "${BASE_URL}/x/account-connection-links" \
+  -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
     "reference": "workspace-42-creator",
     "returnUrl": "https://app.example.com/settings/x"
   }' | jq '{id, status, expiresAt}'
 
-curl -sS "https://xquik.com/api/v1/activity?limit=50&status=failed" \
-  -H "x-api-key: $XQUIK_API_KEY" | jq '.[:5] | map({id, category, type, status, time})'
+curl -sS --fail-with-body --retry 3 --retry-all-errors \
+  "${BASE_URL}/activity?limit=50&status=failed" \
+  -H "x-api-key: ${XQUIK_API_KEY}" | jq '.[:5] | map({id, category, type, status, time})'
 
-curl -sS "https://xquik.com/api/v1/activity?format=csv&limit=500" \
-  -H "x-api-key: $XQUIK_API_KEY" -o xquik-activity-audit.csv
+curl -sS --fail-with-body --retry 3 --retry-all-errors \
+  "${BASE_URL}/activity?format=csv&limit=500" \
+  -H "x-api-key: ${XQUIK_API_KEY}" -o xquik-activity-audit.csv
 
-curl -sS "https://xquik.com/api/v1/activity/naF3xqHLWDTs" \
-  -H "x-api-key: $XQUIK_API_KEY" | jq '{id, type, status, requestId, request, caller, charge}'
+curl -sS --fail-with-body --retry 3 --retry-all-errors \
+  "${BASE_URL}/activity/naF3xqHLWDTs" \
+  -H "x-api-key: ${XQUIK_API_KEY}" | jq '{id, type, status, requestId, request, caller, charge}'
 ```
 
 ```ts TypeScript
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
+if (!API_KEY.trim()) throw new Error("Set XQUIK_API_KEY before running.");
 
-const linkRes = await fetch("https://xquik.com/api/v1/x/account-connection-links", {
+const linkRes = await fetch(`${BASE_URL}/x/account-connection-links`, {
   method: "POST",
   headers: { "x-api-key": API_KEY, "Content-Type": "application/json" },
   body: JSON.stringify({
     reference: "workspace-42-creator",
     returnUrl: "https://app.example.com/settings/x",
   }),
+  signal: AbortSignal.timeout(30_000),
 });
 const link = (await linkRes.json()) as { id: string; url: string; expiresAt: string };
 if (!linkRes.ok) throw new Error(JSON.stringify(link));
 
-const activityRes = await fetch("https://xquik.com/api/v1/activity?limit=50", {
+const activityRes = await fetch(`${BASE_URL}/activity?limit=50`, {
   headers: { "x-api-key": API_KEY },
+  signal: AbortSignal.timeout(30_000),
 });
 const activity = (await activityRes.json()) as Array<{
   id: string;
@@ -307,8 +459,9 @@ const activity = (await activityRes.json()) as Array<{
 if (!activityRes.ok) throw new Error(JSON.stringify(activity));
 
 if (activity[0]) {
-  const detailRes = await fetch(`https://xquik.com/api/v1/activity/${activity[0].id}`, {
+  const detailRes = await fetch(`${BASE_URL}/activity/${encodeURIComponent(activity[0].id)}`, {
     headers: { "x-api-key": API_KEY },
+    signal: AbortSignal.timeout(30_000),
   });
   const detail = (await detailRes.json()) as {
     id: string;
@@ -325,10 +478,14 @@ import os
 from pathlib import Path
 import requests
 
-HEADERS = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+API_KEY = os.environ["XQUIK_API_KEY"].strip()
+if not API_KEY:
+    raise RuntimeError("Set XQUIK_API_KEY before running.")
+HEADERS = {"x-api-key": API_KEY}
 
 link = requests.post(
-    "https://xquik.com/api/v1/x/account-connection-links",
+    f"{BASE_URL}/x/account-connection-links",
     headers=HEADERS,
     json={"reference": "workspace-42-creator", "returnUrl": "https://app.example.com/settings/x"},
     timeout=30,
@@ -336,7 +493,7 @@ link = requests.post(
 link.raise_for_status()
 
 csv_export = requests.get(
-    "https://xquik.com/api/v1/activity",
+    f"{BASE_URL}/activity",
     headers=HEADERS,
     params={"format": "csv", "limit": 500},
     timeout=60,
@@ -353,6 +510,28 @@ print({"link_id": link.json()["id"], "audit_bytes": len(csv_export.content)})
 `GET /api/v1/activity` returns a bare JSON array and exports `json`, `csv`, `xlsx`, `md`, `md-document`, `pdf`, and `txt` at 0 credits.
 `GET /api/v1/activity/{id}` returns `requestId`, `request`, `caller.apiKey`, `charge.credits`, and `related` events without exposing raw API key values.
 Note that an API key's own lifecycle record answers only a signed-in dashboard session.
+
+</section>
+
+<section>
+
+## Handle engagement write and audit errors
+
+Never auto-retry a failed write with a new key before inspecting `safeToRetry`.
+Every failed write request charges 0 credits.
+
+| HTTP status | Common Xquik `error` code  | Cause                                               | Safe recovery step                                                             |
+| ----------- | -------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `400`       | `missing_idempotency_key`  | Missing or invalid `Idempotency-Key` or bad body    | Persist one UUID v4 `Idempotency-Key` before submitting the write.             |
+| `401`       | `unauthenticated`          | Missing or invalid `x-api-key` or OAuth token       | Verify your credentials before retrying.                                       |
+| `402`       | `insufficient_credits`     | Balance below 10 credits plus any sign-in fee       | Top up credits via [Top Up Credits](/api-reference/credits/topup).             |
+| `403`       | `account_needs_reauth`     | Connected X account needs re-authentication         | Run [Re-authenticate](/api-reference/x-accounts/reauth) for that account.      |
+| `403`       | `insufficient_scope`       | Key lacks `write` scope, is paused, or IP blocked   | Update key permissions in [API keys](https://dashboard.xquik.com/en/api-keys). |
+| `404`       | `account_not_found`        | Named connected X account does not exist in Xquik   | Connect the account via `POST /api/v1/x/accounts` or a hosted link first.      |
+| `409`       | `idempotency_conflict`     | Saved key already belongs to a different write body | Poll `statusUrl` or persist a fresh UUID v4 key for the new target.            |
+| `422`       | `x_target_not_found`       | Target user or tweet missing or restricted on X     | Confirm the numeric ID exists publicly before creating another action.         |
+| `429`       | `x_daily_limit` / throttle | Account hit 20/min, 400/day follow, or 120/min cap  | Wait `Retry-After` seconds, or pause 24 hours after `x_daily_limit`.           |
+| `503`       | `x_write_ambiguous`        | Dispatch outcome is not yet confirmed               | Poll `statusUrl` until `terminal` is `true` and check `safeToRetry`.           |
 
 </section>
 

@@ -81,15 +81,54 @@ For accountless pilot datasets without an Xquik account, fund a prepaid [guest w
 Direct HTTP 402 [MPP](/mpp/machine-payments-protocol) covers only the 21 fixed-price GET lookup routes in `openapi.yaml` and never covers tweet search or timelines.
 
 ```bash
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-response=$(curl -sS -X POST "https://xquik.com/api/v1/guest-wallets" \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+KEY_FILE="research-guest-wallet.idempotency-key"
+CRED_FILE="research-guest-wallet.json"
+
+umask 077
+if [ -e "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+  [ -n "$IDEMPOTENCY_KEY" ] || { echo "Empty $KEY_FILE" >&2; exit 1; }
+else
+  IDEMPOTENCY_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
+  [ -n "$IDEMPOTENCY_KEY" ] || { echo "Failed to generate UUID" >&2; exit 1; }
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "${KEY_FILE}.tmp"
+  chmod 600 "${KEY_FILE}.tmp"
+  mv "${KEY_FILE}.tmp" "$KEY_FILE"
+fi
+
+curl -sS --fail-with-body -X POST "${BASE_URL}/guest-wallets" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $idempotency_key" \
-  -d '{"amount_minor": 1000, "currency": "usd"}')
-api_key=$(jq -r '.api_key' <<<"$response")
-checkout_url=$(jq -r '.checkout_url' <<<"$response")
-status_url=$(jq -r '.status_url' <<<"$response")
-# Store $api_key and $idempotency_key as secrets. Give only $checkout_url to the user.
+  -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
+  -d '{"amount_minor": 1000, "currency": "usd"}' > "${CRED_FILE}.tmp"
+chmod 600 "${CRED_FILE}.tmp"
+mv "${CRED_FILE}.tmp" "$CRED_FILE"
+
+GUEST_KEY=$(jq -r '.api_key // empty' "$CRED_FILE")
+CHECKOUT_URL=$(jq -r '.checkout_url // empty' "$CRED_FILE")
+[ -n "$GUEST_KEY" ] && [ -n "$CHECKOUT_URL" ] || { echo "Incomplete wallet response" >&2; exit 1; }
+printf 'Checkout URL %s\n' "$CHECKOUT_URL"
+
+MAX_POLLS="${XQUIK_MAX_POLLS:-60}"
+for _ in $(seq 1 "$MAX_POLLS"); do
+  STATUS_JSON=$(curl -sS --fail-with-body --retry 3 --retry-all-errors \
+    "${BASE_URL}/guest-wallets/status" \
+    -H "Authorization: Bearer ${GUEST_KEY}")
+  USABLE=$(jq -r '.usable' <<<"$STATUS_JSON")
+  STATE=$(jq -r '.status' <<<"$STATUS_JSON")
+  if [ "$USABLE" = "true" ]; then
+    jq '{wallet_id, status, usable, balance}' <<<"$STATUS_JSON"
+    break
+  fi
+  case "$STATE" in
+    expired|failed|frozen|closed)
+      echo "Guest wallet ended as ${STATE}" >&2
+      exit 1
+      ;;
+  esac
+  sleep "$(jq -r '.poll_after_seconds // 2' <<<"$STATUS_JSON")"
+done
+[ "${USABLE:-false}" = "true" ] || { echo "Timed out waiting for guest wallet activation" >&2; exit 1; }
 ```
 
 Store the returned guest `api_key` and `idempotency_key` in a secret manager, and never print them to shared logs.
@@ -171,12 +210,15 @@ with open("pilot-tweets.jsonl", "w", encoding="utf-8") as out:
 ```
 
 ```bash cURL slim sample
-curl -G "https://xquik.com/api/v1/x/tweets/search" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+
+curl -sS --fail-with-body --retry 3 --retry-all-errors -G "${BASE_URL}/x/tweets/search" \
+  -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" \
   --data-urlencode "q=heatwave lang:en since:2026-07-01 until:2026-07-08" \
   --data-urlencode "queryType=Latest" \
   --data-urlencode "limit=100" \
-  --data-urlencode "fields=id,createdAt,text,lang,likeCount,retweetCount,replyCount,author.id,author.username"
+  --data-urlencode "fields=id,createdAt,text,lang,likeCount,retweetCount,replyCount,author.id,author.username" \
+  | jq '{count: (.tweets | length), has_next_page, next_cursor}'
 ```
 
 </CodeGroup>
@@ -227,17 +269,24 @@ Extractions store results server-side and let you re-export multiple formats for
 <CodeGroup>
 
 ```bash cURL bulk export
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
 KEY_FILE="study-heatwave-2026-07.idempotency-key"
-if [ -s "$KEY_FILE" ]; then
+
+umask 077
+if [ -e "$KEY_FILE" ]; then
   IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+  [ -n "$IDEMPOTENCY_KEY" ] || { echo "Empty $KEY_FILE" >&2; exit 1; }
 else
-  IDEMPOTENCY_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
-  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+  IDEMPOTENCY_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
+  [ -n "$IDEMPOTENCY_KEY" ] || { echo "Failed to generate UUID" >&2; exit 1; }
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "${KEY_FILE}.tmp"
+  chmod 600 "${KEY_FILE}.tmp"
+  mv "${KEY_FILE}.tmp" "$KEY_FILE"
 fi
 
-curl --retry 3 -X POST "https://xquik.com/api/v1/extractions" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+CREATED=$(curl -sS --fail-with-body -X POST "${BASE_URL}/extractions" \
+  -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" \
+  -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
     "toolType": "tweet_search_extractor",
@@ -247,21 +296,57 @@ curl --retry 3 -X POST "https://xquik.com/api/v1/extractions" \
     "untilDate": "2026-07-07",
     "retweets": "exclude",
     "resultsLimit": 50000
-  }'
+  }')
 
-curl --fail --remote-header-name --remote-name \
-  "https://xquik.com/api/v1/extractions/L3NjAbCdEfGh/export?format=csv&sinceDate=2026-07-01&untilDate=2026-07-07" \
-  -H "x-api-key: xq_YOUR_KEY_HERE"
+JOB_ID=$(jq -r '.id // empty' <<<"$CREATED")
+[ -n "$JOB_ID" ] || { echo "Missing extraction job id" >&2; exit 1; }
+
+MAX_POLLS="${XQUIK_MAX_POLLS:-60}"
+STATUS=""
+for _ in $(seq 1 "$MAX_POLLS"); do
+  POLL=$(curl -sS --fail-with-body --retry 3 --retry-all-errors \
+    "${BASE_URL}/extractions/${JOB_ID}?wait=10&limit=1&outputMode=compact" \
+    -H "x-api-key: ${XQUIK_API_KEY}")
+  STATUS=$(jq -r '.job.status' <<<"$POLL")
+  case "$STATUS" in
+    completed)
+      rm -f "$KEY_FILE"
+      break
+      ;;
+    failed)
+      rm -f "$KEY_FILE"
+      echo "Extraction ${JOB_ID} failed; skipping export" >&2
+      exit 1
+      ;;
+    canceled)
+      echo "Extraction ${JOB_ID} was canceled; skipping export" >&2
+      exit 1
+      ;;
+  esac
+  sleep 2
+done
+[ "$STATUS" = "completed" ] || { echo "Timed out polling extraction ${JOB_ID}" >&2; exit 1; }
+
+curl -sS --fail-with-body --retry 3 --retry-all-errors \
+  "${BASE_URL}/extractions/${JOB_ID}/export?format=csv&sinceDate=2026-07-01&untilDate=2026-07-07" \
+  -H "x-api-key: ${XQUIK_API_KEY}" \
+  -o "dataset-${JOB_ID}.csv"
 ```
 
 ```python Python bulk export
 import json
+import os
 import time
 from pathlib import Path
 from uuid import uuid4
 import requests
 
-headers = {"x-api-key": "xq_YOUR_KEY_HERE"}
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+api_key = os.environ["XQUIK_API_KEY"].strip()
+if not api_key:
+    raise RuntimeError("Set XQUIK_API_KEY before starting bulk export.")
+headers = {"x-api-key": api_key}
+
 payload = {
     "toolType": "tweet_search_extractor",
     "searchQuery": "heatwave",
@@ -272,66 +357,82 @@ payload = {
     "resultsLimit": 50000,
 }
 
-estimate = requests.post(
-    "https://xquik.com/api/v1/extractions/estimate",
+est_res = requests.post(
+    f"{base_url}/extractions/estimate",
     headers=headers,
     json=payload,
     timeout=30,
-).json()
-if not estimate["allowed"]:
-    raise RuntimeError("Insufficient credits for planned dataset.")
+)
+est_res.raise_for_status()
+estimate = est_res.json()
+required = int(estimate["creditsRequired"])
+available = int(estimate["creditsAvailable"])
+if not estimate["allowed"] or available < required:
+    raise RuntimeError(f"Insufficient credits need={required} available={available}")
 
-record_path = Path("study-heatwave-2026-07.json")
-if record_path.exists():
-    record = json.loads(record_path.read_text(encoding="utf-8"))
+key_file = Path("study-heatwave-2026-07.idempotency-key")
+if key_file.exists():
+    idempotency_key = key_file.read_text(encoding="utf-8").strip()
+    if not idempotency_key:
+        raise RuntimeError(f"Empty idempotency key file {key_file}.")
 else:
-    record = {"idempotency_key": str(uuid4()), "payload": payload}
-    record_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
-
-create_headers = {**headers, "Idempotency-Key": record["idempotency_key"]}
-created = None
-for attempt in range(3):
+    idempotency_key = str(uuid4())
+    tmp_key = key_file.with_suffix(".tmp")
+    fd = os.open(tmp_key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        response = requests.post(
-            "https://xquik.com/api/v1/extractions",
-            headers=create_headers,
-            json=payload,
-            timeout=30,
-        )
-        if response.status_code >= 500 and attempt < 2:
-            time.sleep(2**attempt)
-            continue
-        response.raise_for_status()
-        created = response.json()
-        break
-    except (requests.Timeout, requests.ConnectionError):
-        if attempt == 2:
-            raise
-        time.sleep(2**attempt)
+        os.write(fd, f"{idempotency_key}\n".encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.chmod(tmp_key, 0o600)
+    os.replace(tmp_key, key_file)
 
-job_id = created["id"]
-record["job_id"] = job_id
-record_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+create_res = requests.post(
+    f"{base_url}/extractions",
+    headers={**headers, "Idempotency-Key": idempotency_key},
+    json=payload,
+    timeout=45,
+)
+create_res.raise_for_status()
+job_id = create_res.json()["id"]
 
-while True:
-    status = requests.get(
-        f"https://xquik.com/api/v1/extractions/{job_id}",
+max_polls = int(os.environ.get("XQUIK_MAX_POLLS", "60"))
+job_status = ""
+for _ in range(max_polls):
+    poll_res = requests.get(
+        f"{base_url}/extractions/{job_id}",
         headers=headers,
         params={"wait": 10, "limit": 1, "outputMode": "compact"},
         timeout=30,
-    ).json()
-    if status["job"]["status"] in ("completed", "failed"):
+    )
+    if poll_res.status_code in (429, 502, 503):
+        retry_after = poll_res.headers.get("Retry-After")
+        time.sleep(int(retry_after) if retry_after and retry_after.isdigit() else 2)
+        continue
+    poll_res.raise_for_status()
+    status_body = poll_res.json()
+    job_status = status_body["job"]["status"]
+    if job_status == "completed":
+        key_file.unlink(missing_ok=True)
         break
-    time.sleep(2)
+    if job_status == "failed":
+        key_file.unlink(missing_ok=True)
+        raise RuntimeError(f"Extraction {job_id} failed; skipping export.")
+    if job_status == "canceled":
+        raise RuntimeError(f"Extraction {job_id} was canceled; skipping export.")
+    time.sleep(max(0.05, (status_body.get("pollAfterMs") or 2000) / 1000))
+
+if job_status != "completed":
+    raise RuntimeError(f"Extraction {job_id} timed out before completion.")
 
 export = requests.get(
-    f"https://xquik.com/api/v1/extractions/{job_id}/export",
+    f"{base_url}/extractions/{job_id}/export",
     headers=headers,
     params={"format": "csv", "sinceDate": "2026-07-01", "untilDate": "2026-07-07"},
     timeout=120,
 )
 export.raise_for_status()
 Path(f"dataset-{job_id}.csv").write_bytes(export.content)
+print(json.dumps({"job_id": job_id, "bytes": len(export.content)}))
 ```
 
 </CodeGroup>
@@ -418,6 +519,23 @@ Other teams can hydrate tweet IDs or repeat the same query and UTC window.
 - Keep raw CSV or JSON exports read-only and log every cleaning step in code.
 - Store author joins by `User ID`, because handles and display names change.
 - Follow your institution's ethics board rules for storing and sharing public user data.
+
+### Handle research collection errors
+
+All failed estimates, searches, and extraction runs consume 0 credits.
+Retry only idempotent `GET` requests automatically.
+
+| HTTP status   | Common Xquik `error` code | Cause                                             | Safe recovery step                                                                |
+| ------------- | ------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `400`         | `invalid_input`           | Query exceeds 512 chars or bad `sinceDate` value  | Shorten operators and format dates as `YYYY-MM-DD`.                               |
+| `401`         | `unauthenticated`         | Missing or revoked `x-api-key` or guest key       | Check your key or poll `GET /api/v1/guest-wallets/status` for `usable: true`.     |
+| `402`         | `insufficient_credits`    | Balance below `creditsRequired` for the dataset   | Lower `resultsLimit` or add credits via `POST /api/v1/credits/topup`.             |
+| `403`         | `x_account_protected`     | Target research profile is protected on X         | Exclude private accounts from public dataset cohorts.                             |
+| `403`         | `api_key_budget_reached`  | Key reached its monthly credit cap or lacks scope | Raise `monthlyBudgetCredits` or enable `exports` scope in the dashboard.          |
+| `409`         | `idempotency_conflict`    | Saved key already belongs to another job payload  | Keep one key file per job and inspect the original job before starting a new one. |
+| `424`         | `x_api_unavailable`       | Retired search operator or read outage            | Remove retired operators or retry idempotent `GET` calls with backoff.            |
+| `429`         | `rate_limit_exceeded`     | Read or polling rate limit reached                | Sleep `Retry-After` seconds before sending the next `GET` request.                |
+| `502` / `503` | `x_api_unavailable`       | Temporary read outage or busy queue               | Replay `POST /extractions` with the same saved key or retry `GET` polls.          |
 
 <CardGroup cols={2}>
 
