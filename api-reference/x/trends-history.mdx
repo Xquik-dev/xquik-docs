@@ -44,63 +44,214 @@ Top-ups cost USD 0.00015 per credit. Supports [guest paid reads](/guides/guest-w
 <CodeGroup>
 
 ```bash cURL
-curl -G https://xquik.com/api/v1/x/trends/history \
+set -euo pipefail
+
+# 1. Check exact integer balance before requesting up to 100 snapshots
+balance_json=$(curl -fsS "https://xquik.com/api/v1/credits" -H "x-api-key: $XQUIK_API_KEY")
+printf '%s' "$balance_json" | python3 -c 'import json, sys; assert int(json.load(sys.stdin)["balance"]) >= 24'
+
+# 2. Read hourly Turkey trends for one UTC day
+curl -fsSG "https://xquik.com/api/v1/x/trends/history" \
   --data-urlencode "country=TR" \
   --data-urlencode "from=2026-10-13" \
   --data-urlencode "to=2026-10-14" \
   --data-urlencode "every=1h" \
-  -H "x-api-key: xq_your_api_key_here" | jq
+  -H "x-api-key: $XQUIK_API_KEY" | jq
 ```
 
 ```javascript Node.js
-const params = new URLSearchParams({
-  country: "TR",
-  from: "2026-10-13",
-  to: "2026-10-14",
-  every: "1h",
-});
-const response = await fetch(`https://xquik.com/api/v1/x/trends/history?${params}`, {
-  headers: { "x-api-key": "xq_your_api_key_here" },
-});
-const data = await response.json();
-const trendRows = data.snapshots.flatMap((snapshot) =>
-  snapshot.trends.map((trend) => ({
-    captured_at: snapshot.capturedAt,
-    region_woeid: data.woeid,
-    rank: trend.rank,
-    trend_name: trend.name,
-    tweet_volume: trend.tweetVolume ?? null,
-  })),
-);
+const apiKey = process.env.XQUIK_API_KEY;
+if (!apiKey) throw new Error("Set XQUIK_API_KEY before calling trends history.");
 
-for (const row of trendRows) {
-  process.stdout.write(`${JSON.stringify(row)}\n`);
+// 1. Verify exact integer credit balance with BigInt
+const creditsRes = await fetch("https://xquik.com/api/v1/credits", {
+  headers: { "x-api-key": apiKey },
+});
+if (!creditsRes.ok) throw new Error(`Credit preflight failed: ${creditsRes.status}`);
+const credits = await creditsRes.json();
+if (BigInt(credits.balance) < 24n) {
+  throw new Error(`Insufficient balance: ${credits.balance}`);
+}
+
+// 2. Page every stored snapshot while more pages remain
+let cursor = "";
+while (true) {
+  const params = new URLSearchParams({
+    country: "TR",
+    from: "2026-10-13",
+    to: "2026-10-14",
+    every: "1h",
+  });
+  if (cursor !== "") params.set("cursor", cursor);
+
+  const response = await fetch(`https://xquik.com/api/v1/x/trends/history?${params}`, {
+    headers: { "x-api-key": apiKey },
+  });
+  const data = await response.json();
+  if (!response.ok)
+    throw new Error(`Trends history failed (${response.status}): ${JSON.stringify(data)}`);
+
+  for (const snapshot of data.snapshots) {
+    for (const trend of snapshot.trends) {
+      process.stdout.write(
+        `${JSON.stringify({
+          captured_at: snapshot.capturedAt,
+          region_woeid: data.woeid,
+          rank: trend.rank,
+          trend_name: trend.name,
+          tweet_volume: trend.tweetVolume ?? null,
+        })}\n`,
+      );
+    }
+  }
+
+  if (!data.has_next_page || !data.next_cursor) break;
+  cursor = data.next_cursor;
 }
 ```
 
 ```python Python
 import json
+import os
 import requests
 
-response = requests.get(
-    "https://xquik.com/api/v1/x/trends/history",
-    params={"country": "TR", "from": "2026-10-13", "to": "2026-10-14", "every": "1h"},
-    headers={"x-api-key": "xq_your_api_key_here"},
+api_key = os.environ["XQUIK_API_KEY"]
+
+# 1. Verify exact integer credit balance before paging
+credits_res = requests.get(
+    "https://xquik.com/api/v1/credits",
+    headers={"x-api-key": api_key},
+    timeout=30,
 )
-data = response.json()
-trend_rows = [
-    {
-        "captured_at": snapshot["capturedAt"],
-        "region_woeid": data["woeid"],
-        "rank": trend["rank"],
-        "trend_name": trend["name"],
-        "tweet_volume": trend.get("tweetVolume"),
-    }
-    for snapshot in data["snapshots"]
-    for trend in snapshot["trends"]
-]
-for row in trend_rows:
-    print(json.dumps(row))
+credits_res.raise_for_status()
+if int(credits_res.json()["balance"]) < 24:
+    raise RuntimeError("Insufficient credits for trends history.")
+
+# 2. Page every stored snapshot while more pages remain
+cursor = ""
+while True:
+    params = {"country": "TR", "from": "2026-10-13", "to": "2026-10-14", "every": "1h"}
+    if cursor:
+        params["cursor"] = cursor
+    response = requests.get(
+        "https://xquik.com/api/v1/x/trends/history",
+        params=params,
+        headers={"x-api-key": api_key},
+        timeout=30,
+    )
+    response.raise_for_status()
+    data = response.json()
+
+    for snapshot in data["snapshots"]:
+        for trend in snapshot["trends"]:
+            print(
+                json.dumps(
+                    {
+                        "captured_at": snapshot["capturedAt"],
+                        "region_woeid": data["woeid"],
+                        "rank": trend["rank"],
+                        "trend_name": trend["name"],
+                        "tweet_volume": trend.get("tweetVolume"),
+                    }
+                )
+            )
+
+    if not data.get("has_next_page") or not data.get("next_cursor"):
+        break
+    cursor = data["next_cursor"]
+```
+
+```go Go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"net/http"
+	"net/url"
+	"os"
+)
+
+type CreditsResponse struct {
+	Balance string `json:"balance"`
+}
+
+type Trend struct {
+	Name        string `json:"name"`
+	Rank        int    `json:"rank"`
+	TweetVolume *int64 `json:"tweetVolume"`
+}
+
+type TrendSnapshot struct {
+	CapturedAt string  `json:"capturedAt"`
+	Trends     []Trend `json:"trends"`
+}
+
+type HistoryResponse struct {
+	Woeid       int             `json:"woeid"`
+	Snapshots   []TrendSnapshot `json:"snapshots"`
+	HasNextPage bool            `json:"has_next_page"`
+	NextCursor  string          `json:"next_cursor"`
+}
+
+func main() {
+	apiKey := os.Getenv("XQUIK_API_KEY")
+	if apiKey == "" {
+		panic("set XQUIK_API_KEY")
+	}
+	client := &http.Client{}
+
+	// 1. Check exact decimal balance using big.Int
+	creditReq, _ := http.NewRequest("GET", "https://xquik.com/api/v1/credits", nil)
+	creditReq.Header.Set("x-api-key", apiKey)
+	creditRes, err := client.Do(creditReq)
+	if err != nil || creditRes.StatusCode != 200 {
+		panic("credit preflight failed")
+	}
+	var credits CreditsResponse
+	if err := json.NewDecoder(creditRes.Body).Decode(&credits); err != nil {
+		panic(err)
+	}
+	creditRes.Body.Close()
+	bal, ok := new(big.Int).SetString(credits.Balance, 10)
+	if !ok || bal.Cmp(big.NewInt(24)) < 0 {
+		panic("insufficient credits")
+	}
+
+	// 2. Page trends history while more pages remain
+	cursor := ""
+	for {
+		q := url.Values{}
+		q.Set("country", "TR")
+		q.Set("from", "2026-10-13")
+		q.Set("to", "2026-10-14")
+		q.Set("every", "1h")
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		req, _ := http.NewRequest("GET", "https://xquik.com/api/v1/x/trends/history?"+q.Encode(), nil)
+		req.Header.Set("x-api-key", apiKey)
+		res, err := client.Do(req)
+		if err != nil || res.StatusCode != 200 {
+			panic("trends history request failed")
+		}
+		var page HistoryResponse
+		if err := json.NewDecoder(res.Body).Decode(&page); err != nil {
+			panic(err)
+		}
+		res.Body.Close()
+		for _, snap := range page.Snapshots {
+			for _, t := range snap.Trends {
+				fmt.Printf("%s woeid=%d rank=%d name=%s\n", snap.CapturedAt, page.Woeid, t.Rank, t.Name)
+			}
+		}
+		if !page.HasNextPage || page.NextCursor == "" {
+			break
+		}
+		cursor = page.NextCursor
+	}
+}
 ```
 
 </CodeGroup>
@@ -157,10 +308,10 @@ For 1 past moment, send `at` to [Get X trends](/api-reference/x/trends) instead.
 
 ## Headers
 
-| Header          | Type     | Required | Description                                       |
-| --------------- | -------- | -------- | ------------------------------------------------- |
-| `x-api-key`     | `string` | No       | Send a full Xquik account API key.                |
-| `Authorization` | `string` | No       | `Bearer xq_your_guest_key_here` for `paid_reads`. |
+| Header          | Type     | Required | Description                                 |
+| --------------- | -------- | -------- | ------------------------------------------- |
+| `x-api-key`     | `string` | No       | Send a full Xquik account API key.          |
+| `Authorization` | `string` | No       | `Bearer $XQUIK_GUEST_KEY` for `paid_reads`. |
 
 </section>
 
@@ -216,6 +367,14 @@ For 1 past moment, send `at` to [Get X trends](/api-reference/x/trends) instead.
 
 An unknown place returns 400. So does a `from` that is not earlier than `to`.
 A time, step or `cursor` Xquik cannot read also returns 400. So does a value past its length limit.
+Sending another pagination parameter name such as `after` or `next_cursor` returns `unsupported_cursor_parameter`.
+Invalid or nonpositive `woeid`, `count`, or `limit` values fall back to defaults instead of returning 400.
+The request costs nothing.
+
+### 403 forbidden
+
+Returns `api_key_paused`, `api_key_budget_reached`, or `ip_not_allowed` when key controls block the call.
+Resume the key, raise its credit cap, or update the IP allowlist before retrying.
 The request costs nothing.
 
 ### 404 No stored list
