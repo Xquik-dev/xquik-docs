@@ -99,7 +99,7 @@ Page every direct reply with `sinceTime` and `untilTime` bounds before closing t
 <CodeGroup>
 
 ```bash cURL
-curl -G "https://xquik.com/api/v1/x/tweets/2102882545427714266/replies" \
+curl -fsSG "https://xquik.com/api/v1/x/tweets/2102882545427714266/replies" \
   -H "x-api-key: $XQUIK_API_KEY" \
   --data-urlencode "scope=direct" \
   --data-urlencode "excludeOriginalAuthor=true" \
@@ -262,10 +262,10 @@ Collect reposter IDs for bulk joins or confirm one winner with `GET /x/tweets/{i
 <CodeGroup>
 
 ```bash cURL
-curl "https://xquik.com/api/v1/x/tweets/2102882545427714266/retweeter-ids" \
+curl -fsS "https://xquik.com/api/v1/x/tweets/2102882545427714266/retweeter-ids" \
   -H "x-api-key: $XQUIK_API_KEY" | jq
 
-curl -G "https://xquik.com/api/v1/x/tweets/2098439298617856319/retweeters/check" \
+curl -fsSG "https://xquik.com/api/v1/x/tweets/2098439298617856319/retweeters/check" \
   -H "x-api-key: $XQUIK_API_KEY" \
   --data-urlencode "user=discord" | jq
 ```
@@ -389,12 +389,34 @@ Repeat uncertain reads with the same Tweet ID, filter, and cursor.
 
 ### Run one combined comment and retweet draw
 
-Send one idempotent `POST /api/v1/draws` call to apply reply, repost, hashtag, and follow checks together.
+Check credits first, then persist one UUID v4 `Idempotency-Key` in a mode-`0600` file.
+Reuse that key if a timeout or 5xx error interrupts the draw.
+Delete the key file only after the draw reaches a terminal HTTP outcome.
 
-```bash
-curl -X POST https://xquik.com/api/v1/draws \
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+umask 077
+
+# 1. Verify exact integer credit balance before starting the draw
+balance_json=$(curl -fsS "https://xquik.com/api/v1/credits" -H "x-api-key: $XQUIK_API_KEY")
+printf '%s' "$balance_json" | python3 -c 'import json, sys; assert int(json.load(sys.stdin)["balance"]) >= 100'
+
+# 2. Persist one UUID v4 Idempotency-Key with mode 0600 across retries
+key_file="${XQUIK_DRAW_KEY_FILE:-.xquik-draw.key}"
+if [ ! -s "$key_file" ]; then
+  python3 -c 'import uuid; print(uuid.uuid4())' > "$key_file"
+  chmod 600 "$key_file"
+fi
+idem_key=$(tr -d '\r\n' < "$key_file")
+
+body_file=$(mktemp .xquik-draw-body.XXXXXX)
+trap 'rm -f "$body_file"' EXIT
+
+http_code=$(curl -sS -o "$body_file" -w "%{http_code}" -X POST "https://xquik.com/api/v1/draws" \
   -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Idempotency-Key: $idem_key" \
   -H "Content-Type: application/json" \
   --max-time 100 \
   -d '{
@@ -405,8 +427,145 @@ curl -X POST https://xquik.com/api/v1/draws \
     "mustRetweet": true,
     "mustFollowUsername": "NASA",
     "requiredHashtags": ["#launch"]
-  }' | jq
+  }')
+
+# 3. Delete the key file only on terminal success or non-retryable client error
+if [ "$http_code" -eq 201 ] || [ "$http_code" -eq 400 ] || [ "$http_code" -eq 403 ] || [ "$http_code" -eq 404 ]; then
+  rm -f "$key_file"
+fi
+
+if [ "$http_code" -ne 201 ]; then
+  cat "$body_file" >&2
+  exit 1
+fi
+
+jq . "$body_file"
 ```
+
+```javascript Node.js
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+
+const apiKey = process.env.XQUIK_API_KEY;
+if (!apiKey) throw new Error("Set XQUIK_API_KEY before running a draw.");
+
+// 1. Parse balance with BigInt to keep exact precision above 2^53 - 1
+const creditsRes = await fetch("https://xquik.com/api/v1/credits", {
+  headers: { "x-api-key": apiKey },
+});
+if (!creditsRes.ok) throw new Error(`Credit preflight failed: ${creditsRes.status}`);
+const credits = await creditsRes.json();
+if (BigInt(credits.balance) < 100n) {
+  throw new Error(`Insufficient balance for draw: ${credits.balance}`);
+}
+
+// 2. Persist one UUID v4 Idempotency-Key at mode 0600 across network retries
+const keyFile = process.env.XQUIK_DRAW_KEY_FILE ?? ".xquik-draw.key";
+let idemKey = "";
+if (existsSync(keyFile)) {
+  idemKey = readFileSync(keyFile, "utf8").trim();
+}
+if (!idemKey) {
+  idemKey = randomUUID();
+  writeFileSync(keyFile, `${idemKey}\n`, { mode: 0o600 });
+  chmodSync(keyFile, 0o600);
+}
+
+const drawRes = await fetch("https://xquik.com/api/v1/draws", {
+  method: "POST",
+  headers: {
+    "x-api-key": apiKey,
+    "Idempotency-Key": idemKey,
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    tweetUrl: "https://x.com/NASA/status/2102882545427714266",
+    winnerCount: 2,
+    backupCount: 2,
+    uniqueAuthorsOnly: true,
+    mustRetweet: true,
+    mustFollowUsername: "NASA",
+    requiredHashtags: ["#launch"],
+  }),
+});
+
+// 3. Delete the key only on terminal outcomes, never on 429, 409 in progress, or 5xx
+if ([201, 400, 403, 404].includes(drawRes.status) && existsSync(keyFile)) {
+  unlinkSync(keyFile);
+}
+
+const draw = await drawRes.json();
+if (!drawRes.ok) throw new Error(`Draw failed (${drawRes.status}): ${JSON.stringify(draw)}`);
+
+console.log({
+  drawId: draw.id,
+  replayed: drawRes.headers.get("idempotency-replayed") === "true",
+});
+```
+
+```python Python
+import os
+import uuid
+import requests
+
+api_key = os.environ["XQUIK_API_KEY"]
+
+# 1. Check exact integer balance before starting the draw
+credits_res = requests.get(
+    "https://xquik.com/api/v1/credits",
+    headers={"x-api-key": api_key},
+    timeout=30,
+)
+credits_res.raise_for_status()
+balance = int(credits_res.json()["balance"])
+if balance < 100:
+    raise RuntimeError(f"Insufficient balance for draw: {balance}")
+
+# 2. Persist one UUID v4 Idempotency-Key with mode 0600 across retries
+key_file = os.environ.get("XQUIK_DRAW_KEY_FILE", ".xquik-draw.key")
+idem_key = ""
+if os.path.exists(key_file):
+    with open(key_file, encoding="utf-8") as handle:
+        idem_key = handle.read().strip()
+if not idem_key:
+    idem_key = str(uuid.uuid4())
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{idem_key}\n")
+    os.chmod(key_file, 0o600)
+
+draw_res = requests.post(
+    "https://xquik.com/api/v1/draws",
+    headers={
+        "x-api-key": api_key,
+        "Idempotency-Key": idem_key,
+        "Content-Type": "application/json",
+    },
+    json={
+        "tweetUrl": "https://x.com/NASA/status/2102882545427714266",
+        "winnerCount": 2,
+        "backupCount": 2,
+        "uniqueAuthorsOnly": True,
+        "mustRetweet": True,
+        "mustFollowUsername": "NASA",
+        "requiredHashtags": ["#launch"],
+    },
+    timeout=100,
+)
+
+# 3. Remove the key file only after a terminal status
+if draw_res.status_code in (201, 400, 403, 404) and os.path.exists(key_file):
+    os.unlink(key_file)
+
+draw_res.raise_for_status()
+draw = draw_res.json()
+print({
+    "draw_id": draw["id"],
+    "replayed": draw_res.headers.get("Idempotency-Replayed") == "true",
+})
+```
+
+</CodeGroup>
 
 </section>
 
@@ -430,6 +589,41 @@ Keep one row for each checked participant and entry source.
 
 Store cursor checkpoints outside participant rows. One checkpoint can resume each page.
 Keep private notes and API keys outside any public result URL.
+
+</section>
+
+<section>
+
+## Check credits, scopes, timestamps, and errors
+
+Check your credit balance before creating a draw or paging large entry lists.
+`GET /api/v1/credits` returns `balance` as a decimal string such as `"9007199254740993"`.
+Parse that string with `BigInt` in JavaScript or `int` in Python to avoid float rounding.
+
+{"\n"}
+
+Parse timestamps according to the endpoint you call.
+`GET /api/v1/x/tweets/{id}/replies` returns `createdAt` in X's native format `"EEE MMM dd HH:mm:ss +0000 yyyy"`.
+`POST /api/v1/draws` and `GET /api/v1/draws/{id}` return ISO 8601 UTC timestamps.
+
+{"\n"}
+
+Match your API key scope to each route before launching a workflow.
+Standalone reply, retweeter, quote, and follow reads accept full account keys and guest `paid_reads` keys.
+`POST /api/v1/draws`, `GET /api/v1/draws`, `GET /api/v1/draws/{id}`, and draw exports require the `exports` scope.
+`tweetUrl` accepts either a full post link or a numeric Tweet ID.
+Xquik strips leading `#` or `$` from `requiredHashtags` and leading `@` from `requiredMentions`.
+
+| HTTP status | Error code                                                      | Cause and recovery                                                                                                |
+| ----------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`, `invalid_tweet_url`, `invalid_idempotency_key` | Fix invalid counts, bad URLs, or bad UUID keys, then delete the old key file.                                     |
+| `402`       | `insufficient_credits`                                          | Balance cannot cover the base cost and first entry check. Top up credits before retrying.                         |
+| `403`       | `insufficient_scope`                                            | Key lacks the `exports` scope for `/draws` routes. Switch from a guest `paid_reads` key to an account key.        |
+| `403`       | `api_key_budget_reached`                                        | Key hit its credit cap or active hold limit. Raise the budget or rotate to another key.                           |
+| `403`       | `x_account_protected`                                           | Protected X account blocked a standalone reply or follow check. Log the state and skip.                           |
+| `404`       | `user_not_found`, `not_found`                                   | Target handle, Tweet ID, or draw ID does not exist. Verify the identifier before retrying.                        |
+| `409`       | `idempotency_conflict`, `idempotency_in_progress`               | Reused key with different filters (`conflict`) or active run (`in_progress`). Wait before retrying `in_progress`. |
+| `429`       | `rate_limit_exceeded`                                           | Wait for `Retry-After` or JSON `retryAfter`, then retry with the same `Idempotency-Key`.                          |
 
 </section>
 

@@ -288,38 +288,62 @@ func TestVerifyWebhook(t *testing.T) {
 
 ## Test, audit, and replay deliveries via REST
 
-After deploying your Go handler, register the endpoint, trigger a live test delivery, and audit failures.
+After deploying your Go handler, register the endpoint and save the non-blank `secret` in a mode `0600` file.
+Confirm `POST /api/v1/webhooks/{id}/test` returns `success: true` with a `2xx` `statusCode` before starting paid monitors.
+`POST /api/v1/webhooks` needs the `monitors` or `full` scope and does not use `Idempotency-Key`.
+`DELETE /api/v1/webhooks/{id}` returns HTTP `200`, while `DELETE /api/v1/monitors/{id}` returns HTTP `202`.
 Replay missed deliveries within the 30-day event window using `POST /api/v1/webhooks/{id}/replay`.
 
 <CodeGroup>
 
 ```bash cURL
-curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+set -euo pipefail
+umask 077
+
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+SECRET_FILE="${XQUIK_GO_WEBHOOK_SECRET_FILE:-./go-webhook.secret}"
+
+CREATED=$(curl -fsS -X POST "$API_BASE/webhooks" \
+  -H "x-api-key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://your-server.com/webhook",
     "eventTypes": ["tweet.new", "post.reply.new"]
-  }' | jq
+  }')
+WEBHOOK_ID=$(printf '%s' "$CREATED" | jq -er '.id')
+SECRET=$(printf '%s' "$CREATED" | jq -r '.secret // empty')
+if [ -z "$(printf '%s' "$SECRET" | tr -d '[:space:]')" ]; then
+  printf 'Webhook creation returned a blank secret\n' >&2
+  exit 1
+fi
+printf '%s\n' "$SECRET" > "$SECRET_FILE"
+chmod 600 "$SECRET_FILE"
 
-curl -fsS -X POST "https://xquik.com/api/v1/webhooks/15/test" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+TEST_RES=$(curl -fsS -X POST "$API_BASE/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $API_KEY")
+TEST_OK=$(printf '%s' "$TEST_RES" | jq -r '.success')
+TEST_CODE=$(printf '%s' "$TEST_RES" | jq -r '.statusCode')
+if [ "$TEST_OK" != "true" ] || [ "$TEST_CODE" -lt 200 ] || [ "$TEST_CODE" -ge 300 ]; then
+  printf 'Webhook test failed (statusCode=%s)\n' "$TEST_CODE" >&2
+  exit 1
+fi
 
-curl -fsS "https://xquik.com/api/v1/webhooks/15/deliveries?limit=50" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+curl -fsS "$API_BASE/webhooks/$WEBHOOK_ID/deliveries?limit=50" \
+  -H "x-api-key: $API_KEY" | jq '{count: (.deliveries | length), hasMore}'
 
-curl -fsS -X POST "https://xquik.com/api/v1/webhooks/15/resume" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+curl -fsS -X POST "$API_BASE/webhooks/$WEBHOOK_ID/resume" \
+  -H "x-api-key: $API_KEY" | jq '{success, deliveryStatus: .webhook.deliveryStatus}'
 
-curl -fsS -X POST "https://xquik.com/api/v1/webhooks/15/replay" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+curl -fsS -X POST "$API_BASE/webhooks/$WEBHOOK_ID/replay" \
+  -H "x-api-key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "from": "2026-12-20T00:00:00Z",
     "to": "2026-12-21T00:00:00Z",
     "status": "exhausted",
     "eventTypes": ["tweet.new"]
-  }' | jq
+  }' | jq '{queued}'
 ```
 
 ```go Go (dual-secret rotation and delivery audit)
@@ -334,6 +358,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -391,6 +416,10 @@ func verifyAnySecret(payload []byte, headers http.Header, secrets []string) bool
 }
 
 func countFailedDeliveries(ctx context.Context, webhookID, apiKey string) (int, error) {
+	apiBase := os.Getenv("XQUIK_API_BASE")
+	if apiBase == "" {
+		apiBase = "https://xquik.com/api/v1"
+	}
 	client := &http.Client{Timeout: 30 * time.Second}
 	seenCursors := make(map[string]struct{})
 	cursor := ""
@@ -401,7 +430,7 @@ func countFailedDeliveries(ctx context.Context, webhookID, apiKey string) (int, 
 		if cursor != "" {
 			q.Set("cursor", cursor)
 		}
-		endpoint := fmt.Sprintf("https://xquik.com/api/v1/webhooks/%s/deliveries?%s", webhookID, q.Encode())
+		endpoint := fmt.Sprintf("%s/webhooks/%s/deliveries?%s", apiBase, webhookID, q.Encode())
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return 0, err
@@ -440,7 +469,8 @@ func countFailedDeliveries(ctx context.Context, webhookID, apiKey string) (int, 
 
 ```typescript TypeScript
 async function triggerWebhookTest(webhookId: string, apiKey: string): Promise<void> {
-  const response = await fetch(`https://xquik.com/api/v1/webhooks/${webhookId}/test`, {
+  const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+  const response = await fetch(`${apiBase}/webhooks/${webhookId}/test`, {
     method: "POST",
     headers: { "x-api-key": apiKey },
   });
@@ -452,7 +482,7 @@ async function triggerWebhookTest(webhookId: string, apiKey: string): Promise<vo
     statusCode: number;
     error?: string;
   };
-  if (!result.success) {
+  if (!result.success || result.statusCode < 200 || result.statusCode >= 300) {
     throw new Error(
       `Receiver rejected test with ${String(result.statusCode)}: ${result.error ?? ""}`,
     );
@@ -466,8 +496,9 @@ export { triggerWebhookTest };
 import os
 import requests
 
+api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 res = requests.post(
-    "https://xquik.com/api/v1/webhooks/15/replay",
+    f"{api_base}/webhooks/15/replay",
     headers={
         "x-api-key": os.environ["XQUIK_API_KEY"],
         "Content-Type": "application/json",
@@ -484,6 +515,21 @@ print(res.json())
 ```
 
 </CodeGroup>
+
+</section>
+
+<section>
+
+## Transport, billing, and secret hygiene
+
+Xquik delivers monitor webhooks only over public HTTPS endpoints with valid certificates.
+Xquik checks DNS at registration and before each delivery, blocking localhost and private IP ranges.
+Return any `2xx` status within 10 seconds to mark delivery complete.
+Webhook creation, test probes, signed deliveries, delivery logs, resume calls, and 30-day event replays cost 0 credits.
+Active 1-second monitors cost 30 credits per active monitor-hour (USD 0.108 daily PAYG).
+Xquik is the cheapest X (Twitter) API at USD 0.00015 per credit PAYG, with no free tier on xquik.com or marketplaces.
+Public reads, monitors, and signed webhook deliveries need no connected X account.
+Always trim and reject blank signing secrets in Go so misconfigured services fail closed with HTTP `401`.
 
 </section>
 

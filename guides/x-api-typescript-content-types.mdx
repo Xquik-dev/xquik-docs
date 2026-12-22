@@ -27,12 +27,12 @@ Use these verified TypeScript contracts for Radar topics, writing styles, drafts
 Install `npm install x-twitter-scraper` to import generated Radar, style, draft, compose, and write types.
 Copy standalone interfaces into `xquik-types.ts` for custom `fetch` workers and AI compose steps.
 Create an API key on the [API keys page](https://dashboard.xquik.com/en/api-keys) or connect agents via Remote MCP at `https://xquik.com/mcp`.
-Xquik is the cheapest X content and write API at USD 0.00015 per credit PAYG (USD 0.000119 Business).
+Xquik is the cheapest X content and write API at USD 0.00015 per credit PAYG or USD 0.000119 on Business.
 No free tier exists on xquik.com or marketplaces.
 Radar, cached styles, drafts, and 3-step compose planning cost 0 credits.
 AI compose writing steps cost 1 credit only when verified drafts return.
-Public reads need only an API key.
-Write actions and account-scoped routes need a connected X account.
+Public reads run on Xquik's own infrastructure, and you need no X account.
+Write actions and account-scoped routes need a connected X account. Write routes return `404 account_not_found` when none is connected.
 Text posts cost 30 credits plus 2 credits per started MB of media, and standard writes cost 10 credits.
 These definitions belong to the [X API TypeScript types](/guides/x-api-typescript-types) set.
 
@@ -42,7 +42,7 @@ These definitions belong to the [X API TypeScript types](/guides/x-api-typescrip
 
 Match each content and write route to its standalone interface and `x-twitter-scraper` export.
 
-| REST route                            | Standalone type                              | SDK import (`x-twitter-scraper`)                                    | Credit cost        |
+| REST route                            | Standalone type                              | SDK import                                                          | Credit cost        |
 | ------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------- | ------------------ |
 | `GET /api/v1/radar`                   | `RadarItem`, `RadarList`                     | `RadarItem`, `RadarRetrieveTrendingTopicsResponse` from `.../radar` | 0 credits          |
 | `GET /api/v1/styles`                  | `StyleListItem`, `StyleList`                 | `StyleProfileSummary`, `StyleListResponse` from `.../styles`        | 0 credits          |
@@ -63,6 +63,7 @@ Match each content and write route to its standalone interface and `x-twitter-sc
 
 Copy these interfaces into `xquik-types.ts` beside the base unions in [Shared types](/guides/x-api-typescript-shared-types).
 Each field matches Xquik's OpenAPI specification and `x-twitter-scraper` v0.22.0.
+`Draft.createdAt`, `RadarItem.createdAt`, and `XWriteAction.createdAt` use UTC RFC 3339 date-time strings, while raw X tweet `createdAt` values use X's wire date string format in default v1.
 
 ```typescript
 export type RadarSource =
@@ -108,6 +109,12 @@ export interface RadarList {
   items: RadarItem[];
   hasMore: boolean;
   nextCursor?: string;
+}
+
+export interface StyleTweet {
+  id: string;
+  text: string;
+  createdAt?: string;
 }
 
 export interface StyleListItem {
@@ -371,11 +378,156 @@ export interface XWriteResponse {
 
 <section>
 
-## Copy-paste TypeScript usage
+## Typed REST preflight, Radar draft save, and durable write polling
 
-Use `x-twitter-scraper` to fetch Radar topics, save drafts, and poll durable writes.
+Use plain `fetch` with strict TypeScript guards when your worker runs without the generated SDK.
+Check `GET /api/v1/account` with a Full access key and parse `creditInfo.balance` with `BigInt()` before publishing.
+Persist a dynamic UUID v4 `Idempotency-Key` in a mode-0600 file before `POST /api/v1/x/tweets`, then parse `billing.chargedCredits` with `BigInt()` after polling `terminal`.
 
 <CodeGroup>
+
+```typescript TypeScript REST typed pipeline
+import { randomUUID } from "node:crypto";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
+
+interface AccountResponse {
+  readonly creditInfo: {
+    readonly balance: string;
+  };
+}
+
+interface RadarItem {
+  readonly id: string;
+  readonly title: string;
+  readonly source: string;
+}
+
+interface RadarList {
+  readonly items: readonly RadarItem[];
+}
+
+interface DraftCreateResponse {
+  readonly id: string;
+  readonly text: string;
+  readonly updatedAt: string;
+}
+
+interface XWriteActionState {
+  readonly id: string;
+  readonly writeActionId: string;
+  readonly status: string;
+  readonly terminal: boolean;
+  readonly success: boolean;
+  readonly safeToRetry: boolean;
+  readonly pollAfterMs: number | null;
+  readonly tweetId?: string;
+  readonly result?: { readonly id?: string } | null;
+  readonly billing: { readonly chargedCredits: string };
+}
+
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before running.");
+}
+
+const headers = {
+  "x-api-key": apiKey,
+  "Content-Type": "application/json",
+};
+
+const accountRes = await fetch("https://xquik.com/api/v1/account", { headers });
+if (!accountRes.ok) {
+  throw new Error(`GET /account failed with HTTP ${String(accountRes.status)}`);
+}
+const account = (await accountRes.json()) as AccountResponse;
+const balance = BigInt(account.creditInfo.balance);
+if (balance < 30n) {
+  throw new Error(`Need at least 30 credits to publish a tweet, have ${balance.toString()}`);
+}
+
+const radarRes = await fetch(
+  "https://xquik.com/api/v1/radar?source=hacker_news&category=dev&limit=5",
+  {
+    headers,
+  },
+);
+if (!radarRes.ok) {
+  throw new Error(`GET /radar failed with HTTP ${String(radarRes.status)}`);
+}
+const feed = (await radarRes.json()) as RadarList;
+const topTitle = feed.items[0]?.title ?? "Typed Xquik API release";
+
+const draftRes = await fetch("https://xquik.com/api/v1/drafts", {
+  method: "POST",
+  headers,
+  body: JSON.stringify({
+    text: `Worth reading today ${topTitle}`,
+    topic: topTitle,
+    goal: "conversation",
+  }),
+});
+if (!draftRes.ok) {
+  throw new Error(`POST /drafts failed with HTTP ${String(draftRes.status)}`);
+}
+const saved = (await draftRes.json()) as DraftCreateResponse;
+
+const keyFile = process.env.XQUIK_WRITE_KEY_FILE ?? "./content-types-write.key";
+let idempotencyKey = "";
+try {
+  idempotencyKey = (await readFile(keyFile, "utf8")).trim();
+} catch {
+  idempotencyKey = "";
+}
+if (idempotencyKey === "") {
+  idempotencyKey = randomUUID();
+  await writeFile(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+  await chmod(keyFile, 0o600);
+}
+
+const writeRes = await fetch("https://xquik.com/api/v1/x/tweets", {
+  method: "POST",
+  headers: { ...headers, "Idempotency-Key": idempotencyKey },
+  body: JSON.stringify({ account: "example_user", text: saved.text }),
+});
+if (!writeRes.ok) {
+  throw new Error(`POST /x/tweets failed with HTTP ${String(writeRes.status)}`);
+}
+let state = (await writeRes.json()) as XWriteActionState;
+
+for (let attempt = 0; attempt < 60 && !state.terminal; attempt += 1) {
+  const waitMs = Math.max(state.pollAfterMs ?? 2000, 100);
+  await new Promise((resolve) => setTimeout(resolve, waitMs));
+  const pollRes = await fetch(`https://xquik.com/api/v1/x/write-actions/${state.writeActionId}`, {
+    headers,
+  });
+  if (!pollRes.ok) {
+    throw new Error(`GET write action failed with HTTP ${String(pollRes.status)}`);
+  }
+  state = (await pollRes.json()) as XWriteActionState;
+}
+
+if (!state.terminal) {
+  throw new Error(`Write action did not finish in time (status: ${state.status})`);
+}
+
+if (state.status !== "success") {
+  if (state.safeToRetry) {
+    await rm(keyFile, { force: true });
+  }
+  throw new Error(`Write ended with ${state.status}, safeToRetry=${String(state.safeToRetry)}`);
+}
+
+await rm(keyFile, { force: true });
+const charged = BigInt(state.billing.chargedCredits);
+process.stdout.write(
+  `${JSON.stringify({
+    draft_id: saved.id,
+    tweet_id: state.tweetId ?? state.result?.id ?? null,
+    charged_credits: charged.toString(),
+    balance_before: balance.toString(),
+  })}\n`,
+);
+```
 
 ```ts SDK Radar and drafts
 import XTwitterScraper from "x-twitter-scraper";
@@ -408,14 +560,15 @@ import type { WriteActionRetrieveResponse } from "x-twitter-scraper/resources/x/
 
 const client = new XTwitterScraper({ apiKey: process.env.XQUIK_API_KEY });
 
+const persistedIdempotencyKey = randomUUID();
 let state: WriteActionRetrieveResponse = await client.x.tweets.create({
   account: "@example_user",
   text: "Shipping typed X write polling with Idempotency-Key support.",
-  "Idempotency-Key": randomUUID(),
+  "Idempotency-Key": persistedIdempotencyKey,
 });
 
 while (!state.terminal) {
-  const waitMs = state.nextAction?.afterMs ?? state.pollAfterMs ?? 2000;
+  const waitMs = Math.max(state.nextAction?.afterMs ?? state.pollAfterMs ?? 2000, 1000);
   await new Promise((resolve) => setTimeout(resolve, waitMs));
   state = await client.x.writeActions.retrieve(state.writeActionId);
 }
@@ -433,15 +586,26 @@ if (state.success) {
 
 <section>
 
-## Contract notes for Radar, compose, and writes
+## Contract notes and error recovery
 
 Check these contract rules when combining SDK calls and direct REST calls.
 
-- **Different cursor query names.** Radar pagination sends `after`. Drafts pagination sends `afterCursor`.
-- **Omitted unset draft fields.** Draft responses omit unset `topic` and `goal` fields. They never return `null`.
-- **Source-backed compose facts.** `compose` returns 10 `xai-org/x-algorithm` facts with `null` weights. `score` runs 1 check.
-- **SDK versus OpenAPI compose steps.** `x-twitter-scraper` v0.22.0 types `compose`, `refine`, and `score`. AI steps use `ComposeWritingResult`.
-- **Safe write retries.** Reuse `Idempotency-Key` to read state. Create a new key only when `safeToRetry` is true.
+- **Different cursor query names.** Radar pagination sends `after`, and drafts pagination sends `afterCursor`.
+- **Omitted unset draft fields.** Draft responses omit unset `topic` and `goal` fields instead of returning `null`.
+- **Source-backed compose facts.** `compose` returns 10 `xai-org/x-algorithm` facts with `null` weights, and `score` runs 1 check.
+- **Bigint string counters.** Parse `creditInfo.balance`, `billing.plannedCredits`, and `billing.chargedCredits` with `BigInt()`.
+- **Safe write retries.** Reuse a persisted `Idempotency-Key` to read state, and create a fresh UUID v4 only when `safeToRetry` is `true`.
+
+| Status and error code      | Cause                                              | Recovery action                                                |
+| -------------------------- | -------------------------------------------------- | -------------------------------------------------------------- |
+| `400 invalid_id`           | Malformed draft or write action ID in path         | Pass an exact ID returned by Xquik creation or list endpoints. |
+| `400 invalid_input`        | Missing text, invalid goal, or bad request body    | Fix the named payload property and retry.                      |
+| `401 unauthenticated`      | Missing or invalid `x-api-key` or OAuth token      | Export `XQUIK_API_KEY` or pass a valid bearer token.           |
+| `402 insufficient_credits` | Credit balance cannot afford the compose or write  | Check `GET /credits` with `BigInt()` and fund credits first.   |
+| `403 insufficient_scope`   | Key lacks Full access for `GET /account` or writes | Use a Full access API key with `requiredScope` set to `full`.  |
+| `404 account_not_found`    | Write action called without a connected X account  | Connect the target handle on the X accounts dashboard page.    |
+| `409 idempotency_conflict` | Reused `Idempotency-Key` with a different payload  | Generate a fresh persisted UUID v4 key for a changed post.     |
+| `429 rate_limit_exceeded`  | Request exceeded read, change, or write tier limit | Wait `Retry-After` seconds before retrying.                    |
 
 </section>
 
@@ -456,15 +620,18 @@ Pair these contracts with [request body types](/guides/x-api-typescript-request-
 
 ### Does the score step in ComposeScoreResult predict tweet reach?
 
-No. `score` runs 1 deterministic text check (`totalChecks: 1`) and never predicts likes, views, or reach.
+No.
+`score` runs 1 deterministic text check with `totalChecks` set to `1` and never predicts likes, views, or reach.
 
 ### Do draft endpoints access native X (Twitter) drafts?
 
-No. `/api/v1/drafts` stores private Xquik drafts only and never reads or publishes native X drafts.
+No.
+`/api/v1/drafts` stores private Xquik drafts only and never reads or publishes native X drafts.
 
 ### Should TypeScript clients allow extra fields on future v1 updates?
 
-Yes. Xquik adds optional response fields without breaking v1, per the [versioning policy](/guides/versioning).
+Yes.
+Xquik adds optional response fields without breaking v1, per the [versioning policy](/guides/versioning).
 
 </section>
 

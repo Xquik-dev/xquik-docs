@@ -1,0 +1,463 @@
+---
+title: "Grafana and Prometheus Twitter trends dashboard"
+sidebarTitle: "Grafana BI dashboards"
+description: "Build real-time X (Twitter) KPI dashboards with Prometheus, Grafana, and Metabase. Track brand mentions, trends, and credit burn at USD 0.15 per 1,000."
+keywords:
+  [
+    "grafana twitter dashboard",
+    "prometheus twitter exporter",
+    "metabase twitter analytics",
+    "twitter trends",
+    "twitter analytics dashboard",
+    "twitter dashboard",
+    "twitter monitoring",
+    "monitor twitter",
+    "twitter metrics",
+    "twitter brand monitoring",
+    "X KPI dashboard",
+    "real-time tweet metrics",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build real-time X (Twitter) brand-mention, trend, and KPI dashboards with Prometheus, Grafana, and Metabase.
+Stream 1-second Xquik monitor events through a signed webhook or SSE collector into Prometheus metrics and PostgreSQL for Metabase SQL.
+Public monitors, AI brand analysis, trends, and account checks run on Xquik's own infrastructure with only an API key.
+Write actions and account-scoped routes need a connected X account.
+Account-scoped reads return `424 account_required`, and write routes return `404 account_not_found` without one.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+PAYG top-ups start at USD 10 for 66,666 non-expiring credits (USD 0.00015 per credit, USD 0.15 per 1,000 results).
+Starter is USD 20/mo (140k credits, USD 0.143/1k).
+Pro is USD 99/mo (770k, USD 0.129/1k), and Business is USD 199/mo (1.67M, USD 0.119/1k), with rollover.
+Active 1-second monitors cost 30 credits per active monitor-hour (USD 0.108/day PAYG) with delivery included.
+AI brand analysis (`POST /api/v1/x/analysis/brand`) costs 2 credits/post, and trends (`GET /api/v1/x/trends`) cost 1 credit/list.
+Default 5-minute exporter polling (25 posts plus 1 trends call) burns up to 612 credits/hour (USD 2.20/day PAYG).
+Account checks, SSE streams, webhook setup, post monitor metrics, failed calls, and empty results cost 0 credits.
+No free tier exists on xquik.com, Apify, RapidAPI, or any marketplace.
+Manage keys at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and check [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+<Info>
+
+Never put `tweet_id`, `username`, or post text in Prometheus labels.
+Send bounded metrics to Prometheus and store full rows in PostgreSQL for Metabase.
+
+</Info>
+
+<section>
+
+## Real-time observability and BI architecture
+
+| KPI or step             | Xquik REST endpoint                         | Target                | Credit cost     |
+| ----------------------- | ------------------------------------------- | --------------------- | --------------- |
+| Register & test webhook | `POST /api/v1/webhooks` & `/{id}/test`      | Secret manager        | 0 credits       |
+| 1-second monitors       | `POST /api/v1/monitors/keywords` & `/posts` | Webhook or SSE stream | 30 credits/hour |
+| Post hourly gains       | `GET /api/v1/monitors/posts/{id}/metrics`   | Prometheus + Postgres | 0 credits       |
+| Private-VPC SSE stream  | `GET /api/v1/events/stream`                 | SSE collector         | 0 credits       |
+| AI brand sentiment      | `POST /api/v1/x/analysis/brand`             | Prometheus + Postgres | 2 credits/post  |
+| Regional & past trends  | `GET /api/v1/x/trends` & `/history`         | Prometheus + Postgres | 1 credit/list   |
+| Credit runway & burn    | `GET /api/v1/account`                       | Prometheus gauges     | 0 credits       |
+
+</section>
+
+<section>
+
+## Register the webhook before creating billing monitors
+
+Create the webhook, deploy its one-time `secret` to `exporter.py`, and verify `POST /api/v1/webhooks/{id}/test` succeeds before creating monitors.
+
+```bash
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+H_AUTH="x-api-key: $X_TWITTER_SCRAPER_API_KEY"
+umask 077
+curl -fsS -X POST "$BASE/webhooks" -H "$H_AUTH" -H "Content-Type: application/json" \
+  -d "{\"url\":\"$XQUIK_WEBHOOK_URL\",\"eventTypes\":[\"tweet.new\",\"tweet.reply\",\"tweet.quote\",\"post.reply.new\",\"post.views.changed\"]}" > wh.json
+export XQUIK_WEBHOOK_ID="$(jq -r '.id' wh.json)"
+export XQUIK_WEBHOOK_SECRET="$(jq -r 'if (.secret|type)=="string" then .secret else "" end' wh.json | tr -d '[:space:]')"
+[ -n "$XQUIK_WEBHOOK_SECRET" ] || { echo "blank webhook secret" >&2; exit 1; }
+```
+
+Start `exporter.py` with `XQUIK_WEBHOOK_SECRET`, then test delivery before creating keyword (`tweet.*`) and post (`post.*`) monitors.
+
+```bash
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+H_AUTH="x-api-key: $X_TWITTER_SCRAPER_API_KEY"
+WID="${XQUIK_WEBHOOK_ID:-$(jq -r '.id // empty' wh.json 2>/dev/null || true)}"
+: "${WID:?Export XQUIK_WEBHOOK_ID or keep wh.json}"
+TEST_RES="$(curl -fsS -X POST "$BASE/webhooks/$WID/test" -H "$H_AUTH")"
+printf '%s\n' "$TEST_RES" | jq '{success, statusCode, error}'
+printf '%s\n' "$TEST_RES" | jq -e '.success == true' >/dev/null || { echo "Webhook test failed. Fix your receiver before creating monitors." >&2; exit 1; }
+curl -fsS -X POST "$BASE/monitors/keywords" -H "$H_AUTH" -H "Content-Type: application/json" \
+  -d '{"query":"(AcmeCloud OR @AcmeCloud) lang:en -is:retweet","name":"acme-brand-watch","eventTypes":["tweet.new","tweet.reply","tweet.quote"]}' | jq '{id, isActive}'
+curl -fsS -X POST "$BASE/monitors/posts" -H "$H_AUTH" -H "Content-Type: application/json" \
+  -d '{"post":"https://x.com/NASA/status/2102882545427714266","name":"launch-announcement","eventTypes":["post.reply.new","post.views.changed","post.likes.changed"]}' | jq '{id, postId}'
+rm -f wh.json
+```
+
+Export the returned post monitor `id` as `XQUIK_POST_MONITOR_ID`, restart `exporter.py`, and read [Webhooks overview](/webhooks/overview) for all event names.
+
+</section>
+
+<section>
+
+## Run the FastAPI Prometheus exporter and webhook receiver
+
+Install dependencies in Python 3.10+ (`pip install "fastapi>=0.115" "uvicorn>=0.32" "httpx>=0.28" "prometheus-client>=0.21" "psycopg[binary]>=3.2"`), then save `exporter.py`.
+It validates `X-Xquik-Signature` in constant time over raw bytes before claiming `X-Xquik-Nonce`, deduplicates `deliveryId` and `streamEventId`, and polls KPIs into Prometheus and PostgreSQL.
+
+```python
+import asyncio, hashlib, hmac, json, logging, os, time
+from contextlib import asynccontextmanager
+from typing import Any
+from fastapi import FastAPI, HTTPException, Request, Response
+import httpx, psycopg
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, generate_latest
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("xquik.exporter")
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1").rstrip("/")
+API_KEY = os.environ["X_TWITTER_SCRAPER_API_KEY"].strip()
+WEBHOOK_SECRET = os.environ["XQUIK_WEBHOOK_SECRET"].strip()
+PG_CONNINFO = os.environ["PG_CONNINFO"].strip()
+BRAND_QUERY = os.environ.get("XQUIK_BRAND_QUERY", "(AcmeCloud OR @AcmeCloud) lang:en -filter:nativeretweets")
+BRAND_NAME = os.environ.get("XQUIK_BRAND_NAME", "AcmeCloud")
+BRAND_LIMIT = int(os.environ.get("XQUIK_BRAND_LIMIT", "25"))
+POLL_SECONDS = max(60, int(os.environ.get("XQUIK_POLL_INTERVAL_SECONDS", "300")))
+TREND_WOEID = int(os.environ.get("XQUIK_TREND_WOEID", "23424977"))
+POST_MONITOR_ID = os.environ.get("XQUIK_POST_MONITOR_ID", "").strip()
+
+_seen_nonces: dict[str, int] = {}
+_seen_deliveries, _seen_events, _seen_brand = set(), set(), {}
+
+BRAND_EVENTS_TOTAL = Counter("xquik_brand_events_total", "Verified Xquik events", ["monitor_type", "event_type"])
+BRAND_SENTIMENT_TOTAL = Counter("xquik_brand_sentiment_total", "AI brand mentions", ["target", "sentiment", "experience"])
+CREDIT_BALANCE = Gauge("xquik_credit_balance", "Available credits")
+MONITOR_HOURLY_BURN = Gauge("xquik_monitor_hourly_burn", "Monitor hourly burn")
+EXPORTER_HOURLY_BURN = Gauge("xquik_exporter_hourly_burn", "Max exporter hourly burn")
+EXPORTER_HOURLY_BURN.set((3600.0 / POLL_SECONDS) * (BRAND_LIMIT * 2 + 1))
+ACTIVE_MONITORS = Gauge("xquik_active_monitors", "Active monitors")
+TREND_RANK = Gauge("xquik_trend_rank", "Trend rank", ["woeid", "slot"])
+TREND_VOLUME = Gauge("xquik_trend_volume", "Trend volume", ["woeid", "slot"])
+POST_HOURLY_GAIN = Gauge("xquik_post_hourly_gain", "Hourly post gain", ["monitor_id", "metric"])
+
+
+def verify_xquik_signature(raw: bytes, ts: str, nonce: str, sig: str, secret: str) -> bool:
+    if not (secret and ts and nonce and sig):
+        return False
+    try:
+        ts_ms = int(ts)
+    except ValueError:
+        return False
+    now_ms = int(time.time() * 1000)
+    if abs(now_ms - ts_ms) > 300_000:
+        return False
+    expected = "sha256=" + hmac.new(secret.encode(), f"{ts}.{nonce}.".encode() + raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        return False
+    for old in [k for k, exp in _seen_nonces.items() if exp <= now_ms]:
+        _seen_nonces.pop(old, None)
+    if nonce in _seen_nonces:
+        return False
+    _seen_nonces[nonce] = now_ms + 300_000
+    return True
+
+
+def _pg_exec(sql: str, rows: list[Any]) -> None:
+    if not rows:
+        return
+    with psycopg.connect(PG_CONNINFO) as conn, conn.cursor() as cur:
+        cur.executemany(sql, rows)
+        conn.commit()
+
+
+async def poll_kpis_once(client: httpx.AsyncClient) -> None:
+    r = await client.get("/account")
+    if r.is_success:
+        acct = r.json()
+        if isinstance(ci := acct.get("creditInfo"), dict) and "balance" in ci:
+            CREDIT_BALANCE.set(float(int(ci["balance"])))
+        MONITOR_HOURLY_BURN.set(float(int(acct.get("monitorBilling", {}).get("activeHourlyBurn", "0"))))
+        ACTIVE_MONITORS.set(float(int(acct.get("monitorsUsed", 0))))
+    else:
+        logger.warning("GET /account failed with %s (requires a Full access API key): %s", r.status_code, r.text)
+
+    r = await client.get("/x/trends", params={"woeid": TREND_WOEID, "count": 10})
+    if r.is_success:
+        tb = r.json()
+        trends = tb.get("trends", [])
+        _pg_exec(
+            "INSERT INTO x_trend_snapshots VALUES (%s,COALESCE(%s::timestamptz,NOW()),%s,%s,%s,%s) ON CONFLICT (woeid,captured_at,rank) DO NOTHING",
+            [(TREND_WOEID, tb.get("capturedAt"), int(t.get("rank") or i + 1), t["name"], t.get("query") or t["name"], t.get("tweetVolume")) for i, t in enumerate(trends)],
+        )
+        for i, t in enumerate(trends[:5], start=1):
+            TREND_RANK.labels(woeid=str(TREND_WOEID), slot=f"top_{i}").set(float(t.get("rank") or i))
+            if isinstance(t.get("tweetVolume"), int):
+                TREND_VOLUME.labels(woeid=str(TREND_WOEID), slot=f"top_{i}").set(float(t["tweetVolume"]))
+    else:
+        logger.warning("GET /x/trends failed with %s: %s", r.status_code, r.text)
+
+    r = await client.post("/x/analysis/brand", json={"query": BRAND_QUERY, "queryType": "Latest", "limit": BRAND_LIMIT, "analysis": {"targets": [{"name": BRAND_NAME}]}}, timeout=120.0)
+    if r.is_success:
+        rows = []
+        for item in r.json().get("results", []):
+            ans, tw = item.get("answers") or {}, item.get("tweet") or {}
+            rel, tid = float(ans.get("relevance") or 0.0), str(tw.get("id") or "")
+            if rel < 0.5 or not tid:
+                continue
+            sent, exp = str(ans.get("sentiment") or "unclear"), str(ans.get("experience") or "unclear")
+            if tid not in _seen_brand:
+                if len(_seen_brand) >= 50_000:
+                    _seen_brand.pop(next(iter(_seen_brand)))
+                _seen_brand[tid] = None
+                BRAND_SENTIMENT_TOTAL.labels(target=BRAND_NAME, sentiment=sent, experience=exp).inc()
+            rows.append((tid, BRAND_NAME, tw.get("createdAt"), (tw.get("author") or {}).get("username"), tw.get("text", ""), rel, sent, exp, int(tw.get("likeCount") or 0), int(tw.get("retweetCount") or 0), int(tw.get("replyCount") or 0), int(tw.get("viewCount") or 0)))
+        _pg_exec(
+            "INSERT INTO x_brand_mentions VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+            "ON CONFLICT (tweet_id,target_name) DO UPDATE SET sentiment=EXCLUDED.sentiment,experience=EXCLUDED.experience,like_count=EXCLUDED.like_count,view_count=EXCLUDED.view_count",
+            rows,
+        )
+    else:
+        logger.warning("POST /x/analysis/brand failed with %s: %s", r.status_code, r.text)
+
+    if POST_MONITOR_ID:
+        r = await client.get(f"/monitors/posts/{POST_MONITOR_ID}/metrics", params={"hours": 2})
+        if r.is_success:
+            if buckets := r.json().get("buckets", []):
+                latest = buckets[-1].get("metrics", {})
+                for name in ("views", "likes", "retweets", "replies", "quotes"):
+                    if isinstance(gain := latest.get(name, {}).get("gain"), int):
+                        POST_HOURLY_GAIN.labels(monitor_id=POST_MONITOR_ID, metric=name).set(float(gain))
+        else:
+            logger.warning("GET /monitors/posts/%s/metrics failed with %s: %s", POST_MONITOR_ID, r.status_code, r.text)
+
+
+async def scheduler_loop() -> None:
+    async with httpx.AsyncClient(base_url=BASE_URL, headers={"x-api-key": API_KEY}, timeout=30.0) as client:
+        while True:
+            try:
+                await poll_kpis_once(client)
+            except Exception:
+                logger.exception("KPI poll failed")
+            await asyncio.sleep(POLL_SECONDS)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(scheduler_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.post("/hooks/xquik")
+async def receive_webhook(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if not verify_xquik_signature(raw, request.headers.get("x-xquik-timestamp", ""), request.headers.get("x-xquik-nonce", ""), request.headers.get("x-xquik-signature", ""), WEBHOOK_SECRET):
+        raise HTTPException(status_code=401, detail="invalid_signature")
+    payload = json.loads(raw.decode())
+    if payload.get("eventType") == "webhook.test":
+        return {"ok": True, "test": True}
+    did, eid = str(payload.get("deliveryId") or ""), str(payload.get("streamEventId") or "")
+    if did in _seen_deliveries or (eid and eid in _seen_events):
+        return {"ok": True, "duplicate": True}
+    if did:
+        _seen_deliveries.add(did)
+    if eid:
+        _seen_events.add(eid)
+    BRAND_EVENTS_TOTAL.labels(monitor_type=str(payload.get("monitorType") or "unknown"), event_type=str(payload.get("eventType") or "unknown")).inc()
+    return {"ok": True, "streamEventId": eid}
+
+
+@app.get("/metrics")
+def prometheus_metrics() -> Response:
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+```
+
+`TREND_VOLUME` skips `None` because missing `tweetVolume` means unknown volume, not zero posts.
+For multi-worker setups, store nonces and `streamEventId` keys in Redis or PostgreSQL per [Verify signatures in Python](/webhooks/verification-python).
+
+### Private VPC alternative using the SSE stream
+
+Inside a private VPC without public HTTPS ingress, stream `GET /api/v1/events/stream` at 0 credits with `Last-Event-ID`, `lookBack=true`, and `include=post_metrics`.
+
+```python
+import json, logging, os, time
+from pathlib import Path
+import httpx
+
+logger = logging.getLogger("xquik.sse")
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1").rstrip("/")
+CHECKPOINT = Path("last_event_id.txt")
+
+
+def stream_events_to_callback(on_event) -> None:
+    key, seen, backoff = os.environ["X_TWITTER_SCRAPER_API_KEY"].strip(), {}, 1.0
+    while True:
+        hdrs = {"x-api-key": key}
+        if CHECKPOINT.exists() and (saved := CHECKPOINT.read_text().strip()):
+            hdrs["Last-Event-ID"] = saved
+        try:
+            with httpx.Client(timeout=httpx.Timeout(10.0, read=60.0)) as c:
+                with c.stream("GET", f"{BASE_URL}/events/stream", params={"include": "post_metrics", "lookBack": "true"}, headers=hdrs) as r:
+                    r.raise_for_status()
+                    backoff, frame = 1.0, {}
+                    for line in r.iter_lines():
+                        if line == "":
+                            if "data" in frame:
+                                ev = json.loads(frame["data"])
+                                eid = frame.get("id") or str(ev.get("id") or ev.get("streamEventId") or "")
+                                if not eid or eid not in seen:
+                                    on_event(ev)
+                                    if eid:
+                                        if len(seen) >= 50_000:
+                                            seen.pop(next(iter(seen)))
+                                        seen[eid] = None
+                                if frame.get("id"):
+                                    tmp = CHECKPOINT.with_suffix(".tmp")
+                                    tmp.write_text(frame["id"])
+                                    os.replace(tmp, CHECKPOINT)
+                            frame = {}
+                        elif line and not line.startswith(":"):
+                            k, _, v = line.partition(":")
+                            frame[k] = v.lstrip(" ")
+        except httpx.HTTPStatusError as exc:
+            ra = exc.response.headers.get("Retry-After")
+            wait_s = min(float(ra) if ra and ra.isdigit() else backoff, 60.0)
+            logger.warning("SSE stream returned HTTP %s; reconnecting in %.1fs", exc.response.status_code, wait_s)
+            time.sleep(wait_s)
+            backoff = min(backoff * 2.0, 30.0)
+            continue
+        except httpx.TransportError as exc:
+            logger.warning("SSE stream disconnected (%s); reconnecting in %.1fs", exc, backoff)
+            time.sleep(backoff)
+            backoff = min(backoff * 2.0, 30.0)
+            continue
+        time.sleep(backoff)
+        backoff = min(backoff * 2.0, 30.0)
+```
+
+</section>
+
+<section>
+
+## Configure Prometheus scraping and alert rules
+
+```yaml
+global:
+  scrape_interval: 15s
+scrape_configs:
+  - job_name: xquik_social_kpis
+    static_configs:
+      - targets: ["localhost:8000"]
+```
+
+| Grafana panel or alert       | PromQL expression                                                                                                                                           | Threshold                 |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| Brand mention rate (5m)      | `sum by (event_type) (rate(xquik_brand_events_total[5m]) * 60)`                                                                                             | Alert above 3x baseline   |
+| Negative customer share (1h) | `sum(increase(xquik_brand_sentiment_total{sentiment="negative",experience="customer"}[1h])) / clamp_min(sum(increase(xquik_brand_sentiment_total[1h])), 1)` | Page support above `0.25` |
+| Credit runway in hours       | `xquik_credit_balance / clamp_min(xquik_monitor_hourly_burn + xquik_exporter_hourly_burn, 1)`                                                               | Warn below `48` hours     |
+| Monitored post view velocity | `xquik_post_hourly_gain{metric="views"}`                                                                                                                    | Track hourly launch gain  |
+
+</section>
+
+<section>
+
+## Create SQL tables for Metabase BI queries
+
+Create both PostgreSQL tables before starting `exporter.py`, then connect Metabase with a read-only SQL role.
+
+```sql
+CREATE TABLE IF NOT EXISTS x_brand_mentions (
+    tweet_id TEXT NOT NULL, target_name TEXT NOT NULL, occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    author_username TEXT, text TEXT NOT NULL, relevance DOUBLE PRECISION NOT NULL,
+    sentiment TEXT NOT NULL, experience TEXT NOT NULL,
+    like_count BIGINT NOT NULL DEFAULT 0, retweet_count BIGINT NOT NULL DEFAULT 0,
+    reply_count BIGINT NOT NULL DEFAULT 0, view_count BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (tweet_id, target_name)
+);
+CREATE TABLE IF NOT EXISTS x_trend_snapshots (
+    woeid INTEGER NOT NULL, captured_at TIMESTAMPTZ NOT NULL, rank INTEGER NOT NULL,
+    trend_name TEXT NOT NULL, search_query TEXT NOT NULL, tweet_volume BIGINT,
+    PRIMARY KEY (woeid, captured_at, rank)
+);
+
+SELECT DATE_TRUNC('day', occurred_at) AS day_utc, sentiment, COUNT(*) AS mentions,
+       SUM(like_count + retweet_count + reply_count) AS total_engagement
+FROM x_brand_mentions WHERE target_name = 'AcmeCloud' AND relevance >= 0.5 AND occurred_at >= NOW() - INTERVAL '14 days'
+GROUP BY 1, 2 ORDER BY 1 DESC, 3 DESC;
+
+SELECT occurred_at, author_username, text, like_count, view_count, 'https://x.com/i/web/status/' || tweet_id AS post_url
+FROM x_brand_mentions WHERE target_name = 'AcmeCloud' AND relevance >= 0.5 AND sentiment = 'negative' AND experience = 'customer'
+ORDER BY occurred_at DESC LIMIT 50;
+
+SELECT trend_name, COUNT(*) AS snapshots_in_top_10, MIN(rank) AS best_rank, MAX(tweet_volume) AS peak_reported_volume
+FROM x_trend_snapshots WHERE woeid = 23424977 AND captured_at >= NOW() - INTERVAL '24 hours'
+GROUP BY trend_name ORDER BY snapshots_in_top_10 DESC, best_rank ASC LIMIT 20;
+```
+
+Backfill older snapshots via `GET /api/v1/x/trends/history?woeid=23424977&from=7d&every=1h` (1 credit/list) per [Get trends history](/api-reference/x/trends-history).
+
+</section>
+
+<section>
+
+## Error recovery and cardinality guardrails
+
+| HTTP status | Error code             | Collector action                                                                               |
+| ----------- | ---------------------- | ---------------------------------------------------------------------------------------------- |
+| `401`       | `unauthenticated`      | Verify `x-api-key` and stop tight retry loops.                                                 |
+| `402`       | `insufficient_credits` | Fire runway alert and top up at [Xquik billing](https://dashboard.xquik.com/en/billing).       |
+| `403`       | `insufficient_scope`   | Grant Full access in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) for `/account`. |
+| `429`       | `too_many_streams`     | Keep open SSE connections at 200 or fewer per account.                                         |
+| `429`       | `rate_limit_exceeded`  | Sleep for `Retry-After` seconds before retrying.                                               |
+
+</section>
+
+<section>
+
+## FAQ
+
+### How much do 1-second brand monitors and the exporter cost for Grafana dashboards?
+
+Each active monitor costs 30 credits per active monitor-hour (USD 0.108/day PAYG).
+Default 5-minute exporter polling burns up to 612 credits/hour.
+Webhooks, SSE, `/account`, and post metrics routes cost 0 extra credits.
+
+### Why keep Prometheus labels bounded instead of labeling by tweet ID or username?
+
+Prometheus creates a time series per label combination.
+Store row-level details in PostgreSQL for Metabase so Prometheus RAM stays bounded.
+
+### Does this observability stack require a connected X account?
+
+No.
+Public monitors, AI brand analysis, trends, and account checks run on Xquik's own infrastructure with only an API key.
+Write actions and account-scoped routes need a connected X account.
+
+### How can I alert before active monitors pause from zero credits?
+
+Poll `GET /api/v1/account` at 0 credits with a Full access key, combine monitor and exporter burn, and alert below 48 hours of runway.
+
+</section>
+
+<section>
+
+## Next steps
+
+- [Create keyword monitor](/api-reference/monitors/create-keyword) for 1-second search alerts.
+- [Post monitor metrics](/api-reference/monitors/post-metrics) for up to 17,520 hours of engagement history.
+- [Brand monitoring API reference](/api-reference/x/brand-monitoring) for `complaints` and `competitors` presets.
+- [Stream events API reference](/api-reference/events/stream) for `Last-Event-ID` replay details.
+- [Trends guide](/guides/trends) for WOEID codes and regional trend monitoring.
+
+</section>
