@@ -29,8 +29,9 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 DELETE https://xquik.com/api/v1/monitors/posts/{id}
 ```
 
-Delete a post monitor only when you no longer need its events or metrics. Pause
-it instead when you might resume.
+Stop an X (Twitter) post monitor and queue permanent removal of its stored events and hourly metric history.
+Hourly credit billing stops immediately when Xquik accepts the delete request.
+Pause the monitor instead if you plan to resume tracking the same tweet later.
 
 <Callout icon="circle-check" color="#16a34a">
 
@@ -41,59 +42,151 @@ it instead when you might resume.
 <CodeGroup>
 
 ```bash cURL
-curl -X DELETE https://xquik.com/api/v1/monitors/posts/31 \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+MONITOR_ID="31"
+curl -fsS -D - -X DELETE "https://xquik.com/api/v1/monitors/posts/${MONITOR_ID}" \
+  -H "x-api-key: xq_YOUR_KEY_HERE"
+
+while true; do
+  STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+    "https://xquik.com/api/v1/monitors/posts/${MONITOR_ID}" \
+    -H "x-api-key: xq_YOUR_KEY_HERE")
+  if [ "$STATUS" = "404" ]; then
+    echo "Deleted post monitor ${MONITOR_ID}"
+    break
+  fi
+  sleep 1
+done
 ```
 
-```javascript Node.js
+```typescript TypeScript
+interface DeletePostMonitorResponse {
+  deletionStatus: "deleting";
+  statusUrl: string;
+  success: true;
+}
+
 const monitorId = "31";
-const response = await fetch(`https://xquik.com/api/v1/monitors/posts/${monitorId}`, {
-  method: "DELETE",
-  headers: { "x-api-key": "xq_YOUR_KEY_HERE" },
-});
-const result = await response.json();
-const receipt = {
-  post_monitor_id: monitorId,
-  success: result.success === true,
-  verify_endpoint: result.statusUrl,
-};
-process.stdout.write(`${JSON.stringify(receipt)}\n`);
+const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "xq_YOUR_KEY_HERE" };
+
+const deleteResponse = await fetch(
+  `https://xquik.com/api/v1/monitors/posts/${encodeURIComponent(monitorId)}`,
+  {
+    method: "DELETE",
+    headers,
+    signal: AbortSignal.timeout(30_000),
+  },
+);
+const deleteBody = await deleteResponse.json();
+if (!deleteResponse.ok) {
+  throw new Error(`${deleteResponse.status} ${deleteBody.error} ${deleteBody.message}`);
+}
+
+const accepted = deleteBody as DeletePostMonitorResponse;
+let waitSeconds = Math.max(1, Number(deleteResponse.headers.get("retry-after") ?? "1"));
+
+for (let attempt = 0; attempt < 60; attempt += 1) {
+  await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+  const check = await fetch(`https://xquik.com${accepted.statusUrl}`, {
+    headers,
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (check.status === 404) {
+    process.stdout.write(`${JSON.stringify({ post_monitor_id: monitorId, deleted: true })}\n`);
+    break;
+  }
+  if (!check.ok) {
+    const err = await check.json();
+    throw new Error(`${check.status} ${err.error} ${err.message}`);
+  }
+  waitSeconds = Math.max(1, Number(check.headers.get("retry-after") ?? "1"));
+}
 ```
 
 ```python Python
 import json
+import os
+import time
 import requests
 
 monitor_id = "31"
-response = requests.delete(
+headers = {"x-api-key": os.environ.get("XQUIK_API_KEY", "xq_YOUR_KEY_HERE")}
+
+delete_response = requests.delete(
     f"https://xquik.com/api/v1/monitors/posts/{monitor_id}",
-    headers={"x-api-key": "xq_YOUR_KEY_HERE"},
+    headers=headers,
+    timeout=30,
 )
-result = response.json()
-receipt = {
-    "post_monitor_id": monitor_id,
-    "success": result["success"] is True,
-    "verify_endpoint": result["statusUrl"],
-}
-print(json.dumps(receipt))
+delete_body = delete_response.json()
+if not delete_response.ok:
+    raise RuntimeError(
+        f"{delete_response.status_code} {delete_body.get('error')} {delete_body.get('message')}"
+    )
+
+status_url = f"https://xquik.com{delete_body['statusUrl']}"
+wait_seconds = max(1, int(delete_response.headers.get("Retry-After", "1")))
+
+for _ in range(60):
+    time.sleep(wait_seconds)
+    check = requests.get(status_url, headers=headers, timeout=30)
+    if check.status_code == 404:
+        print(json.dumps({"post_monitor_id": monitor_id, "deleted": True}))
+        break
+    if not check.ok:
+        err = check.json()
+        raise RuntimeError(
+            f"{check.status_code} {err.get('error')} {err.get('message')}"
+        )
+    wait_seconds = max(1, int(check.headers.get("Retry-After", "1")))
 ```
 
 </CodeGroup>
 
-Poll `verify_endpoint` while it answers `200`. Deletion is done when it
-answers `404`. Wait for `Retry-After` between requests.
+Poll `statusUrl` while it answers `200`, waiting for `Retry-After` between requests.
+Deletion is complete when `statusUrl` returns `404`.
 
 <section>
 
-## Before you delete
+## Decide between pausing and deleting a post monitor
 
-Export the events & metrics you need first. Deletion removes the monitor's
-stored events & hourly metric history.
+Active post monitors run on Xquik's own infrastructure without any connected X account and bill 30 credits per active hour.
+Pausing stops hourly charges while preserving every baseline count, hourly metric bucket, and stored reply or quote event.
+Deleting permanently removes both the monitor and all historical data attached to it.
+
+| Action                   | Route                                               | Hourly billing | Stored events and hourly metrics | Reversible |
+| ------------------------ | --------------------------------------------------- | -------------- | -------------------------------- | ---------- |
+| Pause active monitor     | `PATCH /monitors/posts/{id}` with `isActive: false` | 0 credits/hour | Kept for later export or resume  | Yes        |
+| Keep auto-paused monitor | No call needed (`pausedReason` set by Xquik)        | 0 credits/hour | Kept until you resume or delete  | Yes        |
+| Delete post monitor      | `DELETE /monitors/posts/{id}`                       | 0 credits/hour | Permanently deleted in batches   | No         |
+
+A monitor that Xquik auto-paused because the tweet became `x_post_deleted`, `x_post_protected`, or `x_post_unavailable` costs 0 credits.
+Delete auto-paused monitors only after archiving any final metrics your analytics pipeline needs.
+
+</section>
+
+<section>
+
+## Archive events and hourly metrics before removal
+
+Run a three-step export before sending `DELETE /api/v1/monitors/posts/{id}` so campaign metrics stay auditable.
+
+1. Call [Get Post Monitor](/api-reference/monitors/get-post) to capture final `baseline` counts, `metrics`, `text`, and `authorUsername`.
+2. Call [Post Monitor Metrics](/api-reference/monitors/post-metrics) to export hourly snapshots for views, likes, reposts, replies, quotes, and bookmarks.
+3. Call [List Events](/api-reference/events/list) to page through stored reply, quote, edit, and metric-change events.
+
+</section>
+
+<section>
+
+## Track asynchronous cleanup until confirmation
+
+Xquik marks the monitor inactive inside one transaction and clears stored rows in bounded batches.
+Repeating `DELETE /api/v1/monitors/posts/{id}` while `deletionStatus` is `deleting` returns `202` idempotently until cleanup finishes.
+Once all batches finish, `GET /api/v1/monitors/posts/{id}` and subsequent `DELETE` calls return `404 not_found`.
 
 {"\n"}
 
-A monitor that Xquik paused for a deleted post costs nothing. Delete it to
-tidy your list.
+You can recreate a monitor for the same tweet ID through [Create Post Monitor](/api-reference/monitors/create-post) once cleanup finishes and returns `404`.
+A newly created monitor captures a fresh `baseline` from current counts at creation time.
 
 </section>
 
@@ -138,15 +231,15 @@ tidy your list.
 }
 ```
 
-The response also has `Location` & `Retry-After` headers.
+The response also includes `Location` pointing to `statusUrl` and `Retry-After` set to the recommended wait in seconds.
 
 ### 400 Invalid input
 
-The monitor ID is not valid.
+The monitor ID is not a positive numeric ID.
 
 ### 401 Unauthenticated
 
-Missing or invalid API key.
+Missing or invalid API key or OAuth bearer token.
 
 ### 403 Forbidden
 
@@ -154,7 +247,7 @@ The API key is paused, IP-restricted, or lacks the monitors scope.
 
 ### 404 Not found
 
-No post monitor has this ID on your account.
+No post monitor has this ID on your account, or batch deletion already finished.
 
 ### 429 Rate limited
 
@@ -164,7 +257,9 @@ Too many requests. Wait for the `Retry-After` header before retrying.
 
 **Related.**
 
-- [List Post Monitors](/api-reference/monitors/list-posts) to check removal.
+- [List Post Monitors](/api-reference/monitors/list-posts) to audit remaining monitors.
+- [Update Post Monitor](/api-reference/monitors/update-post) to pause instead of deleting.
+- [Post Monitor Metrics](/api-reference/monitors/post-metrics) to archive hourly snapshots first.
 - [Create Post Monitor](/api-reference/monitors/create-post) to track a new post.
 
 </Note>
@@ -177,11 +272,27 @@ Too many requests. Wait for the `Retry-After` header before retrying.
 
 ### What data does deleting a post monitor remove?
 
-Xquik stops future checks and deletes stored events and hourly metric snapshots in batches. Export metrics via [Post Monitor Metrics](/api-reference/monitors/post-metrics) before deleting.
+Xquik stops future 1-second checks immediately and removes stored events and hourly metric snapshots in batches.
+Export snapshots via [Post Monitor Metrics](/api-reference/monitors/post-metrics) before deleting.
 
 ### Does deleting a post monitor affect the tweet on X?
 
-No. Deleting a monitor only stops Xquik tracking and costs 0 credits. The tweet stays unchanged on X (Twitter).
+No. Deleting a monitor only stops Xquik tracking and costs 0 credits.
+The tweet stays unchanged on X (Twitter).
+
+### Does billing continue while deletionStatus is deleting?
+
+No. Xquik sets `isActive` to `false` right when `DELETE` is accepted, so hourly charges stop immediately.
+
+### Can I send DELETE twice if a network timeout happens?
+
+Yes. Sending `DELETE` again while cleanup runs returns `202` with `deletionStatus` set to `deleting`.
+Once cleanup finishes, both `GET` and `DELETE` return `404 not_found`.
+
+### Can I recreate a post monitor for the same tweet after deleting it?
+
+Yes. Wait until `GET /api/v1/monitors/posts/{id}` returns `404`, then call [Create Post Monitor](/api-reference/monitors/create-post).
+The new monitor records a fresh `baseline` snapshot and requires at least 30 available credits when created active.
 
 </section>
 
