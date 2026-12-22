@@ -37,7 +37,7 @@ To capture deleted tweets reliably, subscribe to 1-second account and post monit
 
 Public reads, 1-second monitors, signed webhooks, and deleted Community Notes run on Xquik's own infrastructure using an API key.
 They need no connected X account.
-Connected X accounts serve only posting and write actions.
+Write actions and account-scoped routes need a connected X account.
 Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result for continuous deletion alerts and availability audits.
 
 Active 1-second account and post monitors cost 30 credits per active monitor-hour, including stored events and signed webhooks.
@@ -120,18 +120,20 @@ Then create an account monitor subscribing to `tweet.new`, `tweet.deleted`, `pro
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
 SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-webhook-signing.secret}"
 
-BALANCE=$(curl -fsS --fail-with-body "https://xquik.com/api/v1/credits" \
-  -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
+CREDITS=$(curl -sS --fail-with-body "https://xquik.com/api/v1/credits" \
+  -H "x-api-key: $XQUIK_API_KEY")
+BALANCE=$(printf '%s' "$CREDITS" | jq -r '.balance // "0"')
 python3 - "$BALANCE" <<'PY'
 import sys
 if int(sys.argv[1]) < 60:
     raise SystemExit(f"Need at least 60 credits for two monitors, found {sys.argv[1]}")
 PY
 
-WEBHOOK=$(curl -fsS --fail-with-body -X POST "https://xquik.com/api/v1/webhooks" \
+WEBHOOK=$(curl -sS --fail-with-body -X POST "https://xquik.com/api/v1/webhooks" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -145,7 +147,7 @@ WEBHOOK=$(curl -fsS --fail-with-body -X POST "https://xquik.com/api/v1/webhooks"
       "post.deleted"
     ]
   }')
-SECRET=$(printf '%s' "$WEBHOOK" | jq -r '.secret // empty')
+SECRET=$(printf '%s' "$WEBHOOK" | jq -r '(.secret // "") | gsub("^\\s+|\\s+$"; "")')
 if [ -z "$SECRET" ]; then
   printf 'Webhook creation returned no signing secret\n' >&2
   exit 1
@@ -154,7 +156,7 @@ umask 077
 printf '%s\n' "$SECRET" > "$SECRET_FILE"
 printf '%s\n' "$WEBHOOK" | jq -c '{id, url, eventTypes}'
 
-curl -fsS --fail-with-body -X POST "https://xquik.com/api/v1/monitors" \
+ACCT_MON=$(curl -sS --fail-with-body -X POST "https://xquik.com/api/v1/monitors" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -166,16 +168,18 @@ curl -fsS --fail-with-body -X POST "https://xquik.com/api/v1/monitors" \
       "profile.username.changed",
       "profile.unavailable.changed"
     ]
-  }' | jq -c '{id, username, xUserId, eventTypes, isActive}'
+  }')
+printf '%s\n' "$ACCT_MON" | jq -c '{id, username, xUserId, eventTypes, isActive}'
 
-curl -fsS --fail-with-body -X POST "https://xquik.com/api/v1/monitors/posts" \
+POST_MON=$(curl -sS --fail-with-body -X POST "https://xquik.com/api/v1/monitors/posts" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "post": "https://x.com/NASA/status/2102882545427714266",
     "name": "Launch statement edit watch",
     "eventTypes": ["post.edited", "post.deleted"]
-  }' | jq -c '{id, postId, eventTypes, isActive}'
+  }')
+printf '%s\n' "$POST_MON" | jq -c '{id, postId, eventTypes, isActive}'
 ```
 
 ```python Python
@@ -217,8 +221,9 @@ webhook_res = requests.post(
 webhook_res.raise_for_status()
 webhook = webhook_res.json()
 
-secret = webhook.get("secret")
-if not isinstance(secret, str) or not secret:
+raw_secret = webhook.get("secret")
+secret = raw_secret.strip() if isinstance(raw_secret, str) else ""
+if not secret:
     raise RuntimeError("Webhook creation returned no signing secret.")
 
 secret_path = Path(os.environ.get("XQUIK_WEBHOOK_SECRET_FILE", "webhook-signing.secret"))
@@ -311,11 +316,12 @@ const webhookRes = await fetch(`${API_BASE}/webhooks`, {
 });
 const webhook = (await webhookRes.json()) as WebhookPayload;
 if (!webhookRes.ok) throw new Error(JSON.stringify(webhook));
-if (typeof webhook.secret !== "string" || !webhook.secret) {
+const webhookSecret = typeof webhook.secret === "string" ? webhook.secret.trim() : "";
+if (!webhookSecret) {
   throw new Error("Webhook creation returned no signing secret.");
 }
 const secretFile = process.env.XQUIK_WEBHOOK_SECRET_FILE?.trim() || "webhook-signing.secret";
-writeFileSync(secretFile, `${webhook.secret}\n`, { mode: 0o600 });
+writeFileSync(secretFile, `${webhookSecret}\n`, { mode: 0o600 });
 
 const postMonRes = await fetch(`${API_BASE}/monitors/posts`, {
   method: "POST",
@@ -435,9 +441,12 @@ function verifyWebhook(
   secret: string,
 ): boolean {
   if (!secret.trim()) return false;
-  const timestamp = headers["x-xquik-timestamp"] ?? "";
-  const nonce = headers["x-xquik-nonce"] ?? "";
-  const signature = headers["x-xquik-signature"] ?? "";
+  const lowered = Object.fromEntries(
+    Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]),
+  );
+  const timestamp = lowered["x-xquik-timestamp"] ?? "";
+  const nonce = lowered["x-xquik-nonce"] ?? "";
+  const signature = lowered["x-xquik-signature"] ?? "";
   if (!TIMESTAMP_DIGITS.test(timestamp) || !nonce.trim() || !signature) return false;
   const ts = Number(timestamp);
   const now = Date.now();
@@ -506,19 +515,23 @@ For account removals and renames, inspect `not_found_ids` and `suspended_ids` fr
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
 
-curl -fsS --fail-with-body -G "https://xquik.com/api/v1/x/tweets" \
+BATCH=$(curl -sS --fail-with-body -G "https://xquik.com/api/v1/x/tweets" \
   --data-urlencode "ids=2102882545427714266,2106061652617568263" \
-  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "x-api-key: $XQUIK_API_KEY")
+printf '%s\n' "$BATCH" \
   | jq -c '{live: (.tweets | map(.id)), failed: (.failed_ids // []), unprocessed: (.unprocessed_ids // []), skipped: (.skipped // [])}'
 
-curl -fsS --fail-with-body "https://xquik.com/api/v1/x/tweets/2102882545427714266" \
-  -H "x-api-key: $XQUIK_API_KEY" \
+SINGLE=$(curl -sS --fail-with-body "https://xquik.com/api/v1/x/tweets/2102882545427714266" \
+  -H "x-api-key: $XQUIK_API_KEY")
+printf '%s\n' "$SINGLE" \
   | jq -c '{id: .tweet.id, edit: .tweet.edit, tombstone: .tweet.tombstone}'
 
-curl -fsS --fail-with-body "https://xquik.com/api/v1/x/community-notes/contributors/ardent-beach-friarbird/deleted-notes?pageSize=10" \
-  -H "x-api-key: $XQUIK_API_KEY" \
+NOTES=$(curl -sS --fail-with-body "https://xquik.com/api/v1/x/community-notes/contributors/ardent-beach-friarbird/deleted-notes?pageSize=10" \
+  -H "x-api-key: $XQUIK_API_KEY")
+printf '%s\n' "$NOTES" \
   | jq -c '{deletedNotes: (.notes | length), hasNextPage: .has_next_page, nextCursor: .next_cursor, sample: (.notes[:2] | map({id, createdAt, ratingStatus}))}'
 ```
 

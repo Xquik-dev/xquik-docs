@@ -38,7 +38,7 @@ Code points outside X's 4 single-weight Unicode ranges and whole emoji sequences
 Browser users can check copy in [X (Twitter) Character Counter](https://xquik.com/en/twitter-character-counter) before automating workflows.
 
 Public reads run on Xquik's own infrastructure using an API key and need no connected X account.
-Connected X accounts serve only posting and write actions.
+Write actions and account-scoped routes need a connected X account.
 Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
 Pay-as-you-go top-ups start at USD 10 for 66,666 credits, USD 0.00015 per credit, and never expire.
 Starter costs USD 20 for 140,000 credits, USD 0.143 per 1,000, and Pro costs USD 99 for 770,000 credits, USD 0.129 per 1,000.
@@ -538,30 +538,35 @@ Poll `GET /api/v1/x/write-actions/{id}` with a bounded loop while `terminal` is 
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
 ACCOUNT="${XQUIK_ACCOUNT:-mybrandhandle}"
 KEY_FILE="${XQUIK_POST_IDEMPOTENCY_FILE:-note-tweet-post.key}"
 
-BALANCE=$(curl -fsS --fail-with-body "https://xquik.com/api/v1/credits" \
-  -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
+CREDITS=$(curl -sS --fail-with-body "https://xquik.com/api/v1/credits" \
+  -H "x-api-key: $XQUIK_API_KEY")
+BALANCE=$(printf '%s' "$CREDITS" | jq -r '.balance // "0"')
 python3 - "$BALANCE" <<'PY'
 import sys
 if int(sys.argv[1]) < 40:
     raise SystemExit(f"Need at least 40 credits including sign-in reserve, found {sys.argv[1]}")
 PY
 
-curl -fsS --fail-with-body -X POST "https://xquik.com/api/v1/drafts" \
+DRAFT=$(curl -sS --fail-with-body -X POST "https://xquik.com/api/v1/drafts" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "text": "Release notes for v2.4 with full benchmarks at https://example.com/v2-4",
     "topic": "v2.4 release",
     "goal": "authority"
-  }' | jq -c '{id, createdAt}'
+  }')
+printf '%s\n' "$DRAFT" | jq -c '{id, createdAt}'
 
-if [ -s "$KEY_FILE" ]; then
-  IDEMPOTENCY_KEY=$(tr -d '\r\n' < "$KEY_FILE")
-else
+IDEMPOTENCY_KEY=""
+if [ -f "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "$KEY_FILE")
+fi
+if [ -z "$IDEMPOTENCY_KEY" ]; then
   umask 077
   if [ -r /proc/sys/kernel/random/uuid ]; then
     IDEMPOTENCY_KEY=$(cat /proc/sys/kernel/random/uuid)
@@ -571,7 +576,7 @@ else
   printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
 fi
 
-ACTION=$(curl -fsS --fail-with-body -X POST "https://xquik.com/api/v1/x/tweets" \
+ACTION=$(curl -sS --fail-with-body -X POST "https://xquik.com/api/v1/x/tweets" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Prefer: wait=15" \
@@ -589,16 +594,21 @@ while [ "$(printf '%s' "$ACTION" | jq -r '.terminal')" != "true" ]; do
     printf 'Write action did not reach terminal status\n' >&2
     exit 1
   fi
-  STATUS_URL=$(printf '%s' "$ACTION" | jq -r '.statusUrl')
+  ACTION_ID=$(printf '%s' "$ACTION" | jq -r '.id // empty')
+  STATUS_URL=$(printf '%s' "$ACTION" | jq -r '.statusUrl // empty')
+  if [ -z "$STATUS_URL" ]; then
+    STATUS_URL="/api/v1/x/write-actions/${ACTION_ID}"
+  fi
   POLL_MS=$(printf '%s' "$ACTION" | jq -r '.pollAfterMs // 2000')
-  python3 -c "import time; time.sleep(max(0.2, int('$POLL_MS') / 1000.0))"
-  ACTION=$(curl -fsS --fail-with-body "https://xquik.com${STATUS_URL}" \
+  python3 -c 'import sys, time; time.sleep(max(0.2, int(sys.argv[1]) / 1000.0))' "$POLL_MS"
+  ACTION=$(curl -sS --fail-with-body "https://xquik.com${STATUS_URL}" \
     -H "x-api-key: $XQUIK_API_KEY")
 done
 
+TERMINAL=$(printf '%s' "$ACTION" | jq -r '.terminal')
 STATUS=$(printf '%s' "$ACTION" | jq -r '.status')
 SAFE_TO_RETRY=$(printf '%s' "$ACTION" | jq -r '.safeToRetry')
-if [ "$STATUS" = "success" ] || [ "$SAFE_TO_RETRY" = "true" ]; then
+if [ "$TERMINAL" = "true" ] && { [ "$STATUS" = "success" ] || { [ "$STATUS" = "failed" ] && [ "$SAFE_TO_RETRY" = "true" ]; }; }; then
   rm -f "$KEY_FILE"
 fi
 printf '%s\n' "$ACTION" | jq -c '{status, terminal, writeActionId: .id, tweetId: (.result.id // .tweetId), statusUrl}'
@@ -628,9 +638,7 @@ async function loadOrCreateKey(keyFile: string): Promise<string> {
   try {
     const existing = (await readFile(keyFile, "utf8")).trim();
     if (existing) return existing;
-  } catch {
-    // Create a fresh key below.
-  }
+  } catch {}
   const fresh = randomUUID();
   await writeFile(keyFile, `${fresh}\n`, { mode: 0o600 });
   return fresh;
@@ -684,7 +692,10 @@ export async function publishPost(
     }
   }
 
-  if (action.status === "success" || action.safeToRetry) {
+  if (
+    action.terminal === true &&
+    (action.status === "success" || (action.status === "failed" && action.safeToRetry === true))
+  ) {
     await rm(options.keyFile, { force: true });
   }
   const tweetId = action.result?.id ?? action.tweetId;
@@ -770,7 +781,10 @@ def publish_post(
         poll.raise_for_status()
         action = poll.json()
 
-    if action.get("status") == "success" or action.get("safeToRetry") is True:
+    if action.get("terminal") is True and (
+        action.get("status") == "success"
+        or (action.get("status") == "failed" and action.get("safeToRetry") is True)
+    ):
         key_path.unlink(missing_ok=True)
     tweet_id = (action.get("result") or {}).get("id") or action.get("tweetId")
     if action.get("status") != "success" or not tweet_id:
@@ -800,17 +814,17 @@ Do not combine `community_id` with `reply_to_tweet_id`, and do not combine `medi
 `POST /api/v1/drafts` accepts `text` from 1 to 25,000 characters and truncates `topic` to 500 characters.
 It rejects unknown `goal` values with `400 invalid_input` and returns `ignoredFields` if extra keys appear.
 
-| HTTP status and error code    | Route                          | Recovery action                                                   |
-| ----------------------------- | ------------------------------ | ----------------------------------------------------------------- |
-| `400 missing_idempotency_key` | `POST /api/v1/x/tweets`        | Persist a UUID v4 key and send it in `Idempotency-Key`.           |
-| `400 invalid_input`           | `POST /x/tweets` or `/drafts`  | Check text bounds, valid `goal`, and mutually exclusive fields.   |
-| `402 insufficient_credits`    | `POST /x/tweets` or `/compose` | Top up credits before replaying with the saved `Idempotency-Key`. |
-| `403 insufficient_scope`      | Scoped key on drafts or writes | Enable `write` for posting or Full access for drafts and compose. |
-| `403 account_needs_reauth`    | `POST /api/v1/x/tweets`        | Reauthenticate the connected handle before retrying.              |
-| `404 account_not_found`       | `POST /api/v1/x/tweets`        | Connect the handle at `/dashboard/x-accounts` first.              |
-| `409 idempotency_conflict`    | `POST /api/v1/x/tweets`        | Use a fresh UUID v4 key for any edited text or target.            |
-| `422 x_rejected`              | `POST /api/v1/x/tweets`        | Verify 280 weighted chars or X Premium status for Note Tweets.    |
-| `429 rate_limit_exceeded`     | Any write or read route        | Wait `Retry-After` seconds before replaying the same key.         |
+| HTTP status and error code    | Route                          | Recovery action                                                                      |
+| ----------------------------- | ------------------------------ | ------------------------------------------------------------------------------------ |
+| `400 missing_idempotency_key` | `POST /api/v1/x/tweets`        | Persist a UUID v4 key and send it in `Idempotency-Key`.                              |
+| `400 invalid_input`           | `POST /x/tweets` or `/drafts`  | Check text bounds, valid `goal`, and mutually exclusive fields.                      |
+| `402 insufficient_credits`    | `POST /x/tweets` or `/compose` | Top up credits before replaying with the saved `Idempotency-Key`.                    |
+| `403 insufficient_scope`      | Scoped key on drafts or writes | Enable `write` for posting or Full access for drafts and compose.                    |
+| `403 account_needs_reauth`    | `POST /api/v1/x/tweets`        | Reauthenticate the connected handle before retrying.                                 |
+| `404 account_not_found`       | `POST /api/v1/x/tweets`        | Connect the handle on [X accounts](https://dashboard.xquik.com/en/x-accounts) first. |
+| `409 idempotency_conflict`    | `POST /api/v1/x/tweets`        | Use a fresh UUID v4 key for any edited text or target.                               |
+| `422 x_rejected`              | `POST /api/v1/x/tweets`        | Verify 280 weighted chars or X Premium status for Note Tweets.                       |
+| `429 rate_limit_exceeded`     | Any write or read route        | Wait `Retry-After` seconds before replaying the same key.                            |
 
 </section>
 
@@ -824,9 +838,11 @@ Xquik returns the complete Note Tweet body in `tweet.text` and marks long-form p
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
-curl -fsS --fail-with-body "https://xquik.com/api/v1/x/tweets/2102882545427714266?fields=id,text,isNoteTweet,createdAt" \
-  -H "x-api-key: $XQUIK_API_KEY" | jq -c '{id: .tweet.id, isNoteTweet: .tweet.isNoteTweet, length: (.tweet.text | length)}'
+TWEET=$(curl -sS --fail-with-body "https://xquik.com/api/v1/x/tweets/2102882545427714266?fields=id,text,isNoteTweet,createdAt" \
+  -H "x-api-key: $XQUIK_API_KEY")
+printf '%s\n' "$TWEET" | jq -c '{id: .tweet.id, isNoteTweet: .tweet.isNoteTweet, length: (.tweet.text | length)}'
 ```
 
 ```python Python
@@ -886,7 +902,7 @@ A 275-character string containing 6 emojis has a weighted length of 281 and exce
 ### Do I need a connected X account to read note tweets or save drafts?
 
 No. Public reads run on Xquik's own infrastructure using an API key and need no connected X account.
-Connected X accounts serve only posting and write actions.
+Write actions and account-scoped routes need a connected X account.
 
 </section>
 

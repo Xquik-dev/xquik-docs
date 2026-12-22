@@ -61,13 +61,15 @@ for an owned post that should disappear.
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
 COMMUNITY_ID="${XQUIK_COMMUNITY_ID:-1493446837214187523}"
 ACCOUNT="${XQUIK_ACCOUNT:-myxhandle}"
 KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-leave-community-${COMMUNITY_ID}.key}"
 
-BALANCE=$(curl -fsS --fail-with-body "https://xquik.com/api/v1/credits" \
-  -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
+CREDITS=$(curl -sS --fail-with-body "https://xquik.com/api/v1/credits" \
+  -H "x-api-key: $XQUIK_API_KEY")
+BALANCE=$(printf '%s' "$CREDITS" | jq -r '.balance // "0"')
 python3 - "$BALANCE" <<'PY'
 import sys
 balance = int(sys.argv[1])
@@ -75,9 +77,11 @@ if balance < 20:
     raise SystemExit(f"Need at least 20 credits including sign-in reserve, found {balance}")
 PY
 
-if [ -s "$KEY_FILE" ]; then
-  IDEMPOTENCY_KEY=$(tr -d '\r\n' < "$KEY_FILE")
-else
+IDEMPOTENCY_KEY=""
+if [ -f "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "$KEY_FILE")
+fi
+if [ -z "$IDEMPOTENCY_KEY" ]; then
   umask 077
   if [ -r /proc/sys/kernel/random/uuid ]; then
     IDEMPOTENCY_KEY=$(cat /proc/sys/kernel/random/uuid)
@@ -87,7 +91,7 @@ else
   printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
 fi
 
-ACTION=$(curl -fsS --fail-with-body -X DELETE \
+ACTION=$(curl -sS --fail-with-body -X DELETE \
   "https://xquik.com/api/v1/x/communities/${COMMUNITY_ID}/join" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
@@ -102,16 +106,21 @@ while [ "$(printf '%s' "$ACTION" | jq -r '.terminal')" != "true" ]; do
     printf 'Write action did not reach terminal status in time\n' >&2
     exit 1
   fi
-  STATUS_URL=$(printf '%s' "$ACTION" | jq -r '.statusUrl')
+  ACTION_ID=$(printf '%s' "$ACTION" | jq -r '.id // empty')
+  STATUS_URL=$(printf '%s' "$ACTION" | jq -r '.statusUrl // empty')
+  if [ -z "$STATUS_URL" ]; then
+    STATUS_URL="/api/v1/x/write-actions/${ACTION_ID}"
+  fi
   POLL_MS=$(printf '%s' "$ACTION" | jq -r '.pollAfterMs // 2000')
-  python3 -c "import time; time.sleep(max(0.2, int('$POLL_MS') / 1000.0))"
-  ACTION=$(curl -fsS --fail-with-body "https://xquik.com${STATUS_URL}" \
+  python3 -c 'import sys, time; time.sleep(max(0.2, int(sys.argv[1]) / 1000.0))' "$POLL_MS"
+  ACTION=$(curl -sS --fail-with-body "https://xquik.com${STATUS_URL}" \
     -H "x-api-key: $XQUIK_API_KEY")
 done
 
+TERMINAL=$(printf '%s' "$ACTION" | jq -r '.terminal')
 STATUS=$(printf '%s' "$ACTION" | jq -r '.status')
 SAFE_TO_RETRY=$(printf '%s' "$ACTION" | jq -r '.safeToRetry')
-if [ "$STATUS" = "success" ] || [ "$SAFE_TO_RETRY" = "true" ]; then
+if [ "$TERMINAL" = "true" ] && { [ "$STATUS" = "success" ] || { [ "$STATUS" = "failed" ] && [ "$SAFE_TO_RETRY" = "true" ]; }; }; then
   rm -f "$KEY_FILE"
 fi
 printf '%s\n' "$ACTION" | jq -c '{writeActionId: .id, action, status, terminal, safeToRetry, statusUrl}'
@@ -146,7 +155,8 @@ if (BigInt(credits.balance ?? "0") < 20n) {
 let idempotencyKey = "";
 try {
   idempotencyKey = (await readFile(keyFile, "utf8")).trim();
-} catch {
+} catch {}
+if (!idempotencyKey) {
   idempotencyKey = randomUUID();
   await writeFile(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
 }
@@ -171,7 +181,8 @@ for (let polls = 0; !action.terminal; polls += 1) {
     throw new Error(`Write action ${action.id} timed out before terminal status.`);
   }
   await new Promise((resolve) => setTimeout(resolve, Math.max(200, action.pollAfterMs ?? 2000)));
-  const pollRes = await fetch(`https://xquik.com${action.statusUrl}`, {
+  const statusUrl = action.statusUrl || `/api/v1/x/write-actions/${action.id}`;
+  const pollRes = await fetch(`https://xquik.com${statusUrl}`, {
     headers: { "x-api-key": apiKey },
   });
   action = await pollRes.json();
@@ -180,7 +191,10 @@ for (let polls = 0; !action.terminal; polls += 1) {
   }
 }
 
-if (action.status === "success" || action.safeToRetry === true) {
+if (
+  action.terminal === true &&
+  (action.status === "success" || (action.status === "failed" && action.safeToRetry === true))
+) {
   await rm(keyFile, { force: true });
 }
 process.stdout.write(
@@ -258,8 +272,9 @@ while not action.get("terminal"):
     if polls > 30:
         raise RuntimeError(f'Write action {action.get("id")} timed out.')
     time.sleep(max(0.2, (action.get("pollAfterMs") or 2000) / 1000.0))
+    status_url = action.get("statusUrl") or f'/api/v1/x/write-actions/{action["id"]}'
     poll_res = requests.get(
-        f'https://xquik.com{action["statusUrl"]}',
+        f"https://xquik.com{status_url}",
         headers={"x-api-key": api_key},
         timeout=30,
     )
@@ -269,7 +284,10 @@ while not action.get("terminal"):
             f'{poll_res.status_code} {action.get("error")}: {action.get("message")}'
         )
 
-if action.get("status") == "success" or action.get("safeToRetry") is True:
+if action.get("terminal") is True and (
+    action.get("status") == "success"
+    or (action.get("status") == "failed" and action.get("safeToRetry") is True)
+):
     key_path.unlink(missing_ok=True)
 print(
     json.dumps(
@@ -439,7 +457,11 @@ func main() {
 			waitMs = 2000
 		}
 		time.Sleep(time.Duration(waitMs) * time.Millisecond)
-		pollReq, err := http.NewRequest(http.MethodGet, "https://xquik.com"+action.StatusURL, nil)
+		statusURL := action.StatusURL
+		if statusURL == "" {
+			statusURL = "/api/v1/x/write-actions/" + action.ID
+		}
+		pollReq, err := http.NewRequest(http.MethodGet, "https://xquik.com"+statusURL, nil)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -460,7 +482,7 @@ func main() {
 		pollResp.Body.Close()
 	}
 
-	if action.Status == "success" || action.SafeToRetry {
+	if action.Terminal && (action.Status == "success" || (action.Status == "failed" && action.SafeToRetry)) {
 		_ = os.Remove(keyFile)
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(action); err != nil {
@@ -488,7 +510,8 @@ Guest wallet keys and direct MPP HTTP `402` do not cover write endpoints.
 {"\n"}
 
 Leaving a Community requires a connected X account specified in `account`.
-Connected X accounts serve only posting and write actions, while public Community reads run on Xquik's own infrastructure.
+Public Community metadata and roster lookups run on Xquik's own infrastructure without a connected X account.
+Write actions and account-scoped routes need a connected X account.
 This route enforces the `write` rate limit tier of 120 X actions per minute per account.
 Responses carry `RateLimit-Policy` set to `"write";q=120;w=60` and `RateLimit` with remaining quota and reset seconds.
 
@@ -580,7 +603,7 @@ Use this sequence.
 4. Approve one membership-removal request and persist its UUID v4 key.
 5. Submit `DELETE /x/communities/{id}/join` once with `Prefer: wait=15`.
 6. Store the returned action ID and `statusUrl`.
-7. Poll `statusUrl` until `terminal` is `true`, then remove the key file.
+7. Poll `statusUrl` until `terminal` is `true`. Delete the key file only on `success`, or on `failed` with `safeToRetry` set to `true`.
 8. Verify the account no longer appears as a member.
 
 A `202` response confirms accepted processing. It does not confirm departure.
@@ -722,23 +745,23 @@ After `500` or `503`, inspect `safeToRetry` and the existing lifecycle. Never
 infer failure from a dropped connection. Verify first to avoid a duplicate
 membership write.
 
-| HTTP status | Error code                   | Cause                                               | Recovery action                                                            |
-| ----------- | ---------------------------- | --------------------------------------------------- | -------------------------------------------------------------------------- |
-| `400`       | `missing_idempotency_key`    | `Idempotency-Key` header is absent                  | Persist a UUID v4 key and send it in `Idempotency-Key`.                    |
-| `400`       | `invalid_idempotency_key`    | Key fails 1 to 255 visible ASCII char rule          | Generate a clean UUID v4 key with no spaces.                               |
-| `400`       | `invalid_input`              | Bad Community ID or missing `account` string        | Verify `{id}` and pass a connected username in `account`.                  |
-| `401`       | `unauthenticated`            | Missing or invalid API key or OAuth bearer token    | Replace the credential in headers.                                         |
-| `402`       | `insufficient_credits`       | Credit balance cannot cover 10 credits plus reserve | Top up credits in billing before retrying.                                 |
-| `403`       | `insufficient_scope`         | API key lacks the `write` scope                     | Add the `write` scope or enable Full access on the dashboard.              |
-| `403`       | `api_key_paused`             | API key is paused                                   | Resume the key on the API Keys dashboard.                                  |
-| `403`       | `api_key_budget_reached`     | API key hit its monthly credit budget cap           | Increase or clear the key budget on the dashboard.                         |
-| `403`       | `account_needs_reauth`       | Connected X account session expired or needs review | Reauthenticate the account via [Reauth](/api-reference/x-accounts/reauth). |
-| `404`       | `account_not_found`          | `account` is not connected to this Xquik user       | Connect the account first at `/dashboard/x-accounts`.                      |
-| `409`       | `idempotency_conflict`       | Key already used with a different route or payload  | Generate a new key only for a newly approved request.                      |
-| `422`       | `x_rejected`                 | X refused departure such as sole-admin restriction  | Transfer ownership or resolve on x.com before retrying.                    |
-| `429`       | `rate_limit_exceeded`        | Exceeded 120 X actions per minute                   | Wait `Retry-After` seconds, then replay with the same key.                 |
-| `500`       | `x_write_failed`             | Unexpected execution failure                        | Poll `statusUrl` and retry only when `safeToRetry` is `true`.              |
-| `503`       | `write_tracking_unavailable` | Write tracker temporarily unavailable               | Wait briefly and replay with the same `Idempotency-Key`.                   |
+| HTTP status | Error code                   | Cause                                               | Recovery action                                                                       |
+| ----------- | ---------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `400`       | `missing_idempotency_key`    | `Idempotency-Key` header is absent                  | Persist a UUID v4 key and send it in `Idempotency-Key`.                               |
+| `400`       | `invalid_idempotency_key`    | Key fails 1 to 255 visible ASCII char rule          | Generate a clean UUID v4 key with no spaces.                                          |
+| `400`       | `invalid_input`              | Bad Community ID or missing `account` string        | Verify `{id}` and pass a connected username in `account`.                             |
+| `401`       | `unauthenticated`            | Missing or invalid API key or OAuth bearer token    | Replace the credential in headers.                                                    |
+| `402`       | `insufficient_credits`       | Credit balance cannot cover 10 credits plus reserve | Top up credits in billing before retrying.                                            |
+| `403`       | `insufficient_scope`         | API key lacks the `write` scope                     | Add the `write` scope or enable Full access on the dashboard.                         |
+| `403`       | `api_key_paused`             | API key is paused                                   | Resume the key on the API Keys dashboard.                                             |
+| `403`       | `api_key_budget_reached`     | API key hit its monthly credit budget cap           | Increase or clear the key budget on the dashboard.                                    |
+| `403`       | `account_needs_reauth`       | Connected X account session expired or needs review | Reauthenticate the account via [Reauth](/api-reference/x-accounts/reauth).            |
+| `404`       | `account_not_found`          | `account` is not connected to this Xquik user       | Connect the account first on [X accounts](https://dashboard.xquik.com/en/x-accounts). |
+| `409`       | `idempotency_conflict`       | Key already used with a different route or payload  | Generate a new key only for a newly approved request.                                 |
+| `422`       | `x_rejected`                 | X refused departure such as sole-admin restriction  | Transfer ownership or resolve on x.com before retrying.                               |
+| `429`       | `rate_limit_exceeded`        | Exceeded 120 X actions per minute                   | Wait `Retry-After` seconds, then replay with the same key.                            |
+| `500`       | `x_write_failed`             | Unexpected execution failure                        | Poll `statusUrl` and retry only when `safeToRetry` is `true`.                         |
+| `503`       | `write_tracking_unavailable` | Write tracker temporarily unavailable               | Wait briefly and replay with the same `Idempotency-Key`.                              |
 
 </section>
 
