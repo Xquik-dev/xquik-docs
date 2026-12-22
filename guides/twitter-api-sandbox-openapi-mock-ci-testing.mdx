@@ -29,16 +29,16 @@ Calling live endpoints on every pull request burns credits, creates flaky networ
 A local sandbox from Xquik's canonical `openapi.yaml` tests schemas, error branches, HMAC-SHA256 replay defense, and UUID v4 idempotency locally.
 
 Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result when your verified code ships to production.
-Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits (USD 0.00015 per standard read) and never expire.
-Starter costs USD 20 a month for 140,000 credits (USD 0.000143 per read).
-Pro costs USD 99 a month for 770,000 credits (USD 0.000129 per read).
-Business costs USD 199 a month for 1,670,000 credits (USD 0.000119 per read), and unused subscription credits carry over.
+Pay-as-you-go top-ups start at USD 10 for 66,666 credits, or USD 0.00015 per standard read, and never expire.
+Starter costs USD 20 a month for 140,000 credits, or USD 0.000143 per read.
+Pro costs USD 99 a month for 770,000 credits, or USD 0.000129 per read.
+Business costs USD 199 a month for 1,670,000 credits, or USD 0.000119 per read, and unused subscription credits carry over.
 Standard write actions cost 10 credits, and text-only posts cost 30 credits plus 2 credits per started MB of media.
-Active 1-second monitors cost 30 credits per active monitor-hour (720 credits a day), with stored events and 30-day webhook retries included.
+Active 1-second monitors cost 30 credits per active monitor-hour, or 720 credits a day, with stored events and 30-day webhook retries included.
 Webhook creation, signed test deliveries, balance checks, failed calls, and empty filtered pages cost 0 credits.
 No free tier exists on xquik.com, Apify, RapidAPI, or any other marketplace.
-Public reads need only an API key and never touch any connected X account.
-Connected X accounts serve only posting, write actions, and account-scoped routes.
+Public reads run on Xquik's own infrastructure and need only an API key.
+Connected X accounts serve only posting and write actions.
 
 <Info>
 
@@ -51,7 +51,7 @@ Review [Postman and OpenAPI](/guides/twitter-api-postman-openapi-tutorial) for i
 
 ## What every X (Twitter) API CI contract suite must verify
 
-Point your HTTP client's base URL at a local mock server (`XQUIK_API_BASE=http://127.0.0.1:4010/api/v1`) during CI runs.
+Point your HTTP client's base URL at a local mock server such as `XQUIK_API_BASE=http://127.0.0.1:4010/api/v1` during CI runs.
 Assert six contract invariants on every pull request before deploying against `https://xquik.com/api/v1`.
 
 | Contract invariant             | Mocked Xquik route or header                | Pass condition in CI                                                   |
@@ -84,7 +84,7 @@ That test route immediately sends a signed `webhook.test` delivery.
 
 Every CI webhook suite should assert five negative and positive test vectors against your actual receiver handler.
 
-1. Valid signature over raw bytes inside the 300,000 ms (5-minute) clock window returns `200` and records `X-Xquik-Nonce`.
+1. Valid signature over raw bytes inside the 300,000 ms clock window returns `200` and records `X-Xquik-Nonce`.
 2. Replaying that identical `X-Xquik-Nonce` inside the 5-minute window returns `401` without re-enqueuing the event.
 3. A signature computed over valid bytes with a timestamp 301,000 ms in the past returns `401`.
 4. Modifying one whitespace byte in `rawBody` after signing fails constant-time HMAC comparison with `401`.
@@ -107,19 +107,135 @@ Your local OpenAPI mock server should store `(idempotencyKey, sha256(rawBody), r
 
 <section>
 
+## Start a local stateful OpenAPI mock server
+
+The published `openapi.yaml` places `/api/v1` inside `servers[0].url` and lists path keys such as `/credits` and `/x/tweets`.
+Stateless mock tools such as Prism serve routes without the `/api/v1` prefix and cannot enforce in-memory `Idempotency-Key` conflicts.
+Run this zero-dependency Node.js mock server in CI before executing your contract suite.
+
+```javascript xquik-mock-server.mjs
+import { createHash, randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+
+const port = Number(process.env.PORT ?? "4010");
+const webhooks = new Map();
+const idempotency = new Map();
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(payload));
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+  });
+}
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+  if (!req.headers["x-api-key"]) return sendJson(res, 401, { error: "unauthenticated" });
+
+  if (req.method === "GET" && url.pathname === "/api/v1/credits") {
+    return sendJson(res, 200, {
+      balance: "9007199254740993",
+      lifetime_purchased: "9007199254741093",
+      lifetime_used: "100",
+      auto_topup_enabled: false,
+      auto_topup_stopped: false,
+      auto_topup_threshold: "50000",
+      auto_topup_amount_dollars: 10,
+    });
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/v1/x/tweets/search") {
+    const cursor = url.searchParams.get("cursor") ?? "";
+    if (cursor === "") {
+      return sendJson(res, 200, { tweets: [], has_next_page: true, next_cursor: "page_2" });
+    }
+    return sendJson(res, 200, {
+      tweets: [{ id: "2102882545427714266", text: "Mock search post" }],
+      has_next_page: false,
+    });
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/v1/webhooks") {
+    const body = JSON.parse((await readBody(req)) || "{}");
+    const id = String(webhooks.size + 1);
+    const secret = randomBytes(32).toString("hex");
+    const hook = {
+      id,
+      url: body.url,
+      secret,
+      eventTypes: body.eventTypes ?? [],
+      createdAt: new Date().toISOString(),
+    };
+    webhooks.set(id, hook);
+    return sendJson(res, 201, hook);
+  }
+
+  const testMatch = /^\/api\/v1\/webhooks\/([^/]+)\/test$/.exec(url.pathname);
+  if (req.method === "POST" && testMatch) {
+    if (!webhooks.has(testMatch[1])) return sendJson(res, 404, { error: "not_found" });
+    return sendJson(res, 200, { success: true, statusCode: 200 });
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/v1/x/tweets") {
+    const raw = await readBody(req);
+    const key = String(req.headers["idempotency-key"] ?? "").trim();
+    if (!key) return sendJson(res, 400, { error: "missing_idempotency_key" });
+    const bodyHash = createHash("sha256").update(raw).digest("hex");
+    const existing = idempotency.get(key);
+    if (existing) {
+      if (existing.bodyHash !== bodyHash)
+        return sendJson(res, 409, { error: "idempotency_conflict" });
+      return sendJson(res, 202, existing.response);
+    }
+    const response = { id: "wa_ci_1", writeActionId: "wa_ci_1", status: "queued", terminal: false };
+    idempotency.set(key, { bodyHash, response });
+    return sendJson(res, 202, response);
+  }
+
+  return sendJson(res, 404, { error: "not_found" });
+});
+
+server.listen(port, "127.0.0.1", () => {
+  process.stdout.write(`Mock listening on http://127.0.0.1:${port}/api/v1\n`);
+});
+```
+
+Start the mock and export `XQUIK_API_BASE` and a test key before running any CI contract suite below.
+
+```bash
+PORT=4010 node xquik-mock-server.mjs &
+export XQUIK_API_BASE="http://127.0.0.1:4010/api/v1"
+export XQUIK_API_KEY="xq_local_ci_test_key"
+```
+
+</section>
+
+<section>
+
 ## Runnable CI contract test suite in TypeScript, Python, and cURL
 
-Run these contract checks against a local OpenAPI mock server pointed to by `XQUIK_API_BASE`.
-Each snippet creates a webhook and saves its `secret` before calling `POST /api/v1/webhooks/{id}/test`.
-It then verifies raw-body HMAC-SHA256 signing, 5-minute replay and nonce rejection, and dynamic UUID v4 `Idempotency-Key` retries on `POST /api/v1/x/tweets`.
+Each suite fails closed if `XQUIK_API_BASE` is missing or points to `xquik.com` so CI never creates live webhooks or posts.
+Each suite writes the one-time webhook `secret` to a mode `0600` file before calling `POST /api/v1/webhooks/{id}/test` and asserts `success` is `true`.
+It also checks `401` missing-key rejection, `BigInt` balance parsing, empty-page continuation, blank-secret and tampered-body rejection, stale-timestamp rejection, and UUID v4 `409` idempotency conflicts.
 
 <CodeGroup>
 
 ```typescript TypeScript
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 
-const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const baseUrl = (process.env.XQUIK_API_BASE ?? "").trim().replace(/\/+$/, "");
+if (baseUrl === "" || new URL(baseUrl).hostname.endsWith("xquik.com")) {
+  throw new Error("Set XQUIK_API_BASE to your local mock URL before running CI tests.");
+}
 const apiKey = process.env.XQUIK_API_KEY ?? "";
+const secretFile = process.env.XQUIK_WEBHOOK_SECRET_FILE ?? "ci-webhook.secret";
 const MAX_SKEW_MS = 300_000;
 
 function signPayload(secret: string, timestampMs: string, nonce: string, rawBody: string): string {
@@ -138,9 +254,11 @@ function verifyWebhook(
   seenNonces: Set<string>,
   nowMs: number,
 ): boolean {
+  const trimmed = secret.trim();
+  if (trimmed === "" || timestampMs === "" || nonce === "" || signature === "") return false;
   const ts = Number(timestampMs);
   if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > MAX_SKEW_MS) return false;
-  const expected = Buffer.from(signPayload(secret, timestampMs, nonce, rawBody), "utf8");
+  const expected = Buffer.from(signPayload(trimmed, timestampMs, nonce, rawBody), "utf8");
   const actual = Buffer.from(signature, "utf8");
   if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return false;
   if (seenNonces.has(nonce)) return false;
@@ -148,14 +266,48 @@ function verifyWebhook(
   return true;
 }
 
+const unauthRes = await fetch(`${baseUrl}/credits`);
+if (unauthRes.status !== 401) throw new Error(`Expected 401 without key, got ${unauthRes.status}`);
+
+const creditsRes = await fetch(`${baseUrl}/credits`, { headers: { "x-api-key": apiKey } });
+if (!creditsRes.ok) throw new Error(`Credits check failed: ${creditsRes.status}`);
+const credits = (await creditsRes.json()) as { balance: string };
+const balance = BigInt(credits.balance);
+if (balance <= BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Expected BigInt balance fixture");
+
+let cursor = "";
+const searchTweets: { id: string }[] = [];
+for (let page = 0; page < 3; page += 1) {
+  const qs =
+    cursor === ""
+      ? "q=from:NASA&limit=20"
+      : `q=from:NASA&limit=20&cursor=${encodeURIComponent(cursor)}`;
+  const searchRes = await fetch(`${baseUrl}/x/tweets/search?${qs}`, {
+    headers: { "x-api-key": apiKey },
+  });
+  if (!searchRes.ok) throw new Error(`Search failed: ${searchRes.status}`);
+  const data = (await searchRes.json()) as {
+    tweets: { id: string }[];
+    has_next_page?: boolean;
+    next_cursor?: string;
+  };
+  searchTweets.push(...data.tweets);
+  if (!data.has_next_page || !data.next_cursor) break;
+  cursor = data.next_cursor;
+}
+if (searchTweets.length === 0) throw new Error("Empty-page continuation failed");
+
 const createHookRes = await fetch(`${baseUrl}/webhooks`, {
   method: "POST",
   headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
   body: JSON.stringify({ url: "https://example.com/webhooks/xquik", eventTypes: ["tweet.new"] }),
 });
 if (!createHookRes.ok) throw new Error(`Create webhook failed: ${createHookRes.status}`);
-const hook = (await createHookRes.json()) as { id: string; secret: string };
-const savedSecret = hook.secret;
+const hook = (await createHookRes.json()) as { id: string; secret?: string };
+if (!hook.secret || hook.secret.trim() === "") throw new Error("Missing webhook secret");
+writeFileSync(secretFile, `${hook.secret}\n`, { mode: 0o600 });
+chmodSync(secretFile, 0o600);
+const savedSecret = readFileSync(secretFile, "utf8").trim();
 
 const testHookRes = await fetch(`${baseUrl}/webhooks/${hook.id}/test`, {
   method: "POST",
@@ -163,6 +315,7 @@ const testHookRes = await fetch(`${baseUrl}/webhooks/${hook.id}/test`, {
 });
 if (!testHookRes.ok) throw new Error(`Test webhook failed: ${testHookRes.status}`);
 const testResult = (await testHookRes.json()) as { success: boolean; statusCode: number };
+if (testResult.success !== true) throw new Error("Webhook test returned success: false");
 
 const seenNonces = new Set<string>();
 const now = Date.now();
@@ -174,7 +327,12 @@ const rawBody = JSON.stringify({
 });
 const validSig = signPayload(savedSecret, String(now), freshNonce, rawBody);
 const staleTs = String(now - 301_000);
-const staleSig = signPayload(savedSecret, staleTs, randomBytes(16).toString("hex"), rawBody);
+const staleNonce = randomBytes(16).toString("hex");
+const staleSig = signPayload(savedSecret, staleTs, staleNonce, rawBody);
+const alteredNonce = randomBytes(16).toString("hex");
+const alteredSig = signPayload(savedSecret, String(now), alteredNonce, rawBody);
+const blankNonce = randomBytes(16).toString("hex");
+const blankSig = signPayload("", String(now), blankNonce, rawBody);
 
 const validAccepted = verifyWebhook(
   savedSecret,
@@ -197,12 +355,34 @@ const replayRejected = !verifyWebhook(
 const staleRejected = !verifyWebhook(
   savedSecret,
   staleTs,
-  randomBytes(16).toString("hex"),
+  staleNonce,
   staleSig,
   rawBody,
   seenNonces,
   now,
 );
+const alteredRejected = !verifyWebhook(
+  savedSecret,
+  String(now),
+  alteredNonce,
+  alteredSig,
+  `${rawBody} `,
+  seenNonces,
+  now,
+);
+const blankRejected = !verifyWebhook(
+  "",
+  String(now),
+  blankNonce,
+  blankSig,
+  rawBody,
+  seenNonces,
+  now,
+);
+
+if (!validAccepted || !replayRejected || !staleRejected || !alteredRejected || !blankRejected) {
+  throw new Error("Webhook assertions failed");
+}
 
 const idemKey = crypto.randomUUID();
 const tweetBody = JSON.stringify({ account: "12345", text: "CI contract check" });
@@ -221,14 +401,22 @@ const conflictWrite = await fetch(`${baseUrl}/x/tweets`, {
   headers: { "x-api-key": apiKey, "Content-Type": "application/json", "Idempotency-Key": idemKey },
   body: JSON.stringify({ account: "12345", text: "Mutated payload" }),
 });
-
-if (!validAccepted || !replayRejected || !staleRejected)
-  throw new Error("Webhook assertions failed");
-if (!firstWrite.ok || !retryWrite.ok || conflictWrite.status !== 409)
+if (!firstWrite.ok || !retryWrite.ok || conflictWrite.status !== 409) {
   throw new Error("Idempotency assertions failed");
+}
 
 process.stdout.write(
-  `${JSON.stringify({ webhookTestOk: testResult.success, validAccepted, replayRejected, staleRejected, conflictStatus: conflictWrite.status })}\n`,
+  `${JSON.stringify({
+    balance: balance.toString(),
+    searchCount: searchTweets.length,
+    webhookTestOk: testResult.success,
+    validAccepted,
+    replayRejected,
+    staleRejected,
+    alteredRejected,
+    blankRejected,
+    conflictStatus: conflictWrite.status,
+  })}\n`,
 );
 ```
 
@@ -240,11 +428,15 @@ import os
 import secrets
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
-BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+BASE_URL = os.environ.get("XQUIK_API_BASE", "").strip().rstrip("/")
+if not BASE_URL or (urllib.parse.urlparse(BASE_URL).hostname or "").endswith("xquik.com"):
+    raise RuntimeError("Set XQUIK_API_BASE to your local mock URL before running CI tests.")
 API_KEY = os.environ["XQUIK_API_KEY"]
+SECRET_FILE = os.environ.get("XQUIK_WEBHOOK_SECRET_FILE", "ci-webhook.secret")
 MAX_SKEW_MS = 300_000
 
 
@@ -257,9 +449,12 @@ def sign_payload(secret: str, ts_ms: str, nonce: str, raw_body: bytes) -> str:
 def verify_webhook(
     secret: str, ts_ms: str, nonce: str, sig: str, raw_body: bytes, seen: set[str], now_ms: int
 ) -> bool:
+    trimmed = secret.strip()
+    if not trimmed or not ts_ms or not nonce or not sig:
+        return False
     if abs(now_ms - int(ts_ms)) > MAX_SKEW_MS:
         return False
-    expected = sign_payload(secret, ts_ms, nonce, raw_body)
+    expected = sign_payload(trimmed, ts_ms, nonce, raw_body)
     if not hmac.compare_digest(expected, sig):
         return False
     if nonce in seen:
@@ -268,12 +463,20 @@ def verify_webhook(
     return True
 
 
-def post_json(path: str, body: dict[str, object] | None, extra_headers: dict[str, str] | None = None) -> tuple[int, dict[str, object]]:
-    headers = {"x-api-key": API_KEY, "Content-Type": "application/json"}
+def request_json(
+    method: str,
+    path: str,
+    body: dict[str, object] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    include_key: bool = True,
+) -> tuple[int, dict[str, object]]:
+    headers = {"Content-Type": "application/json"}
+    if include_key:
+        headers["x-api-key"] = API_KEY
     if extra_headers:
         headers.update(extra_headers)
-    data = json.dumps(body).encode("utf-8") if body is not None else b""
-    req = urllib.request.Request(f"{BASE_URL}{path}", data=data, headers=headers, method="POST")
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(f"{BASE_URL}{path}", data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
@@ -281,9 +484,35 @@ def post_json(path: str, body: dict[str, object] | None, extra_headers: dict[str
         return err.code, json.loads(err.read().decode("utf-8"))
 
 
-_, hook = post_json("/webhooks", {"url": "https://example.com/webhooks/xquik", "eventTypes": ["tweet.new"]})
-saved_secret = str(hook["secret"])
-_, test_result = post_json(f"/webhooks/{hook['id']}/test", None)
+unauth_status, _ = request_json("GET", "/credits", include_key=False)
+assert unauth_status == 401
+
+credits_status, credits = request_json("GET", "/credits")
+assert credits_status == 200 and int(str(credits["balance"])) > 9007199254740991
+
+cursor = ""
+tweets: list[object] = []
+for _ in range(3):
+    qs = urllib.parse.urlencode({"q": "from:NASA", "limit": "20", **({"cursor": cursor} if cursor else {})})
+    s_status, page = request_json("GET", f"/x/tweets/search?{qs}")
+    assert s_status == 200
+    tweets.extend(page.get("tweets", []))
+    if not page.get("has_next_page") or not page.get("next_cursor"):
+        break
+    cursor = str(page["next_cursor"])
+assert len(tweets) > 0
+
+hook_status, hook = request_json("POST", "/webhooks", {"url": "https://example.com/webhooks/xquik", "eventTypes": ["tweet.new"]})
+assert hook_status in (200, 201)
+saved_secret = str(hook.get("secret") or "").strip()
+assert saved_secret != ""
+fd = os.open(SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(f"{saved_secret}\n")
+os.chmod(SECRET_FILE, 0o600)
+
+test_status, test_result = request_json("POST", f"/webhooks/{hook['id']}/test")
+assert test_status == 200 and test_result.get("success") is True
 
 seen_nonces: set[str] = set()
 now_ms = int(time.time() * 1000)
@@ -293,33 +522,55 @@ sig = sign_payload(saved_secret, str(now_ms), nonce, raw_body)
 stale_ts = str(now_ms - 301_000)
 stale_nonce = secrets.token_hex(16)
 stale_sig = sign_payload(saved_secret, stale_ts, stale_nonce, raw_body)
+altered_nonce = secrets.token_hex(16)
+altered_sig = sign_payload(saved_secret, str(now_ms), altered_nonce, raw_body)
+blank_nonce = secrets.token_hex(16)
+blank_sig = sign_payload("", str(now_ms), blank_nonce, raw_body)
 
 assert verify_webhook(saved_secret, str(now_ms), nonce, sig, raw_body, seen_nonces, now_ms)
 assert not verify_webhook(saved_secret, str(now_ms), nonce, sig, raw_body, seen_nonces, now_ms)
 assert not verify_webhook(saved_secret, stale_ts, stale_nonce, stale_sig, raw_body, seen_nonces, now_ms)
+assert not verify_webhook(saved_secret, str(now_ms), altered_nonce, altered_sig, raw_body + b" ", seen_nonces, now_ms)
+assert not verify_webhook("", str(now_ms), blank_nonce, blank_sig, raw_body, seen_nonces, now_ms)
 
 idem_key = str(uuid.uuid4())
-s1, _ = post_json("/x/tweets", {"account": "12345", "text": "CI contract check"}, {"Idempotency-Key": idem_key})
-s2, _ = post_json("/x/tweets", {"account": "12345", "text": "CI contract check"}, {"Idempotency-Key": idem_key})
-s3, _ = post_json("/x/tweets", {"account": "12345", "text": "Mutated payload"}, {"Idempotency-Key": idem_key})
+s1, _ = request_json("POST", "/x/tweets", {"account": "12345", "text": "CI contract check"}, {"Idempotency-Key": idem_key})
+s2, _ = request_json("POST", "/x/tweets", {"account": "12345", "text": "CI contract check"}, {"Idempotency-Key": idem_key})
+s3, _ = request_json("POST", "/x/tweets", {"account": "12345", "text": "Mutated payload"}, {"Idempotency-Key": idem_key})
 assert s1 in (200, 202) and s2 in (200, 202) and s3 == 409
 
-print(json.dumps({"webhook_test_ok": test_result["success"], "retry_status": s2, "conflict_status": s3}))
+print(json.dumps({"balance": credits["balance"], "search_count": len(tweets), "webhook_test_ok": test_result["success"], "conflict_status": s3}))
 ```
 
 ```bash cURL
-BASE_URL="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+set -euo pipefail
+BASE_URL="${XQUIK_API_BASE:?Set XQUIK_API_BASE to your local mock URL before running CI tests}"
+BASE_URL="${BASE_URL%/}"
+case "$BASE_URL" in
+  *xquik.com*) echo "Refusing to run CI suite against production xquik.com." >&2; exit 1 ;;
+esac
+
+UNAUTH_STATUS=$(curl -sS -o /dev/null -w '%{http_code}' "$BASE_URL/credits")
+test "$UNAUTH_STATUS" -eq 401
 
 HOOK=$(curl -fsS -X POST "$BASE_URL/webhooks" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"url":"https://example.com/webhooks/xquik","eventTypes":["tweet.new"]}')
-HOOK_ID=$(printf '%s' "$HOOK" | jq -r '.id')
-HOOK_SECRET=$(printf '%s' "$HOOK" | jq -r '.secret')
-test -n "$HOOK_SECRET"
+HOOK_ID=$(printf '%s' "$HOOK" | jq -r '.id // empty')
+HOOK_SECRET=$(printf '%s' "$HOOK" | jq -r '.secret // empty')
+if [ -z "$HOOK_ID" ] || [ -z "$HOOK_SECRET" ]; then
+  echo "Webhook creation did not return id and secret." >&2
+  exit 1
+fi
+
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-ci-webhook.secret}"
+umask 077
+printf '%s\n' "$HOOK_SECRET" > "$SECRET_FILE"
+chmod 600 "$SECRET_FILE"
 
 curl -fsS -X POST "$BASE_URL/webhooks/$HOOK_ID/test" \
-  -H "x-api-key: $XQUIK_API_KEY" | jq '{success, statusCode}'
+  -H "x-api-key: $XQUIK_API_KEY" | jq -e '.success == true' > /dev/null
 
 IDEM_KEY=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen | tr '[:upper:]' '[:lower:]')
 curl -fsS -X POST "$BASE_URL/x/tweets" \
@@ -364,7 +615,7 @@ Return `2xx` within 10 seconds after verifying HMAC-SHA256 signatures and dedupl
 
 Run the local OpenAPI sandbox on every pull request at 0 credits.
 It catches schema regressions, replay bugs, and idempotency errors fast.
-Run one low-volume staging check against `GET /api/v1/credits` and `POST /api/v1/webhooks/{id}/test` (both 0 credits) after deploying receiver changes.
+Run one low-volume staging check against `GET /api/v1/credits` and `POST /api/v1/webhooks/{id}/test` at 0 credits after deploying receiver changes.
 
 <CardGroup cols={2}>
 
