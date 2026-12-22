@@ -182,6 +182,7 @@ curl -fsS -X POST "https://xquik.com/api/v1/extractions/estimate" \
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
+import { chmod, readFile, unlink, writeFile } from "node:fs/promises";
 
 interface EstimateResponse {
   readonly allowed: boolean;
@@ -202,6 +203,22 @@ interface ExtractionPollResponse {
   readonly pollAfterMs: number;
   readonly waitUrl: string;
   readonly nextCursor?: string;
+}
+
+async function loadOrCreateKey(filePath: string): Promise<string> {
+  try {
+    const existing = (await readFile(filePath, "utf8")).trim();
+    if (existing !== "") {
+      await chmod(filePath, 0o600);
+      return existing;
+    }
+  } catch {
+    // Generate and persist a fresh key below.
+  }
+  const key = randomUUID();
+  await writeFile(filePath, `${key}\n`, { mode: 0o600 });
+  await chmod(filePath, 0o600);
+  return key;
 }
 
 const apiKey = process.env["XQUIK_API_KEY"] ?? "";
@@ -232,7 +249,8 @@ if (!estimate.allowed || BigInt(estimate.creditsAvailable) < BigInt(estimate.cre
   throw new Error(`Need ${estimate.creditsRequired} credits, have ${estimate.creditsAvailable}`);
 }
 
-const idempotencyKey = randomUUID();
+const keyFile = "follower-export-idempotency.key";
+const idempotencyKey = await loadOrCreateKey(keyFile);
 const createResponse = await fetch("https://xquik.com/api/v1/extractions", {
   method: "POST",
   headers: {
@@ -251,6 +269,7 @@ if (!createResponse.ok) {
 }
 const started = (await createResponse.json()) as ExtractionStartResponse;
 
+let completed = false;
 let nextUrl = new URL(
   `/api/v1/extractions/${encodeURIComponent(started.id)}?wait=10&limit=1&outputMode=compact`,
   "https://xquik.com",
@@ -261,26 +280,53 @@ for (let poll = 0; poll < 60; poll += 1) {
     signal: AbortSignal.timeout(30_000),
   });
   if (!pollResponse.ok) {
-    throw new Error(`Poll failed with HTTP ${String(pollResponse.status)}`);
+    throw new Error(
+      `Poll for extraction ${started.id} failed with HTTP ${String(pollResponse.status)}`,
+    );
   }
   const page = (await pollResponse.json()) as ExtractionPollResponse;
   if (page.job.status === "completed") {
+    await unlink(keyFile).catch(() => undefined);
     console.log("Completed extraction", page.job.id);
+    completed = true;
     break;
   }
   if (page.job.status === "failed" || page.job.status === "canceled") {
-    throw new Error(`Extraction ${page.job.status} ${page.job.errorMessage ?? ""}`);
+    await unlink(keyFile).catch(() => undefined);
+    throw new Error(
+      `Extraction ${page.job.id} ended as ${page.job.status} ${page.job.errorMessage ?? ""}`.trim(),
+    );
   }
   nextUrl = new URL(page.waitUrl, "https://xquik.com");
   await new Promise((resolve) => setTimeout(resolve, Math.max(page.pollAfterMs, 1000)));
+}
+
+if (!completed) {
+  throw new Error(`Extraction ${started.id} did not finish after 60 polls.`);
 }
 ```
 
 ```python Python
 import os
+from pathlib import Path
 import time
 import uuid
 import requests
+
+
+def load_or_create_key(path: Path) -> str:
+    if path.exists():
+        existing = path.read_text(encoding="utf-8").strip()
+        if existing:
+            os.chmod(path, 0o600)
+            return existing
+    key = str(uuid.uuid4())
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{key}\n")
+    os.chmod(path, 0o600)
+    return key
+
 
 api_key = os.environ["XQUIK_API_KEY"]
 headers = {"x-api-key": api_key}
@@ -298,7 +344,8 @@ if not estimate["allowed"] or int(estimate["creditsAvailable"]) < int(estimate["
         f'Need {estimate["creditsRequired"]} credits, have {estimate["creditsAvailable"]}'
     )
 
-idempotency_key = str(uuid.uuid4())
+key_path = Path("follower-export-idempotency.key")
+idempotency_key = load_or_create_key(key_path)
 create_response = requests.post(
     "https://xquik.com/api/v1/extractions",
     headers={**headers, "Idempotency-Key": idempotency_key},
@@ -319,12 +366,18 @@ for _ in range(60):
     page = poll_response.json()
     status = page["job"]["status"]
     if status == "completed":
+        key_path.unlink(missing_ok=True)
         print("Completed extraction", job_id)
         break
     if status in ("failed", "canceled"):
-        raise RuntimeError(f'Extraction {status} {page["job"].get("errorMessage", "")}')
+        key_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f'Extraction {job_id} ended as {status} {page["job"].get("errorMessage", "")}'.strip()
+        )
     poll_path = page["waitUrl"]
     time.sleep(max(int(page["pollAfterMs"]), 1000) / 1000)
+else:
+    raise RuntimeError(f"Extraction {job_id} did not finish after 60 polls.")
 ```
 
 </CodeGroup>

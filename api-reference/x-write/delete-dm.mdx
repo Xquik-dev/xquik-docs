@@ -60,15 +60,71 @@ Generate a dynamic UUID v4 for `Idempotency-Key` and save it beside the delete j
 <CodeGroup>
 
 ```bash cURL
-IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
-curl -fsS -X DELETE "https://xquik.com/api/v1/x/dm/44196397/messages/1893726451029384192?account=myxaccount" \
+KEY_FILE="delete-dm-idempotency.key"
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY="$(cat "$KEY_FILE")"
+else
+  IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  (umask 077 && printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE")
+fi
+chmod 600 "$KEY_FILE"
+
+BODY_FILE="$(mktemp)"
+POLL_FILE="$(mktemp)"
+trap 'rm -f -- "$BODY_FILE" "$POLL_FILE"' EXIT
+
+HTTP_STATUS="$(curl -sS -o "$BODY_FILE" -w '%{http_code}' -X DELETE \
+  "https://xquik.com/api/v1/x/dm/44196397/messages/1893726451029384192?account=myxaccount" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
-  -H "Prefer: wait=30" | jq
+  -H "Prefer: wait=30")"
+
+if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+  if jq -e '.terminal == true and .safeToRetry == true' "$BODY_FILE" > /dev/null 2>&1; then
+    rm -f -- "$KEY_FILE"
+  fi
+  cat "$BODY_FILE" >&2
+  exit 1
+fi
+
+ATTEMPTS=0
+while jq -e '.terminal != true' "$BODY_FILE" > /dev/null 2>&1; do
+  ATTEMPTS=$((ATTEMPTS + 1))
+  if [ "$ATTEMPTS" -gt 30 ]; then
+    echo "Write action $(jq -r '.id // "unknown"' "$BODY_FILE") stayed non-terminal" >&2
+    exit 1
+  fi
+  WAIT_SEC="$(jq -r '(((.pollAfterMs // 2000) + 999) / 1000 | floor) | if . < 1 then 1 else . end' "$BODY_FILE")"
+  STATUS_URL="$(jq -r '.statusUrl' "$BODY_FILE")"
+  sleep "$WAIT_SEC"
+  POLL_STATUS="$(curl -sS -o "$POLL_FILE" -w '%{http_code}' "https://xquik.com${STATUS_URL}" -H "x-api-key: $XQUIK_API_KEY")"
+  if [ "$POLL_STATUS" = "429" ]; then
+    sleep 2
+    continue
+  fi
+  if [ "$POLL_STATUS" -lt 200 ] || [ "$POLL_STATUS" -ge 300 ]; then
+    cat "$POLL_FILE" >&2
+    exit 1
+  fi
+  cp "$POLL_FILE" "$BODY_FILE"
+done
+
+STATUS="$(jq -r '.status // "unknown"' "$BODY_FILE")"
+if [ "$STATUS" != "success" ]; then
+  if [ "$STATUS" = "failed" ] && jq -e '.safeToRetry == true' "$BODY_FILE" > /dev/null 2>&1; then
+    rm -f -- "$KEY_FILE"
+  fi
+  cat "$BODY_FILE" >&2
+  exit 1
+fi
+
+rm -f -- "$KEY_FILE"
+jq . "$BODY_FILE"
 ```
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
+import { chmod, readFile, unlink, writeFile } from "node:fs/promises";
 
 interface WriteBilling {
   readonly charged: boolean;
@@ -76,16 +132,33 @@ interface WriteBilling {
 }
 
 interface WriteAction {
-  readonly id: string;
-  readonly action: string;
-  readonly status: string;
-  readonly terminal: boolean;
-  readonly retryable: boolean;
-  readonly safeToRetry: boolean;
-  readonly statusUrl: string;
-  readonly pollAfterMs: number | null;
+  readonly id?: string;
+  readonly action?: string;
+  readonly status?: string;
+  readonly terminal?: boolean;
+  readonly retryable?: boolean;
+  readonly safeToRetry?: boolean;
+  readonly statusUrl?: string;
+  readonly pollAfterMs?: number | null;
   readonly billing?: WriteBilling;
+  readonly error?: string;
   readonly nextAction?: { readonly requiresNewIdempotencyKey?: boolean };
+}
+
+async function loadOrCreateKey(filePath: string): Promise<string> {
+  try {
+    const existing = (await readFile(filePath, "utf8")).trim();
+    if (existing !== "") {
+      await chmod(filePath, 0o600);
+      return existing;
+    }
+  } catch {
+    // Generate and persist a fresh key below.
+  }
+  const key = randomUUID();
+  await writeFile(filePath, `${key}\n`, { mode: 0o600 });
+  await chmod(filePath, 0o600);
+  return key;
 }
 
 const apiKey = process.env["XQUIK_API_KEY"] ?? "";
@@ -95,7 +168,8 @@ if (apiKey === "") {
 
 const userId = "44196397";
 const messageId = "1893726451029384192";
-const idempotencyKey = randomUUID();
+const keyFile = "delete-dm-idempotency.key";
+const idempotencyKey = await loadOrCreateKey(keyFile);
 
 const url = new URL(
   `https://xquik.com/api/v1/x/dm/${encodeURIComponent(userId)}/messages/${encodeURIComponent(messageId)}`,
@@ -111,17 +185,20 @@ const initialResponse = await fetch(url, {
   },
   signal: AbortSignal.timeout(35_000),
 });
-let action = (await initialResponse.json()) as WriteAction;
+let action = (await initialResponse.json().catch(() => ({}))) as WriteAction;
 if (!initialResponse.ok) {
+  if (action.terminal === true && action.safeToRetry === true) {
+    await unlink(keyFile).catch(() => undefined);
+  }
   throw new Error(`HTTP ${String(initialResponse.status)} ${JSON.stringify(action)}`);
 }
 
 let attempts = 0;
-while (!action.terminal && attempts < 30) {
+while (action.terminal !== true && attempts < 30) {
   attempts += 1;
   const waitMs = Math.max(action.pollAfterMs ?? 2000, 1000);
   await new Promise((resolve) => setTimeout(resolve, waitMs));
-  const pollUrl = new URL(action.statusUrl, "https://xquik.com");
+  const pollUrl = new URL(action.statusUrl ?? "", "https://xquik.com");
   const pollResponse = await fetch(pollUrl, {
     headers: { "x-api-key": apiKey },
     signal: AbortSignal.timeout(30_000),
@@ -132,25 +209,59 @@ while (!action.terminal && attempts < 30) {
     continue;
   }
   if (!pollResponse.ok) {
-    throw new Error(`Poll failed with HTTP ${String(pollResponse.status)}`);
+    throw new Error(
+      `Poll for write action ${action.id ?? "unknown"} failed with HTTP ${String(pollResponse.status)}`,
+    );
   }
   action = (await pollResponse.json()) as WriteAction;
 }
 
+if (action.terminal !== true) {
+  throw new Error(
+    `Write action ${action.id ?? "unknown"} stayed non-terminal (${action.status ?? "unknown"}) after 30 polls.`,
+  );
+}
+if (action.status !== "success") {
+  if (action.status === "failed" && action.safeToRetry === true) {
+    await unlink(keyFile).catch(() => undefined);
+  }
+  throw new Error(
+    `Write action ${action.id ?? "unknown"} ended with status ${action.status ?? "unknown"} (safeToRetry=${String(action.safeToRetry ?? false)})`,
+  );
+}
+
+await unlink(keyFile).catch(() => undefined);
 const chargedCredits = BigInt(action.billing?.chargedCredits ?? "0");
 console.log(action.id, action.status, chargedCredits.toString());
 ```
 
 ```python Python
 import os
+from pathlib import Path
 import time
 import uuid
 import requests
 
+
+def load_or_create_key(path: Path) -> str:
+    if path.exists():
+        existing = path.read_text(encoding="utf-8").strip()
+        if existing:
+            os.chmod(path, 0o600)
+            return existing
+    key = str(uuid.uuid4())
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{key}\n")
+    os.chmod(path, 0o600)
+    return key
+
+
 api_key = os.environ["XQUIK_API_KEY"]
 user_id = "44196397"
 message_id = "1893726451029384192"
-idempotency_key = str(uuid.uuid4())
+key_path = Path("delete-dm-idempotency.key")
+idempotency_key = load_or_create_key(key_path)
 
 response = requests.delete(
     f"https://xquik.com/api/v1/x/dm/{user_id}/messages/{message_id}",
@@ -162,11 +273,17 @@ response = requests.delete(
     },
     timeout=35,
 )
-response.raise_for_status()
-action = response.json()
+try:
+    action = response.json() if response.content else {}
+except ValueError:
+    action = {}
+if not response.ok:
+    if action.get("terminal") is True and action.get("safeToRetry") is True:
+        key_path.unlink(missing_ok=True)
+    raise RuntimeError(f"HTTP {response.status_code} {action}")
 
 attempts = 0
-while not action["terminal"] and attempts < 30:
+while action.get("terminal") is not True and attempts < 30:
     attempts += 1
     wait_ms = max(action.get("pollAfterMs") or 2000, 1000)
     time.sleep(wait_ms / 1000)
@@ -182,6 +299,19 @@ while not action["terminal"] and attempts < 30:
     poll_response.raise_for_status()
     action = poll_response.json()
 
+if action.get("terminal") is not True:
+    raise RuntimeError(
+        f'Write action {action.get("id", "unknown")} stayed non-terminal ({action.get("status")}) after 30 polls.'
+    )
+if action.get("status") != "success":
+    if action.get("status") == "failed" and action.get("safeToRetry") is True:
+        key_path.unlink(missing_ok=True)
+    raise RuntimeError(
+        f'Write action {action.get("id", "unknown")} ended with status {action.get("status")} '
+        f'(safeToRetry={action.get("safeToRetry")})'
+    )
+
+key_path.unlink(missing_ok=True)
 charged_credits = int((action.get("billing") or {}).get("chargedCredits", "0"))
 print(action["id"], action["status"], charged_credits)
 ```
@@ -302,7 +432,7 @@ No. Deletion removes the message only from your connected account's inbox view. 
 
 ### How do I find message IDs before deleting a direct message?
 
-Read conversation messages with [Direct Message History](/api-reference/x/dm-history). Send new messages with [Send DM](/api-reference/x-write/send-dm). Only confirmed deleted DMs bill 10 credits.
+Read conversation messages with [Direct Message History](/api-reference/x/dm-history) to copy each numeric `messageId`. Send new messages with [Send DM](/api-reference/x-write/send-dm). Only confirmed deleted DMs bill 10 credits.
 
 ### When should I reuse or rotate Idempotency-Key?
 
