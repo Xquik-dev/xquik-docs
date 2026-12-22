@@ -128,7 +128,7 @@ else
   printf '%s\n' "$idempotency_key" > "$KEY_FILE"
 fi
 
-response=$(curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+response=$(curl -fsS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}')
@@ -544,6 +544,62 @@ async () => {
 
 Keep searches focused. Keep the exact query beside every tweet page.
 
+### Verify MCP identity and paginate under the output cap
+
+Call `whoami` at 0 credits before cutover to confirm the signed-in Xquik account ID for each tenant.
+Inside `execute`, trim read payloads with `fields` and stop on repeated cursors so outputs stay under the 24,000-character MCP tool cap.
+
+```javascript
+async () => {
+  const query = '"model context protocol" lang:en -filter:retweets';
+  const rows = [];
+  const seenIds = new Set();
+  const seenCursors = new Set();
+  let cursor = null;
+  let hasMore = false;
+
+  for (let pageIndex = 0; pageIndex < 3; pageIndex += 1) {
+    const queryParams = {
+      q: query,
+      queryType: "Latest",
+      limit: 25,
+      fields: "id,text,author.username,created,url",
+    };
+    if (cursor) queryParams.cursor = cursor;
+
+    const page = await xquik.request({
+      path: "/api/v1/x/tweets/search",
+      query: queryParams,
+    });
+    for (const tweet of page.tweets ?? []) {
+      if (!tweet?.id || seenIds.has(tweet.id)) continue;
+      seenIds.add(tweet.id);
+      rows.push({
+        tweet_id: tweet.id,
+        text: (tweet.text ?? "").slice(0, 120),
+        author: tweet.author?.username ?? null,
+        created: tweet["created"] ?? null,
+        url: tweet.url ?? null,
+      });
+    }
+
+    const next = page.has_more ? page.next_cursor : null;
+    if (!next || seenCursors.has(next)) {
+      hasMore = false;
+      cursor = null;
+      break;
+    }
+    seenCursors.add(next);
+    cursor = next;
+    hasMore = true;
+  }
+
+  return { query, count: rows.length, rows, has_more: hasMore, next_cursor: cursor };
+};
+```
+
+For bulk exports over 1,000 rows, switch from `execute` to `POST /api/v1/extractions` and download files over REST at 0 extra credits.
+
 </section>
 
 <section>
@@ -704,7 +760,7 @@ else
   printf '%s\n' "$POST_KEY" > "$POST_KEY_FILE"
 fi
 
-curl -sS -X POST https://xquik.com/api/v1/x/tweets \
+curl -fsS -X POST https://xquik.com/api/v1/x/tweets \
   -H "x-api-key: xq_your_api_key_here" \
   -H "Idempotency-Key: $POST_KEY" \
   -H "Prefer: wait=50" \
@@ -719,7 +775,7 @@ else
   printf '%s\n' "$UNDO_KEY" > "$UNDO_KEY_FILE"
 fi
 
-curl -sS -X DELETE https://xquik.com/api/v1/x/tweets/1895432178065391234/retweet \
+curl -fsS -X DELETE https://xquik.com/api/v1/x/tweets/1895432178065391234/retweet \
   -H "x-api-key: xq_your_api_key_here" \
   -H "Idempotency-Key: $UNDO_KEY" \
   -H "Prefer: wait=50" \
@@ -753,6 +809,10 @@ const submit = await fetch("https://xquik.com/api/v1/x/tweets", {
   body: JSON.stringify({ account: "myxhandle", text: "Cutover smoke post" }),
 });
 
+if (!submit.ok) {
+  throw new Error(`Cutover write failed with HTTP ${submit.status}: ${await submit.text()}`);
+}
+
 let action = (await submit.json()) as {
   id: string;
   status: string;
@@ -763,11 +823,17 @@ let action = (await submit.json()) as {
   billing?: { chargedCredits: string };
 };
 
-while (!action.terminal && action.statusUrl) {
+while (!action.terminal) {
+  if (!action.statusUrl) {
+    throw new Error(`Missing statusUrl for pending write ${action.id}`);
+  }
   await new Promise((r) => setTimeout(r, action.pollAfterMs ?? 2000));
   const poll = await fetch(`https://xquik.com${action.statusUrl}`, {
     headers: { "x-api-key": apiKey },
   });
+  if (!poll.ok) {
+    throw new Error(`Status poll failed with HTTP ${poll.status}: ${await poll.text()}`);
+  }
   action = await poll.json();
 }
 
@@ -801,15 +867,21 @@ response = httpx.post(
     json={"account": "myxhandle", "text": "Cutover smoke post"},
     timeout=90.0,
 )
+response.raise_for_status()
 action = response.json()
 
 while not action.get("terminal", True):
+    status_url = action.get("statusUrl")
+    if not status_url:
+        raise RuntimeError(f"Missing statusUrl for pending write {action.get('id')}")
     time.sleep((action.get("pollAfterMs") or 2000) / 1000)
-    action = httpx.get(
-        f"https://xquik.com{action['statusUrl']}",
+    poll = httpx.get(
+        f"https://xquik.com{status_url}",
         headers={"x-api-key": api_key},
         timeout=30.0,
-    ).json()
+    )
+    poll.raise_for_status()
+    action = poll.json()
 ```
 
 </CodeGroup>
@@ -883,6 +955,20 @@ Branch on the selected route's canonical statuses.
 </CardGroup>
 
 Log the route, method, status, and workflow ID. Never log secrets or raw DMs.
+
+### Error recovery matrix for migrated workers
+
+| HTTP status | Canonical Xquik code                                            | Migrated worker recovery step                                              |
+| ----------- | --------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `401`       | `unauthenticated`, `x_auth_failure`                             | Replace the Xquik key or reconnect the X account before retrying.          |
+| `402`       | `insufficient_credits`, `no_credits`                            | Show `payment_options` and wait for explicit user approval before top-up.  |
+| `403`       | `api_key_budget_reached`, `insufficient_scope`                  | Raise key budget or update key scope before retrying.                      |
+| `404`       | `account_not_found`                                             | Connect the named X account before retrying write calls.                   |
+| `409`       | `idempotency_conflict`, `coverage_cursor_unavailable`           | Keep original body for key replay, or wait `Retry-After` for cursor retry. |
+| `410`       | `coverage_cursor_gone`                                          | Restart cursorless and deduplicate collected tweet or user IDs.            |
+| `422`       | `x_reply_not_allowed`, `x_dm_not_allowed`, `x_duplicate_action` | Record permanent refusal. Never loop unchanged write requests.             |
+| `424 / 502` | `x_api_unavailable`, `replies_incomplete`, `account_required`   | Keep partial rows and retry reads with backoff, or connect X where needed. |
+| `429`       | `rate_limit_exceeded`, `x_rate_limited`                         | Wait `Retry-After` seconds with jitter, then resume the saved cursor.      |
 
 </section>
 

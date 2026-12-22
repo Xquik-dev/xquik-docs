@@ -88,7 +88,7 @@ REST for fixed jobs without model choices.
 ## Use 4 MCP tools and compare X (Twitter) API pricing
 
 Xquik Code Mode serves 4 tools from `https://xquik.com/mcp` in about 2,000 tokens.
-Native OpenAPI mode at `https://xquik.com/mcp?codemode=false` loads about 180 tools in about 160,000 tokens.
+Native OpenAPI mode at `https://xquik.com/mcp?codemode=false` loads 190 tools in about 160,000 tokens.
 
 | Tool      | Purpose                                              | Credits       |
 | --------- | ---------------------------------------------------- | ------------- |
@@ -133,7 +133,7 @@ else
   printf '%s\n' "$idempotency_key" > "$KEY_FILE"
 fi
 
-curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+curl -fsS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}'
@@ -457,15 +457,21 @@ def submit_approved_post(account: str, text: str, key_path: Path) -> dict[str, o
         json={"account": account, "text": text},
         timeout=90.0,
     )
+    submit.raise_for_status()
     action = submit.json()
 
     while not action.get("terminal", True):
+        status_url = action.get("statusUrl")
+        if not status_url:
+            raise RuntimeError(f"Missing statusUrl for pending write {action.get('id')}")
         time.sleep((action.get("pollAfterMs") or 2000) / 1000)
-        action = httpx.get(
-            f"https://xquik.com{action['statusUrl']}",
+        poll = httpx.get(
+            f"https://xquik.com{status_url}",
             headers={"x-api-key": api_key},
             timeout=30.0,
-        ).json()
+        )
+        poll.raise_for_status()
+        action = poll.json()
 
     receipt = {
         "write_action_id": action.get("id"),
@@ -546,6 +552,61 @@ Microsoft Agent Framework 1.13.0 applies runtime headers during initialization
 and tool calls. It limits those headers to matching-origin requests. Create an
 isolated `httpx.AsyncClient` for each authenticated origin.
 
+### Verify tenant identity and trim sandbox payloads
+
+Include `"whoami"` in `allowed_tools` when multi-tenant workflows verify the resolved Xquik account `id` before calling `execute`.
+`whoami` costs 0 credits and confirms which credential `header_provider` injected.
+Inside `execute`, trim read payloads with `fields` and stop on repeated cursors so outputs stay under the 24,000-character MCP tool cap.
+
+```javascript
+async () => {
+  const query = '"Microsoft Agent Framework" MCP lang:en -filter:retweets';
+  const rows = [];
+  const seenIds = new Set();
+  const seenCursors = new Set();
+  let cursor = null;
+  let hasMore = false;
+
+  for (let pageIndex = 0; pageIndex < 3; pageIndex += 1) {
+    const queryParams = {
+      q: query,
+      queryType: "Latest",
+      limit: 25,
+      fields: "id,text,author.username,created,url",
+    };
+    if (cursor) queryParams.cursor = cursor;
+
+    const page = await xquik.request({
+      path: "/api/v1/x/tweets/search",
+      query: queryParams,
+    });
+    for (const tweet of page.tweets ?? []) {
+      if (!tweet?.id || seenIds.has(tweet.id)) continue;
+      seenIds.add(tweet.id);
+      rows.push({
+        tweet_id: tweet.id,
+        text: (tweet.text ?? "").slice(0, 120),
+        author_username: tweet.author?.username ?? null,
+        created: tweet["created"] ?? null,
+        url: tweet.url ?? null,
+      });
+    }
+
+    const next = page.has_more ? page.next_cursor : null;
+    if (!next || seenCursors.has(next)) {
+      hasMore = false;
+      cursor = null;
+      break;
+    }
+    seenCursors.add(next);
+    cursor = next;
+    hasMore = true;
+  }
+
+  return { query, rows, has_more: hasMore, next_cursor: cursor };
+};
+```
+
 </section>
 
 <section>
@@ -595,14 +656,22 @@ or post X (Twitter) actions.
 The tweet search contract documents these responses. Handle each status
 independently.
 
-| Status | Meaning                                       | Agent action                                    |
-| ------ | --------------------------------------------- | ----------------------------------------------- |
-| `400`  | The search query is missing or invalid        | Fix `q`. Do not retry unchanged                 |
-| `401`  | Authentication cannot complete this request   | Provide an Xquik key or connect X               |
-| `402`  | The account lacks credits                     | Stop and request account action                 |
-| `424`  | The upstream X dependency failed              | Retry with bounded backoff                      |
-| `429`  | The X (Twitter) API rate limit applies        | Wait for reset guidance, then resume the cursor |
-| `502`  | The X dependency returned an invalid response | Retry later without changing IDs                |
+| Status | Meaning                                             | Agent action                                    |
+| ------ | --------------------------------------------------- | ----------------------------------------------- |
+| `400`  | The search query is missing or invalid              | Fix `q`. Do not retry unchanged                 |
+| `401`  | Authentication cannot complete this request         | Provide an Xquik key or connect X               |
+| `402`  | The account lacks credits                           | Stop and request account action                 |
+| `403`  | `api_key_budget_reached` or `insufficient_scope`    | Raise key budget or update key scope            |
+| `404`  | `not_found`, `user_not_found`, or `tweet_not_found` | Verify the referenced user or tweet target      |
+| `409`  | `coverage_cursor_unavailable`                       | Wait `Retry-After` before retrying the cursor   |
+| `410`  | `coverage_cursor_gone`                              | Restart cursorless and deduplicate saved IDs    |
+| `424`  | The upstream X dependency failed                    | Retry with bounded backoff                      |
+| `429`  | The X (Twitter) API rate limit applies              | Wait for reset guidance, then resume the cursor |
+| `502`  | The X dependency returned an invalid response       | Retry later without changing IDs                |
+
+Account-scoped routes also return `424 account_required` when no connected X account is available.
+
+{"\n"}
 
 Do not restart pagination after `429`. Keep `next_cursor` and completed
 tweet IDs. Deduplicate by `tweet_id` after recovery.

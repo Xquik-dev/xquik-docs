@@ -478,12 +478,13 @@ from prefect_xquik import XquikCredentials, search_tweets
 
 
 @flow
-async def collect_tweet_pages(query: str) -> list[dict[str, Any]]:
+async def collect_tweet_pages(query: str, max_pages: int = 20) -> list[dict[str, Any]]:
     credentials = XquikCredentials.load("xquik")
     rows_by_id: dict[str, dict[str, Any]] = {}
+    seen_cursors: set[str] = set()
     cursor: Optional[str] = None
 
-    while True:
+    for _ in range(max_pages):
         page = await search_tweets(
             credentials,
             query=query,
@@ -501,7 +502,11 @@ async def collect_tweet_pages(query: str) -> list[dict[str, Any]]:
         if not has_more or not cursor_value:
             break
 
-        cursor = str(cursor_value)
+        next_token = str(cursor_value)
+        if next_token in seen_cursors:
+            break
+        seen_cursors.add(next_token)
+        cursor = next_token
 
     return list(rows_by_id.values())
 ```
@@ -678,6 +683,8 @@ Add jitter so scheduled tasks avoid synchronized retries. The collection does no
 </CardGroup>
 
 These statuses cover all 6 collection endpoints. Do not add undocumented statuses to route-specific retry rules.
+When calling direct REST endpoints inside Prefect tasks, treat `403 api_key_budget_reached` as non-retryable.
+Handle `409 coverage_cursor_unavailable` by waiting `Retry-After`, and restart cursorless on `410 coverage_cursor_gone`.
 
 </section>
 
@@ -935,7 +942,7 @@ KEY_FILE="prefect-guest-wallet.idempotency-key"
 if [ ! -s "$KEY_FILE" ]; then raw_uuid=$(uuidgen); printf '%s\n' "${raw_uuid,,}" > "$KEY_FILE"; fi
 idempotency_key=$(cat "$KEY_FILE")
 
-response=$(curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+response=$(curl -fsS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}')
@@ -945,7 +952,73 @@ checkout_url=$(jq -r '.checkout_url' <<<"$response")
 
 ### Run idempotent extraction jobs inside Prefect tasks
 
-Save one UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions` so Prefect task retries replay the original job. Poll `GET /api/v1/extractions/{id}?wait=10&limit=1` until `job.status` is `completed`, and raise on `failed` or `canceled`. See [extraction workflow](/guides/extraction-workflow).
+Save one UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions` so Prefect task retries replay the original job.
+Poll `GET /api/v1/extractions/{id}?wait=10&limit=1` until `job.status` is `completed`, and raise on `failed` or `canceled`.
+Download CSV or JSON files from `GET /api/v1/extractions/{id}/export` at 0 extra credits. See [extraction workflow](/guides/extraction-workflow).
+
+```python
+from pathlib import Path
+from uuid import uuid4
+import httpx
+from prefect import flow, task
+from prefect_xquik import XquikCredentials
+
+
+@task(retries=3, retry_delay_seconds=10)
+def start_or_replay_extraction(target_username: str, key_file: str) -> str:
+    creds = XquikCredentials.load("xquik")
+    path = Path(key_file)
+    key = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+    if not key:
+        key = str(uuid4())
+        path.write_text(f"{key}\n", encoding="utf-8")
+
+    base_url = creds.base_url.rstrip("/")
+    res = httpx.post(
+        f"{base_url}/extractions",
+        headers={"x-api-key": creds.api_key.get_secret_value(), "Idempotency-Key": key},
+        json={"toolType": "follower_explorer", "targetUsername": target_username, "resultsLimit": 5000},
+        timeout=30.0,
+    )
+    res.raise_for_status()
+    return str(res.json()["id"])
+
+
+@task
+def wait_and_export_csv(job_id: str, out_file: str) -> str:
+    creds = XquikCredentials.load("xquik")
+    base_url = creds.base_url.rstrip("/")
+    headers = {"x-api-key": creds.api_key.get_secret_value()}
+    while True:
+        poll = httpx.get(
+            f"{base_url}/extractions/{job_id}",
+            params={"wait": "10", "limit": "1", "outputMode": "compact"},
+            headers=headers,
+            timeout=30.0,
+        )
+        poll.raise_for_status()
+        status = (poll.json().get("job") or {}).get("status", "unknown")
+        if status == "completed":
+            break
+        if status not in ("pending", "running"):
+            raise RuntimeError(f"Extraction {job_id} ended with status {status}")
+
+    export = httpx.get(
+        f"{base_url}/extractions/{job_id}/export",
+        params={"format": "csv", "hideFake": "true"},
+        headers=headers,
+        timeout=60.0,
+    )
+    export.raise_for_status()
+    Path(out_file).write_bytes(export.content)
+    return out_file
+
+
+@flow(name="Xquik Follower Export")
+def export_followers_flow(target_username: str) -> str:
+    job_id = start_or_replay_extraction(target_username, f"{target_username}.idempotency-key")
+    return wait_and_export_csv(job_id, f"{target_username}-followers.csv")
+```
 
 ### Migrate Prefect flows from TwitterAPI.io
 

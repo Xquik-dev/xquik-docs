@@ -148,7 +148,7 @@ Inspect `RateLimit`, `RateLimit-Policy`, `X-Xquik-Credits-Charged`, and
 <CodeGroup>
 
 ```bash cURL
-curl -i "https://xquik.com/api/v1/x/tweets/search?q=nasa&limit=10" \
+curl -fsSi "https://xquik.com/api/v1/x/tweets/search?q=nasa&limit=10" \
   -H "x-api-key: xq_YOUR_KEY_HERE" \
   -H "xquik-api-contract: 2026-04-29"
 ```
@@ -445,7 +445,7 @@ else
   printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
 fi
 
-curl -X POST https://xquik.com/api/v1/x/tweets \
+curl -fsS -X POST https://xquik.com/api/v1/x/tweets \
   -H "x-api-key: xq_YOUR_KEY_HERE" \
   -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Prefer: wait=50" \
@@ -477,14 +477,23 @@ const submit = await fetch("https://xquik.com/api/v1/x/tweets", {
   },
   body: JSON.stringify({ account: "username", text: "Release checklist verified." }),
 });
+if (!submit.ok) {
+  throw new Error(`Write failed with HTTP ${submit.status}: ${await submit.text()}`);
+}
 
 let action = await submit.json();
-while (action.terminal === false && action.statusUrl) {
+while (action.terminal === false) {
+  if (!action.statusUrl) {
+    throw new Error(`Missing statusUrl for pending write ${action.id ?? ""}`);
+  }
   const waitMs = Number(action.pollAfterMs ?? 2000);
   await new Promise((resolve) => setTimeout(resolve, waitMs));
   const poll = await fetch(`https://xquik.com${action.statusUrl}`, {
     headers: { "x-api-key": process.env.XQUIK_API_KEY ?? "" },
   });
+  if (!poll.ok) {
+    throw new Error(`Status poll failed with HTTP ${poll.status}: ${await poll.text()}`);
+  }
   action = await poll.json();
 }
 
@@ -518,15 +527,21 @@ submit = requests.post(
     json={"account": "username", "text": "Release checklist verified."},
     timeout=90,
 )
+submit.raise_for_status()
 action = submit.json()
 
-while action.get("terminal") is False and action.get("statusUrl"):
+while action.get("terminal") is False:
+    status_url = action.get("statusUrl")
+    if not status_url:
+        raise RuntimeError(f"Missing statusUrl for pending write {action.get('id')}")
     time.sleep((action.get("pollAfterMs") or 2000) / 1000)
-    action = requests.get(
-        f"https://xquik.com{action['statusUrl']}",
+    poll = requests.get(
+        f"https://xquik.com{status_url}",
         headers={"x-api-key": api_key},
         timeout=30,
-    ).json()
+    )
+    poll.raise_for_status()
+    action = poll.json()
 
 if action.get("status") != "success" and action.get("safeToRetry") is True:
     print("Safe to retry with a brand-new UUID v4 Idempotency-Key")
@@ -588,6 +603,30 @@ or webhook secret appears.
 
 Keep these checks in automated integration tests. Run them after authentication,
 pagination, response, webhook, or write-contract changes.
+
+### Run a pre-launch CLI and field-trimming smoke check
+
+Verify balances, payload trimming, and signed webhook delivery before enabling production workers.
+Use `fields` on direct read routes to drop unused nested objects without changing row credit prices.
+
+```bash
+export X_TWITTER_SCRAPER_API_KEY="$XQUIK_API_KEY"
+x-twitter-scraper account retrieve --format json | jq '{plan, monitorsUsed, balance: .creditInfo.balance}'
+curl -fsS -G "https://xquik.com/api/v1/x/tweets/search" \
+  --data-urlencode "q=from:NASA -filter:retweets" \
+  --data-urlencode "limit=5" \
+  --data-urlencode "fields=id,text,author.username,createdAt" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{count: (.tweets | length), has_next_page}'
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{success, statusCode}'
+```
+
+| Credential type        | Auth header                            | Route coverage                                         |
+| ---------------------- | -------------------------------------- | ------------------------------------------------------ |
+| Account API key        | `x-api-key` or `Authorization: Bearer` | All reads, monitors, webhooks, extractions, and writes |
+| OAuth 2.1 access token | `Authorization: Bearer`                | Granted account scopes with PKCE S256                  |
+| Guest wallet key       | `Authorization: Bearer` (`paid_reads`) | 93 paid-read routes (87 GET and 6 POST analysis)       |
+| Direct MPP 402         | `Authorization: Payment` (Tempo USDC)  | 21 fixed-price `x-payment-info` GET routes             |
 
 </section>
 
@@ -686,7 +725,7 @@ pagination, response, webhook, or write-contract changes.
         Pass it as `after` for Radar.
         Pass it as `afterCursor` for drafts.
         ```bash
-        curl "https://xquik.com/api/v1/events?cursor=MjAyNi0wMi0yNFQxMDozMDowMC4wMDBa..." \
+        curl -fsS "https://xquik.com/api/v1/events?cursor=MjAyNi0wMi0yNFQxMDozMDowMC4wMDBa..." \
          -H "x-api-key: xq_your_api_key_here"
         ```
 
@@ -706,12 +745,14 @@ pagination, response, webhook, or write-contract changes.
         ```
         Pass `next_cursor` as the `cursor` query parameter to fetch the next page.
         ```bash
-        CURSOR=$(curl -s "https://xquik.com/api/v1/x/tweets/search?q=nasa" \
-          -H "x-api-key: xq_your_api_key_here" | jq -r .next_cursor)
-        curl -G "https://xquik.com/api/v1/x/tweets/search" \
-          --data-urlencode "q=nasa" \
-          --data-urlencode "cursor=$CURSOR" \
-          -H "x-api-key: xq_your_api_key_here"
+        CURSOR=$(curl -fsS "https://xquik.com/api/v1/x/tweets/search?q=nasa" \
+          -H "x-api-key: xq_your_api_key_here" | jq -r '.next_cursor // empty')
+        if [ -n "$CURSOR" ]; then
+          curl -fsS -G "https://xquik.com/api/v1/x/tweets/search" \
+            --data-urlencode "q=nasa" \
+            --data-urlencode "cursor=$CURSOR" \
+            -H "x-api-key: xq_your_api_key_here"
+        fi
         ```
 
       </Tab>
@@ -724,7 +765,7 @@ pagination, response, webhook, or write-contract changes.
     v1 keeps the default response contract unchanged for existing clients. Send `xquik-api-contract: 2026-04-29` to opt in to the normalized v1 response contract.
 
     ```bash
-    curl "https://xquik.com/api/v1/events" \
+    curl -fsS "https://xquik.com/api/v1/events" \
      -H "x-api-key: xq_your_api_key_here" \
      -H "xquik-api-contract: 2026-04-29"
     ```

@@ -130,7 +130,7 @@ else
   printf '%s\n' "$idempotency_key" > "$KEY_FILE"
 fi
 
-curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+curl -fsS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}'
@@ -407,6 +407,60 @@ advances. Deduplicate tweets and users by their stable `id` values.
 MCP tool output has a 24,000-character limit. Project only the required fields.
 Choose extraction exports for complete-row workflows.
 
+### Verify account identity and bound MCP sandbox payloads
+
+Call `whoami` at 0 credits before binding a LangGraph `thread_id` so each tenant resolves to the expected Xquik account `id`.
+Inside `execute`, pass `fields` on `GET /api/v1/x/tweets/search` and deduplicate by `id` and `next_cursor` to stay under the 24,000-character MCP tool output ceiling.
+
+```javascript
+async () => {
+  const query = '"LangChain" MCP lang:en -filter:retweets';
+  const rows = [];
+  const seenIds = new Set();
+  const seenCursors = new Set();
+  let cursor = null;
+  let hasMore = false;
+
+  for (let pageIndex = 0; pageIndex < 3; pageIndex += 1) {
+    const params = {
+      q: query,
+      queryType: "Latest",
+      limit: 25,
+      fields: "id,text,author.username,created,url",
+    };
+    if (cursor) params.cursor = cursor;
+
+    const page = await xquik.request({
+      path: "/api/v1/x/tweets/search",
+      query: params,
+    });
+    for (const tweet of page.tweets ?? []) {
+      if (!tweet?.id || seenIds.has(tweet.id)) continue;
+      seenIds.add(tweet.id);
+      rows.push({
+        tweet_id: tweet.id,
+        text: (tweet.text ?? "").slice(0, 120),
+        author_username: tweet.author?.username ?? null,
+        created: tweet["created"] ?? null,
+        url: tweet.url ?? null,
+      });
+    }
+
+    const next = page.has_more ? page.next_cursor : null;
+    if (!next || seenCursors.has(next)) {
+      hasMore = false;
+      cursor = null;
+      break;
+    }
+    seenCursors.add(next);
+    cursor = next;
+    hasMore = true;
+  }
+
+  return { query, rows, has_more: hasMore, next_cursor: cursor };
+};
+```
+
 </section>
 
 <section>
@@ -481,14 +535,22 @@ Do not let the model guess whether a failed request should retry.
 Match every HTTP status code before choosing the next action.
 A 400 Bad Request indicates invalid route parameters or unsupported fields.
 
-| Status | Meaning                                           | LangChain agent decision                         |
-| ------ | ------------------------------------------------- | ------------------------------------------------ |
-| `400`  | Invalid route parameters or unsupported fields    | Fix the request before retrying                  |
-| `401`  | Missing or invalid authentication                 | Stop and replace the Xquik credential            |
-| `402`  | Subscription or credit action required            | Report choices and request explicit confirmation |
-| `424`  | Upstream dependency failure or incomplete replies | Keep partial rows and inspect `error.retryable`  |
-| `429`  | Rate limit reached                                | Respect `error.retry_after`, then back off       |
-| `502`  | Temporary upstream failure                        | Apply bounded backoff to safe read retries       |
+| Status | Meaning                                                 | LangChain agent decision                                        |
+| ------ | ------------------------------------------------------- | --------------------------------------------------------------- |
+| `400`  | Invalid route parameters or unsupported fields          | Fix the request before retrying                                 |
+| `401`  | Missing or invalid authentication                       | Stop and replace the Xquik credential                           |
+| `402`  | Subscription or credit action required                  | Report choices and request explicit confirmation                |
+| `403`  | `api_key_budget_reached` or `insufficient_scope`        | Raise key budget or update key scope                            |
+| `404`  | `account_not_found` or missing target                   | Verify target ID or connect the named X account for writes      |
+| `409`  | `coverage_cursor_unavailable` or `idempotency_conflict` | Wait `Retry-After` on cursor retry, or keep original write body |
+| `410`  | `coverage_cursor_gone`                                  | Restart cursorless and deduplicate saved IDs                    |
+| `424`  | Upstream dependency failure or incomplete replies       | Keep partial rows and inspect `error.retryable`                 |
+| `429`  | Rate limit reached                                      | Respect `error.retry_after`, then back off                      |
+| `502`  | Temporary upstream failure                              | Apply bounded backoff to safe read retries                      |
+
+Account-scoped routes also return `424 account_required` when no connected X account is available.
+
+{"\n"}
 
 Errors contain `error.type`, `error.code`, and `error.message`. Some errors add
 `error.retryable` or `error.retry_after`. Store these fields with the job.
@@ -596,15 +658,21 @@ def submit_approved_reply(account: str, text: str, reply_to_tweet_id: str, key_p
         json={"account": account, "text": text, "reply_to_tweet_id": reply_to_tweet_id},
         timeout=90.0,
     )
+    submit.raise_for_status()
     action = submit.json()
 
     while not action.get("terminal", True):
+        status_url = action.get("statusUrl")
+        if not status_url:
+            raise RuntimeError(f"Missing statusUrl for pending write {action.get('id')}")
         time.sleep((action.get("pollAfterMs") or 2000) / 1000)
-        action = httpx.get(
-            f"https://xquik.com{action['statusUrl']}",
+        poll = httpx.get(
+            f"https://xquik.com{status_url}",
             headers={"x-api-key": api_key},
             timeout=30.0,
-        ).json()
+        )
+        poll.raise_for_status()
+        action = poll.json()
 
     receipt = {
         "write_action_id": action.get("id"),
