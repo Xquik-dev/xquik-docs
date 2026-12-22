@@ -16,6 +16,7 @@ keywords:
     "twitter automation",
     "twitter api pricing",
     "x api pricing",
+    "unmute twitter",
   ]
 ---
 
@@ -37,53 +38,179 @@ DELETE https://xquik.com/api/v1/x/users/{id}/mute
 
 </Callout>
 
-Each request unmutes 1 user by ID.
-Each request uses 1 connected X account.
-The user's posts can show in that account's timelines again.
+Each request unmutes 1 user by ID, username, or profile URL through 1 connected X account.
 
 <CodeGroup>
 
 ```bash cURL
-curl -X DELETE https://xquik.com/api/v1/x/users/44196397/mute \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: unmute-44196397" \
-  -H "Content-Type: application/json" \
-  -d '{"account":"myxaccount"}' | jq
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+UID_TARGET="${XQUIK_TARGET_USER_ID:-44196397}"
+ACCT="${XQUIK_ACTING_ACCOUNT:-myxaccount}"
+KF="${XQUIK_IDEMPOTENCY_FILE:-./unmute-${UID_TARGET}.idem}"
+
+if [ ! -s "$KF" ]; then
+  IDEM="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen | tr '[:upper:]' '[:lower:]')"
+  (umask 077 && printf '%s\n' "$IDEM" > "$KF") && chmod 600 "$KF"
+else
+  IDEM="$(tr -d '\r\n' < "$KF")"
+fi
+
+BF="$(mktemp)" PF="$(mktemp)"
+trap 'rm -f -- "$BF" "$PF"' EXIT
+CODE="$(curl -sS -o "$BF" -w '%{http_code}' -X DELETE "https://xquik.com/api/v1/x/users/${UID_TARGET}/mute" -H "x-api-key: $XQUIK_API_KEY" -H "Idempotency-Key: $IDEM" -H "Prefer: wait=30" -H "Content-Type: application/json" -d "$(jq -nc --arg account "$ACCT" '{account: $account}')")"
+if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then
+  jq -e '.terminal == true and .safeToRetry == true' "$BF" >/dev/null 2>&1 && rm -f -- "$KF"
+  cat "$BF" >&2; exit 1
+fi
+RESP="$(cat "$BF")"
+
+for _ in $(seq 1 30); do
+  [ "$(printf '%s' "$RESP" | jq -r '.terminal')" = "true" ] && break
+  MS="$(printf '%s' "$RESP" | jq -r '.pollAfterMs // 2000')"
+  sleep "$(( (MS + 999) / 1000 ))"
+  SURL="$(printf '%s' "$RESP" | jq -r '.statusUrl')"
+  PC="$(curl -sS -o "$PF" -w '%{http_code}' "https://xquik.com${SURL}" -H "x-api-key: $XQUIK_API_KEY")"
+  if [ "$PC" = "429" ]; then sleep 2; continue; fi
+  if [ "$PC" -lt 200 ] || [ "$PC" -ge 300 ]; then cat "$PF" >&2; exit 1; fi
+  RESP="$(cat "$PF")"
+done
+[ "$(printf '%s' "$RESP" | jq -r '.terminal')" = "true" ] || { echo "Write action stayed non-terminal" >&2; exit 1; }
+
+ST="$(printf '%s' "$RESP" | jq -r '.status // "unknown"')"
+SR="$(printf '%s' "$RESP" | jq -r '.safeToRetry')"
+if [ "$ST" = "success" ] || { [ "$ST" = "failed" ] && [ "$SR" = "true" ]; }; then rm -f -- "$KF"; fi
+printf '%s' "$RESP" | jq '{write_action_id: .id, action, status, terminal, safe_to_retry: .safeToRetry, charged_credits: .chargedCredits}'
+[ "$ST" = "success" ] || { echo "Write action ended with status $ST" >&2; exit 1; }
 ```
 
-```javascript Node.js
-const response = await fetch("https://xquik.com/api/v1/x/users/44196397/mute", {
+```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+type Action = {
+  id?: string;
+  status?: string;
+  terminal?: boolean;
+  safeToRetry?: boolean;
+  statusUrl?: string;
+  pollAfterMs?: number | null;
+  chargedCredits?: string;
+  error?: string;
+  message?: string;
+};
+
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY");
+const targetId = process.env["XQUIK_TARGET_USER_ID"] ?? "44196397";
+const acting = process.env["XQUIK_ACTING_ACCOUNT"] ?? "myxaccount";
+const keyFile = process.env["XQUIK_IDEMPOTENCY_FILE"] ?? `./unmute-${targetId}.idem`;
+
+const credRes = await fetch("https://xquik.com/api/v1/credits", {
+  headers: { "x-api-key": apiKey },
+});
+if (!credRes.ok) throw new Error(`Credits HTTP ${credRes.status}`);
+const balance = BigInt(((await credRes.json()) as { balance: string }).balance);
+if (balance < 10n) throw new Error("Need at least 10 credits");
+
+const idemKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : randomUUID();
+if (!existsSync(keyFile)) writeFileSync(keyFile, `${idemKey}\n`, { mode: 0o600 });
+chmodSync(keyFile, 0o600);
+
+const res = await fetch(`https://xquik.com/api/v1/x/users/${encodeURIComponent(targetId)}/mute`, {
   method: "DELETE",
   headers: {
-    "x-api-key": "xq_YOUR_KEY_HERE",
-    "Idempotency-Key": "unmute-44196397",
     "Content-Type": "application/json",
+    "Idempotency-Key": idemKey,
+    Prefer: "wait=30",
+    "x-api-key": apiKey,
   },
-  body: JSON.stringify({ account: "myxaccount" }),
+  body: JSON.stringify({ account: acting }),
 });
-const result = await response.json();
-if (!response.ok) {
-  throw new Error(JSON.stringify(result));
+let action = (await res.json().catch(() => ({}))) as Action;
+if (!res.ok) {
+  if (action.terminal === true && action.safeToRetry === true) rmSync(keyFile, { force: true });
+  throw new Error(`${res.status} ${action.error ?? "error"}`);
 }
+
+for (let i = 0; action.terminal !== true && i < 30; i += 1) {
+  await new Promise((r) => setTimeout(r, Math.max(action.pollAfterMs ?? 2000, 100)));
+  const p = await fetch(new URL(action.statusUrl ?? "", "https://xquik.com"), {
+    headers: { "x-api-key": apiKey },
+  });
+  if (p.status === 429) {
+    await new Promise((r) =>
+      setTimeout(r, Math.max(Number(p.headers.get("retry-after") ?? "2"), 1) * 1000),
+    );
+    continue;
+  }
+  if (!p.ok) throw new Error(`Poll HTTP ${p.status}`);
+  action = (await p.json()) as Action;
+}
+if (action.terminal !== true)
+  throw new Error(`Write action ${action.id ?? "unknown"} stayed non-terminal`);
+if (action.status === "success" || (action.status === "failed" && action.safeToRetry === true))
+  rmSync(keyFile, { force: true });
+
 process.stdout.write(
-  `${JSON.stringify({ id: result.id, status: result.status, terminal: result.terminal })}\n`,
+  `${JSON.stringify({ balance: balance.toString(), writeActionId: action.id, status: action.status, terminal: action.terminal, safeToRetry: action.safeToRetry, chargedCredits: action.chargedCredits })}\n`,
 );
+if (action.status !== "success") throw new Error(`Write action ended with status ${action.status}`);
 ```
 
 ```python Python
+import json, os, time
+from pathlib import Path
+from urllib.parse import quote
+from uuid import uuid4
 import requests
 
-response = requests.delete(
-    "https://xquik.com/api/v1/x/users/44196397/mute",
-    headers={
-        "x-api-key": "xq_YOUR_KEY_HERE",
-        "Idempotency-Key": "unmute-44196397",
-    },
-    json={"account": "myxaccount"},
-)
-response.raise_for_status()
-result = response.json()
-print(result["id"], result["status"], result["terminal"])
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise RuntimeError("Set XQUIK_API_KEY")
+target_id = os.environ.get("XQUIK_TARGET_USER_ID", "44196397")
+acting = os.environ.get("XQUIK_ACTING_ACCOUNT", "myxaccount")
+key_file = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", f"./unmute-{target_id}.idem"))
+
+cred = requests.get("https://xquik.com/api/v1/credits", headers={"x-api-key": api_key}, timeout=30)
+cred.raise_for_status()
+balance = int(cred.json()["balance"])
+if balance < 10:
+    raise RuntimeError("Need at least 10 credits")
+
+if key_file.is_file() and key_file.read_text(encoding="utf-8").strip():
+    idem_key = key_file.read_text(encoding="utf-8").strip()
+else:
+    idem_key = str(uuid4())
+    with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as h:
+        h.write(f"{idem_key}\n")
+os.chmod(key_file, 0o600)
+
+res = requests.delete(f"https://xquik.com/api/v1/x/users/{quote(target_id, safe='')}/mute", headers={"x-api-key": api_key, "Idempotency-Key": idem_key, "Prefer": "wait=30"}, json={"account": acting}, timeout=45)
+body = res.json() if res.content else {}
+if not res.ok:
+    if body.get("terminal") is True and body.get("safeToRetry") is True:
+        key_file.unlink(missing_ok=True)
+    raise RuntimeError(f"{res.status_code} {body.get('error')}")
+
+for _ in range(30):
+    if body.get("terminal") is True:
+        break
+    time.sleep(max((body.get("pollAfterMs") or 2000) / 1000.0, 0.1))
+    poll = requests.get(f"https://xquik.com{body['statusUrl']}", headers={"x-api-key": api_key}, timeout=30)
+    if poll.status_code == 429:
+        time.sleep(max(int(poll.headers.get("Retry-After", "2") or "2"), 1))
+        continue
+    poll.raise_for_status()
+    body = poll.json()
+
+if body.get("terminal") is not True:
+    raise RuntimeError(f"Write action stayed non-terminal ({body.get('status')})")
+if body.get("status") == "success" or (body.get("status") == "failed" and body.get("safeToRetry") is True):
+    key_file.unlink(missing_ok=True)
+print(json.dumps({"balance": str(balance), "write_action_id": body["id"], "status": body["status"], "terminal": body["terminal"], "safe_to_retry": body["safeToRetry"], "charged_credits": body.get("chargedCredits")}))
+if body.get("status") != "success":
+    raise RuntimeError(f"Write action ended with status {body.get('status')}")
 ```
 
 </CodeGroup>
@@ -92,45 +219,61 @@ print(result["id"], result["status"], result["terminal"])
 
 ## Unmute one user by ID
 
-Put the exact user ID in the request path.
-Put the connected account username or ID in the body.
-That account unmutes the user.
+Put the target user ID, username, or profile URL in the path, and the acting account in the JSON body.
+Store user IDs as strings to preserve 64-bit precision.
+Use [Mute user](/api-reference/x-write/mute) to hide posts, or [Unblock user](/api-reference/x-write/unblock) to lift a block.
 
 </section>
 
 <section>
 
-## Save a receipt
+## Save an unmute receipt
 
-Save the action first. Then update your local record.
-
-| Column            | Source                 | Rule                                          |
-| ----------------- | ---------------------- | --------------------------------------------- |
-| `acting_account`  | Request `account`      | Keep the connected X account with the action. |
-| `user_id`         | Path `id`              | Keep the exact user ID.                       |
-| `idempotency_key` | Request header         | Generate 1 key for this account and user ID.  |
-| `write_action_id` | Response `id`          | Store the action before polling.              |
-| `terminal`        | Response `terminal`    | Change the local record only when `true`.     |
-| `safe_to_retry`   | Response `safeToRetry` | Retry only when this value is `true`.         |
+| Column            | Source                 | Rule                                             |
+| ----------------- | ---------------------- | ------------------------------------------------ |
+| `acting_account`  | Request `account`      | Pair the connected X account with this action.   |
+| `user_id`         | Path `id`              | Keep the exact target user ID string.            |
+| `idempotency_key` | Request header         | Persist 1 UUID v4 per account and unmute intent. |
+| `write_action_id` | Response `id`          | Store the action ID before polling `statusUrl`.  |
+| `terminal`        | Response `terminal`    | Update local mute state only when `true`.        |
+| `safe_to_retry`   | Response `safeToRetry` | Retry with a fresh key only when `true`.         |
 
 </section>
 
 <section>
 
-## Handle errors
+## Auth scopes, rate limits, idempotency, and errors
 
-Never infer failure from a client timeout.
-Poll a returned action before sending another request.
+Authenticate with a `write` or Full access API key or OAuth 2.1 bearer token. Guest `paid_reads` keys and direct MPP cannot call X write endpoints.
+Write actions and account-scoped routes need a connected X account. Public reads run on Xquik's own infrastructure and need only an API key.
 
-- For `400`, correct the user ID or account value.
-- For `401`, replace invalid Xquik authentication.
-- For `402`, add credits before another request.
-- For `403`, reconnect the selected X account.
-- For `404`, connect the missing X account before retrying.
-- For `409`, keep the original action and payload.
-- For `422`, review the X rejection before retrying.
-- For `429`, wait for `Retry-After`.
-- For `500` or `503`, follow `safeToRetry` and `terminal`.
+{"\n"}
+
+The `write` tier allows 120 X actions per minute (`RateLimit-Policy: "write";q=120;w=60`).
+Each completed unmute costs 10 credits (USD 0.0015 PAYG, USD 0.00119 Business, versus USD 0.005 on the official X API).
+A fresh X sign-in adds 10 credits only when required, up to 2 per write, and refunds if sign-in fails.
+Xquik is the cheapest X data provider, and there is no free tier on xquik.com or marketplaces.
+
+{"\n"}
+
+Check `balance` via [`GET /api/v1/credits`](/api-reference/credits/get) or `creditInfo.balance` via [`GET /api/v1/account`](/api-reference/account/get), parsing decimal strings with `BigInt` or `int`.
+Persist a mode-0600 UUID v4 `Idempotency-Key` before calling the route and delete it only after confirmed `success` or a terminal `failed` response with `safeToRetry` `true`.
+Idempotency lasts at least 90 days. Poll `statusUrl` honoring `pollAfterMs` while `terminal` is `false`.
+
+| Status | Common error code                                 | Recovery action                                                                 |
+| ------ | ------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `400`  | `missing_idempotency_key`, `invalid_user_id`      | Persist a UUID v4 `Idempotency-Key` and send a valid user ID, handle, or URL.   |
+| `400`  | `invalid_input`                                   | Send JSON with a non-empty `account` string and no unknown fields.              |
+| `401`  | `unauthenticated`                                 | Replace the invalid `x-api-key` or OAuth 2.1 bearer token.                      |
+| `402`  | `insufficient_credits`                            | Add credits at [Top up credits](/api-reference/credits/topup) (10 credits min). |
+| `403`  | `insufficient_scope`, `api_key_paused`            | Grant `write` scope, resume the key, or check IP allowlists.                    |
+| `403`  | `account_needs_reauth`, `account_restricted`      | Run [Re-authenticate](/api-reference/x-accounts/reauth) or clear the X lock.    |
+| `404`  | `account_not_found`                               | Connect the account at [Connect X account](/api-reference/x-accounts/connect).  |
+| `409`  | `idempotency_conflict`                            | Poll the original action or persist a fresh UUID v4 for a new intent.           |
+| `422`  | `x_target_not_found`, `x_rejected`                | Verify the target exists on X before retrying with a new key.                   |
+| `429`  | `rate_limit_exceeded`, `x_rate_limited`           | Wait `Retry-After` seconds and follow `nextAction`.                             |
+| `500`  | `x_write_failed`                                  | Inspect `terminal` and `safeToRetry` before retrying.                           |
+| `503`  | `write_tracking_unavailable`, `x_transient_error` | Retry with the same `Idempotency-Key` when `safeToRetry` is `true`.             |
 
 </section>
 
@@ -138,13 +281,13 @@ Poll a returned action before sending another request.
 
 ## Headers
 
-| Header            | Type     | Required | Description                                                                            |
-| ----------------- | -------- | -------- | -------------------------------------------------------------------------------------- |
-| `x-api-key`       | `string` | No       | Send your Xquik API key in this header. Alternatively, send an OAuth 2.1 bearer token. |
-| `Authorization`   | `string` | No       | Send `Bearer <token>` instead of `x-api-key` when using OAuth 2.1.                     |
-| `Idempotency-Key` | `string` | Yes      | Unique key for this intended write. Reuse it only for an exact network replay.         |
-| `Content-Type`    | `string` | Yes      | Must be `application/json`.                                                            |
-| `Prefer`          | `string` | No       | Send `wait=<seconds>` up to 85 to wait before `202` polling.                           |
+| Header            | Type     | Required | Description                                                                  |
+| ----------------- | -------- | -------- | ---------------------------------------------------------------------------- |
+| `x-api-key`       | `string` | No       | API key with the `write` scope or Full access.                               |
+| `Authorization`   | `string` | No       | Send `Bearer <token>` instead of `x-api-key` when using OAuth 2.1.           |
+| `Idempotency-Key` | `string` | Yes      | Persisted UUID v4 for this write. Reuse it only for an exact network replay. |
+| `Content-Type`    | `string` | Yes      | Must be `application/json`.                                                  |
+| `Prefer`          | `string` | No       | Send `wait=<seconds>` up to 85 to wait before `202` polling.                 |
 
 </section>
 
@@ -152,9 +295,9 @@ Poll a returned action before sending another request.
 
 ## Path parameters
 
-| Path parameter | Type     | Required | Description                                                                                                                                                                                                                          |
-| -------------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `id`           | `string` | Yes      | User to unmute. Send a user ID or a username with or without `@`. A URL-encoded profile URL such as `x.com/nasa` also works. An unknown username returns `422 x_target_not_found`. See [path IDs](/api-reference/overview#path-ids). |
+| Path parameter | Type     | Required | Description                                                                                                                                                         |
+| -------------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`           | `string` | Yes      | User to unmute (ID, `@username`, or URL-encoded `x.com/nasa`). Unknown usernames return `422 x_target_not_found`. See [path IDs](/api-reference/overview#path-ids). |
 
 </section>
 
@@ -162,9 +305,9 @@ Poll a returned action before sending another request.
 
 ## Body
 
-| Body parameter | Type     | Required | Description                                                                                                             |
-| -------------- | -------- | -------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `account`      | `string` | Yes      | X (Twitter) username or account ID identifying which connected X account acts. Xquik strips the `@` prefix if included. |
+| Body parameter | Type     | Required | Description                                                                                  |
+| -------------- | -------- | -------- | -------------------------------------------------------------------------------------------- |
+| `account`      | `string` | Yes      | Connected X (Twitter) username or account ID acting on the request. Leading `@` is stripped. |
 
 </section>
 
@@ -182,11 +325,15 @@ Poll a returned action before sending another request.
 
 ### When do an unmuted account's tweets return to my timeline?
 
-New posts appear right after X confirms the unmute write action. Poll [Get Write Action Status](/api-reference/x-write/get-write-action-status) to verify completion.
+New posts appear right after X confirms the unmute write action. Poll [Get write action status](/api-reference/x-write/get-write-action-status) until `terminal` is `true`.
 
 ### How much does unmuting an X account cost?
 
-Each successful unmute call costs 10 credits on a connected account. Mute again anytime with [Mute User](/api-reference/x-write/mute).
+Each completed unmute costs 10 credits. Mute again anytime with [Mute user](/api-reference/x-write/mute).
+
+### What happens if I replay the same Idempotency-Key after a timeout?
+
+Xquik returns the first result with `idempotent: true` at 0 extra credits, or `202` with `statusUrl` if still running.
 
 </section>
 

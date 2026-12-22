@@ -51,11 +51,14 @@ Direct MPP HTTP 402 covers only the 21 fixed-price GET routes over REST (includi
 
 | Task                             | Route                                                | Credits                     | Credential scope               |
 | -------------------------------- | ---------------------------------------------------- | --------------------------- | ------------------------------ |
+| Check credit balance preflight   | `GET /api/v1/credits`                                | 0 (balance lookup)          | `billing` scope or full key    |
 | Paginate followers               | `GET /api/v1/x/users/{id}/followers`                 | 1 per follower returned     | Guest `paid_reads` or full key |
+| List following & batch profiles  | `GET /x/users/{id}/following` & `/x/users/batch`     | 1 per profile returned      | Guest `paid_reads` or full key |
 | Follow check & verified audience | `GET /api/v1/x/followers/check` & `/verified-...`    | 1 per check or verified row | Guest `paid_reads` or full key |
-| Estimate & queue follower export | `POST /api/v1/extractions/estimate` & `/extractions` | 0 estimate, 1 per result    | Full account key or OAuth      |
-| Queue tweet search extraction    | `POST /api/v1/extractions`                           | 1 per tweet extracted       | Full account key or OAuth      |
-| Poll extraction & compact rows   | `GET /api/v1/extractions/{id}`                       | 0 (stored job read)         | Full account key or OAuth      |
+| Estimate & queue follower export | `POST /api/v1/extractions/estimate` & `/extractions` | 0 estimate, 1 per result    | `exports` scope or full key    |
+| Queue tweet search extraction    | `POST /api/v1/extractions`                           | 1 per tweet extracted       | `exports` scope or full key    |
+| Poll extraction & compact rows   | `GET /api/v1/extractions/{id}`                       | 0 (stored job read)         | `exports` scope or full key    |
+| Report a follower export issue   | `POST /api/v1/support/tickets`                       | 0 (support ticket)          | Full account key or OAuth      |
 
 {"\n"}
 
@@ -65,11 +68,59 @@ Direct MPP HTTP 402 covers only the 21 fixed-price GET routes over REST (includi
 
 **Sandbox limits.** Each `execute` call ends at 55 seconds, waits included. Tool output caps at 24,000 characters of compact JSON. Memory caps at 256 MiB, and each API response caps at 2 MiB.
 
+{"\n"}
+
+**Timestamp wire formats.** Inside MCP `execute`, `xquik.request()` uses the normalized `2026-04-29` contract, where `created_at` aliases to `created` in Unix epoch seconds. Direct REST calls to X profile and tweet endpoints return X's native `createdAt` string format (`"EEE MMM dd HH:mm:ss +0000 yyyy"`), while extraction jobs return ISO 8601 timestamps.
+
 </section>
 
 <section>
 
 ## Examples
+
+### Preflight credit balance with exact BigInt math
+
+> Check exact credit balance before starting follower pagination (costs no credits)
+
+`GET /api/v1/credits` returns `balance` as a decimal string so large balances above `Number.MAX_SAFE_INTEGER` (such as `"9007199254740993"`) never lose digits.
+Parse `balance` with `BigInt` before comparing against your required credit budget.
+This check requires the `billing` scope or a full account key. Guest wallet callers check balance over direct REST via `GET /api/v1/guest-wallets/status` instead.
+
+```javascript
+async () => {
+  const requiredCredits = 100n;
+  const credits = await xquik.request({
+    path: "/api/v1/credits",
+  });
+
+  const balance = BigInt(String(credits.balance));
+  const affordable = balance >= requiredCredits;
+
+  return {
+    source: "xquik_mcp",
+    job: "follower_credit_preflight",
+    balance: balance.toString(),
+    required_credits: requiredCredits.toString(),
+    affordable,
+    auto_topup_enabled: Boolean(credits.auto_topup_enabled),
+  };
+};
+```
+
+**Expected output.** Exact string balance and affordability flag before any metered read runs.
+
+```json
+{
+  "source": "xquik_mcp",
+  "job": "follower_credit_preflight",
+  "balance": "9007199254740993",
+  "required_credits": "100",
+  "affordable": true,
+  "auto_topup_enabled": false
+}
+```
+
+**Credit cost.** 0 credits.
 
 ### Guarded follower pagination
 
@@ -241,7 +292,7 @@ Call unmetered `POST /api/v1/extractions/estimate` first, then start the job onl
 async () => {
   const body = {
     toolType: "follower_explorer",
-    targetUsername: "username",
+    targetUsername: "NASA",
     resultsLimit: 1000,
     minFollowers: 500,
   };
@@ -257,8 +308,8 @@ async () => {
       source: "xquik_mcp",
       job: "follower_extraction_blocked",
       allowed: false,
-      credits_available: estimate.credits_available,
-      credits_required: estimate.credits_required,
+      credits_available: String(estimate.credits_available ?? "0"),
+      credits_required: String(estimate.credits_required ?? "0"),
       estimated_results: estimate.estimated_results,
     };
   }
@@ -275,7 +326,7 @@ async () => {
     extraction_id: job.id,
     status: job.status,
     dashboard_url: job.url ?? null,
-    credits_required: estimate.credits_required,
+    credits_required: String(estimate.credits_required ?? "0"),
     poll: `/api/v1/extractions/${job.id}`,
     export_csv: `/api/v1/extractions/${job.id}/export?format=csv`,
     export_xlsx: `/api/v1/extractions/${job.id}/export?format=xlsx`,
@@ -292,7 +343,7 @@ async () => {
   "extraction_id": "ext_f9e8d7c6b5a4",
   "status": "running",
   "dashboard_url": "https://dashboard.xquik.com/activity/ext_f9e8d7c6b5a4",
-  "credits_required": 1000,
+  "credits_required": "1000",
   "poll": "/api/v1/extractions/ext_f9e8d7c6b5a4",
   "export_csv": "/api/v1/extractions/ext_f9e8d7c6b5a4/export?format=csv",
   "export_xlsx": "/api/v1/extractions/ext_f9e8d7c6b5a4/export?format=xlsx"
@@ -353,11 +404,12 @@ async () => {
 
 **Credit cost.** 1 credit per matching tweet extracted, up to 500 credits here.
 
-### Poll extraction progress and compact rows
+### Poll extraction progress and guard terminal status
 
 > Read stored extraction status and compact rows (costs no credits)
 
 Pass `outputMode: "compact"` to keep rows lean inside the 24,000-character MCP output cap. Pass `next_cursor` back unchanged as `cursor` on the next call.
+Always fail fast when `page.job.status` is `failed` or `canceled`, and expose download paths only after `completed`.
 
 ```javascript
 async () => {
@@ -367,11 +419,21 @@ async () => {
     query: { limit: 100, outputMode: "compact" },
   });
 
+  const status = page.job.status;
+  if (status === "failed" || status === "canceled") {
+    throw new Error(
+      `Extraction ${extractionId} ended with terminal status ${status}: ${page.job.error_message ?? "check dashboard activity"}`,
+    );
+  }
+
   return {
     source: "xquik_mcp",
     job: "extraction_poll",
     extraction_id: extractionId,
-    status: page.job.status,
+    status,
+    export_ready: status === "completed",
+    export_csv:
+      status === "completed" ? `/api/v1/extractions/${extractionId}/export?format=csv` : null,
     total_results: page.job.total_results,
     completion_reason: page.job.completion_reason ?? null,
     poll_after_ms: page.poll_after_ms,
@@ -387,7 +449,7 @@ async () => {
 };
 ```
 
-**Expected output.** Current job status, total saved count, compact rows, and next cursor.
+**Expected output.** Current job status, export readiness flag, total saved count, compact rows, and next cursor.
 
 ```json
 {
@@ -395,6 +457,8 @@ async () => {
   "job": "extraction_poll",
   "extraction_id": "ext_f9e8d7c6b5a4",
   "status": "completed",
+  "export_ready": true,
+  "export_csv": "/api/v1/extractions/ext_f9e8d7c6b5a4/export?format=csv",
   "total_results": 842,
   "completion_reason": "source_exhausted",
   "poll_after_ms": 0,
@@ -413,6 +477,109 @@ async () => {
 
 **Credit cost.** 0 credits. Polling `GET /api/v1/extractions/{id}` reads stored job rows without billing again.
 
+### Read following list and batch-enrich profiles
+
+> List followed accounts and enrich known handles in one sandbox call (credits required)
+
+Pass comma-separated `fields` on `GET /api/v1/x/users/{id}/following` to shrink JSON output before hitting the 24,000-character limit.
+Combine it with `GET /api/v1/x/users/batch` when you also need exact profile stats for a target list of handles.
+
+```javascript
+async () => {
+  const [following, batch] = await Promise.all([
+    xquik.request({
+      path: "/api/v1/x/users/NASA/following",
+      query: {
+        pageSize: 25,
+        fields: "id,username,name,followers,verified",
+      },
+    }),
+    xquik.request({
+      path: "/api/v1/x/users/batch",
+      query: { usernames: "SpaceX,ESA,JAXA_en" },
+    }),
+  ]);
+
+  return {
+    source: "xquik_mcp",
+    job: "following_and_batch_profiles",
+    following_count: following.users.length,
+    following_next_cursor: following.next_cursor ?? null,
+    enriched_targets: (batch.users ?? []).map((user) => ({
+      user_id: user.id,
+      username: user.username,
+      followers: user.followers ?? null,
+      verified: Boolean(user.verified),
+    })),
+  };
+};
+```
+
+**Expected output.** Following page cursor beside enriched profile metrics for your target handles.
+
+```json
+{
+  "source": "xquik_mcp",
+  "job": "following_and_batch_profiles",
+  "following_count": 25,
+  "following_next_cursor": "cov_following_cursor",
+  "enriched_targets": [
+    {
+      "user_id": "34743251",
+      "username": "SpaceX",
+      "followers": 38900000,
+      "verified": true
+    }
+  ]
+}
+```
+
+**Credit cost.** 1 credit per following profile returned plus 1 credit per batch profile returned.
+
+</section>
+
+<section>
+
+## Handle follower errors and report bugs
+
+Inspect structured error codes before retrying follower lookups or extraction jobs.
+
+| HTTP status or code          | Cause                                              | Agent action                                                                                  |
+| ---------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `400 invalid_input`          | Missing `targetUsername` or invalid `pageSize`     | Check required fields with `search` before retrying.                                          |
+| `402 insufficient_credits`   | Credit balance cannot cover requested rows         | Stop paging, run `POST /api/v1/extractions/estimate`, and report the billing link.            |
+| `403 x_account_protected`    | Target profile protects its followers or following | Mark the account private and move to the next handle.                                         |
+| `403 insufficient_scope`     | Key lacks `exports`, `billing`, or `full` scope    | Inspect `requiredScope` and switch to a key or OAuth token with that scope.                   |
+| `403 api_key_budget_reached` | API key reached its monthly credit budget cap      | Raise or remove `monthlyBudgetCredits` on API keys, or wait for the next UTC month.           |
+| `403 api_key_paused`         | API key is paused in the dashboard                 | Resume the key at [API keys](https://dashboard.xquik.com/en/api-keys) before retrying.        |
+| `403 ip_not_allowed`         | Caller IP is not on the API key allowlist          | Add the egress IP to the key allowlist on API keys.                                           |
+| `404 user_not_found`         | Unknown or suspended username or user ID           | Check the handle with `GET /api/v1/x/users/{id}` and inspect `reason`.                        |
+| `404 not_found`              | Unknown extraction job ID                          | List saved jobs via `GET /api/v1/extractions` and confirm the signed-in account via `whoami`. |
+| `429 rate_limit_exceeded`    | Read rate limit exceeded                           | Pause for `Retry-After` seconds and keep the last `next_cursor`.                              |
+
+### Report incomplete follower exports via MCP
+
+AI agents with full access (`mcp:tools` or a full account API key) can file a free support ticket through `POST /api/v1/support/tickets`.
+Use `executeWrite` on `?app=claude`, or `execute` on `/mcp`.
+Hosted MCP injects `Idempotency-Key` automatically.
+Include the extraction ID, target username, expected versus saved row count, HTTP status, and `X-Request-Id`.
+Never include API keys or private customer data.
+
+```javascript
+async () =>
+  xquik.request({
+    method: "POST",
+    path: "/api/v1/support/tickets",
+    body: {
+      subject: "Follower extraction stopped early",
+      body: "Extraction ext_f9e8d7c6b5a4 for follower_explorer on targetUsername NASA completed with 120 rows instead of 1000. completion_reason was source_exhausted. X-Request-Id req_example.",
+    },
+  });
+```
+
+Save `public_id` to check replies via `GET /api/v1/support/tickets/{id}` and follow up via `POST /api/v1/support/tickets/{id}/messages`.
+Without full access, draft an email for `support@xquik.com` instead.
+
 </section>
 
 <section>
@@ -427,6 +594,7 @@ Store `next_cursor` or queue `POST /api/v1/extractions` for full account followe
 ### How do I download follower results as CSV or XLSX?
 
 Start an extraction job via `POST /api/v1/extractions`, then poll until status reaches `completed`.
+Exit with an error if status becomes `failed` or `canceled`.
 Download CSV, JSON, XLSX, Markdown, PDF, or TXT over REST from `/api/v1/extractions/{id}/export`.
 MCP execute cannot call that binary route.
 
@@ -434,6 +602,11 @@ MCP execute cannot call that binary route.
 
 `POST /api/v1/extractions/estimate` costs 0 credits and verifies your balance before queueing work.
 It returns `allowed`, `credits_available`, and `credits_required` so scripts fail cleanly before billing.
+
+### Why parse credit balances with BigInt inside MCP scripts?
+
+Xquik returns `balance` on `GET /api/v1/credits` as a decimal string that can exceed JavaScript's 53-bit safe integer limit.
+Parsing with `BigInt` keeps credit preflight comparisons exact for every balance.
 
 </section>
 
@@ -446,6 +619,7 @@ It returns `allowed`, `credits_available`, and `credits_required` so scripts fai
 - [Follower export to CRM](/guides/follower-export-crm)
 - [Target audience discovery](/guides/target-audience-discovery-workflow)
 - [Extraction workflow](/guides/extraction-workflow)
+- [Create support ticket API](/api-reference/support/create)
 - [Tweet search execute examples](/mcp/execute-tweet-examples)
 - [Manage API keys](https://dashboard.xquik.com/en/api-keys)
 

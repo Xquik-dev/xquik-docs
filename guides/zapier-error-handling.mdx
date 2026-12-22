@@ -295,16 +295,57 @@ Follow one concrete sequence for each recurring Zapier failure mode.
 5. Replay the held Zap task from its saved cursor once credits post.
 
 For accountless read-only workflows, create a prepaid [guest wallet](/guides/guest-wallets) with a UUID v4 `Idempotency-Key`.
-Store both `api_key` and `idempotency_key` as secrets because the idempotency key recovers the wallet API key.
+Store both `api_key` and `idempotency_key` in `0600` secret storage because the idempotency key recovers the wallet API key.
 
 ```bash
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-response=$(curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+KEY_FILE="zapier-guest-wallet.idempotency-key"
+CRED_FILE="zapier-guest-wallet.json"
+
+umask 077
+if [ -e "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+  [ -n "$IDEMPOTENCY_KEY" ] || { echo "Empty $KEY_FILE" >&2; exit 1; }
+else
+  IDEMPOTENCY_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
+  [ -n "$IDEMPOTENCY_KEY" ] || { echo "Failed to generate UUID" >&2; exit 1; }
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "${KEY_FILE}.tmp"
+  chmod 600 "${KEY_FILE}.tmp"
+  mv "${KEY_FILE}.tmp" "$KEY_FILE"
+fi
+
+curl -sS --fail-with-body -X POST "${BASE_URL}/guest-wallets" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $idempotency_key" \
-  -d '{"amount_minor": 1000, "currency": "usd"}')
-api_key=$(jq -r '.api_key' <<<"$response")
-checkout_url=$(jq -r '.checkout_url' <<<"$response")
+  -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
+  -d '{"amount_minor": 1000, "currency": "usd"}' > "${CRED_FILE}.tmp"
+chmod 600 "${CRED_FILE}.tmp"
+mv "${CRED_FILE}.tmp" "$CRED_FILE"
+
+GUEST_KEY=$(jq -r '.api_key // empty' "$CRED_FILE")
+CHECKOUT_URL=$(jq -r '.checkout_url // empty' "$CRED_FILE")
+[ -n "$GUEST_KEY" ] && [ -n "$CHECKOUT_URL" ] || { echo "Incomplete wallet response" >&2; exit 1; }
+printf 'Checkout URL %s\n' "$CHECKOUT_URL"
+
+MAX_POLLS="${XQUIK_MAX_POLLS:-60}"
+for _ in $(seq 1 "$MAX_POLLS"); do
+  STATUS_JSON=$(curl -sS --fail --retry 3 --retry-all-errors \
+    "${BASE_URL}/guest-wallets/status" \
+    -H "Authorization: Bearer ${GUEST_KEY}")
+  USABLE=$(jq -r '.usable' <<<"$STATUS_JSON")
+  STATE=$(jq -r '.status' <<<"$STATUS_JSON")
+  if [ "$USABLE" = "true" ]; then
+    jq '{wallet_id, status, usable, balance}' <<<"$STATUS_JSON"
+    break
+  fi
+  case "$STATE" in
+    expired|failed|frozen|closed)
+      echo "Wallet ended as ${STATE}" >&2
+      exit 1
+      ;;
+  esac
+  sleep "$(jq -r '.poll_after_seconds // 2' <<<"$STATUS_JSON")"
+done
+[ "${USABLE:-false}" = "true" ] || { echo "Timed out waiting for guest wallet activation" >&2; exit 1; }
 ```
 
 ### Recover 429 Twitter rate limit exceeded errors
@@ -316,26 +357,86 @@ checkout_url=$(jq -r '.checkout_url' <<<"$response")
 
 ### Recover durable X write failures
 
-1. Send a unique `Idempotency-Key` header on every `POST /api/v1/x/tweets` or write step.
+1. Persist a mode `0600` UUID v4 `Idempotency-Key` file before sending any `POST /api/v1/x/tweets` or write step.
 2. When Xquik returns `202`, poll `statusUrl` while `terminal` is `false`.
 3. Never resend an unchanged write after `503 x_write_ambiguous` before checking `statusUrl`.
-4. Send a new `Idempotency-Key` only after the durable action reports `safeToRetry: true`.
+4. Delete the saved key file only on confirmed terminal `success` or `failed` with `safeToRetry: true`.
 5. For undo-repost (`DELETE /api/v1/x/tweets/{id}/retweet`), pass the original post ID from `retweeted_tweet.id`.
 
-Use a distinct `$(uuidgen)` key on each write call when testing multi-write flows.
-
 ```bash
-curl -sS -X POST https://xquik.com/api/v1/x/tweets \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: $(uuidgen)" \
-  -H "Content-Type: application/json" \
-  -d '{"account": "myxhandle", "text": "Approved Zap post"}' | jq
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+KEY_FILE="zap-tweet.idempotency-key"
 
-curl -sS -X DELETE https://xquik.com/api/v1/x/tweets/1895432178065391234/retweet \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: $(uuidgen)" \
+umask 077
+if [ -e "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+  [ -n "$IDEMPOTENCY_KEY" ] || { echo "Empty $KEY_FILE" >&2; exit 1; }
+else
+  IDEMPOTENCY_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
+  [ -n "$IDEMPOTENCY_KEY" ] || { echo "Failed to generate UUID" >&2; exit 1; }
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "${KEY_FILE}.tmp"
+  chmod 600 "${KEY_FILE}.tmp"
+  mv "${KEY_FILE}.tmp" "$KEY_FILE"
+fi
+
+TMP_BODY=$(mktemp)
+trap 'rm -f "$TMP_BODY"' EXIT
+HTTP_CODE=$(curl -sS -o "$TMP_BODY" -w '%{http_code}' -X POST "${BASE_URL}/x/tweets" \
+  -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" \
+  -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"account": "myxhandle"}' | jq
+  -d '{"account": "myxhandle", "text": "Approved Zap post"}')
+ACTION=$(cat "$TMP_BODY")
+if [ "$HTTP_CODE" -ge 400 ]; then
+  SAFE=$(jq -r 'if has("safeToRetry") then .safeToRetry else "" end' <<<"$ACTION" 2>/dev/null || true)
+  if [ "$HTTP_CODE" -lt 500 ] && { [ "$SAFE" = "true" ] || { [ "$HTTP_CODE" = "402" -o "$HTTP_CODE" = "403" ] && [ "$SAFE" != "false" ]; }; }; then
+    rm -f "$KEY_FILE"
+  fi
+  printf '%s\n' "$ACTION" >&2
+  exit 1
+fi
+
+ACTION_ID=$(jq -r '.id // empty' <<<"$ACTION")
+[ -n "$ACTION_ID" ] || { echo "Missing write action id" >&2; exit 1; }
+
+MAX_POLLS="${XQUIK_MAX_POLLS:-30}"
+for _ in $(seq 1 "$MAX_POLLS"); do
+  [ "$(jq -r '.terminal' <<<"$ACTION")" = "true" ] && break
+  DELAY_MS=$(jq -r '.pollAfterMs // 2000' <<<"$ACTION")
+  sleep "$(( (DELAY_MS + 999) / 1000 ))"
+  ACTION=$(curl -sS --fail --retry 3 --retry-all-errors \
+    "${BASE_URL}/x/write-actions/${ACTION_ID}" \
+    -H "x-api-key: ${XQUIK_API_KEY}")
+done
+
+TERMINAL=$(jq -r '.terminal' <<<"$ACTION")
+STATUS=$(jq -r '.status' <<<"$ACTION")
+SAFE=$(jq -r '.safeToRetry' <<<"$ACTION")
+[ "$TERMINAL" = "true" ] || { echo "Timed out polling ${ACTION_ID}" >&2; exit 1; }
+
+if [ "$STATUS" = "success" ]; then
+  rm -f "$KEY_FILE"
+  jq '{id, status, terminal, chargedCredits: .billing.chargedCredits}' <<<"$ACTION"
+else
+  [ "$SAFE" = "true" ] && rm -f "$KEY_FILE"
+  echo "Write ${ACTION_ID} ended as ${STATUS} safeToRetry=${SAFE}" >&2
+  exit 1
+fi
+```
+
+### Check stringified credit balances safely in Zapier
+
+Parse `creditInfo.balance` and `billing.chargedCredits` with `BigInt` so large balances never lose precision.
+
+```javascript
+function assertSufficientCredits(balanceString, requiredString) {
+  const balance = BigInt(String(balanceString ?? "0"));
+  const required = BigInt(String(requiredString ?? "0"));
+  if (balance < required) {
+    return { ok: false, shortfall: (required - balance).toString() };
+  }
+  return { ok: true, shortfall: "0" };
+}
 ```
 
 ### Unit test the shared helper

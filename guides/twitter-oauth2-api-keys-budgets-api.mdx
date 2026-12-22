@@ -41,7 +41,7 @@ AI post analysis costs 2 credits (USD 0.0003), and X Articles cost 5 credits (US
 Standard write actions cost 10 credits (USD 0.0015), text posts cost 30 credits (USD 0.0045), and active 1-second monitors cost 30 credits per monitor-hour.
 Zero free tier exists on xquik.com, Apify, RapidAPI, or any other marketplace.
 Key management, activity audit logs, failed calls, and over-budget `403` refusals cost 0 credits.
-Public reads need only an API key.
+Public read routes run on Xquik's own infrastructure with an API key, OAuth token, or guest wallet key.
 Write actions and account-scoped routes need a connected X account.
 
 <Info>
@@ -112,28 +112,40 @@ Review the required `__Host-xquik_session` cookie and same-origin headers on [cr
 Set `monthlyBudgetCredits`, `expiresInDays` (1 to 365), and `allowedIps` (up to 20 IPv4, IPv6, or CIDR ranges).
 Xquik tracks `monthlySpentCredits` across REST, Remote MCP (`https://xquik.com/mcp`), and Apify Actor calls for the UTC calendar month.
 At 80% spend, Xquik sends one warning email.
-At 100%, calls fail immediately with `403 api_key_budget_reached` at 0 credits without touching upstream X reads.
+At 100%, calls fail immediately with `403 api_key_budget_reached` at 0 credits without running the request.
 Requests from IPs outside `allowedIps` fail immediately with `403 ip_not_allowed` at 0 credits.
 Key creation and bulk pause calls require a dashboard session with same-origin headers, while MCP and `x-api-key` read `GET /api/v1/activity`.
 
 <CodeGroup>
 
 ```bash cURL create budgeted read key
-response=$(curl -sS -X POST "https://dashboard.xquik.com/api/v1/api-keys" \
-  -H "Cookie: __Host-xquik_session=YOUR_SESSION_COOKIE" \
+set -euo pipefail
+: "${XQUIK_SESSION_COOKIE:?Set XQUIK_SESSION_COOKIE before running}"
+DASHBOARD_URL="${XQUIK_DASHBOARD_URL:-https://dashboard.xquik.com}"
+SECRET_OUT="${XQUIK_KEY_SECRET_FILE:-search-worker-prod.secret}"
+
+RESPONSE=$(curl -sS --fail-with-body -X POST "${DASHBOARD_URL}/api/v1/api-keys" \
+  -H "Cookie: __Host-xquik_session=${XQUIK_SESSION_COOKIE}" \
   -H "Origin: https://dashboard.xquik.com" \
   -H "Sec-Fetch-Site: same-origin" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "search-worker-prod",
-    "scopes": ["read", "exports"],
+    "scopes": ["read", "exports", "billing"],
     "connectsXAccounts": false,
     "expiresInDays": 90,
     "allowedIps": ["203.0.113.4", "198.51.100.0/24"],
     "monthlyBudgetCredits": 50000
   }')
-# Store fullKey in your secret manager; never print it in logs.
-printf '%s\n' "$response" | jq '{
+
+FULL_KEY=$(printf '%s' "$RESPONSE" | jq -r '.fullKey // empty')
+if [ -z "$FULL_KEY" ]; then
+  printf 'API key creation returned blank fullKey\n' >&2
+  exit 1
+fi
+(umask 077 && printf '%s\n' "$FULL_KEY" > "${SECRET_OUT}.tmp")
+mv -f "${SECRET_OUT}.tmp" "$SECRET_OUT"
+printf '%s\n' "$RESPONSE" | jq -c '{
   id,
   prefix,
   scopes,
@@ -144,41 +156,73 @@ printf '%s\n' "$response" | jq '{
 ```
 
 ```bash cURL query with x-api-key
-curl -sS -G "https://xquik.com/api/v1/x/tweets/search" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+
+BALANCE=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/credits" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
+python3 - "$BALANCE" <<'PY'
+import sys
+if int(sys.argv[1]) < 20:
+    raise SystemExit(f"Need at least 20 credits, found {sys.argv[1]}")
+PY
+
+curl -sS --fail-with-body -G "${BASE_URL}/api/v1/x/tweets/search" \
+  -H "x-api-key: $XQUIK_API_KEY" \
   --data-urlencode "q=from:NASA" \
-  --data-urlencode "limit=20" | jq '{tweets: (.tweets | length)}'
+  --data-urlencode "limit=20" | jq -c '{tweets: (.tweets | length)}'
 ```
 
 ```python Python requests with x-api-key and budget check
+import json
 import os
+import time
 import requests
 
-API_KEY = os.environ["XQUIK_API_KEY"]
-headers = {"x-api-key": API_KEY}
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise SystemExit("Set XQUIK_API_KEY before running.")
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+headers = {"x-api-key": api_key}
 
-res = requests.get(
-    "https://xquik.com/api/v1/x/tweets/search",
-    params={"q": "from:NASA", "limit": 20},
-    headers=headers,
-    timeout=30,
-)
-if res.status_code == 403 and res.json().get("error") == "api_key_budget_reached":
-    raise RuntimeError("Raise monthlyBudgetCredits or wait for the next UTC month")
-res.raise_for_status()
+credits_res = requests.get(f"{base_url}/api/v1/credits", headers=headers, timeout=30)
+credits_res.raise_for_status()
+if int(credits_res.json().get("balance", "0")) < 20:
+    raise SystemExit("Insufficient account balance for search.")
 
-charged = res.headers.get("X-Xquik-Credits-Charged", "0")
-print({"tweets": len(res.json()["tweets"]), "credits_charged": charged})
+for attempt in range(4):
+    res = requests.get(
+        f"{base_url}/api/v1/x/tweets/search",
+        params={"q": "from:NASA", "limit": 20},
+        headers=headers,
+        timeout=30,
+    )
+    if res.status_code == 403 and res.json().get("error") == "api_key_budget_reached":
+        raise RuntimeError("Raise monthlyBudgetCredits or wait for the next UTC month.")
+    if attempt < 3 and res.status_code in (429, 502, 503):
+        retry_after = int(res.headers.get("Retry-After") or "1")
+        time.sleep(max(1, retry_after))
+        continue
+    res.raise_for_status()
+    charged = res.headers.get("X-Xquik-Credits-Charged", "0")
+    print(json.dumps({"tweets": len(res.json().get("tweets", [])), "credits_charged": charged}))
+    break
 ```
 
 ```typescript TypeScript incident bulk pause and activity audit
-const fullAccessKey = process.env["XQUIK_API_KEY"] ?? "";
+const fullAccessKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+const sessionCookie = process.env.XQUIK_SESSION_COOKIE?.trim() ?? "";
+if (!fullAccessKey || !sessionCookie) {
+  throw new Error("Set XQUIK_API_KEY and XQUIK_SESSION_COOKIE before running.");
+}
+const dashboardUrl = process.env.XQUIK_DASHBOARD_URL ?? "https://dashboard.xquik.com";
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
 
-// API key mutations require a signed-in dashboard session and same-origin headers.
-const pauseRes = await fetch("https://dashboard.xquik.com/api/v1/api-keys", {
+const pauseRes = await fetch(`${dashboardUrl}/api/v1/api-keys`, {
   method: "PATCH",
   headers: {
-    Cookie: "__Host-xquik_session=YOUR_SESSION_COOKIE",
+    Cookie: `__Host-xquik_session=${sessionCookie}`,
     Origin: "https://dashboard.xquik.com",
     "Sec-Fetch-Site": "same-origin",
     "Content-Type": "application/json",
@@ -188,17 +232,18 @@ const pauseRes = await fetch("https://dashboard.xquik.com/api/v1/api-keys", {
     paused: true,
   }),
 });
-if (!pauseRes.ok) throw new Error(`Pause failed: ${pauseRes.status}`);
-const { keys } = await pauseRes.json();
+const pausedBody = await pauseRes.json();
+if (!pauseRes.ok) throw new Error(`Pause failed ${pauseRes.status}: ${JSON.stringify(pausedBody)}`);
 
-// Activity export accepts a Full access API key or OAuth bearer token.
-const auditRes = await fetch(
-  "https://xquik.com/api/v1/activity?format=json&limit=25&category=all",
-  { headers: { "x-api-key": fullAccessKey } },
-);
-if (!auditRes.ok) throw new Error(`Audit failed: ${auditRes.status}`);
+const auditRes = await fetch(`${baseUrl}/api/v1/activity?format=json&limit=25&category=all`, {
+  headers: { "x-api-key": fullAccessKey },
+});
 const rows = await auditRes.json();
-process.stdout.write(`${JSON.stringify({ paused_count: keys.length, audit_rows: rows.length })}\n`);
+if (!auditRes.ok) throw new Error(`Audit failed ${auditRes.status}: ${JSON.stringify(rows)}`);
+
+process.stdout.write(
+  `${JSON.stringify({ paused_count: (pausedBody.keys ?? []).length, audit_rows: rows.length })}\n`,
+);
 ```
 
 ```javascript MCP execute
@@ -223,8 +268,54 @@ async () => {
 
 {"\n"}
 
-For write endpoints like `POST /api/v1/x/tweets` or `POST /api/v1/guest-wallets`, generate one UUID v4 `Idempotency-Key` per action, save it durably, and reuse that exact key on retries.
+For write endpoints like `POST /api/v1/x/tweets` or `POST /api/v1/guest-wallets`, persist one mode `0600` UUID v4 `Idempotency-Key` before sending and reuse it on retries.
 Never expose `fullKey` or guest wallet keys in browser bundles, URL query strings, or shared logs.
+
+</section>
+
+<section>
+
+## Zero-downtime rotation and error handling
+
+Rotate keys without downtime by issuing the replacement key before pausing or revoking the old key.
+
+<Steps>
+
+  <Step title="Create the replacement key">
+
+    Issue a new key via `POST /api/v1/api-keys` with identical `scopes`, `allowedIps`, and `monthlyBudgetCredits`.
+
+  </Step>
+  <Step title="Deploy the new secret and inspect activity">
+
+    Roll the secret out to workers, then verify requests arrive cleanly in `GET /api/v1/activity`.
+
+  </Step>
+  <Step title="Pause before revoking">
+
+    Pause the old key with `PATCH /api/v1/api-keys/{id}` so you can resume immediately if a forgotten job breaks.
+
+  </Step>
+  <Step title="Revoke the retired key">
+
+    Call `DELETE /api/v1/api-keys/{id}` or `POST /api/v1/api-keys/bulk-revoke` once zero traffic remains.
+
+  </Step>
+</Steps>
+
+### Authentication and budget error matrix
+
+| HTTP status | Error code               | Credit cost | Cause                                                      | Recovery step                                                |
+| ----------- | ------------------------ | ----------- | ---------------------------------------------------------- | ------------------------------------------------------------ |
+| `400`       | `invalid_input`          | 0 credits   | Invalid CIDR, scope name, or `expiresInDays` outside 1-365 | Fix the named field and resend the dashboard request         |
+| `401`       | `unauthenticated`        | 0 credits   | Missing, malformed, expired, or revoked key or token       | Send a valid `x-api-key` or refresh OAuth 2.1 tokens         |
+| `402`       | `insufficient_credits`   | 0 credits   | Account balance cannot cover requested operation           | Confirm top-up or subscription change with the user          |
+| `403`       | `session_required`       | 0 credits   | API key or OAuth token called `/api/v1/api-keys`           | Authenticate with `__Host-xquik_session` and same-origin     |
+| `403`       | `api_key_paused`         | 0 credits   | Key is currently paused                                    | Set `paused: false` on `PATCH /api/v1/api-keys/{id}`         |
+| `403`       | `insufficient_scope`     | 0 credits   | Key is missing `requiredScope`                             | Add `requiredScope` to `scopes` on the API keys dashboard    |
+| `403`       | `ip_not_allowed`         | 0 credits   | Calling IP is not listed in `allowedIps`                   | Add the caller IP or CIDR range in `allowedIps`              |
+| `403`       | `api_key_budget_reached` | 0 credits   | Monthly spend reached `monthlyBudgetCredits`               | Raise or clear `monthlyBudgetCredits`, or wait for UTC reset |
+| `429`       | `rate_limit_exceeded`    | 0 credits   | Fixed-window rate limit exceeded                           | Wait `Retry-After` seconds before retrying `GET` calls       |
 
 </section>
 
@@ -233,7 +324,7 @@ Never expose `fullKey` or guest wallet keys in browser bundles, URL query string
 ## Separate public reads and connected X account writes
 
 Keep read workers and user write flows strictly separated in multi-tenant apps.
-Public reads need only an API key.
+Public read routes run on Xquik's own infrastructure with an API key, OAuth token, or guest wallet key.
 Write actions and account-scoped routes need a connected X account.
 
 - Issue a `["read", "monitors", "exports"]` key with `connectsXAccounts: false` for data pipelines and analytics dashboards.

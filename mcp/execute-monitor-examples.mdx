@@ -34,8 +34,9 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 Copy X (Twitter) monitor, webhook, and event scripts for the MCP [`execute` tool](/mcp/tools#execute). Each snippet runs inside one sandbox call.
 
-Monitoring reads run on Xquik's own infrastructure with no connected X account required.
-Monitors require a full account key or OAuth token (not guest wallets or direct MPP HTTP 402).
+Monitoring reads run on Xquik's own infrastructure and need only an API key.
+Write actions and account-scoped routes need a connected X account.
+Monitors require a full account key or OAuth token, not guest wallets or direct MPP HTTP 402.
 Xquik is the cheapest X (Twitter) monitoring API and MCP server, with no free tier on marketplaces.
 Active monitors bill 30 credits per monitor-hour (USD 0.0045 on pay-as-you-go) and check every second.
 Starter is USD 20 (140,000 credits), Pro is USD 99 (770,000 credits), and Business is USD 199 (1.67M credits).
@@ -53,7 +54,9 @@ Active hourly billing covers stored events and webhook deliveries. With `?app=cl
 | Keyword alert monitor            | `POST /api/v1/monitors/keywords`                | 30 per active hour               | `executeWrite`        |
 | Single-post engagement monitor   | `POST /api/v1/monitors/posts`                   | 30 per active hour (0 if paused) | `executeWrite`        |
 | Poll or replay stored events     | `GET /api/v1/events`                            | 0 (stored read)                  | `execute`             |
+| Replay failed webhook deliveries | `POST /api/v1/webhooks/{id}/replay` & `/resume` | 0 (recovery call)                | `executeWrite`        |
 | Check deliveries & pause billing | `GET /webhooks/{id}/deliveries` & `PATCH`       | 0 (management call)              | `executeWrite`        |
+| Report a monitor or delivery bug | `POST /api/v1/support/tickets`                  | 0 (support ticket)               | `executeWrite`        |
 
 {"\n"}
 
@@ -61,7 +64,7 @@ Active hourly billing covers stored events and webhook deliveries. With `?app=cl
 
 {"\n"}
 
-**Sandbox rules.** Pass 1 plain JavaScript async arrow function without a trailing semicolon in JSON `code`. Calling `xquik.request()` returns the normalized raw API body in `snake_case`. Each call ends at 55 seconds and caps output at 24,000 characters.
+**Sandbox rules.** Pass 1 plain JavaScript async arrow function without a trailing semicolon in JSON `code`. Calling `xquik.request()` returns the normalized raw API body in `snake_case` with Unix-second timestamps (`next_billing_at`, `occurred_at`). Reading camelCase aliases (`nextBillingAt`, `occurredAt`) converts those fields to ISO 8601 strings. Each call ends at 55 seconds and caps output at 24,000 characters.
 
 </section>
 
@@ -69,23 +72,34 @@ Active hourly billing covers stored events and webhook deliveries. With `?app=cl
 
 ## Examples
 
-### Create an account monitor and test a webhook
+### Test a webhook before creating an account monitor
 
-> Monitor a user and test a webhook. The monitor requires credits. The test costs no credits.
+> Verify credits and webhook delivery before activating an account monitor. The monitor requires 30 credits. The test costs 0 credits.
 
 Create the webhook in the [dashboard](https://dashboard.xquik.com/en/monitors/webhooks) or with [Create Webhook](/api-reference/webhooks/create) over REST. MCP can't create webhooks, so the signing secret stays out of model context. `GET /api/v1/webhooks` lists each webhook `id`.
+
+{"\n"}
+
+Always verify `GET /api/v1/credits` with `BigInt()` and gate monitor creation on `POST /api/v1/webhooks/{id}/test`. If the webhook test fails, stop before starting hourly monitor charges.
 
 ```javascript
 async () => {
   const webhook_id = "15";
+  const credits = await xquik.request({ path: "/api/v1/credits" });
+  if (BigInt(credits.balance) < 30n) {
+    throw new Error(`Need at least 30 credits, balance is ${credits.balance}`);
+  }
+  const test = await xquik.request({
+    path: `/api/v1/webhooks/${webhook_id}/test`,
+    method: "POST",
+  });
+  if (!test.success) {
+    throw new Error(`Webhook test failed with status ${test.status_code ?? "unknown"}`);
+  }
   const monitor = await xquik.request({
     path: "/api/v1/monitors",
     method: "POST",
     body: { username: "elonmusk", eventTypes: ["tweet.new", "tweet.reply"] },
-  });
-  const test = await xquik.request({
-    path: `/api/v1/webhooks/${webhook_id}/test`,
-    method: "POST",
   });
   return {
     monitor_id: monitor.id,
@@ -358,6 +372,114 @@ async () => {
 
 **Credit cost.** 0 credits. Listing webhooks, reading deliveries, and pausing monitors cost nothing.
 
+### Replay exhausted webhook deliveries after an outage
+
+> Queue exhausted deliveries from a 30-day window (costs no credits)
+
+Xquik never auto-pauses webhooks on repeated delivery failures.
+Call `POST /api/v1/webhooks/{id}/resume` only if you manually paused that webhook first.
+Use `POST /api/v1/webhooks/{id}/replay` after fixing a downstream outage on an active HTTPS webhook.
+Choose `from` and `to` timestamps within the last 30 days, plus `status` (`exhausted`, `delivered`, or `all`).
+Replayed deliveries carry `replay: true` and the original `occurredAt` timestamp.
+With `?app=claude`, run both calls through `executeWrite`.
+
+```javascript
+async () => {
+  const webhookId = "15";
+
+  const resumed = await xquik.request({
+    path: `/api/v1/webhooks/${webhookId}/resume`,
+    method: "POST",
+  });
+  if (!resumed.success) {
+    throw new Error(`Webhook resume probe failed (${resumed.status_code ?? "unknown"})`);
+  }
+
+  const replayed = await xquik.request({
+    path: `/api/v1/webhooks/${webhookId}/replay`,
+    method: "POST",
+    body: {
+      from: "2026-12-20T09:00:00Z",
+      to: "2026-12-20T12:00:00Z",
+      status: "exhausted",
+      eventTypes: ["tweet.new", "tweet.reply"],
+    },
+  });
+
+  return {
+    source: "xquik_mcp",
+    job: "webhook_resume_and_replay",
+    webhook_id: webhookId,
+    delivery_status: resumed.webhook?.delivery_status ?? null,
+    queued_replays: replayed.queued,
+  };
+};
+```
+
+**Expected output.** Active delivery status and the exact count of queued replay deliveries.
+
+```json
+{
+  "source": "xquik_mcp",
+  "job": "webhook_resume_and_replay",
+  "webhook_id": "15",
+  "delivery_status": "active",
+  "queued_replays": 3
+}
+```
+
+**Credit cost.** 0 credits. Resuming webhooks and replaying stored events never add credit charges.
+
+</section>
+
+<section>
+
+## Handle monitor errors and report bugs
+
+Branch on structured error codes before retrying monitor or webhook mutations.
+
+| HTTP status or code               | Cause                                                 | Agent action                                                                        |
+| --------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `400 invalid_input`               | Invalid event type, date window, or monitor payload   | Inspect schema via `search` and fix fields before retrying.                         |
+| `402 insufficient_credits`        | Under 30 credits available to activate a monitor      | Check balance via `GET /api/v1/credits` and report the billing link.                |
+| `403 insufficient_scope`          | Guest key or `mcp:read` token cannot manage monitors  | Switch to a full account API key or OAuth with `mcp:tools`.                         |
+| `404 not_found`                   | Monitor ID or webhook ID does not exist on account    | Call `whoami`, then list IDs with `GET /api/v1/monitors` or `GET /api/v1/webhooks`. |
+| `404 user_not_found`              | Target handle on `POST /monitors` does not exist      | Verify the handle spelling via `GET /api/v1/x/users/{id}` before retrying.          |
+| `409 monitor_already_exists`      | An active monitor already tracks that account or post | Update the existing monitor with `PATCH` instead of creating a duplicate.           |
+| `409 monitor_profile_unavailable` | Target X profile is suspended or unavailable          | Verify the target handle with `GET /api/v1/x/users/{id}` before recreating.         |
+| `429 rate_limit_exceeded`         | Burst limit exceeded on management endpoints          | Pause for `Retry-After` seconds before continuing.                                  |
+
+{"\n"}
+
+### Verify non-blank webhook secrets outside MCP
+
+Never paste webhook signing secrets into MCP prompts.
+In your HTTPS receiver, reject empty or whitespace-only `XQUIK_WEBHOOK_SECRET` values before verifying `X-Xquik-Signature`.
+Check that the hex digest matches `sha256=` plus 64 lowercase hexadecimal characters before calling `timingSafeEqual`.
+
+### Report missing alerts or delivery bugs via MCP
+
+AI agents with full account access (`mcp:tools` or a full API key) can file a free support ticket through `POST /api/v1/support/tickets`.
+Use `executeWrite` on `?app=claude`, or `execute` on `/mcp`.
+Hosted MCP injects `Idempotency-Key` automatically.
+Include the monitor ID, webhook ID, expected event time, HTTP status, and `X-Request-Id`.
+Remove webhook secrets, API keys, and private URLs before submitting.
+
+```javascript
+async () =>
+  xquik.request({
+    method: "POST",
+    path: "/api/v1/support/tickets",
+    body: {
+      subject: "Keyword monitor missed expected tweet alert",
+      body: "Monitor km_91 active with eventTypes tweet.new. Tweet 2102882545427714266 matched query at 2026-12-21T14:05Z but GET /api/v1/events omitted it. X-Request-Id req_example.",
+    },
+  });
+```
+
+Save `public_id` to check replies via `GET /api/v1/support/tickets/{id}` and add updates via `POST /api/v1/support/tickets/{id}/messages`.
+If a ticket call times out, inspect `GET /api/v1/support/tickets` before submitting again.
+
 </section>
 
 <section>
@@ -389,8 +511,10 @@ You can also delete a monitor with `DELETE /api/v1/monitors/{id}` for 0 credits.
 - [MCP overview](/mcp/overview)
 - [Webhook signature verification](/webhooks/verification)
 - [Webhook testing guide](/guides/twitter-webhook-testing)
+- [Replay webhook events API](/api-reference/webhooks/replay)
 - [Create keyword monitor API](/api-reference/monitors/create-keyword)
 - [Create post monitor API](/api-reference/monitors/create-post)
+- [Create support ticket API](/api-reference/support/create)
 - [Tweet search execute examples](/mcp/execute-tweet-examples)
 - [Manage API keys](https://dashboard.xquik.com/en/api-keys)
 

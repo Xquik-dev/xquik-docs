@@ -16,8 +16,13 @@ keywords:
     "FastAPI webhook verification",
     "webhook signature verification",
     "Twitter webhook",
+    "Twitter webhooks",
+    "Twitter webhook API",
+    "webhook idempotency",
     "X webhook",
     "Twitter alerts",
+    "Twitter API",
+    "X API",
   ]
 ---
 
@@ -68,12 +73,14 @@ FIVE_MINUTES_MS = 5 * 60 * 1000
 _seen_nonces: dict[str, int] = {}
 
 def verify_webhook(req, secret: str) -> bool:
+    if not secret or not secret.strip():
+        return False
     timestamp = req.headers.get("X-Xquik-Timestamp", "")
     nonce = req.headers.get("X-Xquik-Nonce", "")
     signature = req.headers.get("X-Xquik-Signature", "")
     raw_body = req.get_data()
 
-    if not (timestamp and nonce and signature):
+    if not (timestamp and nonce and signature) or not (timestamp.isascii() and timestamp.isdigit()):
         return False
 
     try:
@@ -128,7 +135,9 @@ def verify_raw_signature(
     signature: str,
     secret: str,
 ) -> bool:
-    if not (timestamp and nonce and signature):
+    if not secret or not secret.strip():
+        return False
+    if not (timestamp and nonce and signature) or not (timestamp.isascii() and timestamp.isdigit()):
         return False
     try:
         ts = int(timestamp)
@@ -178,7 +187,9 @@ def verify_and_claim_nonce(
     secret: str,
     webhook_id: str,
 ) -> bool:
-    if not (timestamp and nonce and signature):
+    if not secret or not secret.strip():
+        return False
+    if not (timestamp and nonce and signature) or not (timestamp.isascii() and timestamp.isdigit()):
         return False
     try:
         ts = int(timestamp)
@@ -234,6 +245,254 @@ def test_stale_timestamp_rejected(verify_webhook):
 ```
 
 </CodeGroup>
+
+</section>
+
+<section>
+
+## Test, audit, and replay deliveries via REST
+
+After deploying your Python handler, register the endpoint and save the non-blank `secret` in a mode `0600` file.
+Confirm `POST /api/v1/webhooks/{id}/test` returns `success: true` with a `2xx` `statusCode` before starting paid monitors.
+`POST /api/v1/webhooks` needs the `monitors` or `full` scope and does not use `Idempotency-Key`.
+`DELETE /api/v1/webhooks/{id}` returns HTTP `200`, while `DELETE /api/v1/monitors/{id}` returns HTTP `202`.
+Replay missed events within the 30-day event lifetime with `POST /api/v1/webhooks/{id}/replay`.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+umask 077
+
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+SECRET_FILE="${XQUIK_PY_WEBHOOK_SECRET_FILE:-./python-webhook.secret}"
+
+CREATED=$(curl -fsS -X POST "$API_BASE/webhooks" \
+  -H "x-api-key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://your-server.com/webhook",
+    "eventTypes": ["tweet.new", "post.reply.new"]
+  }')
+WEBHOOK_ID=$(printf '%s' "$CREATED" | jq -er '.id')
+SECRET=$(printf '%s' "$CREATED" | jq -r '.secret // empty')
+if [ -z "$(printf '%s' "$SECRET" | tr -d '[:space:]')" ]; then
+  printf 'Webhook creation returned a blank secret\n' >&2
+  exit 1
+fi
+printf '%s\n' "$SECRET" > "$SECRET_FILE"
+chmod 600 "$SECRET_FILE"
+
+TEST_RES=$(curl -fsS -X POST "$API_BASE/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $API_KEY")
+TEST_OK=$(printf '%s' "$TEST_RES" | jq -r '.success')
+TEST_CODE=$(printf '%s' "$TEST_RES" | jq -r '.statusCode')
+if [ "$TEST_OK" != "true" ] || [ "$TEST_CODE" -lt 200 ] || [ "$TEST_CODE" -ge 300 ]; then
+  printf 'Webhook test failed (statusCode=%s)\n' "$TEST_CODE" >&2
+  exit 1
+fi
+
+curl -fsS "$API_BASE/webhooks/$WEBHOOK_ID/deliveries?limit=50" \
+  -H "x-api-key: $API_KEY" | jq '{count: (.deliveries | length), hasMore}'
+
+curl -fsS -X POST "$API_BASE/webhooks/$WEBHOOK_ID/resume" \
+  -H "x-api-key: $API_KEY" | jq '{success, deliveryStatus: .webhook.deliveryStatus}'
+
+curl -fsS -X POST "$API_BASE/webhooks/$WEBHOOK_ID/replay" \
+  -H "x-api-key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "from": "2026-12-20T00:00:00Z",
+    "to": "2026-12-21T00:00:00Z",
+    "status": "exhausted",
+    "eventTypes": ["tweet.new"]
+  }' | jq '{queued}'
+```
+
+```python Python (audit and dual-secret rotation)
+import hashlib
+import hmac
+import os
+import time
+import requests
+
+FIVE_MINUTES_MS = 5 * 60 * 1000
+API_BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+
+def verify_with_rotation(
+    raw_body: bytes,
+    timestamp: str,
+    nonce: str,
+    signature: str,
+    secrets_list: list[str],
+) -> bool:
+    if not (timestamp and nonce and signature and secrets_list) or not (timestamp.isascii() and timestamp.isdigit()):
+        return False
+    try:
+        ts = int(timestamp)
+    except ValueError:
+        return False
+    if abs(int(time.time() * 1000) - ts) > FIVE_MINUTES_MS:
+        return False
+
+    signing_string = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    for candidate in secrets_list:
+        secret = candidate.strip()
+        if not secret:
+            continue
+        expected = "sha256=" + hmac.new(
+            secret.encode("utf-8"), signing_string, hashlib.sha256
+        ).hexdigest()
+        if hmac.compare_digest(expected, signature):
+            return True
+    return False
+
+def list_failed_deliveries(webhook_id: str, api_key: str) -> list[dict]:
+    headers = {"x-api-key": api_key}
+    cursor = ""
+    seen_cursors: set[str] = set()
+    failed: list[dict] = []
+
+    while True:
+        params = {"limit": "100"}
+        if cursor:
+            params["cursor"] = cursor
+        res = requests.get(
+            f"{API_BASE}/webhooks/{webhook_id}/deliveries",
+            headers=headers,
+            params=params,
+            timeout=30,
+        )
+        res.raise_for_status()
+        page = res.json()
+        for item in page.get("deliveries", []):
+            if item.get("status") in ("failed", "exhausted"):
+                failed.append(item)
+
+        next_cursor = page.get("nextCursor") or ""
+        if not page.get("hasMore") or not next_cursor or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    return failed
+
+def replay_exhausted(webhook_id: str, api_key: str, start_iso: str, end_iso: str) -> int:
+    res = requests.post(
+        f"{API_BASE}/webhooks/{webhook_id}/replay",
+        headers={"x-api-key": api_key, "Content-Type": "application/json"},
+        json={"from": start_iso, "to": end_iso, "status": "exhausted"},
+        timeout=30,
+    )
+    res.raise_for_status()
+    return int(res.json().get("queued", 0))
+
+if __name__ == "__main__":
+    key = os.environ["XQUIK_API_KEY"]
+    failures = list_failed_deliveries("15", key)
+    print(f"Found {len(failures)} failed or exhausted deliveries")
+```
+
+```typescript TypeScript
+interface DeliveryRow {
+  id: string;
+  streamEventId: string;
+  status: string;
+  attempts: number;
+  lastStatusCode?: number | null;
+  lastError?: string | null;
+}
+
+interface DeliveryPage {
+  deliveries: DeliveryRow[];
+  hasMore: boolean;
+  nextCursor?: string;
+}
+
+async function auditWebhookDeliveries(webhookId: string, apiKey: string): Promise<DeliveryRow[]> {
+  const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+  const seenCursors = new Set<string>();
+  const rows: DeliveryRow[] = [];
+  let cursor = "";
+
+  while (true) {
+    const params = new URLSearchParams({ limit: "100" });
+    if (cursor) params.set("cursor", cursor);
+    const res = await fetch(`${apiBase}/webhooks/${webhookId}/deliveries?${params.toString()}`, {
+      headers: { "x-api-key": apiKey },
+    });
+    if (!res.ok) {
+      throw new Error(`Delivery audit failed with HTTP ${String(res.status)}`);
+    }
+    const page = (await res.json()) as DeliveryPage;
+    rows.push(...page.deliveries);
+    if (!page.hasMore || !page.nextCursor || seenCursors.has(page.nextCursor)) {
+      break;
+    }
+    seenCursors.add(page.nextCursor);
+    cursor = page.nextCursor;
+  }
+  return rows;
+}
+
+export { auditWebhookDeliveries };
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Transport, billing, and secret hygiene
+
+Xquik delivers monitor webhooks only over public HTTPS endpoints with valid certificates.
+Xquik checks DNS at registration and before each delivery, blocking localhost and private IP ranges.
+Return any `2xx` status within 10 seconds to mark delivery complete.
+Webhook creation, test probes, signed deliveries, delivery logs, resume calls, and 30-day event replays cost 0 credits.
+Active 1-second monitors cost 30 credits per active monitor-hour (USD 0.108 daily PAYG).
+Xquik is the cheapest X (Twitter) API at USD 0.00015 per credit PAYG, with no free tier on xquik.com or marketplaces.
+Public reads, monitors, and signed webhook deliveries need no connected X account.
+Always reject blank or whitespace-only secrets before computing HMAC-SHA256 so misconfigured Python deployments fail closed with HTTP `401`.
+
+</section>
+
+<section>
+
+## Secret rotation, pagination, and idempotency rules
+
+Keep verification, replay protection, and delivery pagination consistent across Python workers.
+
+- **Claim nonces only after verification.** Compute `hmac.compare_digest` first, then store `X-Xquik-Nonce` per webhook ID for 300 seconds.
+- **Deduplicate deliveries for 30 days.** Store `deliveryId` per webhook ID and `streamEventId` globally for 30 days. Return `200` on duplicates.
+- **Handle manual replays identically.** Replayed deliveries from `POST /api/v1/webhooks/{id}/replay` include fresh signature headers and `replay: true`. Verify HMAC first.
+- **Rotate secrets with zero downtime.** Create a second webhook via `POST /api/v1/webhooks`, verify against both active secrets, then call `DELETE /api/v1/webhooks/{id}` on the old endpoint.
+- **Order events by timestamp.** Retries can arrive after newer events. Sort downstream updates by `occurredAt`, then by `streamEventId`.
+- **Guard delivery log cursors.** When paging `GET /api/v1/webhooks/{id}/deliveries`, loop while `hasMore` is `true` and stop if `nextCursor` repeats.
+
+</section>
+
+<section>
+
+## Error recovery for webhook verification and management
+
+Match receiver failures and webhook management errors to their exact fix.
+
+| Layer or HTTP status   | Signal or error code                     | Cause                                                      | Recovery action                                                                |
+| ---------------------- | ---------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| Receiver `401`         | Signature mismatch or stale timestamp    | Parsed JSON re-serialized, wrong secret, or clock drift.   | Hash `request.get_data()` raw bytes and sync server NTP clock.                 |
+| Receiver `401`         | Duplicate `X-Xquik-Nonce`                | Exact HTTP request replayed within 5 minutes.              | Reject with `401`. Legitimate Xquik retries send a fresh nonce.                |
+| Receiver `5xx`/timeout | Delivery exceeds 10 seconds              | Handler ran slow DB or API calls synchronously.            | Queue the verified event, return `202`, and process asynchronously.            |
+| REST `400`             | `invalid_input` or failed webhook test   | Non-HTTPS URL, private IP, or receiver returned non-`2xx`. | Use a public HTTPS endpoint and verify with `POST /api/v1/webhooks/{id}/test`. |
+| REST `401`             | `unauthenticated`                        | Missing or revoked `x-api-key`.                            | Check the key on [API keys](https://dashboard.xquik.com/en/api-keys).          |
+| REST `403`             | `insufficient_scope` or `api_key_paused` | Key lacks `monitors` scope or is paused.                   | Add the `monitors` scope or resume the key in the dashboard.                   |
+| REST `404`             | `not_found`                              | Webhook ID does not exist under this account.              | Confirm the ID with `GET /api/v1/webhooks`.                                    |
+| REST `429`             | `rate_limit_exceeded`                    | Too many webhook management calls per minute.              | Wait `Retry-After` seconds before retrying management calls.                   |
+
+{"\n"}
+
+If verified signatures still fail against live deliveries, open a free ticket via [Create Support Ticket](/api-reference/support/create) (`POST /api/v1/support/tickets`).
+Include `webhookId`, `deliveryId`, and `lastStatusCode` from `GET /api/v1/webhooks/{id}/deliveries`, never the signing secret.
 
 </section>
 

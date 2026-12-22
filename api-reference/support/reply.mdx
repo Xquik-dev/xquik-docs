@@ -41,46 +41,129 @@ Use JSON for text and `multipart/form-data` for attachments.
 <CodeGroup>
 
 ```bash cURL
-REPLY_KEY=$(uuidgen)
-curl -X POST https://xquik.com/api/v1/support/tickets/tkt_a1b2c3d4e5f6a1b2c3d4e5f6/messages \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: $REPLY_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "body": "That worked, thank you!"
-  }' | jq
+set -euo pipefail
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-${TMPDIR:-.}/support-reply.key}"
+[ -s "$KEY_FILE" ] || (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
+REPLY_KEY=$(cat "$KEY_FILE")
+
+TB=$(mktemp); trap 'rm -f "$TB"' EXIT
+HC=$(curl -sS -o "$TB" -w '%{http_code}' -X POST "${API_BASE}/support/tickets/tkt_a1b2c3d4e5f6a1b2c3d4e5f6/messages" \
+  -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${REPLY_KEY}" -H "Content-Type: application/json" \
+  -d '{"body":"That worked, thank you!"}')
+R=$(cat "$TB")
+if [ "$HC" -ne 200 ] && [ "$HC" -ne 201 ]; then
+  [ "$HC" -lt 500 ] && [ "$HC" -ne 429 ] && rm -f "$KEY_FILE"
+  printf '%s\n' "$R" >&2; exit 1
+fi
+jq -e '(.attachments // []) | all(.status != "failed")' <<<"$R" >/dev/null && rm -f "$KEY_FILE"
+printf '%s\n' "$R" | jq '{ticket_id: .publicId, attachment_count: ((.attachments // []) | length), ready_attachments: [(.attachments // [])[] | select(.status == "ready") | .publicId]}'
 ```
 
 ```javascript Node.js
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
+
 const ticketId = "tkt_a1b2c3d4e5f6a1b2c3d4e5f6";
-const response = await fetch(`https://xquik.com/api/v1/support/tickets/${ticketId}/messages`, {
-  method: "POST",
-  headers: {
-    "x-api-key": "xq_YOUR_KEY_HERE",
-    "Idempotency-Key": crypto.randomUUID(),
-    "Content-Type": "application/json",
+const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? join(tmpdir(), "support-reply-node.key");
+if (!existsSync(keyFile)) {
+  writeFileSync(keyFile, `${randomUUID()}\n`, { mode: 0o600 });
+}
+chmodSync(keyFile, 0o600);
+const replyKey = readFileSync(keyFile, "utf8").trim();
+
+const response = await fetch(
+  `${apiBase}/support/tickets/${encodeURIComponent(ticketId)}/messages`,
+  {
+    method: "POST",
+    headers: {
+      "x-api-key": apiKey,
+      "Idempotency-Key": replyKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      body: "That worked, thank you!",
+    }),
   },
-  body: JSON.stringify({
-    body: "That worked, thank you!",
-  }),
-});
+);
+if (response.status === 204) {
+  throw new Error("Unexpected 204 No Content on support reply.");
+}
 const data = await response.json();
+if (!response.ok) {
+  if (response.status < 500 && response.status !== 429 && existsSync(keyFile)) {
+    unlinkSync(keyFile);
+  }
+  throw new Error(`${response.status} ${data.error}: ${data.message}`);
+}
+const attachments = data.attachments ?? [];
+if (!attachments.some((item) => item.status === "failed") && existsSync(keyFile)) {
+  unlinkSync(keyFile);
+}
+const receipt = {
+  ticket_id: data.publicId,
+  replayed: response.headers.get("Idempotency-Replayed") === "true",
+  attachments,
+};
+process.stdout.write(`${JSON.stringify(receipt)}\n`);
 ```
 
 ```python Python
+import json
+import os
+import tempfile
+from urllib.parse import quote
 import uuid
+
 import requests
 
+api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+api_key = os.environ["XQUIK_API_KEY"]
 ticket_id = "tkt_a1b2c3d4e5f6a1b2c3d4e5f6"
+key_file = os.environ.get(
+    "XQUIK_IDEMPOTENCY_FILE",
+    os.path.join(tempfile.gettempdir(), "support-reply-py.key"),
+)
+
+if not os.path.exists(key_file):
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{uuid.uuid4()}\n")
+os.chmod(key_file, 0o600)
+with open(key_file, "r", encoding="utf-8") as handle:
+    reply_key = handle.read().strip()
+
 response = requests.post(
-    f"https://xquik.com/api/v1/support/tickets/{ticket_id}/messages",
+    f"{api_base}/support/tickets/{quote(ticket_id, safe='')}/messages",
     headers={
-        "x-api-key": "xq_YOUR_KEY_HERE",
-        "Idempotency-Key": str(uuid.uuid4()),
+        "x-api-key": api_key,
+        "Idempotency-Key": reply_key,
     },
     json={"body": "That worked, thank you!"},
+    timeout=30,
 )
 data = response.json()
+if response.status_code not in {200, 201}:
+    if response.status_code < 500 and response.status_code != 429 and os.path.exists(key_file):
+        os.unlink(key_file)
+    raise RuntimeError(f'{response.status_code} {data.get("error")}: {data.get("message")}')
+
+attachments = data.get("attachments", [])
+if not any(item.get("status") == "failed" for item in attachments) and os.path.exists(key_file):
+    os.unlink(key_file)
+receipt = {
+    "ticket_id": data["publicId"],
+    "replayed": response.headers.get("Idempotency-Replayed") == "true",
+    "attachments": attachments,
+}
+print(json.dumps(receipt))
 ```
 
 ```go Go
@@ -91,48 +174,52 @@ import (
     "crypto/rand"
     "encoding/json"
     "fmt"
+    "io"
+    "log"
     "net/http"
+    "os"
+    "path/filepath"
+    "strings"
+    "time"
 )
 
-func newUUIDv4() (string, error) {
-    var b [16]byte
-    if _, err := rand.Read(b[:]); err != nil {
-        return "", err
+func loadKey(p string) string {
+    if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
+        return strings.TrimSpace(string(b))
     }
-    b[6] = (b[6] & 0x0f) | 0x40
-    b[8] = (b[8] & 0x3f) | 0x80
-    return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+    var r [16]byte
+    if _, err := rand.Read(r[:]); err != nil { log.Fatal(err) }
+    r[6], r[8] = (r[6]&0x0f)|0x40, (r[8]&0x3f)|0x80
+    k := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", r[0:4], r[4:6], r[6:8], r[8:10], r[10:16])
+    if err := os.WriteFile(p, []byte(k+"\n"), 0o600); err != nil { log.Fatal(err) }
+    return k
 }
 
 func main() {
-    replyKey, err := newUUIDv4()
-    if err != nil {
-        panic(err)
-    }
-    ticketID := "tkt_a1b2c3d4e5f6a1b2c3d4e5f6"
-    body, _ := json.Marshal(map[string]interface{}{
-        "body": "That worked, thank you!",
-    })
-
-    req, err := http.NewRequest("POST", "https://xquik.com/api/v1/support/tickets/"+ticketID+"/messages", bytes.NewReader(body))
-    if err != nil {
-        panic(err)
-    }
-    req.Header.Set("x-api-key", "xq_YOUR_KEY_HERE")
-    req.Header.Set("Idempotency-Key", replyKey)
+    apiBase, apiKey := os.Getenv("XQUIK_API_BASE"), os.Getenv("XQUIK_API_KEY")
+    if apiBase == "" { apiBase = "https://xquik.com/api/v1" }
+    if apiKey == "" { log.Fatal("Set XQUIK_API_KEY") }
+    keyFile := os.Getenv("XQUIK_IDEMPOTENCY_FILE")
+    if keyFile == "" { keyFile = filepath.Join(os.TempDir(), "support-reply-go.key") }
+    body, _ := json.Marshal(map[string]string{"body": "That worked, thank you!"})
+    req, _ := http.NewRequest(http.MethodPost, apiBase+"/support/tickets/tkt_a1b2c3d4e5f6a1b2c3d4e5f6/messages", bytes.NewReader(body))
+    req.Header.Set("x-api-key", apiKey)
+    req.Header.Set("Idempotency-Key", loadKey(keyFile))
     req.Header.Set("Content-Type", "application/json")
-
-    resp, err := http.DefaultClient.Do(req)
-    if err != nil {
-        panic(err)
-    }
+    resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+    if err != nil { log.Fatal(err) }
     defer resp.Body.Close()
-
-    var data map[string]interface{}
-    if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-        panic(err)
+    raw, _ := io.ReadAll(resp.Body)
+    if resp.StatusCode != 200 && resp.StatusCode != 201 {
+        if resp.StatusCode < 500 && resp.StatusCode != 429 { _ = os.Remove(keyFile) }
+        log.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
     }
-    fmt.Println(data)
+    var rec struct { Attachments []struct { Status string `json:"status"` } `json:"attachments"` }
+    _ = json.Unmarshal(raw, &rec)
+    failed := false
+    for _, a := range rec.Attachments { if a.Status == "failed" { failed = true } }
+    if !failed { _ = os.Remove(keyFile) }
+    os.Stdout.Write(raw)
 }
 ```
 
@@ -225,13 +312,45 @@ screenshot or video is available.
 For a media-only reply, omit `body` and include at least 1 attachment.
 
 ```bash cURL With Media
-REPLY_KEY=$(uuidgen)
-curl -X POST https://xquik.com/api/v1/support/tickets/tkt_a1b2c3d4e5f6a1b2c3d4e5f6/messages \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: $REPLY_KEY" \
-  -F "body=This recording shows the current behavior." \
-  -F "attachments=@recording.mp4" | jq
+set -euo pipefail
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+MEDIA_FILE="${XQUIK_ATTACHMENT_FILE:-recording.mp4}"
+KEY_FILE="${XQUIK_MEDIA_IDEMPOTENCY_FILE:-${TMPDIR:-.}/support-reply-media.key}"
+[ -s "$KEY_FILE" ] || (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
+REPLY_KEY=$(cat "$KEY_FILE")
+
+TB=$(mktemp); trap 'rm -f "$TB"' EXIT
+HC=$(curl -sS -o "$TB" -w '%{http_code}' -X POST "${API_BASE}/support/tickets/tkt_a1b2c3d4e5f6a1b2c3d4e5f6/messages" \
+  -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${REPLY_KEY}" \
+  -F "body=This recording shows the current behavior." -F "attachments=@${MEDIA_FILE}")
+R=$(cat "$TB")
+if [ "$HC" -ne 200 ] && [ "$HC" -ne 201 ]; then
+  [ "$HC" -lt 500 ] && [ "$HC" -ne 429 ] && rm -f "$KEY_FILE"
+  printf '%s\n' "$R" >&2; exit 1
+fi
+jq -e '(.attachments // []) | all(.status != "failed")' <<<"$R" >/dev/null && rm -f "$KEY_FILE"
+printf '%s\n' "$R" | jq
 ```
+
+</section>
+
+<section>
+
+## Validate idempotency keys, attachments, and quotas
+
+`Idempotency-Key` must match `^[A-Za-z0-9._:-]{8,128}$` when sent, or the server returns `400 invalid_idempotency_key`.
+Persist each key in a mode-`0600` file, reuse it on retries, and remove it after `200` or `201`.
+Send `application/json` for text or `multipart/form-data` for uploads (`415 unsupported_media_type` for other types).
+JSON requests need 1 to 10,000 characters in `body`, while multipart requests may omit `body` when attaching at least 1 valid file.
+
+{"\n"}
+
+Use a Full access (`full`) API key or OAuth 2.1 bearer token (`403 insufficient_scope` without `full`).
+Replying needs no connected X account and costs 0 credits. Write actions and account-scoped routes need a connected X account.
+Accounts can send 100 support messages per hour (`429 support_request_rate_limit` with `Retry-After` set to `3600`) and 6,000 changes per minute.
+Resend the identical request and `Idempotency-Key` if an earlier attachment stored with `status` set to `failed`.
+Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or marketplaces.
 
 </section>
 
@@ -302,6 +421,14 @@ Generate one new UUID for `Idempotency-Key` per reply. Reuse it only on retry of
 ### Can I close or reopen a ticket after sending a reply?
 
 Yes. Call [Update Support Ticket](/api-reference/support/update) to close or reopen it. All past messages stay intact.
+
+### Can I send screenshots or videos without text in a reply?
+
+Yes. Send `multipart/form-data` with up to 4 supported image or video files and omit `body`. Keep combined uploads at 30 MB or less.
+
+### What happens if an attachment receipt reports failed status?
+
+Check `attachments[].status` in the response before sharing the ticket link. Resend the identical multipart request with the same `Idempotency-Key` to retry failed media storage without creating a duplicate reply.
 
 </section>
 

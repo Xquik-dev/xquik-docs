@@ -1,0 +1,391 @@
+---
+title: "Scrapy Twitter web crawler and X API tutorial"
+sidebarTitle: "Scrapy tutorial"
+description: "Build a Scrapy Twitter web crawler with Xquik REST endpoints. Paginate cursors, run bulk CSV exports, and verify HMAC webhooks from USD 0.15 per 1,000."
+keywords:
+  [
+    "scrapy web crawler",
+    "scrapy tutorial",
+    "scrapy twitter",
+    "scrapy twitter scraper",
+    "scrapy web scraping",
+    "scrapy proxy",
+    "scrapy middleware",
+    "scrapy playwright",
+    "scrapy playwright tutorial",
+    "scrapy-splash",
+    "scrapy vs beautifulsoup",
+    "Python Scrapy X API",
+    "X API Scrapy spider",
+    "Twitter API Scrapy pipeline",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a Scrapy web crawler for X (Twitter) posts and profiles without proxies, `scrapy-playwright`, or `scrapy-splash`.
+Scrapy spiders call `https://xquik.com/api/v1` directly and write clean JSON items into CSV or JSON Lines feeds.
+Public reads, searches, exports, and monitors run on Xquik's own infrastructure with only an API key. Write actions and account-scoped routes need a connected X account.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+PAYG top-ups start at USD 10 for 66,666 credits that never expire (USD 0.00015/credit, USD 0.15/1,000 reads). Official X API v2 bills USD 5.00/1k posts and USD 10.00/1k users (verified 2026-12-21 at [docs.x.com/x-api/getting-started/pricing](https://docs.x.com/x-api/getting-started/pricing)).
+Starter is USD 20/mo (USD 0.143/1k), Pro is USD 99/mo (USD 0.129/1k), and Business is USD 199/mo (USD 0.119/1k), with unused credits carrying over.
+AI analysis costs 2 credits, and X Articles cost 5 credits. Standard writes cost 10 credits, text posts cost 30 credits (+2 credits/started MB media), and 1-second monitors cost 30 credits/hour.
+Failed calls, empty searches, estimates, exports, and webhooks cost 0 credits. Xquik offers no free tier on xquik.com or marketplaces.
+Create a key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) or inspect [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+<section>
+
+## What you build in Scrapy and endpoint map
+
+Calling Xquik REST routes inside Scrapy keeps native item pipelines, deduplication, and `FEEDS` exports without DOM scraping.
+
+| Scrapy workflow step         | Xquik REST endpoint                              | Python component                     | Cost (PAYG)                |
+| ---------------------------- | ------------------------------------------------ | ------------------------------------ | -------------------------- |
+| Verify balance and key       | `GET /api/v1/account`                            | `curl -fsS` preflight check          | 0 credits                  |
+| Lookup nested tweet & batch  | `GET /x/tweets/{id}`, `/users/batch`             | `urllib.request` helper              | 1 credit/result            |
+| Paginate filtered search     | `GET /api/v1/x/tweets/search`                    | `XquikSearchSpider` + cursor loop    | 1 credit/tweet             |
+| Async extraction & export    | `POST /api/v1/extractions`                       | Poll `/extractions/{id}` & `/export` | 1 credit/row (export free) |
+| Test webhook & start monitor | `POST /webhooks/{id}/test`, `/monitors/keywords` | `http.server` + `hmac` verifier      | 30 cr/monitor-hr (hook 0)  |
+| Publish an idempotent post   | `POST /api/v1/x/tweets`                          | UUID v4 `Idempotency-Key` client     | 30 credits text-only       |
+
+</section>
+
+<section>
+
+## Install Scrapy and verify your API key
+
+Install Scrapy in Python 3.10 or newer and export `X_TWITTER_SCRAPER_API_KEY` (never commit keys or hardcode them in `settings.py`).
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install "scrapy>=2.20,<3"
+export X_TWITTER_SCRAPER_API_KEY="xq_your_api_key_here"
+curl -fsS "https://xquik.com/api/v1/account" -H "x-api-key: ${X_TWITTER_SCRAPER_API_KEY}" -H "Accept: application/json"
+```
+
+Accountless Scrapy jobs can fund all 93 paid-read routes via [guest wallets](/guides/guest-wallets) after confirming USD 10 to 250 with the user. Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` covers only the 21 fixed-price GET lookups, never search or timelines. Agents can connect to `https://xquik.com/mcp`.
+
+</section>
+
+<section>
+
+## Build a Scrapy spider with cursor pagination and pipelines
+
+Keep `q`, `queryType`, and `limit` identical across pages, follow `next_cursor` through empty filtered pages while `has_next_page` is `true`, and stop on repeated cursors.
+For single-post lookups, `GET /api/v1/x/tweets/{id}` nests post fields under `tweet` and author fields under `author`.
+
+```python
+import json, os
+from urllib.parse import urlencode
+import scrapy
+from scrapy.exceptions import CloseSpider, DropItem
+
+
+class DedupeTweetPipeline:
+    def __init__(self) -> None:
+        self.seen_ids: set[str] = set()
+
+    def process_item(self, item: dict[str, object], spider: scrapy.Spider) -> dict[str, object]:
+        tid = str(item.get("tweet_id") or "")
+        if not tid or tid in self.seen_ids:
+            raise DropItem(f"Duplicate or empty tweet_id: {tid}")
+        self.seen_ids.add(tid)
+        return item
+
+
+class XquikSearchSpider(scrapy.Spider):
+    name = "xquik_search"
+    custom_settings = {
+        "ROBOTSTXT_OBEY": False,
+        "HTTPERROR_ALLOW_ALL": True,
+        "CONCURRENT_REQUESTS": 4,
+        "RETRY_ENABLED": True,
+        "RETRY_TIMES": 3,
+        "RETRY_HTTP_CODES": [429, 502, 503],
+        "ITEM_PIPELINES": {__name__ + ".DedupeTweetPipeline": 100},
+        "FEEDS": {
+            "scrapy-tweets.jsonl": {"format": "jsonlines", "overwrite": True},
+            "scrapy-tweets.csv": {"format": "csv", "overwrite": True},
+        },
+    }
+
+    def __init__(self, query: str = "scrapy lang:en -is:retweet", limit: int = 50, max_pages: int = 5, base_url: str = "https://xquik.com/api/v1", *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.api_key = os.environ.get("X_TWITTER_SCRAPER_API_KEY", "").strip()
+        if not self.api_key:
+            raise ValueError("Set X_TWITTER_SCRAPER_API_KEY before starting the spider.")
+        self.query, self.limit, self.max_pages = query, int(limit), int(max_pages)
+        self.base_url = base_url.rstrip("/")
+        self.seen_cursors: set[str] = set()
+
+    def _headers(self) -> dict[str, str]:
+        return {"x-api-key": self.api_key, "Accept": "application/json"}
+
+    def _search_url(self, cursor: str = "") -> str:
+        params: dict[str, str | int] = {"q": self.query, "queryType": "Latest", "limit": self.limit}
+        if cursor:
+            params["cursor"] = cursor
+        return f"{self.base_url}/x/tweets/search?{urlencode(params)}"
+
+    async def start(self):
+        yield scrapy.Request(url=self._search_url(), headers=self._headers(), callback=self.parse_search, meta={"page_num": 1, "cursor": ""}, dont_filter=True)
+
+    def parse_search(self, response: scrapy.http.Response):
+        if response.status < 200 or response.status >= 300:
+            raise CloseSpider(f"http_{response.status}", error=True)
+        body = json.loads(response.text)
+        page_num, current_cursor = int(response.meta["page_num"]), str(response.meta["cursor"])
+        for tweet in body.get("tweets") or []:
+            author = tweet.get("author") or {}
+            yield {
+                "tweet_id": tweet.get("id"), "created_at": tweet.get("createdAt"),
+                "author_username": author.get("username"), "text": tweet.get("text"),
+                "like_count": tweet.get("likeCount", 0), "retweet_count": tweet.get("retweetCount", 0),
+                "reply_count": tweet.get("replyCount", 0), "view_count": tweet.get("viewCount", 0),
+            }
+        next_cursor = str(body.get("next_cursor") or "")
+        if body.get("has_next_page") is True and next_cursor and page_num < self.max_pages:
+            if next_cursor == current_cursor or next_cursor in self.seen_cursors:
+                raise CloseSpider("repeated_cursor", error=True)
+            self.seen_cursors.add(next_cursor)
+            yield scrapy.Request(url=self._search_url(next_cursor), headers=self._headers(), callback=self.parse_search, meta={"page_num": page_num + 1, "cursor": next_cursor}, dont_filter=True)
+```
+
+```bash
+scrapy runspider xquik_search_spider.py -a query='(#python OR scrapy) lang:en -is:retweet' -a limit=50 -a max_pages=4
+```
+
+</section>
+
+<section>
+
+## Hydrate batch profiles and run async bulk extractions
+
+Share one `urllib.request` helper to enrich up to 100 profiles via `GET /api/v1/x/users/batch` (unavailable IDs cost 0 credits). The same helper runs async extractions via `POST /api/v1/extractions`.
+Estimate credits first and poll until `"completed"`, stopping on `"failed"` or `"canceled"` (one `l`). Export `csv`, `json`, `xlsx`, `md`, `md-document`, `pdf`, or `txt` at 0 extra credits. See [Export extraction results](/api-reference/extractions/export).
+
+```python
+import json, os, time, urllib.error, urllib.parse, urllib.request
+
+
+def xquik_request(method: str, path: str, payload: dict[str, object] | None = None, params: dict[str, str] | None = None, base_url: str = "https://xquik.com/api/v1") -> bytes:
+    api_key = os.environ.get("X_TWITTER_SCRAPER_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("Set X_TWITTER_SCRAPER_API_KEY before calling Xquik.")
+    query = f"?{urllib.parse.urlencode(params)}" if params else ""
+    headers = {"x-api-key": api_key, "Accept": "application/json"}
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(f"{base_url.rstrip('/')}{path}{query}", data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Xquik HTTP {exc.code}: {exc.read().decode('utf-8', errors='replace')}") from exc
+
+
+def lookup_tweet_and_users(tweet_id: str, usernames: list[str]) -> dict[str, object]:
+    t_body = json.loads(xquik_request("GET", f"/x/tweets/{urllib.parse.quote(tweet_id, safe='')}"))
+    b_body = json.loads(xquik_request("GET", "/x/users/batch", params={"usernames": ",".join(usernames)}))
+    return {
+        "tweet_id": (t_body.get("tweet") or {}).get("id"),
+        "text": (t_body.get("tweet") or {}).get("text"),
+        "author_username": (t_body.get("author") or {}).get("username"),
+        "users": b_body.get("users", []),
+        "unavailable_ids": b_body.get("unavailable_ids", []),
+        "unprocessed_ids": b_body.get("unprocessed_ids", []),
+    }
+
+
+def run_extraction_to_csv(search_query: str, results_limit: int = 500, out_csv: str = "scrapy-extraction.csv") -> str:
+    payload = {"toolType": "tweet_search_extractor", "searchQuery": search_query, "resultsLimit": results_limit}
+    est = json.loads(xquik_request("POST", "/extractions/estimate", payload))
+    if est.get("allowed") is not True:
+        raise RuntimeError(f"Insufficient credits: need {est.get('creditsRequired')}, have {est.get('creditsAvailable')}")
+    job_id = str(json.loads(xquik_request("POST", "/extractions", payload))["id"])
+    while True:
+        poll = json.loads(xquik_request("GET", f"/extractions/{job_id}", params={"limit": "1"}))
+        status = str((poll.get("job") or {}).get("status") or "")
+        if status == "completed":
+            break
+        if status in ("failed", "canceled"):
+            raise RuntimeError(f"Extraction {job_id} ended with status {status}")
+        time.sleep(max(2.0, float(poll.get("pollAfterMs") or 3000) / 1000.0))
+    with open(out_csv, "wb") as handle:
+        handle.write(xquik_request("GET", f"/extractions/{job_id}/export", params={"format": "csv"}))
+    return out_csv
+```
+
+</section>
+
+<section>
+
+## Verify HMAC-SHA256 webhooks and test before starting monitors
+
+Store the one-time `secret` from `POST /api/v1/webhooks` and verify `POST /api/v1/webhooks/{id}/test` returns `{"success": true}` (rejected signatures return HTTP `200` with `success: false`). Create monitors via `POST /monitors`, `/monitors/keywords`, or `/monitors/posts` (`post`) only after the probe passes.
+Reject empty secrets, verify `<timestamp>.<nonce>.<rawBody>` in constant time, deduplicate `deliveryId` and `streamEventId`, and return `2xx` within 10 seconds (Xquik retries for 30 days).
+
+```python
+import hashlib, hmac, json, os, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+FIVE_MINUTES_MS = 5 * 60 * 1000
+SEEN_NONCES: dict[str, int] = {}
+SEEN_IDS: set[str] = set()
+
+
+def verify_xquik_webhook(raw_body: bytes, ts: str, nonce: str, sig: str, secret: str, now_ms: int | None = None) -> bool:
+    if not (secret and secret.strip() and ts and nonce and sig):
+        return False
+    try:
+        ts_ms = int(ts)
+    except ValueError:
+        return False
+    cur = int(time.time() * 1000) if now_ms is None else now_ms
+    if abs(cur - ts_ms) > FIVE_MINUTES_MS:
+        return False
+    expected = "sha256=" + hmac.new(secret.encode(), f"{ts}.{nonce}.".encode() + raw_body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        return False
+    for k in [k for k, exp in SEEN_NONCES.items() if exp <= cur]:
+        del SEEN_NONCES[k]
+    if nonce in SEEN_NONCES:
+        return False
+    SEEN_NONCES[nonce] = cur + FIVE_MINUTES_MS
+    return True
+
+
+class XquikWebhookHandler(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        if self.path != "/hooks/xquik":
+            self.send_response(404); self.end_headers(); return
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if not verify_xquik_webhook(raw, self.headers.get("X-Xquik-Timestamp", ""), self.headers.get("X-Xquik-Nonce", ""), self.headers.get("X-Xquik-Signature", ""), os.environ.get("XQUIK_WEBHOOK_SECRET", "")):
+            self.send_response(401); self.end_headers(); self.wfile.write(b'{"error":"invalid_signature"}'); return
+        payload = json.loads(raw.decode("utf-8"))
+        ids = [str(payload.get(k) or "") for k in ("deliveryId", "streamEventId") if payload.get(k)]
+        if any(i in SEEN_IDS for i in ids):
+            self.send_response(200); self.end_headers(); self.wfile.write(b'{"ok":true,"duplicate":true}'); return
+        SEEN_IDS.update(ids)
+        self.send_response(200); self.end_headers(); self.wfile.write(b'{"ok":true}')
+
+
+def run_receiver(port: int = 8787) -> None:
+    HTTPServer(("127.0.0.1", port), XquikWebhookHandler).serve_forever()
+```
+
+```bash
+TEST_OUT=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks/15/test" -H "x-api-key: ${X_TWITTER_SCRAPER_API_KEY}" -H "Accept: application/json")
+echo "$TEST_OUT" | jq -e '.success == true' > /dev/null || { echo "Webhook test failed." >&2; exit 1; }
+```
+
+See [Test webhook](/api-reference/webhooks/test) and [Webhook security](/guides/twitter-webhook-security-signing).
+
+</section>
+
+<section>
+
+## Publish tweets safely with UUID v4 Idempotency-Key
+
+Posting and write actions require a connected X account and a persisted lowercase UUID v4 `Idempotency-Key` header.
+Connect accounts at [X accounts](https://dashboard.xquik.com/en/x-accounts) or via `POST /api/v1/x/account-connection-links` (`reference`, never `label`).
+Handle `409 idempotency_conflict`, `404 account_not_found`, and `safeToRetry: false` explicitly (0 credits on failures), and poll `GET /api/v1/x/write-actions/{id}` while `terminal` is `false`.
+
+```python
+import json, os, pathlib, time, urllib.error, urllib.request, uuid
+
+
+def publish_tweet_idempotent(account: str, text: str, key_file: str = "xquik-write-key.txt", base_url: str = "https://xquik.com/api/v1") -> dict[str, object]:
+    api_key = os.environ.get("X_TWITTER_SCRAPER_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("Set X_TWITTER_SCRAPER_API_KEY before calling Xquik.")
+    key_path = pathlib.Path(key_file)
+    existing = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else ""
+    if existing:
+        idem_key = existing
+    else:
+        idem_key = str(uuid.uuid4()).lower()
+        key_path.write_text(idem_key, encoding="utf-8")
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/x/tweets",
+        data=json.dumps({"account": account, "text": text}).encode("utf-8"),
+        headers={"x-api-key": api_key, "Idempotency-Key": idem_key, "Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            status_code, raw_text = resp.status, resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        status_code, raw_text = exc.code, exc.read().decode("utf-8", errors="replace")
+    action = json.loads(raw_text)
+    if status_code == 409 and action.get("error") == "idempotency_conflict":
+        raise RuntimeError("409 idempotency_conflict: verify original action and mint a fresh UUID v4.")
+    if status_code == 404 and action.get("error") == "account_not_found":
+        key_path.unlink(missing_ok=True)
+        raise RuntimeError(f"404 account_not_found: connect '{account}' first.")
+    if action.get("terminal") is True and (action.get("status") == "success" or action.get("safeToRetry") is True):
+        key_path.unlink(missing_ok=True)
+    if status_code >= 400:
+        raise RuntimeError(f"Write failed HTTP {status_code}: {action.get('error')}")
+    write_id = str(action.get("writeActionId") or action.get("id") or "")
+    while action.get("terminal") is not True:
+        time.sleep(max(1.0, float(action.get("pollAfterMs") or 2000) / 1000.0))
+        poll_req = urllib.request.Request(f"{base_url.rstrip('/')}/x/write-actions/{write_id}", headers={"x-api-key": api_key, "Accept": "application/json"})
+        with urllib.request.urlopen(poll_req, timeout=30) as poll_resp:
+            action = json.loads(poll_resp.read().decode("utf-8"))
+    if action.get("terminal") is True and (action.get("status") == "success" or action.get("safeToRetry") is True):
+        key_path.unlink(missing_ok=True)
+    return action
+```
+
+</section>
+
+<section>
+
+## Credit pricing and Scrapy migration summary
+
+Check balances anytime with `GET /api/v1/account` at 0 credits, and manage plans in [Xquik billing](https://dashboard.xquik.com/en/billing).
+
+| Plan or operation                | Rate or price                           | Notes                                     |
+| -------------------------------- | --------------------------------------- | ----------------------------------------- |
+| PAYG / Starter / Pro / Business  | USD 0.15 / 0.143 / 0.129 / 0.119 per 1k | Unused credits carry over (no free tier). |
+| Read / AI analysis / X Article   | 1 / 2 / 5 credits                       | Failed or empty calls cost 0 credits.     |
+| Standard write / Tweet / Monitor | 10 / 30 (+2/MB) / 30 per hour           | Exports and webhooks cost 0 credits.      |
+
+</section>
+
+<section>
+
+## FAQ
+
+### Do Scrapy spiders need proxies, `scrapy-playwright`, or `scrapy-splash` with Xquik?
+
+No. Scrapy sends plain HTTPS JSON requests to `https://xquik.com/api/v1` with `x-api-key`. Public reads need zero proxies and no connected X account.
+
+### Why should my Scrapy spider keep paging after an empty `tweets` array?
+
+Filtered searches can scan pages with zero matches before hitting later matches. Follow `next_cursor` while `has_next_page` is `true` (empty filtered pages cost 0 credits).
+
+### What does `POST /api/v1/webhooks/{id}/test` return when my webhook rejects a signature?
+
+It returns HTTP `200` with `{"success": false, "statusCode": 401, "error": "HTTP 401"}`. Verify `success == true` before creating monitors.
+
+### How should a Scrapy worker handle `409 idempotency_conflict` and `404 account_not_found`?
+
+Never reuse a conflicting key with a changed payload. Verify `statusUrl` and mint a new UUID v4 key. On `404 account_not_found`, connect the account at [X accounts](https://dashboard.xquik.com/en/x-accounts).
+
+</section>
+
+<section>
+
+## Next steps
+
+- Review [Python SDK tutorial](/guides/twitter-scraper-python-tutorial), [Pagination and cursors](/guides/twitter-api-pagination-cursors-rate-limits), [Errors and idempotency](/guides/twitter-api-error-handling-idempotency), and [Pricing and billing](/guides/billing).
+
+</section>

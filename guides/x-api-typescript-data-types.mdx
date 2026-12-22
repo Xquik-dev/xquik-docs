@@ -18,6 +18,11 @@ keywords:
     "twitter trends",
     "x trends",
     "json parse typescript",
+    "Twitter search API",
+    "Twitter scraper API",
+    "export Twitter followers",
+    "Twitter API",
+    "X API",
   ]
 ---
 
@@ -328,6 +333,248 @@ interface XGetTrendsResponse {
   requestedAt?: string;
 }
 ```
+
+</section>
+
+<section>
+
+## Paginate typed responses across cURL, TypeScript, and Python
+
+Inspect `has_next_page`, `next_cursor`, `unknownCounts`, and `X-Xquik-Credits-Charged` on every paginated read.
+Tweets and user profiles serialize `createdAt` in X's native timestamp format (`Wed Dec 19 20:20:32 +0000 2007`), while trend snapshots use ISO 8601 UTC strings on `capturedAt`.
+Parse `GET /api/v1/credits` balances with `BigInt()` or Python `int()` before running large paged exports.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+
+curl -fsSG "$API_BASE/x/tweets/search" \
+  -H "x-api-key: $API_KEY" \
+  --data-urlencode "q=from:nasa" \
+  --data-urlencode "fields=id,text,createdAt,likeCount,unknownCounts" \
+  --data-urlencode "limit=25" | jq '{count: (.tweets | length), has_next_page}'
+
+curl -fsSG "$API_BASE/x/users/nasa/followers" \
+  -H "x-api-key: $API_KEY" \
+  --data-urlencode "pageSize=50" | jq '{count: (.users | length), has_next_page}'
+
+curl -fsSG "$API_BASE/x/trends" \
+  -H "x-api-key: $API_KEY" \
+  --data-urlencode "country=US" | jq '{count, woeid}'
+```
+
+```typescript TypeScript
+interface CreditsBalance {
+  balance: string;
+}
+
+type CountField =
+  "retweetCount" | "replyCount" | "likeCount" | "quoteCount" | "viewCount" | "bookmarkCount";
+
+interface TypedTweet {
+  id: string;
+  text: string;
+  createdAt?: string;
+  retweetCount: number;
+  replyCount: number;
+  likeCount: number;
+  quoteCount: number;
+  viewCount: number;
+  bookmarkCount: number;
+  unknownCounts?: CountField[];
+}
+
+interface TypedSearchPage {
+  tweets: TypedTweet[];
+  has_next_page: boolean;
+  next_cursor: string;
+  readBackTo?: string;
+  hiddenTimeline?: true;
+}
+
+function confirmedMetric(tweet: TypedTweet, field: CountField): number | null {
+  const unknown = tweet.unknownCounts ?? [];
+  if (unknown.includes(field)) return null;
+  return tweet[field];
+}
+
+function parseXCreatedAt(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
+async function paginateTypedSearch(
+  query: string,
+  apiKey: string,
+  maxRows: number,
+): Promise<{ tweets: TypedTweet[]; creditsCharged: number; readBackTo?: string }> {
+  const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+  const balRes = await fetch(`${apiBase}/credits`, {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (balRes.ok) {
+    const wallet = (await balRes.json()) as CreditsBalance;
+    if (BigInt(wallet.balance) < BigInt(maxRows)) {
+      throw new Error(`Balance ${wallet.balance} is below maxRows ${String(maxRows)}`);
+    }
+  }
+
+  const seenIds = new Set<string>();
+  const seenCursors = new Set<string>();
+  const tweets: TypedTweet[] = [];
+  let cursor = "";
+  let creditsCharged = 0;
+  let readBackTo: string | undefined;
+
+  while (tweets.length < maxRows) {
+    const params = new URLSearchParams({ q: query, limit: "50" });
+    if (cursor) params.set("cursor", cursor);
+
+    const response = await fetch(`${apiBase}/x/tweets/search?${params.toString()}`, {
+      headers: { "x-api-key": apiKey },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (response.status === 409 || response.status === 429 || response.status === 503) {
+      const waitSeconds = Number(response.headers.get("retry-after") ?? "2");
+      await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+      continue;
+    }
+    if (!response.ok) {
+      throw new Error(`Typed search failed with HTTP ${String(response.status)}`);
+    }
+
+    creditsCharged += Number(response.headers.get("x-xquik-credits-charged") ?? "0");
+    const page = (await response.json()) as TypedSearchPage;
+    if (page.readBackTo) readBackTo = page.readBackTo;
+    for (const tweet of page.tweets) {
+      if (!seenIds.has(tweet.id)) {
+        seenIds.add(tweet.id);
+        tweets.push(tweet);
+      }
+    }
+    if (
+      page.hiddenTimeline ||
+      !page.has_next_page ||
+      !page.next_cursor ||
+      seenCursors.has(page.next_cursor)
+    ) {
+      break;
+    }
+    seenCursors.add(page.next_cursor);
+    cursor = page.next_cursor;
+  }
+
+  return { tweets: tweets.slice(0, maxRows), creditsCharged, readBackTo };
+}
+
+export { confirmedMetric, paginateTypedSearch, parseXCreatedAt };
+```
+
+```python Python
+from datetime import datetime, timezone
+import json
+import os
+import time
+import requests
+
+api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+
+bal_res = requests.get(f"{api_base}/credits", headers=headers, timeout=15)
+if bal_res.ok and int(bal_res.json()["balance"]) < 50:
+    raise RuntimeError("Balance is below 50 credits for follower pagination.")
+
+seen_ids: set[str] = set()
+seen_cursors: set[str] = set()
+cursor = ""
+users = []
+
+while len(users) < 200:
+    params = {"pageSize": "50"}
+    if cursor:
+        params["cursor"] = cursor
+    res = requests.get(
+        f"{api_base}/x/users/nasa/followers",
+        headers=headers,
+        params=params,
+        timeout=30,
+    )
+    if res.status_code in (429, 503):
+        time.sleep(int(res.headers.get("Retry-After", "2")))
+        continue
+    res.raise_for_status()
+    page = res.json()
+    for user in page.get("users", []):
+        user_id = str(user["id"])
+        if user_id not in seen_ids:
+            seen_ids.add(user_id)
+            raw_created = user.get("createdAt")
+            if raw_created:
+                user["createdAtIso"] = (
+                    datetime.strptime(raw_created, "%a %b %d %H:%M:%S %z %Y")
+                    .astimezone(timezone.utc)
+                    .isoformat()
+                )
+            users.append(user)
+
+    next_cursor = page.get("next_cursor") or ""
+    if not page.get("has_next_page") or not next_cursor or next_cursor in seen_cursors:
+        break
+    seen_cursors.add(next_cursor)
+    cursor = next_cursor
+
+print(json.dumps({"uniqueUsers": len(users), "sampleId": users[0]["id"] if users else None}))
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Wire format and billing rules
+
+Verify these runtime details before persisting tweets, profiles, or trend snapshots.
+
+- **Store every X ID as a string.** JavaScript `Number` loses precision on 64-bit tweet, user, and conversation IDs.
+- **Parse native `createdAt` strings carefully.** Tweets and profiles use X's native format (`Wed Dec 19 20:20:32 +0000 2007`), not strict ISO 8601.
+- **Check `unknownCounts` before reading zeros.** Treat a metric listed in `unknownCounts` as unavailable instead of confirmed zero.
+- **Freeze query parameters across pages.** Send identical filters and `fields` selectors on each page while `has_next_page` is `true`.
+- **Guard against repeated cursors.** Save every `next_cursor` in a set and stop if a cursor repeats.
+- **Validate field selectors early.** Unknown keys in `fields` or `omit` return `400 unknown_field` before reading at 0 credits.
+- **Reuse search cursors within 10 minutes.** Repeating a cursor within 10 minutes returns that page at 0 credits. Search cursors expire 7 days after last use.
+- **Authenticate public reads with a key.** Public reads run on Xquik's own infrastructure with only an API key. Write actions and account-scoped routes need a connected X account.
+- **Budget by delivered rows.** Xquik is the cheapest X (Twitter) API at USD 0.00015 per unique matching row PAYG (USD 0.119 per 1,000 on Business). Xquik offers no free tier on xquik.com or marketplaces.
+
+</section>
+
+<section>
+
+## Error recovery for tweet and user reads
+
+Match status codes and canonical error codes before retrying or changing a typed request.
+
+| HTTP status | Error code                                            | Cause                                             | Recovery action                                                         |
+| ----------- | ----------------------------------------------------- | ------------------------------------------------- | ----------------------------------------------------------------------- |
+| `400`       | `invalid_input`, `unknown_field`, or `invalid_cursor` | Bad `fields` key, invalid ID, or stale cursor.    | Fix the parameter or restart without `cursor`. Charged 0 credits.       |
+| `401`       | `unauthenticated`                                     | Missing, expired, or revoked `x-api-key`.         | Verify your key on [API keys](https://dashboard.xquik.com/en/api-keys). |
+| `402`       | `insufficient_credits` or `no_credits`                | Credit balance cannot fund the read page.         | Top up credits or inspect `GET /api/v1/credits` first.                  |
+| `403`       | `x_account_protected` or `api_key_paused`             | Profile is protected on X or key is paused.       | Choose a public account or resume the key in the dashboard.             |
+| `404`       | `tweet_not_found` or `user_not_found`                 | Tweet or user does not exist on X.                | Record the missing target and skip retries. Charged 0 credits.          |
+| `409`       | `coverage_cursor_unavailable`                         | That search page is still in progress.            | Wait `Retry-After` seconds, then resend the exact same cursor.          |
+| `410`       | `coverage_cursor_gone`                                | Cursor expired 7 days after its last use.         | Restart cursorless and deduplicate by string `id`.                      |
+| `424`/`502` | `x_api_unavailable` or `pagination_stalled`           | Read service failed or pagination stalled.        | Keep collected rows and retry after backoff or 30 seconds.              |
+| `429`       | `rate_limit_exceeded`                                 | Requests exceeded your per-second API rate limit. | Wait `Retry-After` seconds before requesting the next page.             |
+| `503`       | `x_api_unavailable` (with `X-Xquik-Busy`)             | Endpoint is temporarily overloaded.               | Wait `Retry-After` seconds and retry until your job deadline.           |
+
+{"\n"}
+
+If a live response disagrees with these interfaces, file a free ticket via [Create Support Ticket](/api-reference/support/create) (`POST /api/v1/support/tickets`) with `x-request-id`.
 
 </section>
 

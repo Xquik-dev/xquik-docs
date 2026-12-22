@@ -1,0 +1,578 @@
+---
+title: "Twitter outage detection and status alert API"
+sidebarTitle: "Outage & status alerts"
+description: "Detect cloud and SaaS outages on X (Twitter) in 1 second with monitors, AI classification, HMAC webhooks, search timelines, and status-page post writes."
+keywords:
+  [
+    "twitter status",
+    "twitter statuspage",
+    "statuspage twitter",
+    "twitter server status",
+    "x server status",
+    "twitter not loading",
+    "twitter status page",
+    "twitter status api",
+    "twitter outage alerts",
+    "incident alerting api",
+    "cloud outage detection twitter",
+    "pagerduty twitter webhook",
+    "X API alternative",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+import XquikCapabilities from "/snippets/xquik-capabilities.mdx";
+
+<LlmsDirective />
+
+Build a twitter status api and incident alerting api for cloud outage detection twitter teams with Xquik, the cheapest X API alternative.
+Detect twitter status, twitter server status, x server status, and "twitter not loading" spikes in 1 second.
+Filter noise with AI, deliver pagerduty twitter webhook alerts, and publish twitter statuspage updates.
+
+Active 1-second monitors cost 30 credits/hour (USD 0.108/day PAYG, USD 2.57/month Business).
+That rate includes signed HMAC-SHA256 webhooks with 30-day retries, 30-day history, and SSE streaming at 0 extra credits.
+Triage chatter with `POST /api/v1/x/analysis/classify` (2 credits/post) and publish statuspage twitter notices via `POST /api/v1/x/tweets` (30 credits text-only).
+Public reads need only an API key. Write actions and account-scoped routes need a connected X account. No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
+Manage keys in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+<Info>
+
+Official X API pay-per-usage pricing was verified on 2026-12-22 at [docs.x.com/x-api/getting-started/pricing](https://docs.x.com/x-api/getting-started/pricing) (USD 5.00/1k reads, USD 0.005/Activity event, USD 0.015/post).
+Xquik PAYG starts at USD 10 for 66,666 credits (USD 0.15/1k). Starter is USD 20 (USD 0.143/1k), Pro USD 99 (USD 0.129/1k), and Business USD 199 (USD 0.119/1k) with rollover.
+
+</Info>
+
+<section>
+
+## Outage detection, AI triage, and status endpoints
+
+| Incident workflow task                 | Xquik endpoint                                                  | Credit cost                               | Auth mode                                  |
+| -------------------------------------- | --------------------------------------------------------------- | ----------------------------------------- | ------------------------------------------ |
+| Watch vendor twitter status page feeds | `POST /api/v1/monitors`                                         | 30 credits per active monitor-hour        | `x-api-key` or OAuth bearer token          |
+| Watch live twitter outage alerts       | `POST /api/v1/monitors/keywords`                                | 30 credits per active monitor-hour        | `x-api-key` or OAuth bearer token          |
+| Register signed incident webhook       | `POST /api/v1/webhooks`                                         | 0 credits                                 | `x-api-key` or OAuth bearer token          |
+| Classify real outages and false alarms | `POST /api/v1/x/analysis/classify`                              | 2 credits per analyzed post               | `x-api-key`, OAuth, guest `paid_reads`     |
+| Backfill post-incident search timeline | `GET /api/v1/x/tweets/search`                                   | 1 credit per returned tweet               | `x-api-key`, OAuth, guest `paid_reads`     |
+| Publish status update from X account   | `POST /api/v1/x/tweets`                                         | 30 credits (+2/MB media, +10 fresh login) | `x-api-key` or OAuth + connected X account |
+| Poll write action or replay webhooks   | `GET /x/write-actions/{id}`, `/webhooks/{id}/resume`, `/replay` | 0 credits                                 | `x-api-key` or OAuth bearer token          |
+
+</section>
+
+<section>
+
+## Configure 1-second monitors, HMAC verification, and AI triage
+
+Create an account monitor per vendor status handle and a keyword monitor for outage terms.
+Register your HTTPS webhook and store the returned `secret` in a secret manager.
+
+<CodeGroup>
+
+```bash cURL
+curl -fsS -X POST "https://xquik.com/api/v1/monitors" \
+  -H "x-api-key: xq_your_api_key_here" -H "Content-Type: application/json" \
+  -d '{"username":"githubstatus","name":"GitHub status feed","eventTypes":["tweet.new","tweet.reply"]}' \
+  | jq '{id, username, eventTypes, nextBillingAt}'
+
+curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
+  -H "x-api-key: xq_your_api_key_here" -H "Content-Type: application/json" \
+  -d '{"query":"(\"is down\" OR \"outage\" OR \"502\") (\"github\" OR \"cloudflare\") -is:retweet","name":"Vendor outage chatter","eventTypes":["tweet.new"]}' \
+  | jq '{id, query, eventTypes, nextBillingAt}'
+
+(umask 077 && curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
+  -H "x-api-key: xq_your_api_key_here" -H "Content-Type: application/json" \
+  -d '{"url":"https://alerts.example.com/webhooks/xquik-incidents","eventTypes":["tweet.new","tweet.reply"]}' > webhook-created.json)
+jq '{id, url, eventTypes}' webhook-created.json
+# Copy .secret from webhook-created.json into your secret manager, then delete the file.
+```
+
+```ts TypeScript (Webhook + AI triage)
+import crypto from "node:crypto";
+
+const API_BASE = "https://xquik.com/api/v1";
+const MAX_SKEW_MS = 300_000;
+const seenNonces = new Map<string, number>();
+const seenDeliveries = new Set<string>();
+
+export function verifyIncidentWebhook(
+  rawBody: Buffer,
+  headers: Record<string, string | undefined>,
+) {
+  const secret = (process.env.XQUIK_WEBHOOK_SECRET ?? "").trim();
+  if (!secret) throw new Error("XQUIK_WEBHOOK_SECRET must be non-empty.");
+  const ts = headers["x-xquik-timestamp"] ?? "";
+  const nonce = headers["x-xquik-nonce"] ?? "";
+  const sig = headers["x-xquik-signature"] ?? "";
+  const tsMs = /^\d+$/.test(ts) ? Number(ts) : Number.NaN;
+  if (
+    !ts ||
+    !nonce ||
+    !sig ||
+    !Number.isSafeInteger(tsMs) ||
+    Math.abs(Date.now() - tsMs) > MAX_SKEW_MS
+  ) {
+    return { ok: false, status: 401, reason: "invalid_headers_or_timestamp", event: null };
+  }
+  const expected = Buffer.from(
+    `sha256=${crypto
+      .createHmac("sha256", secret)
+      .update(Buffer.concat([Buffer.from(`${ts}.${nonce}.`, "utf8"), rawBody]))
+      .digest("hex")}`,
+    "utf8",
+  );
+  const received = Buffer.from(sig, "utf8");
+  if (expected.length !== received.length || !crypto.timingSafeEqual(expected, received)) {
+    return { ok: false, status: 401, reason: "invalid_signature", event: null };
+  }
+  const now = Date.now();
+  for (const [k, exp] of seenNonces) if (exp <= now) seenNonces.delete(k);
+  if (seenNonces.has(nonce))
+    return { ok: false, status: 401, reason: "replayed_nonce", event: null };
+  seenNonces.set(nonce, now + MAX_SKEW_MS);
+
+  const event = JSON.parse(rawBody.toString("utf8")) as Record<string, unknown>;
+  if (event.eventType === "webhook.test")
+    return { ok: true, status: 200, kind: "test", event: null };
+  const key = String(event.deliveryId ?? event.streamEventId ?? "");
+  if (key && seenDeliveries.has(key))
+    return { ok: true, status: 200, kind: "duplicate", event: null };
+  if (key) seenDeliveries.add(key);
+  return { ok: true, status: 202, kind: "event", event };
+}
+
+export async function triageOutagePosts(tweetIds: string[]) {
+  const res = await fetch(`${API_BASE}/x/analysis/classify`, {
+    method: "POST",
+    headers: { "x-api-key": process.env.XQUIK_API_KEY ?? "", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      tweetIds,
+      analysis: {
+        questions: [
+          {
+            id: "incident_type",
+            type: "choice",
+            version: "1",
+            instructions: "Classify whether this post reports a live service outage or recovery.",
+            categories: {
+              confirmed_outage: "Service down, 5xx errors, or login failure.",
+              degraded_service: "Elevated latency or partial feature outage.",
+              resolved: "Service recovered or incident closed.",
+              false_alarm: "Joke, unrelated mention, or promotional post.",
+            },
+          },
+          {
+            id: "severity",
+            type: "score",
+            version: "1",
+            instructions: "Rate operational severity for an on-call SRE.",
+            levels: ["Informational only.", "Partial degradation.", "Major service outage."],
+          },
+        ],
+      },
+    }),
+  });
+  const raw = await res.text();
+  let body: {
+    results?: Array<{
+      tweet: { id: string };
+      answers: { incident_type: string; severity: number };
+    }>;
+  } = {};
+  try {
+    body = JSON.parse(raw) as typeof body;
+  } catch {}
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${raw}`);
+  return (body.results ?? [])
+    .filter(
+      (r) =>
+        r.answers.incident_type === "confirmed_outage" ||
+        r.answers.incident_type === "degraded_service",
+    )
+    .map((r) => ({
+      tweetId: r.tweet.id,
+      incidentType: r.answers.incident_type,
+      severity: r.answers.severity,
+    }));
+}
+```
+
+```python Python (Webhook + AI triage)
+import hashlib, hmac, json, os, time, requests
+
+API_BASE = "https://xquik.com/api/v1"
+MAX_SKEW_MS = 300_000
+SEEN_NONCES: dict[str, int] = {}
+SEEN_DELIVERIES: set[str] = set()
+
+
+def verify_incident_webhook(raw_body: bytes, headers: dict[str, str]) -> dict:
+    secret = os.environ.get("XQUIK_WEBHOOK_SECRET", "").strip()
+    if not secret:
+        raise RuntimeError("XQUIK_WEBHOOK_SECRET must be non-empty.")
+    lower = {k.lower(): v for k, v in headers.items()}
+    ts, nonce, sig = lower.get("x-xquik-timestamp", ""), lower.get("x-xquik-nonce", ""), lower.get("x-xquik-signature", "")
+    now_ms = int(time.time() * 1000)
+    if not (ts.isdigit() and nonce and sig) or abs(now_ms - int(ts)) > MAX_SKEW_MS:
+        return {"ok": False, "status": 401, "reason": "invalid_headers_or_timestamp", "event": None}
+    expected = "sha256=" + hmac.new(secret.encode(), f"{ts}.{nonce}.".encode() + raw_body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        return {"ok": False, "status": 401, "reason": "invalid_signature", "event": None}
+    for k in [k for k, exp in SEEN_NONCES.items() if exp <= now_ms]:
+        del SEEN_NONCES[k]
+    if nonce in SEEN_NONCES:
+        return {"ok": False, "status": 401, "reason": "replayed_nonce", "event": None}
+    SEEN_NONCES[nonce] = now_ms + MAX_SKEW_MS
+    event = json.loads(raw_body.decode("utf-8"))
+    if event.get("eventType") == "webhook.test":
+        return {"ok": True, "status": 200, "kind": "test", "event": None}
+    key = str(event.get("deliveryId") or event.get("streamEventId") or "")
+    if key and key in SEEN_DELIVERIES:
+        return {"ok": True, "status": 200, "kind": "duplicate", "event": None}
+    if key:
+        SEEN_DELIVERIES.add(key)
+    return {"ok": True, "status": 202, "kind": "event", "event": event}
+
+
+def triage_outage_posts(tweet_ids: list[str]) -> list[dict]:
+    res = requests.post(
+        f"{API_BASE}/x/analysis/classify",
+        headers={"x-api-key": os.environ["XQUIK_API_KEY"]},
+        json={
+            "tweetIds": tweet_ids,
+            "analysis": {
+                "questions": [
+                    {
+                        "id": "incident_type",
+                        "type": "choice",
+                        "version": "1",
+                        "instructions": "Classify whether this post reports a live service outage or recovery.",
+                        "categories": {
+                            "confirmed_outage": "Service down, 5xx errors, or login failure.",
+                            "degraded_service": "Elevated latency or partial feature outage.",
+                            "resolved": "Service recovered or incident closed.",
+                            "false_alarm": "Joke, unrelated mention, or promotional post.",
+                        },
+                    },
+                    {
+                        "id": "severity",
+                        "type": "score",
+                        "version": "1",
+                        "instructions": "Rate operational severity for an on-call SRE.",
+                        "levels": ["Informational only.", "Partial degradation.", "Major service outage."],
+                    },
+                ]
+            },
+        },
+        timeout=60,
+    )
+    res.raise_for_status()
+    return [
+        {"tweetId": r["tweet"]["id"], "incidentType": r["answers"]["incident_type"], "severity": r["answers"]["severity"]}
+        for r in res.json().get("results", [])
+        if r["answers"]["incident_type"] in {"confirmed_outage", "degraded_service"}
+    ]
+```
+
+</CodeGroup>
+
+Return HTTP `202` within 10 seconds and run `triageOutagePosts` asynchronously. Read `results[].answers.<questionId>` directly as a string or number.
+
+</section>
+
+<section>
+
+## Backfill incident timelines and publish status updates
+
+Paginate `GET /api/v1/x/tweets/search` across empty pages while `has_next_page` is `true` and `next_cursor` is non-empty.
+Publish status notices via `POST /api/v1/x/tweets` with a persisted UUID v4 `Idempotency-Key`, handle `404 account_not_found`, and poll `statusUrl` while `terminal` is `false`.
+
+<CodeGroup>
+
+```bash cURL
+key_file="status-post-idempotency-key.txt"
+if [ ! -s "$key_file" ]; then uuidgen | tr '[:upper:]' '[:lower:]' > "$key_file"; fi
+idempotency_key=$(cat "$key_file")
+
+response=$(curl -fsS -X POST "https://xquik.com/api/v1/x/tweets" \
+  -H "x-api-key: xq_your_api_key_here" \
+  -H "Idempotency-Key: $idempotency_key" \
+  -H "Content-Type: application/json" \
+  -d '{"account":"acme_status","text":"Investigating elevated API error rates in us-east-1. Next update in 15 minutes."}')
+printf '%s\n' "$response" | jq '{id, status, terminal, safeToRetry, statusUrl, tweetId: (.result.id // .tweetId)}'
+if printf '%s\n' "$response" | jq -e '(type == "object") and (.terminal != false) and (.status == "success" or .success == true or .safeToRetry == true)' > /dev/null; then
+  rm -f -- "$key_file"
+fi
+```
+
+```ts TypeScript
+import { randomUUID } from "node:crypto";
+import { readFile, rm, writeFile } from "node:fs/promises";
+
+const API_BASE = "https://xquik.com/api/v1";
+const API_ORIGIN = "https://xquik.com";
+const headers = {
+  "x-api-key": process.env.XQUIK_API_KEY ?? "",
+  "Content-Type": "application/json",
+};
+
+export async function backfillIncidentTimeline(
+  query: string,
+  sinceTime: string,
+  untilTime: string,
+  maxPages: number,
+) {
+  const rows: Array<{ id: string; text: string; createdAt?: string }> = [];
+  const seenCursors = new Set<string>();
+  let cursor = "";
+  for (let i = 0; i < maxPages; i += 1) {
+    const params = new URLSearchParams({
+      q: query,
+      sinceTime,
+      untilTime,
+      queryType: "Latest",
+      limit: "100",
+    });
+    if (cursor) params.set("cursor", cursor);
+    const res = await fetch(`${API_BASE}/x/tweets/search?${params}`, {
+      headers: { "x-api-key": headers["x-api-key"] },
+    });
+    const raw = await res.text();
+    let page: {
+      tweets?: Array<{ id: string; text: string; createdAt?: string }>;
+      has_next_page?: boolean;
+      next_cursor?: string;
+    } = {};
+    try {
+      page = JSON.parse(raw) as typeof page;
+    } catch {}
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${raw}`);
+    rows.push(...(page.tweets ?? []));
+    if (!page.has_next_page || !page.next_cursor) break;
+    if (page.next_cursor === cursor || seenCursors.has(page.next_cursor))
+      throw new Error("Pagination cursor repeated.");
+    seenCursors.add(page.next_cursor);
+    cursor = page.next_cursor;
+  }
+  return rows;
+}
+
+export async function publishStatusUpdate(
+  account: string,
+  text: string,
+  keyFile = "status-post-idempotency-key.txt",
+) {
+  let idempotencyKey = "";
+  try {
+    idempotencyKey = (await readFile(keyFile, "utf8")).trim();
+  } catch {}
+  if (!idempotencyKey) {
+    idempotencyKey = randomUUID().toLowerCase();
+    await writeFile(keyFile, `${idempotencyKey}\n`, "utf8");
+  }
+  const res = await fetch(`${API_BASE}/x/tweets`, {
+    method: "POST",
+    headers: { ...headers, "Idempotency-Key": idempotencyKey },
+    body: JSON.stringify({ account, text }),
+  });
+  const raw = await res.text();
+  let action: {
+    id?: string;
+    error?: string;
+    status?: string;
+    success?: boolean;
+    terminal?: boolean;
+    safeToRetry?: boolean;
+    statusUrl?: string;
+    pollAfterMs?: number | null;
+    tweetId?: string;
+    result?: { id?: string };
+  } = {};
+  try {
+    action = JSON.parse(raw) as typeof action;
+  } catch {}
+  if (res.status === 409 && action.error === "idempotency_conflict") {
+    throw new Error(`Idempotency conflict for key ${idempotencyKey}: ${raw}`);
+  }
+  if (res.status === 404 && action.error === "account_not_found") {
+    await rm(keyFile, { force: true });
+    throw new Error(
+      `Connect @${account} at https://dashboard.xquik.com/en/x-accounts before posting.`,
+    );
+  }
+  if (!res.ok && res.status !== 202) {
+    if (action.terminal !== false && action.safeToRetry === true)
+      await rm(keyFile, { force: true });
+    throw new Error(`HTTP ${res.status} (${idempotencyKey}): ${raw}`);
+  }
+  for (let i = 0; i < 20 && action.terminal === false && action.statusUrl; i += 1) {
+    await new Promise((r) => setTimeout(r, Math.max(action.pollAfterMs ?? 2000, 1000)));
+    const pollRes = await fetch(`${API_ORIGIN}${action.statusUrl}`, {
+      headers: { "x-api-key": headers["x-api-key"] },
+    });
+    const pollRaw = await pollRes.text();
+    if (!pollRes.ok && pollRes.status !== 202)
+      throw new Error(`Poll HTTP ${pollRes.status}: ${pollRaw}`);
+    action = JSON.parse(pollRaw) as typeof action;
+  }
+  if (action.terminal === false) throw new Error(`Write ${action.id ?? "unknown"} still pending.`);
+  if (action.status === "success" || action.success === true || action.safeToRetry === true)
+    await rm(keyFile, { force: true });
+  return {
+    idempotencyKey,
+    writeActionId: action.id ?? null,
+    status: action.status ?? null,
+    safeToRetry: Boolean(action.safeToRetry),
+    tweetId: action.result?.id ?? action.tweetId ?? null,
+  };
+}
+```
+
+```python Python
+import json, os, time, uuid
+from pathlib import Path
+import requests
+
+API_BASE = "https://xquik.com/api/v1"
+API_ORIGIN = "https://xquik.com"
+HEADERS = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+
+
+def backfill_incident_timeline(query: str, since_time: str, until_time: str, max_pages: int) -> list[dict]:
+    rows, seen_cursors, cursor = [], set(), ""
+    for _ in range(max_pages):
+        params = {"q": query, "sinceTime": since_time, "untilTime": until_time, "queryType": "Latest", "limit": "100"}
+        if cursor:
+            params["cursor"] = cursor
+        res = requests.get(f"{API_BASE}/x/tweets/search", params=params, headers=HEADERS, timeout=30)
+        res.raise_for_status()
+        page = res.json()
+        rows.extend(page.get("tweets", []))
+        next_cursor = page.get("next_cursor") or ""
+        if not page.get("has_next_page") or not next_cursor:
+            break
+        if next_cursor == cursor or next_cursor in seen_cursors:
+            raise RuntimeError("Pagination cursor repeated.")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    return rows
+
+
+def publish_status_update(account: str, text: str, key_file: str | Path = "status-post-idempotency-key.txt") -> dict:
+    key_path = Path(key_file)
+    idempotency_key = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else ""
+    if not idempotency_key:
+        idempotency_key = str(uuid.uuid4()).lower()
+        key_path.write_text(f"{idempotency_key}\n", encoding="utf-8")
+    res = requests.post(
+        f"{API_BASE}/x/tweets",
+        headers={**HEADERS, "Idempotency-Key": idempotency_key},
+        json={"account": account, "text": text},
+        timeout=30,
+    )
+    try:
+        action = res.json()
+    except ValueError:
+        action = {"raw": res.text}
+    if res.status_code == 409 and action.get("error") == "idempotency_conflict":
+        raise RuntimeError(f"Idempotency conflict for key {idempotency_key}: {json.dumps(action)}")
+    if res.status_code == 404 and action.get("error") == "account_not_found":
+        key_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Connect @{account} at https://dashboard.xquik.com/en/x-accounts before posting.")
+    if res.status_code not in (200, 202):
+        if action.get("terminal") is not False and action.get("safeToRetry") is True:
+            key_path.unlink(missing_ok=True)
+        raise RuntimeError(f"HTTP {res.status_code} ({idempotency_key}): {json.dumps(action)}")
+    for _ in range(20):
+        if action.get("terminal") is not False or not action.get("statusUrl"):
+            break
+        time.sleep(max((action.get("pollAfterMs") or 2000) / 1000.0, 1.0))
+        poll = requests.get(f"{API_ORIGIN}{action['statusUrl']}", headers=HEADERS, timeout=30)
+        if poll.status_code not in (200, 202):
+            raise RuntimeError(f"Poll HTTP {poll.status_code}: {poll.text}")
+        action = poll.json()
+    if action.get("terminal") is False:
+        raise RuntimeError(f"Write {action.get('id')} still pending.")
+    if action.get("status") == "success" or action.get("success") is True or action.get("safeToRetry") is True:
+        key_path.unlink(missing_ok=True)
+    return {
+        "idempotencyKey": idempotency_key,
+        "writeActionId": action.get("id"),
+        "status": action.get("status"),
+        "safeToRetry": bool(action.get("safeToRetry")),
+        "tweetId": (action.get("result") or {}).get("id") or action.get("tweetId"),
+    }
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Recover missed alerts during receiver outages
+
+Resume paused webhooks via `POST /api/v1/webhooks/{id}/resume`, replay missed windows via `/replay`, or stream private-network alerts over `GET /api/v1/events/stream` with `Last-Event-ID`.
+
+```bash
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/15/resume" -H "x-api-key: xq_your_api_key_here" \
+  | jq '{success, statusCode, deliveryStatus: .webhook.deliveryStatus}'
+
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/15/replay" \
+  -H "x-api-key: xq_your_api_key_here" -H "Content-Type: application/json" \
+  -d '{"from":"2026-12-21T10:00:00Z","to":"2026-12-21T12:00:00Z","status":"exhausted"}' | jq '{queued}'
+```
+
+Connect Claude, ChatGPT, Cursor, or Codex to Remote MCP at `https://xquik.com/mcp` to query live events and run AI outage triage.
+
+{"\n"}
+
+<XquikCapabilities />
+
+</section>
+
+<section>
+
+## FAQ
+
+### How fast do outage monitors detect status posts and why classify before paging?
+
+Active monitors check every 1 second at 30 credits/hour (USD 0.108/day PAYG).
+Classifying matched posts via `POST /api/v1/x/analysis/classify` (2 credits/post) filters out jokes and false alarms before paging PagerDuty or Slack.
+
+### How do idempotency keys and unconnected accounts behave on status posts?
+
+Send one fresh UUID v4 `Idempotency-Key` per status update, and reuse it only on network retries.
+Mismatched bodies return `409 idempotency_conflict`.
+Calling `POST /api/v1/x/tweets` without a connected X account returns `404 account_not_found` at 0 credits. Public outage reads need only an API key. Write actions and account-scoped routes need a connected X account.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Create keyword monitor" icon="bell" href="/api-reference/monitors/create-keyword">
+
+    Configure 1-second keyword queries for outage and error reports.
+
+  </Card>
+  <Card title="Classify posts with AI" icon="funnel" href="/api-reference/x/classify-tweets">
+
+    Run custom choice, score, and probability questions at 2 credits/post.
+
+  </Card>
+  <Card title="Create tweet reference" icon="send" href="/api-reference/x-write/create-tweet">
+
+    Publish status notices from a connected X account safely.
+
+  </Card>
+  <Card title="Webhook verification" icon="shield-check" href="/webhooks/verification">
+
+    Verify `<timestamp>.<nonce>.<rawBody>` HMAC signatures and nonces.
+
+  </Card>
+</CardGroup>
+
+</section>
