@@ -90,22 +90,23 @@ See full plan tiers in [API pricing](/guides/billing).
 Map each agentic retrieval step to its exact OpenAPI route and pagination parameter.
 Notice that tweet search uses `limit`, thread unfolding uses `pageSize`, and extraction results use `limit` up to `10,000`.
 
-| Agentic retrieval step     | Exact Xquik REST route                | Pagination parameter            | Credit cost                 |
-| -------------------------- | ------------------------------------- | ------------------------------- | --------------------------- |
-| Credit balance preflight   | `GET /api/v1/account`                 | None                            | 0 credits                   |
-| Live keyword retrieval     | `GET /api/v1/x/tweets/search`         | `limit`, `cursor`               | 1 credit per matching tweet |
-| Author thread expansion    | `GET /api/v1/x/tweets/{id}/thread`    | `pageSize` (1+), `cursor`       | 1 credit per tweet          |
-| Long-form X Article body   | `GET /api/v1/x/articles/{tweetId}`    | None                            | 5 credits per article       |
-| Stance and sentiment pass  | `POST /api/v1/x/analysis/sentiment`   | `limit`, `cursor`               | 2 credits per analyzed post |
-| Bulk extraction preflight  | `POST /api/v1/extractions/estimate`   | None                            | 0 credits                   |
-| Historical bulk extraction | `POST /api/v1/extractions`            | `maxItemsPerTarget`             | 1 credit per extracted row  |
-| Page stored job rows       | `GET /api/v1/extractions/{id}`        | `limit` (1 to 10,000), `cursor` | 0 credits                   |
-| Cancel a running job       | `DELETE /api/v1/extractions/{id}`     | None                            | 0 credits                   |
-| Download filtered archive  | `GET /api/v1/extractions/{id}/export` | `format=json` or `csv`          | 0 credits                   |
+| Agentic retrieval step     | Exact Xquik REST route                | Pagination parameter            | Scope     | Credit cost                 |
+| -------------------------- | ------------------------------------- | ------------------------------- | --------- | --------------------------- |
+| Credit balance preflight   | `GET /api/v1/account`                 | None                            | `full`    | 0 credits                   |
+| Balance-only preflight     | `GET /api/v1/credits`                 | None                            | `billing` | 0 credits                   |
+| Live keyword retrieval     | `GET /api/v1/x/tweets/search`         | `limit`, `cursor`               | `read`    | 1 credit per matching tweet |
+| Author thread expansion    | `GET /api/v1/x/tweets/{id}/thread`    | `pageSize` (1+), `cursor`       | `read`    | 1 credit per tweet          |
+| Long-form X Article body   | `GET /api/v1/x/articles/{tweetId}`    | None                            | `read`    | 5 credits per article       |
+| Stance and sentiment pass  | `POST /api/v1/x/analysis/sentiment`   | `limit`, `cursor`               | `read`    | 2 credits per analyzed post |
+| Bulk extraction preflight  | `POST /api/v1/extractions/estimate`   | None                            | `exports` | 0 credits                   |
+| Historical bulk extraction | `POST /api/v1/extractions`            | `maxItemsPerTarget`             | `exports` | 1 credit per extracted row  |
+| Page stored job rows       | `GET /api/v1/extractions/{id}`        | `limit` (1 to 10,000), `cursor` | `exports` | 0 credits                   |
+| Cancel a running job       | `DELETE /api/v1/extractions/{id}`     | None                            | `exports` | 0 credits                   |
+| Download filtered archive  | `GET /api/v1/extractions/{id}/export` | `format=json` or `csv`          | `exports` | 0 credits                   |
 
 {"\n"}
 
-Run the four core live-retrieval calls from the terminal to inspect exact payload shapes before wiring your router.
+Run these four calls with a `full` key, or swap `GET /api/v1/account` for `GET /api/v1/credits` with `read` and `billing`.
 
 ```bash
 export XQUIK_API_KEY="xq_your_api_key_here"
@@ -141,12 +142,14 @@ Always pass `fields` on live search and thread calls so retrieval context contai
 The Python script below implements four agentic RAG steps using only the standard library.
 First, it parses `creditInfo.balance` as `int` before spending credits.
 Second, when a strict search returns zero tweets (at 0 credits), it retries once with broader search terms.
-Third, it expands the highest-engagement hit through `GET /api/v1/x/tweets/{id}/thread` using `pageSize` and scores stance through `POST /api/v1/x/analysis/sentiment`.
+Third, it unfolds the highest-engagement hit through `GET /api/v1/x/tweets/{id}/thread` and scores stance with `POST /api/v1/x/analysis/sentiment`.
+It also checks `GET /api/v1/x/articles/{tweetId}` and treats `404 article_not_found` as no article for ordinary posts.
 Fourth, `verify_citations` rejects any answer referencing a tweet ID absent from the retrieved evidence set.
 
 ```python
 import json
 import os
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -209,12 +212,27 @@ def expand_evidence(tweets, include_article=False, include_sentiment=True):
 
 	article_title = None
 	if include_article:
-		article_res = xquik_json(
-			"GET",
-			f"/x/articles/{urllib.parse.quote(top_tweet['id'], safe='')}",
-			query={"fields": "article.title,article.bodyMarkdown,author.username"},
-		)
-		article_title = (article_res.get("article") or {}).get("title")
+		try:
+			article_res = xquik_json(
+				"GET",
+				f"/x/articles/{urllib.parse.quote(top_tweet['id'], safe='')}",
+				query={"fields": "article.title,article.bodyMarkdown,author.username"},
+			)
+			article_title = (article_res.get("article") or {}).get("title")
+		except urllib.error.HTTPError as err:
+			body = err.read().decode("utf-8", errors="replace")
+			err.close()
+			if err.code != 404:
+				raise
+			try:
+				err_data = json.loads(body)
+			except json.JSONDecodeError:
+				err_data = {}
+			err_code = err_data.get("error")
+			if isinstance(err_code, dict):
+				err_code = err_code.get("code")
+			if err_code not in (None, "article_not_found"):
+				raise
 
 	sentiment_summary = None
 	if include_sentiment:
@@ -272,8 +290,9 @@ Because empty filtered searches cost 0 credits, the agent pays nothing for the f
 ## Escalate broad recall to extraction jobs in TypeScript
 
 When a user asks for thousands of historical posts across multiple queries, switch from synchronous search to an extraction job.
-Check `POST /api/v1/extractions/estimate` first at 0 credits, verify `Number(account.creditInfo.balance)`, and start `POST /api/v1/extractions` with a dynamic UUID v4 `Idempotency-Key`.
+Check `POST /api/v1/extractions/estimate` first at 0 credits, verify `BigInt(account.creditInfo.balance)`, and start `POST /api/v1/extractions` with a UUID v4 `Idempotency-Key`.
 Extraction jobs use the terminal status values `completed`, `canceled`, and `failed`.
+Poll status until the job ends, then page stored rows until `hasMore` is `false`.
 
 ```typescript
 interface AccountResponse {
@@ -282,8 +301,8 @@ interface AccountResponse {
 
 interface EstimateResponse {
   allowed: boolean;
-  creditsAvailable: number;
-  creditsRequired: number;
+  creditsAvailable: string;
+  creditsRequired: string;
   estimatedResults: number;
 }
 
@@ -355,9 +374,10 @@ async function backfillCorpus(
     apiFetch<AccountResponse>("GET", "/account"),
     apiFetch<EstimateResponse>("POST", "/extractions/estimate", { body: requestPayload }),
   ]);
-  const balance = Number(account.creditInfo.balance);
-  if (!estimate.allowed || balance < estimate.creditsRequired) {
-    throw new Error(`Extraction blocked: balance=${balance}, required=${estimate.creditsRequired}`);
+  const balance = BigInt(account.creditInfo.balance);
+  const required = BigInt(estimate.creditsRequired);
+  if (!estimate.allowed || balance < required) {
+    throw new Error(`Extraction blocked: balance=${balance}, required=${required}`);
   }
 
   const idempotencyKey = crypto.randomUUID();
@@ -374,32 +394,50 @@ async function backfillCorpus(
     return { jobId: canceled.id, status: canceled.status, collectedRows: 0 };
   }
 
-  const collected: Array<Record<string, unknown>> = [];
-  let cursor: string | undefined;
+  const maxPolls = 30;
   let status = created.status;
-
-  for (let step = 0; step < 20; step += 1) {
-    const params = new URLSearchParams({ limit: "100" });
-    if (cursor !== undefined) {
-      params.set("cursor", cursor);
+  let pollDelayMs = Math.min(created.pollAfterMs ?? 500, 1000);
+  for (let poll = 0; poll < maxPolls && (status === "pending" || status === "running"); poll += 1) {
+    if (poll > 0) {
+      await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
     }
-    const page = await apiFetch<ExtractionPageResponse>(
+    const check = await apiFetch<ExtractionPageResponse>(
       "GET",
-      `/extractions/${encodeURIComponent(created.id)}?${params}`,
+      `/extractions/${encodeURIComponent(created.id)}?limit=1`,
     );
-    status = page.job.status;
-    if (status === "pending" || status === "running") {
-      await new Promise((resolve) => setTimeout(resolve, Math.min(page.pollAfterMs ?? 500, 1000)));
-      continue;
-    }
-    collected.push(...page.results);
-    if (!page.hasMore || !page.nextCursor) {
-      break;
-    }
-    cursor = page.nextCursor;
+    status = check.job.status;
+    pollDelayMs = Math.min(check.pollAfterMs ?? 500, 1000);
+  }
+  if (status === "pending" || status === "running") {
+    throw new Error(
+      `Extraction job ${created.id} timed out after ${maxPolls} polls in status ${status}`,
+    );
   }
 
+  const collected: Array<Record<string, unknown>> = [];
   if (status === "completed") {
+    let cursor: string | undefined;
+    const seenCursors = new Set<string>();
+    while (true) {
+      const params = new URLSearchParams({ limit: "1000" });
+      if (cursor !== undefined) {
+        params.set("cursor", cursor);
+      }
+      const page = await apiFetch<ExtractionPageResponse>(
+        "GET",
+        `/extractions/${encodeURIComponent(created.id)}?${params}`,
+      );
+      collected.push(...page.results);
+      if (!page.hasMore || !page.nextCursor) {
+        break;
+      }
+      if (seenCursors.has(page.nextCursor)) {
+        throw new Error(`Extraction pagination repeated cursor ${page.nextCursor}`);
+      }
+      seenCursors.add(page.nextCursor);
+      cursor = page.nextCursor;
+    }
+
     const exportRes = await fetch(
       `${baseUrl}/extractions/${encodeURIComponent(created.id)}/export?format=json`,
       { headers: { "x-api-key": apiKey } },
@@ -424,7 +462,8 @@ Download filtered snapshots from `GET /api/v1/extractions/{id}/export` in `csv`,
 
 ## Keep retrieval fresh with monitors and MCP
 
-Pair on-demand retrieval with `POST /api/v1/monitors/keywords` (30 credits per active monitor-hour) and HMAC-signed webhooks (`POST /api/v1/webhooks`) when breaking topics need sub-second cache updates.
+Pair on-demand retrieval with `POST /api/v1/monitors/keywords` (30 credits per active monitor-hour) and HMAC-signed webhooks (`POST /api/v1/webhooks`) for 1-second cache updates.
+Use an API key with the `monitors` scope for monitors and webhooks.
 For interactive agent sessions, connect directly to Xquik Remote MCP at `https://xquik.com/mcp` to run multi-step discovery and execution in 4 tools.
 
 {"\n"}
