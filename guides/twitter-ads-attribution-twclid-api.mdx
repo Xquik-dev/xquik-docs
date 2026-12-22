@@ -27,8 +27,8 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 <LlmsDirective />
 
 Pair X Ads Manager and server-side `twclid` conversion tracking with Xquik public campaign intelligence, promoted trend logs, hourly post metrics, and AI reply scoring.
-Public trend lookups, link expansion, post monitors, and reply analysis require no connected X account.
-Only posting, write actions, and account-scoped routes require a connected X account.
+Public trend lookups, link expansion, post monitors, and reply analysis run on Xquik's own infrastructure and need only an API key.
+Write actions and account-scoped routes need a connected X account.
 
 Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
 Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits (USD 0.00015 per credit, or USD 0.15 per 1,000 standard reads) and never expire.
@@ -38,7 +38,7 @@ Analyzed posts on `/api/v1/x/analysis/brand` and `/api/v1/x/analysis/sentiment` 
 Active 1-second post monitors cost 30 credits per active monitor-hour (USD 0.108 per day or USD 3.24 for 30 days PAYG), events and webhooks included.
 No free tier exists on xquik.com or any marketplace, including Apify and RapidAPI.
 Failed calls, empty searches, webhook replays, and extraction exports cost 0 credits.
-Manage API keys in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and webhooks in [Xquik webhooks](https://dashboard.xquik.com/en/webhooks).
+Manage API keys in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and webhooks in [Xquik webhooks](https://dashboard.xquik.com/en/monitors/webhooks).
 
 <Info>
 
@@ -90,14 +90,17 @@ Pass campaign `t.co` URLs to `GET /api/v1/x/links/resolve` to inspect UTM tags w
 <CodeGroup>
 
 ```bash cURL
-curl -sS "https://xquik.com/api/v1/x/trends?woeid=23424977&count=30" \
-  -H "x-api-key: xq_your_api_key_here"
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 
-curl -sS "https://xquik.com/api/v1/x/hashflags?activeOnly=true&limit=25" \
-  -H "x-api-key: xq_your_api_key_here"
+curl -fsS "$BASE_URL/api/v1/x/trends?woeid=23424977&count=30" \
+  -H "x-api-key: $API_KEY"
 
-curl -sS "https://xquik.com/api/v1/x/links/resolve?urls=https://t.co/Xe1nm2pkSX" \
-  -H "x-api-key: xq_your_api_key_here"
+curl -fsS "$BASE_URL/api/v1/x/hashflags?activeOnly=true&limit=25" \
+  -H "x-api-key: $API_KEY"
+
+curl -fsS "$BASE_URL/api/v1/x/links/resolve?urls=https://t.co/Xe1nm2pkSX" \
+  -H "x-api-key: $API_KEY"
 ```
 
 ```typescript TypeScript
@@ -222,8 +225,9 @@ Read [Get X Trends](/api-reference/x/trends) and [Resolve t.co links](/api-refer
 
 ## Step 2. Join hourly post monitor metrics with server-side `twclid` conversions
 
-Start a post monitor on each active campaign tweet with `POST /api/v1/monitors/posts`.
-Pull hourly gain buckets from `GET /api/v1/monitors/posts/{id}/metrics` (`hours` from `1` to `17520`) and join them in PostgreSQL or BigQuery with your `twclid` checkout or signup rows.
+Test your webhook endpoint with `POST /api/v1/webhooks/{id}/test` and verify at least 30 available credits before creating a post monitor on `POST /api/v1/monitors/posts`.
+Pull hourly gain buckets from `GET /api/v1/monitors/posts/{id}/metrics` (`hours` from `1` to `17520`, default `12`).
+Join those buckets in PostgreSQL or BigQuery with your `twclid` checkout or signup rows.
 
 <CodeGroup>
 
@@ -251,8 +255,31 @@ interface HourlyBucket {
 export async function monitorCampaignPost(
   postId: string,
   campaignName: string,
+  webhookId: string,
 ): Promise<{ monitorId: string; buckets: HourlyBucket[] }> {
+  if (!API_KEY) throw new Error("Set XQUIK_API_KEY before creating a post monitor.");
   const headers = { "x-api-key": API_KEY, "Content-Type": "application/json" };
+
+  const creditRes = await fetch(`${BASE_URL}/api/v1/credits`, {
+    headers: { "x-api-key": API_KEY },
+  });
+  if (!creditRes.ok) throw new Error(`Credits check failed (${creditRes.status})`);
+  const credits = (await creditRes.json()) as { balance: string };
+  if (BigInt(credits.balance) < 30n) {
+    throw new Error(`Need at least 30 credits, balance is ${credits.balance}`);
+  }
+
+  const testRes = await fetch(`${BASE_URL}/api/v1/webhooks/${encodeURIComponent(webhookId)}/test`, {
+    method: "POST",
+    headers: { "x-api-key": API_KEY },
+  });
+  if (!testRes.ok) throw new Error(`Webhook test request failed (${testRes.status})`);
+  const testBody = (await testRes.json()) as { success?: boolean; statusCode?: number };
+  if (testBody.success !== true) {
+    throw new Error(
+      `Webhook test failed (${testBody.statusCode ?? "unknown"}) before monitor creation.`,
+    );
+  }
 
   const createRes = await fetch(`${BASE_URL}/api/v1/monitors/posts`, {
     method: "POST",
@@ -331,11 +358,14 @@ Run `POST /api/v1/extractions` (`tweet_search_extractor`) to export competitor c
 <CodeGroup>
 
 ```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
 const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
 
 interface BrandReplyRow {
-  tweet: { id: string; text: string; likeCount: number };
+  tweet: { id: string; text: string; likeCount: number; createdAt?: string };
   analysis?: {
     status?: string;
     answers?: Array<{ questionId: string; value?: unknown; confidence?: number }>;
@@ -346,7 +376,9 @@ export async function scoreCampaignReplies(
   postId: string,
   brandName: string,
   aliases: readonly string[],
-): Promise<{ analyzed: number; hiddenCount: number; extractionId: string }> {
+  keyFile = ".xquik-ads-extract.key",
+): Promise<{ analyzed: number; hiddenCount: number; extractionId: string; csvPreview: string }> {
+  if (!API_KEY) throw new Error("Set XQUIK_API_KEY before scoring campaign replies.");
   const headers = { "x-api-key": API_KEY, "Content-Type": "application/json" };
 
   const brandRes = await fetch(`${BASE_URL}/api/v1/x/analysis/brand`, {
@@ -368,29 +400,73 @@ export async function scoreCampaignReplies(
   if (!hiddenRes.ok) throw new Error(`Hidden replies failed (${hiddenRes.status})`);
   const hiddenData = (await hiddenRes.json()) as { tweets: Array<{ id: string }> };
 
+  let idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+  if (!idempotencyKey) {
+    idempotencyKey = randomUUID();
+    writeFileSync(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+  }
+
   const extractRes = await fetch(`${BASE_URL}/api/v1/extractions`, {
     method: "POST",
-    headers,
+    headers: { ...headers, "Idempotency-Key": idempotencyKey },
     body: JSON.stringify({
       toolType: "tweet_search_extractor",
       searchQuery: `"${brandName}" lang:en`,
       resultsLimit: 1000,
     }),
   });
-  if (!extractRes.ok) throw new Error(`Create extraction failed (${extractRes.status})`);
-  const created = (await extractRes.json()) as { id: string };
+  if (!extractRes.ok) {
+    if (extractRes.status === 400 || extractRes.status === 402 || extractRes.status === 409) {
+      rmSync(keyFile, { force: true });
+    }
+    throw new Error(`Create extraction failed (${extractRes.status})`);
+  }
+  const created = (await extractRes.json()) as { id: string; waitUrl?: string };
+  const pollPath = created.waitUrl ?? `/api/v1/extractions/${created.id}`;
+  let finalStatus = "";
+
+  for (let poll = 0; poll < 120; poll += 1) {
+    const pollRes = await fetch(`${BASE_URL}${pollPath}`, {
+      headers: { "x-api-key": API_KEY },
+    });
+    if (!pollRes.ok) throw new Error(`Poll extraction failed (${pollRes.status})`);
+    const state = (await pollRes.json()) as { job: { status: string }; pollAfterMs?: number };
+    finalStatus = state.job.status;
+    if (finalStatus === "completed") break;
+    if (finalStatus === "failed" || finalStatus === "canceled") {
+      rmSync(keyFile, { force: true });
+      throw new Error(`Extraction ended as ${finalStatus}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.max(50, state.pollAfterMs ?? 1000)));
+  }
+
+  if (finalStatus !== "completed") {
+    throw new Error("Timed out waiting for campaign extraction before export.");
+  }
+  rmSync(keyFile, { force: true });
+
+  const exportRes = await fetch(
+    `${BASE_URL}/api/v1/extractions/${encodeURIComponent(created.id)}/export?format=csv`,
+    { headers: { "x-api-key": API_KEY } },
+  );
+  if (!exportRes.ok) throw new Error(`Export failed (${exportRes.status})`);
+  const csvText = await exportRes.text();
 
   return {
     analyzed: brandData.results.length,
     hiddenCount: hiddenData.tweets.length,
     extractionId: created.id,
+    csvPreview: csvText.split("\n").slice(0, 3).join("\n"),
   };
 }
 ```
 
 ```bash cURL
-curl -sS -X POST "https://xquik.com/api/v1/x/analysis/brand" \
-  -H "x-api-key: xq_your_api_key_here" \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+
+curl -fsS -X POST "$BASE_URL/api/v1/x/analysis/brand" \
+  -H "x-api-key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"repliesTo":"2102882545427714266","limit":20,"analysis":{"targets":[{"name":"Acme","aliases":["Acme Cloud"]}]}}'
 ```
@@ -399,9 +475,25 @@ curl -sS -X POST "https://xquik.com/api/v1/x/analysis/brand" \
 
 {"\n"}
 
-Read `created.id` at the top level of `POST /api/v1/extractions` and poll `GET /api/v1/extractions/{id}` (up to `10,000` rows per page).
-Download `csv` or `xlsx` at 0 extra credits via `GET /api/v1/extractions/{id}/export`.
+Read `created.id` at the top level of `POST /api/v1/extractions` and poll `waitUrl` until `job.status === "completed"` before calling `GET /api/v1/extractions/{id}/export`.
+Returned tweets and replies use X's native `createdAt` format (`Wed Oct 10 20:19:24 +0000 2018`), while hourly monitor `buckets[].at` timestamps are ISO 8601.
+Download `csv` or `xlsx` at 0 extra credits once `completed`.
 Read [Brand monitoring API](/api-reference/x/brand-monitoring) and [Post monitor metrics](/api-reference/monitors/post-metrics) for full field schemas.
+
+</section>
+
+<section>
+
+## Handle campaign research and monitor errors
+
+| Status and error code        | Route                                         | Credits | Recovery action                                                 |
+| ---------------------------- | --------------------------------------------- | ------- | --------------------------------------------------------------- |
+| `400 invalid_input`          | `/monitors/posts`, `/metrics`, `/extractions` | `0`     | Validate `post`, `hours` (`1` to `17520`), and `toolType`.      |
+| `400 invalid_input`          | `GET /api/v1/x/links/resolve`                 | `0`     | Send comma-separated valid `t.co` URLs in `urls`.               |
+| `402 insufficient_credits`   | Any paid read, monitor, or analysis           | `0`     | Pre-check `GET /api/v1/credits` with `BigInt` before starting.  |
+| `403 insufficient_scope`     | `/monitors/posts`, `/extractions`             | `0`     | Guest `paid_reads` keys cover reads only. Use an account key.   |
+| `409 monitor_already_exists` | `POST /api/v1/monitors/posts`                 | `0`     | Update the existing post monitor with `PATCH` instead.          |
+| `429 rate_limit_exceeded`    | Any route                                     | `0`     | Wait for `Retry-After` seconds before sending the next request. |
 
 </section>
 

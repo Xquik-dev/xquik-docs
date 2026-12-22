@@ -1,0 +1,847 @@
+---
+title: "Golang SSE stream worker for X (Twitter) monitors"
+sidebarTitle: "Go SSE stream worker"
+description: "Build a Go SSE stream worker for X (Twitter) monitors using x-twitter-scraper-go. Replay missed events with Last-Event-ID and hydrate tweets at USD 0.15/1k."
+keywords:
+  [
+    "Golang Twitter monitor",
+    "Go SSE Twitter stream",
+    "Twitter API Golang",
+    "Go Twitter API",
+    "Golang web scraper",
+    "Golang scraper",
+    "Twitter streaming API Go",
+    "X (Twitter) SSE stream",
+    "Last-Event-ID replay Go",
+    "Twitter keyword monitor Go",
+    "x-twitter-scraper-go",
+    "monitor Twitter account",
+    "monitor Twitter keywords",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a Go daemon that consumes live X (Twitter) monitor events over Server-Sent Events (SSE) with `github.com/Xquik-dev/x-twitter-scraper-go` (`v0.25.0`).
+Your service opens one outbound HTTPS connection to `GET /api/v1/events/stream`, so it needs no public webhook URL and no inbound firewall rules.
+You need no X account for public reads, search, or 1-second monitors.
+Public reads run on Xquik's own infrastructure with only an API key.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) API and monitor option per unique, delivered, filter-matching result.
+Each active 1-second account, keyword, or post monitor bills 30 credits per active monitor-hour, or 720 credits per day.
+That equals USD 0.108 per day on pay-as-you-go (PAYG) top-ups (USD 0.00015 per credit), or USD 0.086 per day on Business.
+Active monitor billing includes stored events, signed webhooks, and SSE streams at 0 extra credits.
+Standard tweet, profile, and batch lookups cost 1 credit per returned result (USD 0.15 per 1,000 PAYG, USD 0.119 Business).
+PAYG top-ups start at USD 10 for 66,666 credits that never expire.
+Starter costs USD 20 a month for 140,000 credits, Pro costs USD 99 for 770,000, and Business costs USD 199 for 1,670,000.
+Unused subscription credits carry over, and failed, invalid, or empty calls cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Create a key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) or compare speed on [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+<section>
+
+## Architecture and December 2026 cost math
+
+Use outbound SSE streaming when your Go worker runs inside a private VPC, Kubernetes cluster, or container without public ingress.
+Each account can hold up to 200 concurrent streams, and each stream rotates after 30 minutes.
+Pass `Last-Event-ID` on reconnect to resume from your saved checkpoint across the 30-day stored event window.
+
+| Go worker task                | REST endpoint                          | Go SDK `v0.25.0` call             | Credit cost (PAYG)          |
+| ----------------------------- | -------------------------------------- | --------------------------------- | --------------------------- |
+| Check balance and burn rate   | `GET /api/v1/account`                  | `client.Account.Get`              | 0 credits                   |
+| Start 1-second account watch  | `POST /api/v1/monitors`                | `client.Monitors.New`             | 30 credits per monitor-hour |
+| Start 1-second keyword watch  | `POST /api/v1/monitors/keywords`       | `client.Monitors.Keywords.New`    | 30 credits per monitor-hour |
+| Start 1-second post watch     | `POST /api/v1/monitors/posts`          | `client.Monitors.Posts.New`       | 30 credits per monitor-hour |
+| Stream live events over SSE   | `GET /api/v1/events/stream`            | `client.Events.StreamStreaming`   | 0 extra credits             |
+| Backfill stored events        | `GET /api/v1/events`                   | `client.Events.List`              | 0 credits                   |
+| Hydrate matched tweets batch  | `GET /api/v1/x/tweets`                 | `client.X.Tweets.List`            | 1 credit per returned tweet |
+| Pause an idle keyword monitor | `PATCH /api/v1/monitors/keywords/{id}` | `client.Monitors.Keywords.Update` | 0 credits                   |
+
+{"\n"}
+
+Compare December 2026 live monitoring costs between Xquik and Official X API pay-per-usage.
+Official X API bills USD 5.00 per 1,000 posts and USD 10.00 per 1,000 user reads.
+These rates were verified on 2026-12-21 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
+
+| Daily matched tweets | Official X API pay-per-usage        | Xquik 1-second monitor (PAYG)       | Xquik 1-second monitor (Business)   |
+| -------------------- | ----------------------------------- | ----------------------------------- | ----------------------------------- |
+| 1,000 tweets a day   | USD 5.00 a day (USD 150 a month)    | USD 0.108 a day (USD 3.24 for 30 d) | USD 0.086 a day (USD 2.57 for 30 d) |
+| 10,000 tweets a day  | USD 50.00 a day (USD 1,500 a month) | USD 0.108 a day (USD 3.24 for 30 d) | USD 0.086 a day (USD 2.57 for 30 d) |
+| 50,000 tweets a day  | USD 250.00 a day (USD 7,500 a mo)   | USD 0.108 a day (USD 3.24 for 30 d) | USD 0.086 a day (USD 2.57 for 30 d) |
+
+{"\n"}
+
+Monitors, stored events, and `GET /api/v1/events/stream` require an Xquik account API key with `monitors` or `full` scope.
+For accountless public reads without monitors, [guest wallets](/guides/guest-wallets) cover all 93 paid-read routes.
+Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` covers only the 21 fixed-price GET lookup routes carrying `x-payment-info` in `openapi.yaml`.
+
+</section>
+
+<section>
+
+## Step 1. Install the Go SDK and provision monitors
+
+Require Go 1.27.4 or newer to match `x-twitter-scraper-go` `v0.25.0`.
+Check `creditInfo.balance` before creating monitors.
+Each new active account, keyword, or post monitor requires at least 30 available credits for its first hour.
+
+<CodeGroup>
+
+```bash Shell
+mkdir xquik-go-stream && cd xquik-go-stream
+go mod init example.com/xquik-go-stream
+go get github.com/Xquik-dev/x-twitter-scraper-go@v0.25.0
+export X_TWITTER_SCRAPER_API_KEY="xq_your_api_key_here"
+```
+
+```go cmd/provision/main.go
+package main
+
+import (
+	"context"
+	"log/slog"
+	"os"
+	"strconv"
+	"time"
+
+	xtwitterscraper "github.com/Xquik-dev/x-twitter-scraper-go"
+	"github.com/Xquik-dev/x-twitter-scraper-go/option"
+	"github.com/Xquik-dev/x-twitter-scraper-go/shared"
+)
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	apiKey := os.Getenv("X_TWITTER_SCRAPER_API_KEY")
+	if apiKey == "" {
+		logger.Error("missing X_TWITTER_SCRAPER_API_KEY")
+		os.Exit(1)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	client := xtwitterscraper.NewClient(option.WithAPIKey(apiKey))
+	account, err := client.Account.Get(ctx)
+	if err != nil {
+		logger.Error("account check failed", "err", err)
+		os.Exit(1)
+	}
+
+	balance, err := strconv.ParseInt(account.CreditInfo.Balance, 10, 64)
+	if err != nil || balance < 90 {
+		logger.Error("insufficient credits for 3 monitors", "balance", account.CreditInfo.Balance)
+		os.Exit(1)
+	}
+
+	accountMon, err := client.Monitors.New(ctx, xtwitterscraper.MonitorNewParams{
+		Username: "NASA",
+		Name:     xtwitterscraper.String("nasa-updates"),
+		EventTypes: []shared.EventType{
+			shared.EventTypeTweetNew,
+			shared.EventTypeTweetQuote,
+			shared.EventTypeProfileBioChanged,
+		},
+	})
+	if err != nil {
+		logger.Error("account monitor failed", "err", err)
+		os.Exit(1)
+	}
+
+	keywordMon, err := client.Monitors.Keywords.New(ctx, xtwitterscraper.MonitorKeywordNewParams{
+		Query: `"golang" OR #golang lang:en -is:retweet`,
+		Name:  xtwitterscraper.String("golang-watch"),
+		EventTypes: []shared.EventType{
+			shared.EventTypeTweetNew,
+			shared.EventTypeTweetMention,
+		},
+	})
+	if err != nil {
+		logger.Error("keyword monitor failed", "err", err)
+		os.Exit(1)
+	}
+
+	postMon, err := client.Monitors.Posts.New(ctx, xtwitterscraper.MonitorPostNewParams{
+		Post:       "https://x.com/NASA/status/2102882545427714266",
+		Name:       xtwitterscraper.String("launch-post"),
+		EventTypes: []string{"post.reply.new", "post.likes.changed"},
+	})
+	if err != nil {
+		logger.Error("post monitor failed", "err", err)
+		os.Exit(1)
+	}
+
+	logger.Info("monitors ready",
+		"accountMonitorId", accountMon.ID,
+		"keywordMonitorId", keywordMon.ID,
+		"postMonitorId", postMon.ID,
+		"hourlyBurn", account.MonitorBilling.ActiveHourlyBurn,
+	)
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Save the returned monitor IDs in your configuration store.
+The `/api/v1/api-keys` routes accept only dashboard sessions (`cookieSession`), so set per-key `monthlyBudgetCredits` caps in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+</section>
+
+<section>
+
+## Step 2. Persist checkpoints atomically for Last-Event-ID replay
+
+Pass `LookBack: xtwitterscraper.Bool(true)` with `LastEventID` so the stream starts 30 seconds before your last saved event.
+That catches late-saved events without losing rows during a deploy or network drop.
+Because `lookBack=true` can replay recent IDs, store a bounded set of seen event IDs beside `lastEventId`.
+
+```go internal/checkpoint/store.go
+package checkpoint
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+const maxSeenIDs = 10000
+
+type State struct {
+	LastEventID string   `json:"lastEventId"`
+	SeenIDs     []string `json:"seenIds"`
+}
+
+type Store struct {
+	mu      sync.Mutex
+	path    string
+	state   State
+	seenSet map[string]struct{}
+}
+
+func Open(path string) (*Store, error) {
+	store := &Store{
+		path:    path,
+		seenSet: make(map[string]struct{}),
+	}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return store, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &store.state); err != nil {
+		return nil, err
+	}
+	for _, id := range store.state.SeenIDs {
+		store.seenSet[id] = struct{}{}
+	}
+	return store, nil
+}
+
+func (s *Store) LastEventID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.LastEventID
+}
+
+func (s *Store) AlreadySeen(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, exists := s.seenSet[id]
+	return exists
+}
+
+func (s *Store) Record(id string) error {
+	if id == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.seenSet[id]; exists {
+		return nil
+	}
+	s.seenSet[id] = struct{}{}
+	s.state.SeenIDs = append(s.state.SeenIDs, id)
+	if len(s.state.SeenIDs) > maxSeenIDs {
+		evict := s.state.SeenIDs[0]
+		delete(s.seenSet, evict)
+		s.state.SeenIDs = s.state.SeenIDs[1:]
+	}
+	s.state.LastEventID = id
+	return s.persistLocked()
+}
+
+func (s *Store) persistLocked() error {
+	data, err := json.MarshalIndent(s.state, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.path + ".tmp"
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
+}
+```
+
+{"\n"}
+
+Write checkpoints with a temporary file and `os.Rename` so a crash never leaves a half-written JSON file.
+If you run multiple replicas, move `seenIds` and `lastEventId` into PostgreSQL or Redis.
+
+</section>
+
+<section>
+
+## Step 3. Stream live events with reconnect and backfill
+
+Use `client.Events.StreamStreaming` to consume `GET /api/v1/events/stream` directly in Go.
+The SDK decoder skips `: keep-alive` comments sent every 15 seconds and decodes each JSON event frame into `xtwitterscraper.Event`.
+Leave `Include` unset when decoding strictly into `xtwitterscraper.Event`, because `post.metrics` frames omit an event `id` and hold a metrics payload.
+If a container stays offline longer than your `lookBack` window, call `client.Events.List` at startup.
+That backfills stored events from the last 30 days at 0 credits.
+
+```go internal/stream/consumer.go
+package stream
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strconv"
+	"time"
+
+	xtwitterscraper "github.com/Xquik-dev/x-twitter-scraper-go"
+	"example.com/xquik-go-stream/internal/checkpoint"
+)
+
+type Consumer struct {
+	Client *xtwitterscraper.Client
+	Store  *checkpoint.Store
+	Logger *slog.Logger
+	Out    chan<- xtwitterscraper.Event
+}
+
+func (c *Consumer) Backfill(ctx context.Context, maxPages int) error {
+	lastID := c.Store.LastEventID()
+	if lastID == "" {
+		return nil
+	}
+
+	var missed []xtwitterscraper.Event
+	cursor := ""
+	for pageNum := 0; pageNum < maxPages; pageNum++ {
+		params := xtwitterscraper.EventListParams{
+			Limit: xtwitterscraper.Int(100),
+		}
+		if cursor != "" {
+			params.Cursor = xtwitterscraper.String(cursor)
+		}
+		page, err := c.Client.Events.List(ctx, params)
+		if err != nil {
+			return err
+		}
+
+		reachedCheckpoint := false
+		for _, ev := range page.Events {
+			if ev.ID == lastID {
+				reachedCheckpoint = true
+				break
+			}
+			if !c.Store.AlreadySeen(ev.ID) {
+				missed = append(missed, ev)
+			}
+		}
+		if reachedCheckpoint || !page.HasMore || page.NextCursor == "" {
+			break
+		}
+		cursor = page.NextCursor
+	}
+
+	slices.Reverse(missed)
+	for _, ev := range missed {
+		select {
+		case c.Out <- ev:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	c.Logger.Info("backfill complete", "events", len(missed))
+	return nil
+}
+
+func (c *Consumer) Run(ctx context.Context) error {
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		err := c.readOnce(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err == nil {
+			backoff = time.Second
+			c.Logger.Info("stream rotated, reconnecting")
+			continue
+		}
+
+		wait := retryDelay(err, backoff)
+		c.Logger.Warn("stream disconnected", "err", err, "retryIn", wait.String())
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil
+		}
+		backoff = min(backoff*2, 30*time.Second)
+	}
+}
+
+func (c *Consumer) readOnce(ctx context.Context) error {
+	params := xtwitterscraper.EventStreamParams{
+		LookBack: xtwitterscraper.Bool(true),
+	}
+	if lastID := c.Store.LastEventID(); lastID != "" {
+		params.LastEventID = xtwitterscraper.String(lastID)
+	}
+
+	stream := c.Client.Events.StreamStreaming(ctx, params)
+	defer stream.Close()
+
+	for stream.Next() {
+		ev := stream.Current()
+		if ev.ID == "" || c.Store.AlreadySeen(ev.ID) {
+			continue
+		}
+		select {
+		case c.Out <- ev:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return stream.Err()
+}
+
+func retryDelay(err error, fallback time.Duration) time.Duration {
+	var apierr *xtwitterscraper.Error
+	if !errors.As(err, &apierr) || apierr.Response == nil {
+		return fallback
+	}
+	if apierr.StatusCode == http.StatusTooManyRequests {
+		raw := apierr.Response.Header.Get("Retry-After")
+		if secs, parseErr := strconv.Atoi(raw); parseErr == nil && secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	return fallback
+}
+```
+
+{"\n"}
+
+When a stream hits its 30-minute connection limit, `stream.Next()` returns `false` with a `nil` error.
+`Run` reconnects immediately with the newest `Last-Event-ID`, so alert gaps stay near zero.
+Inspect every streaming error code in [Stream events](/api-reference/events/stream).
+
+</section>
+
+<section>
+
+## Step 4. Hydrate matched tweets with a bounded worker pool
+
+Keep stream reading decoupled from downstream API calls and database writes.
+Batch incoming tweet IDs in groups of up to 50 and call `client.X.Tweets.List` (`GET /api/v1/x/tweets`).
+That hydrates full engagement counters, media, and author metadata in one request at 1 credit per returned tweet.
+
+```go cmd/worker/main.go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	xtwitterscraper "github.com/Xquik-dev/x-twitter-scraper-go"
+	"github.com/Xquik-dev/x-twitter-scraper-go/option"
+	"example.com/xquik-go-stream/internal/checkpoint"
+	"example.com/xquik-go-stream/internal/stream"
+)
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	apiKey := os.Getenv("X_TWITTER_SCRAPER_API_KEY")
+	if apiKey == "" {
+		logger.Error("missing X_TWITTER_SCRAPER_API_KEY")
+		os.Exit(1)
+	}
+
+	store, err := checkpoint.Open("state/sse-checkpoint.json")
+	if err != nil {
+		logger.Error("open checkpoint failed", "err", err)
+		os.Exit(1)
+	}
+
+	parentCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+
+	client := xtwitterscraper.NewClient(option.WithAPIKey(apiKey))
+	eventsCh := make(chan xtwitterscraper.Event, 256)
+
+	var (
+		wg      sync.WaitGroup
+		procErr error
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := runBatchProcessor(ctx, &client, store, logger, eventsCh); err != nil {
+			procErr = err
+			cancel()
+		}
+	}()
+
+	consumer := &stream.Consumer{
+		Client: &client,
+		Store:  store,
+		Logger: logger,
+		Out:    eventsCh,
+	}
+	if err := consumer.Backfill(ctx, 10); err != nil && !errors.Is(err, context.Canceled) {
+		logger.Warn("startup backfill skipped", "err", err)
+	}
+	if err := consumer.Run(ctx); err != nil {
+		logger.Error("stream loop exited with error", "err", err)
+	}
+
+	close(eventsCh)
+	wg.Wait()
+	if procErr != nil {
+		logger.Error("worker halted on failed batch", "err", procErr, "lastEventId", store.LastEventID())
+		os.Exit(1)
+	}
+	logger.Info("worker drained cleanly", "lastEventId", store.LastEventID())
+}
+
+func runBatchProcessor(
+	ctx context.Context,
+	client *xtwitterscraper.Client,
+	store *checkpoint.Store,
+	logger *slog.Logger,
+	eventsCh <-chan xtwitterscraper.Event,
+) error {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	var batch []xtwitterscraper.Event
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := processBatchWithRetry(ctx, client, store, logger, batch); err != nil {
+			return err
+		}
+		batch = batch[:0]
+		return nil
+	}
+
+	for {
+		select {
+		case ev, ok := <-eventsCh:
+			if !ok {
+				return flush()
+			}
+			batch = append(batch, ev)
+			if len(batch) >= 50 {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+		case <-ticker.C:
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func processBatchWithRetry(
+	ctx context.Context,
+	client *xtwitterscraper.Client,
+	store *checkpoint.Store,
+	logger *slog.Logger,
+	events []xtwitterscraper.Event,
+) error {
+	backoff := time.Second
+	for attempt := 0; attempt < 3; attempt++ {
+		err := processBatch(ctx, client, store, logger, events)
+		if err == nil {
+			return nil
+		}
+		var apierr *xtwitterscraper.Error
+		if errors.As(err, &apierr) && apierr.StatusCode >= 400 && apierr.StatusCode < 500 && apierr.StatusCode != http.StatusTooManyRequests {
+			logger.Error("non-retryable hydration error, halting before advancing checkpoint", "status", apierr.StatusCode)
+			return err
+		}
+		if attempt == 2 {
+			return err
+		}
+		wait := hydrationRetryDelay(err, backoff)
+		logger.Warn("hydration failed, retrying same batch", "attempt", attempt+1, "retryIn", wait.String(), "err", err)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return err
+		}
+		backoff = min(backoff*2, 10*time.Second)
+	}
+	return nil
+}
+
+func processBatch(
+	ctx context.Context,
+	client *xtwitterscraper.Client,
+	store *checkpoint.Store,
+	logger *slog.Logger,
+	events []xtwitterscraper.Event,
+) error {
+	pending := make([]xtwitterscraper.Event, 0, len(events))
+	seenTweets := make(map[string]struct{}, len(events))
+	var tweetIDs []string
+
+	for _, ev := range events {
+		if store.AlreadySeen(ev.ID) {
+			continue
+		}
+		pending = append(pending, ev)
+		if tweetID := tweetIDFromEvent(ev); tweetID != "" {
+			if _, dup := seenTweets[tweetID]; !dup {
+				seenTweets[tweetID] = struct{}{}
+				tweetIDs = append(tweetIDs, tweetID)
+			}
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	if len(tweetIDs) > 0 {
+		hydrateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		hydrated, err := client.X.Tweets.List(hydrateCtx, xtwitterscraper.XTweetListParams{
+			IDs: strings.Join(tweetIDs, ","),
+		})
+		if err != nil {
+			return fmt.Errorf("hydrate %d tweets: %w", len(tweetIDs), err)
+		}
+		for _, tweet := range hydrated.Tweets {
+			logger.Info("hydrated tweet",
+				"tweetId", tweet.ID,
+				"author", tweet.Author.Username,
+				"likes", tweet.LikeCount,
+				"views", tweet.ViewCount,
+			)
+		}
+	}
+
+	for _, ev := range pending {
+		if err := store.Record(ev.ID); err != nil {
+			return fmt.Errorf("record checkpoint %s: %w", ev.ID, err)
+		}
+	}
+	return nil
+}
+
+func tweetIDFromEvent(ev xtwitterscraper.Event) string {
+	eventType := string(ev.Type)
+	isPostPayload := (strings.HasPrefix(eventType, "tweet.") && eventType != "tweet.deleted") ||
+		eventType == "post.reply.new" ||
+		eventType == "post.quote.new" ||
+		eventType == "broadcast.started" ||
+		eventType == "space.started"
+	if !isPostPayload {
+		return ""
+	}
+	if rawID, ok := ev.Data["id"].(string); ok && rawID != "" {
+		return rawID
+	}
+	return ""
+}
+
+func hydrationRetryDelay(err error, defaultDelay time.Duration) time.Duration {
+	var apierr *xtwitterscraper.Error
+	if errors.As(err, &apierr) && apierr.Response != nil && apierr.StatusCode == http.StatusTooManyRequests {
+		if secs, parseErr := strconv.Atoi(apierr.Response.Header.Get("Retry-After")); parseErr == nil && secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	return defaultDelay
+}
+```
+
+{"\n"}
+
+Read post IDs from `ev.Data["id"]` on post-bearing events and skip non-post payloads such as profile or follow changes.
+Call `store.Record(ev.ID)` only after hydration succeeds.
+When a batch fails on `402 insufficient_credits` or hits its retry limit, `runBatchProcessor` cancels the worker immediately.
+Later buffered events never advance `lastEventId` past the failed batch, so the next restart replays from before the failure.
+On `SIGTERM`, `signal.NotifyContext` closes the stream, flushes the final buffered batch with `context.WithoutCancel`, and saves the last processed ID.
+
+</section>
+
+<section>
+
+## Step 5. Verify with local mock OpenAPI tests
+
+Test SSE decoding, `Last-Event-ID` headers, and `429 Retry-After` handling locally with `net/http/httptest` before deploying.
+Mock tests spend 0 credits and catch framing regressions in CI.
+
+```go internal/stream/consumer_test.go
+package stream_test
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"log/slog"
+	"io"
+
+	xtwitterscraper "github.com/Xquik-dev/x-twitter-scraper-go"
+	"github.com/Xquik-dev/x-twitter-scraper-go/option"
+	"example.com/xquik-go-stream/internal/checkpoint"
+	"example.com/xquik-go-stream/internal/stream"
+)
+
+func TestConsumerResumesWithLastEventID(t *testing.T) {
+	var seenHeader string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHeader = r.Header.Get("Last-Event-ID")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "retry: 3000\n\n"+
+			"id: 102\nevent: tweet.new\n"+
+			`data: {"id":"102","type":"tweet.new","monitorId":"7","monitorType":"keyword","occurredAt":"2026-12-21T12:00:00Z","data":{"id":"2102882545427714266","text":"Go 1.27 ships today"}}`+"\n\n")
+	}))
+	defer server.Close()
+
+	store, err := checkpoint.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Record("101"); err != nil {
+		t.Fatal(err)
+	}
+
+	client := xtwitterscraper.NewClient(
+		option.WithBaseURL(server.URL+"/api/v1/"),
+		option.WithAPIKey("xq_test_key"),
+		option.WithMaxRetries(0),
+	)
+	out := make(chan xtwitterscraper.Event, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	consumer := &stream.Consumer{
+		Client: &client,
+		Store:  store,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Out:    out,
+	}
+	go func() {
+		_ = consumer.Run(ctx)
+	}()
+
+	ev := <-out
+	cancel()
+	tweetID, _ := ev.Data["id"].(string)
+	if seenHeader != "101" || ev.ID != "102" || ev.MonitorType != xtwitterscraper.EventMonitorTypeKeyword || tweetID != "2102882545427714266" {
+		t.Fatalf("unexpected header=%q event=%+v", seenHeader, ev)
+	}
+}
+```
+
+Run `go test ./...` in CI to verify checkpoint replay and stream decoding on every commit.
+
+</section>
+
+<section>
+
+## Frequently asked questions
+
+### Does SSE streaming cost extra credits beyond the monitor hourly rate?
+
+No. Active 1-second monitors cost 30 credits per active monitor-hour (720 credits per day).
+Stored events, `GET /api/v1/events/stream`, `GET /api/v1/events`, and webhook deliveries cost 0 extra credits.
+
+### Why choose SSE streaming over signed webhooks in Go?
+
+SSE uses one outbound HTTPS connection, so it needs no public TLS endpoint or firewall changes.
+Signed webhooks fit public HTTP services that want push delivery across load-balanced replicas.
+Read [Golang scraper tutorial](/guides/twitter-scraper-golang-tutorial) for the signed webhook and Redis Lua pattern.
+
+### Can I keep post metrics and monitor events on one SSE stream?
+
+Yes. Pass `Include: xtwitterscraper.EventStreamParamsIncludePostMetrics` on `GET /api/v1/events/stream`.
+Because `post.metrics` frames carry no `id` and a different JSON body, decode raw SSE frames with `ssestream.NewDecoder` and branch on `event.Type`.
+
+### Do I need an X account for public reads or monitors?
+
+No. You need no X account for public reads, search, or 1-second monitors.
+Public reads run on Xquik's own infrastructure with only an API key.
+Connected X accounts serve only posting and write actions.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Stream events reference" icon="radio" href="/api-reference/events/stream">
+
+    Inspect `Last-Event-ID`, `lookBack`, `include=post_metrics`, and stream limits.
+
+  </Card>
+  <Card title="Go SDK reference" icon="code" href="/sdks/go">
+
+    Review every client service, typed error, and request option in `x-twitter-scraper-go`.
+
+  </Card>
+  <Card title="Go scraper tutorial" icon="terminal" href="/guides/twitter-scraper-golang-tutorial">
+
+    Combine `errgroup` pagination, bulk CSV exports, and Redis Lua webhooks in Go.
+
+  </Card>
+  <Card title="Pricing and billing" icon="coins" href="/guides/billing">
+
+    Compare PAYG top-ups, Starter, Pro, Business plans, and monitor hourly credits.
+
+  </Card>
+</CardGroup>
+
+</section>
