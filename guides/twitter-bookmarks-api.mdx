@@ -39,8 +39,11 @@ Other users see only total bookmark counts on a tweet, never who bookmarked it.
 Official X API bookmarks require OAuth 2.0 PKCE setup and an approved developer app.
 Browser extensions like Dewey and Twillot sync bookmarks inside a local browser session.
 Neither browser extension exposes a server-side REST API or remote MCP server.
+Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or marketplaces.
+Public reads run on Xquik's own infrastructure and need only an API key.
+Write actions and account-scoped routes need a connected X account.
 Xquik offers `GET /api/v1/x/bookmarks`, `GET /api/v1/x/bookmarks/folders`, and bookmark write endpoints.
-Reading bookmarks costs 1 credit per returned tweet, or USD 0.00015 PAYG.
+Each returned bookmark tweet or folder costs 1 credit, or USD 0.00015 PAYG, and empty responses cost 0 credits.
 Adding or removing a bookmark costs 10 credits with `Idempotency-Key` safety.
 No-code users can export or clear bookmarks at [Twitter Bookmarks](https://xquik.com/en/twitter-bookmarks) and [Remove Twitter Bookmarks](https://xquik.com/en/remove-twitter-bookmarks).
 
@@ -90,17 +93,18 @@ Without a connected X account, bookmark routes return `424 account_required` at 
 
 | Bookmark task              | Xquik endpoint                          | Credit cost                    | Key parameters and behavior                         |
 | -------------------------- | --------------------------------------- | ------------------------------ | --------------------------------------------------- |
-| List bookmark folders      | `GET /api/v1/x/bookmarks/folders`       | 1 credit per call              | Requires X Premium, returns `id` and `name`         |
+| List bookmark folders      | `GET /api/v1/x/bookmarks/folders`       | 1 credit per returned folder   | Requires X Premium, returns `id` and `name`         |
 | Export saved bookmarks     | `GET /api/v1/x/bookmarks`               | 1 credit per tweet             | `folderId`, `cursor`, `pageSize` up to `10000`      |
 | Bookmark a tweet by ID     | `POST /api/v1/x/tweets/{id}/bookmark`   | 10 credits per call            | `Idempotency-Key`, `account` body, `statusUrl`      |
 | Remove a bookmark by ID    | `DELETE /api/v1/x/tweets/{id}/bookmark` | 10 credits per call            | Removes bookmark only, never deletes original tweet |
 | Check write action status  | `GET /api/v1/x/write-actions/{id}`      | 0 credits                      | Poll `terminal` and `safeToRetry` on async writes   |
-| Download saved tweet media | `POST /api/v1/x/media/download`         | 1 credit per fresh media tweet | Works without a connected X account                 |
+| Download saved tweet media | `POST /api/v1/x/media/download`         | 1 credit per fresh media tweet | Public media save, needs only an account API key    |
 
 {"\n"}
 
 If an account lacks X Premium, `GET /api/v1/x/bookmarks/folders` returns `424 bookmark_folders_unavailable`.
 Omit `folderId` on `GET /api/v1/x/bookmarks` to export every saved bookmark on free accounts.
+Returned bookmark tweets use X's native `createdAt` string format (`Wed Oct 10 20:19:24 +0000 2018`).
 
 </section>
 
@@ -115,29 +119,71 @@ Send a unique `Idempotency-Key` on every removal so retries stay safe.
 <CodeGroup>
 
 ```bash cURL
-curl -s "https://xquik.com/api/v1/x/bookmarks/folders" \
-  -H "x-api-key: xq_your_api_key_here" | jq '.folders'
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+KEY_FILE="${XQUIK_UNBOOKMARK_KEY_FILE:-.xquik-unbookmark.key}"
 
-curl -s -G "https://xquik.com/api/v1/x/bookmarks" \
+BALANCE=$(curl -fsS "$BASE_URL/api/v1/credits" -H "x-api-key: $API_KEY" | jq -r '.balance')
+python3 -c 'import sys; sys.exit(0 if int(sys.argv[1]) >= 12 else 1)' "$BALANCE" \
+  || { echo "Need at least 12 credits (balance $BALANCE)." >&2; exit 1; }
+
+curl -fsS "$BASE_URL/api/v1/x/bookmarks/folders" \
+  -H "x-api-key: $API_KEY" | jq '.folders'
+
+curl -fsS -G "$BASE_URL/api/v1/x/bookmarks" \
   --data-urlencode "pageSize=100" \
-  -H "x-api-key: xq_your_api_key_here" | jq '{
-    count: (.tweets | length),
-    has_next_page,
-    next_cursor
-  }'
+  -H "x-api-key: $API_KEY" | jq '{count: (.tweets | length), has_next_page, next_cursor}'
 
-curl -s -X DELETE "https://xquik.com/api/v1/x/tweets/2102882545427714266/bookmark" \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: unbookmark-2102882545427714266" \
+if [ ! -s "$KEY_FILE" ]; then
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
+fi
+IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+TMP_BODY=$(mktemp)
+trap 'rm -f "$TMP_BODY"' EXIT
+HTTP_CODE=$(curl -sS -o "$TMP_BODY" -w "%{http_code}" -X DELETE "$BASE_URL/api/v1/x/tweets/2102882545427714266/bookmark" \
+  -H "x-api-key: $API_KEY" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"account":"myxhandle"}' | jq '{id, status, terminal}'
+  -d '{"account":"myxhandle"}')
+if [ "$HTTP_CODE" -ge 400 ]; then
+  jq -e '.terminal == true and .safeToRetry == true' "$TMP_BODY" >/dev/null 2>&1 && rm -f "$KEY_FILE"
+  cat "$TMP_BODY" >&2
+  exit 1
+fi
+ACTION=$(cat "$TMP_BODY")
+POLLS=0
+while [ "$(jq -r '.terminal' <<<"$ACTION")" != "true" ]; do
+  POLLS=$((POLLS + 1))
+  [ "$POLLS" -le 30 ] || { echo "Timed out polling unbookmark write." >&2; exit 1; }
+  WAIT_MS=$(jq -r '.pollAfterMs // 2000' <<<"$ACTION")
+  STATUS_URL=$(jq -r '.statusUrl' <<<"$ACTION")
+  python3 -c 'import sys, time; time.sleep(max(0.05, int(sys.argv[1]) / 1000.0))' "$WAIT_MS"
+  ACTION=$(curl -fsS "${BASE_URL}${STATUS_URL}" -H "x-api-key: $API_KEY") || exit 1
+done
+if [ "$(jq -r '.status' <<<"$ACTION")" != "success" ]; then
+  [ "$(jq -r '.safeToRetry' <<<"$ACTION")" = "true" ] && rm -f "$KEY_FILE"
+  echo "$ACTION" >&2
+  exit 1
+fi
+rm -f "$KEY_FILE"
+jq '{id, status, terminal}' <<<"$ACTION"
 ```
 
 ```ts TypeScript
-const headers = {
-  "x-api-key": process.env.XQUIK_API_KEY ?? "",
-  "Content-Type": "application/json",
-};
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY before exporting bookmarks.");
+const headers = { "x-api-key": apiKey, "Content-Type": "application/json" };
+
+const creditRes = await fetch(`${baseUrl}/api/v1/credits`, { headers: { "x-api-key": apiKey } });
+if (!creditRes.ok) throw new Error(`Credits check failed (${creditRes.status})`);
+const credits = (await creditRes.json()) as { balance: string };
+if (BigInt(credits.balance) < 10n) {
+  throw new Error(`Need at least 10 credits, balance is ${credits.balance}`);
+}
 
 const exported: Array<{ id: string; text: string; url: string | null }> = [];
 let cursor = "";
@@ -146,8 +192,12 @@ while (true) {
   const params = new URLSearchParams({ pageSize: "100" });
   if (cursor !== "") params.set("cursor", cursor);
 
-  const res = await fetch(`https://xquik.com/api/v1/x/bookmarks?${params}`, { headers });
-  const page = await res.json();
+  const res = await fetch(`${baseUrl}/api/v1/x/bookmarks?${params}`, { headers });
+  const page = (await res.json()) as {
+    tweets: Array<{ id: string; text: string; url?: string | null }>;
+    has_next_page: boolean;
+    next_cursor: string;
+  };
   if (!res.ok) throw new Error(JSON.stringify(page));
 
   for (const tweet of page.tweets) {
@@ -159,12 +209,44 @@ while (true) {
 }
 
 for (const item of exported.slice(0, 5)) {
-  const delRes = await fetch(`https://xquik.com/api/v1/x/tweets/${item.id}/bookmark`, {
+  const keyFile = `.xquik-unbookmark-${item.id}.key`;
+  let idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+  if (!idempotencyKey) {
+    idempotencyKey = randomUUID();
+    writeFileSync(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+  }
+  const delRes = await fetch(`${baseUrl}/api/v1/x/tweets/${item.id}/bookmark`, {
     method: "DELETE",
-    headers: { ...headers, "Idempotency-Key": `clear-bookmark-${item.id}` },
+    headers: { ...headers, "Idempotency-Key": idempotencyKey },
     body: JSON.stringify({ account: "myxhandle" }),
   });
-  const result = await delRes.json();
+  let result = (await delRes.json()) as {
+    status: string;
+    terminal?: boolean;
+    safeToRetry?: boolean;
+    statusUrl?: string;
+    pollAfterMs?: number | null;
+  };
+  if (!delRes.ok) {
+    if (result.terminal === true && result.safeToRetry === true) rmSync(keyFile, { force: true });
+    throw new Error(JSON.stringify(result));
+  }
+  for (let poll = 0; !result.terminal; poll += 1) {
+    if (poll >= 30) throw new Error(`Timed out polling unbookmark ${item.id}`);
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.max(50, Number(result.pollAfterMs ?? 2000))),
+    );
+    const pollRes = await fetch(`${baseUrl}${result.statusUrl}`, {
+      headers: { "x-api-key": apiKey },
+    });
+    if (!pollRes.ok) throw new Error(`Poll failed (${pollRes.status})`);
+    result = (await pollRes.json()) as typeof result;
+  }
+  if (result.status !== "success") {
+    if (result.safeToRetry === true) rmSync(keyFile, { force: true });
+    throw new Error(`Unbookmark ${item.id} ended as ${result.status}`);
+  }
+  rmSync(keyFile, { force: true });
   process.stdout.write(`${JSON.stringify({ id: item.id, status: result.status })}\n`);
 }
 ```
@@ -172,9 +254,19 @@ for (const item of exported.slice(0, 5)) {
 ```python Python
 import json
 import os
+import time
+import uuid
 import requests
 
-headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+api_key = os.environ["XQUIK_API_KEY"]
+headers = {"x-api-key": api_key}
+
+credit_res = requests.get(f"{base_url}/api/v1/credits", headers=headers, timeout=30)
+credit_res.raise_for_status()
+if int(credit_res.json()["balance"]) < 10:
+    raise RuntimeError("Need at least 10 credits before clearing bookmarks.")
+
 exported = []
 cursor = ""
 
@@ -183,12 +275,7 @@ while True:
     if cursor:
         params["cursor"] = cursor
 
-    res = requests.get(
-        "https://xquik.com/api/v1/x/bookmarks",
-        headers=headers,
-        params=params,
-        timeout=30,
-    )
+    res = requests.get(f"{base_url}/api/v1/x/bookmarks", headers=headers, params=params, timeout=30)
     res.raise_for_status()
     page = res.json()
 
@@ -199,19 +286,50 @@ while True:
         break
     cursor = page["next_cursor"]
 
-with open("bookmarks-backup.jsonl", "w", encoding="utf-8") as fh:
+backup_path = os.environ.get("XQUIK_BOOKMARKS_BACKUP", "bookmarks-backup.jsonl")
+with open(backup_path, "w", encoding="utf-8") as fh:
     for row in exported:
         fh.write(json.dumps(row) + "\n")
 
 for row in exported[:5]:
+    key_file = f".xquik-unbookmark-py-{row['id']}.key"
+    if os.path.exists(key_file) and os.path.getsize(key_file) > 0:
+        with open(key_file, encoding="utf-8") as fh:
+            idempotency_key = fh.read().strip()
+    else:
+        idempotency_key = str(uuid.uuid4())
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"{idempotency_key}\n")
+
     del_res = requests.delete(
-        f"https://xquik.com/api/v1/x/tweets/{row['id']}/bookmark",
-        headers={**headers, "Idempotency-Key": f"clear-bookmark-{row['id']}"},
+        f"{base_url}/api/v1/x/tweets/{row['id']}/bookmark",
+        headers={**headers, "Idempotency-Key": idempotency_key},
         json={"account": "myxhandle"},
         timeout=30,
     )
-    del_res.raise_for_status()
-    print(row["id"], del_res.json()["status"])
+    action = del_res.json()
+    if not del_res.ok:
+        if action.get("terminal") is True and action.get("safeToRetry") is True:
+            os.remove(key_file)
+        del_res.raise_for_status()
+
+    polls = 0
+    while not action.get("terminal"):
+        polls += 1
+        if polls > 30:
+            raise TimeoutError(f"Timed out polling unbookmark {row['id']}")
+        time.sleep(max(0.05, (action.get("pollAfterMs") or 2000) / 1000.0))
+        poll_res = requests.get(f"{base_url}{action['statusUrl']}", headers=headers, timeout=30)
+        poll_res.raise_for_status()
+        action = poll_res.json()
+
+    if action.get("status") != "success":
+        if action.get("safeToRetry") is True:
+            os.remove(key_file)
+        raise RuntimeError(f"Unbookmark {row['id']} ended as {action.get('status')}")
+    os.remove(key_file)
+    print(row["id"], action["status"])
 ```
 
 </CodeGroup>
@@ -220,6 +338,26 @@ for row in exported[:5]:
 
 Read [Get bookmarks reference](/api-reference/x/bookmarks) and [Remove bookmark reference](/api-reference/x-write/unbookmark) for full schemas.
 Read [Write action status](/api-reference/x-write/get-write-action-status) for safe retry polling.
+
+</section>
+
+<section>
+
+## Handle bookmark errors and rate limits
+
+Every error response below charges 0 credits.
+Check the HTTP status and `error` code before retrying a bookmark read or removal.
+
+| Status and error code              | Route                              | Recovery action                                                                         |
+| ---------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------- |
+| `400 missing_idempotency_key`      | `POST` or `DELETE .../bookmark`    | Persist a mode `0600` UUID v4 key before calling bookmark writes.                       |
+| `402 insufficient_credits`         | Any bookmark read or write         | Check `GET /api/v1/credits` with exact integers and add credits.                        |
+| `403 insufficient_scope`           | `/x/bookmarks`, `/folders`, writes | Guest `paid_reads` keys cover public reads only. Use an account key.                    |
+| `404 account_not_found`            | `POST` or `DELETE .../bookmark`    | Connect the owning X handle in [X accounts](https://dashboard.xquik.com/en/x-accounts). |
+| `409 idempotency_conflict`         | `POST` or `DELETE .../bookmark`    | Generate a fresh UUID v4 for each distinct tweet ID.                                    |
+| `424 account_required`             | `/x/bookmarks`, `/folders`         | Connect your X account before calling private bookmark endpoints.                       |
+| `424 bookmark_folders_unavailable` | `GET /api/v1/x/bookmarks/folders`  | Account lacks X Premium. Omit `folderId` on `GET /api/v1/x/bookmarks`.                  |
+| `429 rate_limit_exceeded`          | Any route                          | Wait for `Retry-After` seconds. Writes allow 120 actions per minute.                    |
 
 </section>
 
@@ -281,7 +419,7 @@ Non-developers can also run cleanup in the browser at [Remove Twitter Bookmarks]
 ### How much does exporting 1,000 bookmarks cost on Xquik?
 
 Reading 1,000 saved tweets costs 1,000 credits, or USD 0.15 on pay-as-you-go top-ups.
-Listing bookmark folders adds 1 credit per call.
+Listing bookmark folders costs 1 credit per returned folder, and empty folder lists cost 0 credits.
 Removing 1,000 bookmarks costs 10,000 credits, or USD 1.50 PAYG.
 
 ### Do bookmark folders require X Premium?

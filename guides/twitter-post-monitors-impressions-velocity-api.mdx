@@ -144,9 +144,10 @@ Query `GET /api/v1/monitors/posts/{id}/metrics` for ordered hourly buckets holdi
 <CodeGroup>
 
 ```bash cURL monitor and hourly metrics
-# 1. Create a post monitor (30 credits per active monitor-hour, baseline included)
-MONITOR_ID=$(curl -s -X POST "https://xquik.com/api/v1/monitors/posts" \
-  -H "x-api-key: xq_your_api_key_here" \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+
+CREATE_JSON=$(curl -sS --fail-with-body -X POST "${BASE_URL}/monitors/posts" \
+  -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
     "post": "https://x.com/NASA/status/2102882545427714266",
@@ -158,22 +159,27 @@ MONITOR_ID=$(curl -s -X POST "https://xquik.com/api/v1/monitors/posts" \
       "post.edited",
       "post.deleted"
     ]
-  }' | jq -r '.id')
+  }')
+MONITOR_ID=$(jq -r '.id // empty' <<<"$CREATE_JSON")
+[ -n "$MONITOR_ID" ] || { echo "Missing post monitor id" >&2; exit 1; }
 
-# 2. Fetch 24 hourly buckets of closing totals and hourly gains (0 credits)
-curl -s "https://xquik.com/api/v1/monitors/posts/${MONITOR_ID}/metrics?hours=24" \
-  -H "x-api-key: xq_your_api_key_here" \
+curl -sS --fail --retry 3 --retry-all-errors \
+  "${BASE_URL}/monitors/posts/${MONITOR_ID}/metrics?hours=24" \
+  -H "x-api-key: ${XQUIK_API_KEY}" \
   | jq '[.buckets[] | {hour: .at, views: .metrics.views.value, viewGain: .metrics.views.gain, likes: .metrics.likes.value, likeGain: .metrics.likes.gain}]'
 
-# 3. Pause the monitor once launch tracking ends so hourly billing stops (0 credits)
-curl -s -X PATCH "https://xquik.com/api/v1/monitors/posts/${MONITOR_ID}" \
-  -H "x-api-key: xq_your_api_key_here" \
+curl -sS --fail-with-body -X PATCH "${BASE_URL}/monitors/posts/${MONITOR_ID}" \
+  -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{"isActive": false}' | jq '{id, isActive}'
 ```
 
 ```typescript TypeScript velocity tracker
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
+if (!API_KEY.trim()) throw new Error("Set XQUIK_API_KEY before running.");
 const headers = { "x-api-key": API_KEY };
 
 interface MetricPoint {
@@ -193,23 +199,55 @@ interface HourlyBucket {
   };
 }
 
-async function summarizePostVelocity(monitorId: string, tweetId: string): Promise<void> {
-  const [metricsRes, insightsRes] = await Promise.all([
-    fetch(`https://xquik.com/api/v1/monitors/posts/${monitorId}/metrics?hours=48`, { headers }),
-    fetch(`https://xquik.com/api/v1/x/tweets/${tweetId}/insights`, { headers }),
-  ]);
-  if (!metricsRes.ok) throw new Error(`Metrics failed ${metricsRes.status}`);
-  if (!insightsRes.ok) throw new Error(`Insights failed ${insightsRes.status}`);
+async function getJsonWithRetry<T>(url: string): Promise<T> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
+    if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < 2) {
+      const retryAfter = Number(res.headers.get("retry-after"));
+      const delayMs =
+        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 1000 * 2 ** attempt;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      continue;
+    }
+    const body = (await res.json()) as T;
+    if (!res.ok)
+      throw new Error(`GET ${url} failed with HTTP ${res.status} ${JSON.stringify(body)}`);
+    return body;
+  }
+  throw new Error(`GET ${url} exhausted retries.`);
+}
 
-  const metrics = (await metricsRes.json()) as { hours: number; buckets: HourlyBucket[] };
-  const { insights } = (await insightsRes.json()) as {
-    insights: {
-      engagementsPerHour: number | null;
-      engagementPerView: number | null;
-      amplification: number | null;
-      conversation: number | null;
-    };
-  };
+export function verifyPostWebhook(
+  secret: string,
+  timestamp: string,
+  nonce: string,
+  rawBody: string,
+  signatureHeader: string,
+): boolean {
+  if (!secret.trim() || !timestamp.trim() || !nonce.trim()) return false;
+  if (!signatureHeader.startsWith("sha256=")) return false;
+  const ts = Number(timestamp);
+  if (!Number.isSafeInteger(ts) || Math.abs(Date.now() - ts) > 300_000) return false;
+  const expected = `sha256=${createHmac("sha256", secret).update(`${timestamp}.${nonce}.${rawBody}`).digest("hex")}`;
+  const left = Buffer.from(expected, "utf8");
+  const right = Buffer.from(signatureHeader, "utf8");
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+async function summarizePostVelocity(monitorId: string, tweetId: string): Promise<void> {
+  const [metrics, insightEnvelope] = await Promise.all([
+    getJsonWithRetry<{ hours: number; buckets: HourlyBucket[] }>(
+      `${BASE_URL}/monitors/posts/${encodeURIComponent(monitorId)}/metrics?hours=48`,
+    ),
+    getJsonWithRetry<{
+      insights: {
+        engagementsPerHour: number | null;
+        engagementPerView: number | null;
+        amplification: number | null;
+        conversation: number | null;
+      };
+    }>(`${BASE_URL}/x/tweets/${encodeURIComponent(tweetId)}/insights`),
+  ]);
 
   const peakHour = metrics.buckets.reduce<HourlyBucket | null>((best, bucket) => {
     const gain = bucket.metrics.views.gain ?? -1;
@@ -217,15 +255,17 @@ async function summarizePostVelocity(monitorId: string, tweetId: string): Promis
     return gain > bestGain ? bucket : best;
   }, null);
 
-  console.log({
-    hoursTracked: metrics.hours,
-    peakViewHour: peakHour?.at,
-    peakViewGain: peakHour?.metrics.views.gain,
-    engagementsPerHour: insights.engagementsPerHour,
-    engagementPerViewPct: insights.engagementPerView,
-    amplificationRatio: insights.amplification,
-    conversationRatio: insights.conversation,
-  });
+  process.stdout.write(
+    `${JSON.stringify({
+      hoursTracked: metrics.hours,
+      peakViewHour: peakHour?.at ?? null,
+      peakViewGain: peakHour?.metrics.views.gain ?? null,
+      engagementsPerHour: insightEnvelope.insights.engagementsPerHour,
+      engagementPerViewPct: insightEnvelope.insights.engagementPerView,
+      amplificationRatio: insightEnvelope.insights.amplification,
+      conversationRatio: insightEnvelope.insights.conversation,
+    })}\n`,
+  );
 }
 
 await summarizePostVelocity("31", "2102882545427714266");
@@ -235,10 +275,13 @@ await summarizePostVelocity("31", "2102882545427714266");
 import os
 import requests
 
-API_KEY = os.environ["XQUIK_API_KEY"]
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+API_KEY = os.environ["XQUIK_API_KEY"].strip()
+if not API_KEY:
+    raise RuntimeError("Set XQUIK_API_KEY before opening SSE stream.")
 
 with requests.get(
-    "https://xquik.com/api/v1/events/stream",
+    f"{BASE_URL}/events/stream",
     params={"include": "post_metrics", "lookBack": "true"},
     headers={"x-api-key": API_KEY, "Accept": "text/event-stream"},
     stream=True,
@@ -287,6 +330,24 @@ Control hourly credit burn cleanly after a product launch or campaign window fin
 - Call `GET /api/v1/account` to check `monitorBilling.activeHourlyBurn` and `monitorBilling.activeDailyEstimate` before enabling a fleet of post monitors.
 - Expect `null` values in `metrics.views` when X does not report a view count on older posts.
 - Combine `GET /api/v1/x/tweets/{id}/insights` (1 credit) with `GET /api/v1/x/tweets/{id}` to separate cumulative views from `engagementsPerHour` and `engagementPerView`.
+
+### Handle post monitor and metrics errors
+
+All failed post monitor, metrics, and insights requests consume 0 credits.
+Check the HTTP status and `error` code before retrying.
+
+| HTTP status | Common Xquik `error` code | Cause                                            | Safe recovery step                                                              |
+| ----------- | ------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`           | Bad post link, invalid `hours`, or unknown event | Pass a valid status URL or ID and `hours` between `1` and `17520`.              |
+| `401`       | `unauthenticated`         | Missing or revoked API key or OAuth token        | Verify `x-api-key` in [API keys](https://dashboard.xquik.com/en/api-keys).      |
+| `402`       | `insufficient_credits`    | Balance under 30 credits for active monitoring   | Add credits via `POST /api/v1/credits/topup`, then reactivate the monitor.      |
+| `403`       | `insufficient_scope`      | Key lacks `monitors` scope or hit monthly cap    | Update scopes or budget in [API keys](https://dashboard.xquik.com/en/api-keys). |
+| `404`       | `tweet_not_found`         | Target post deleted, suspended, or missing       | Inspect `reason` (`deleted`, `protected`) and stop tracking.                    |
+| `409`       | `monitor_already_exists`  | Active monitor already exists for this post      | Call `PATCH /api/v1/monitors/posts/{id}` to update `eventTypes` or `name`.      |
+| `422`       | `post_unavailable`        | Author restricted visibility of the post         | Track only public posts visible without sign-in.                                |
+| `429`       | `rate_limit_exceeded`     | Too many API calls or concurrent SSE streams     | Wait `Retry-After` seconds before reconnecting or retrying `GET` calls.         |
+| `502`       | `x_api_unavailable`       | Temporary lookup outage                          | Retry idempotent `GET` metrics and insights with bounded exponential backoff.   |
+| `503`       | `service_unavailable`     | Xquik service temporarily busy                   | Wait `Retry-After` seconds before retrying `GET` requests.                      |
 
 {"\n"}
 

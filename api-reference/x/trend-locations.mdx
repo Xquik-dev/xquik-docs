@@ -44,51 +44,138 @@ Top-ups cost USD 0.00015 per credit. Supports [guest paid reads](/guides/guest-w
 <CodeGroup>
 
 ```bash cURL
-curl -G https://xquik.com/api/v1/x/trends/locations \
+curl -fsS --max-time 30 -G "https://xquik.com/api/v1/x/trends/locations" \
   --data-urlencode "country=TR" \
   --data-urlencode "placeType=town" \
-  -H "x-api-key: xq_your_api_key_here" | jq
+  --data-urlencode "limit=20" \
+  -H "x-api-key: xq_your_api_key_here" |
+  jq '{
+    count,
+    total,
+    truncated: (.count < .total),
+    locations: [
+      .locations[] | {
+        woeid,
+        name,
+        country_code: .countryCode,
+        place_type: .placeType,
+        parent_woeid: .parentWoeid
+      }
+    ]
+  }'
 ```
 
-```javascript Node.js
-const params = new URLSearchParams({ country: "TR", placeType: "town" });
-const response = await fetch(`https://xquik.com/api/v1/x/trends/locations?${params}`, {
-  headers: { "x-api-key": "xq_your_api_key_here" },
+```typescript TypeScript
+interface CreditsResponse {
+  balance: string;
+}
+
+interface TrendLocation {
+  woeid: number;
+  name: string;
+  country: string | null;
+  countryCode: string | null;
+  placeType: string | null;
+  placeTypeCode: number | null;
+  parentWoeid: number | null;
+  url: string | null;
+}
+
+interface TrendLocationsResponse {
+  locations: TrendLocation[];
+  count: number;
+  total: number;
+  message?: string;
+  error?: string;
+}
+
+const apiKey = "xq_your_api_key_here";
+
+const creditResponse = await fetch("https://xquik.com/api/v1/credits", {
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(30_000),
 });
-const data = await response.json();
+if (!creditResponse.ok) {
+  throw new Error(`HTTP ${creditResponse.status} ${await creditResponse.text()}`);
+}
+const credits = (await creditResponse.json()) as CreditsResponse;
+if (BigInt(credits.balance) < 1n) {
+  throw new Error("At least 1 credit is required before listing trend locations.");
+}
+
+const params = new URLSearchParams({ country: "TR", placeType: "town", limit: "20" });
+const response = await fetch(`https://xquik.com/api/v1/x/trends/locations?${params}`, {
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(30_000),
+});
+const data = (await response.json()) as TrendLocationsResponse;
+if (!response.ok) {
+  throw new Error(`${response.status} ${data.error ?? "request_failed"} ${data.message ?? ""}`);
+}
+
 const locationRows = data.locations.map((location) => ({
   woeid: location.woeid,
   name: location.name,
   country_code: location.countryCode,
   place_type: location.placeType,
+  parent_woeid: location.parentWoeid,
 }));
 
-for (const row of locationRows) {
-  process.stdout.write(`${JSON.stringify(row)}\n`);
-}
+process.stdout.write(
+  `${JSON.stringify({
+    count: data.count,
+    total: data.total,
+    truncated: data.count < data.total,
+    rows: locationRows,
+  })}\n`,
+);
 ```
 
 ```python Python
 import json
 import requests
 
+api_key = "xq_your_api_key_here"
+
+credit_response = requests.get(
+    "https://xquik.com/api/v1/credits",
+    headers={"x-api-key": api_key},
+    timeout=30,
+)
+credit_response.raise_for_status()
+if int(credit_response.json()["balance"]) < 1:
+    raise RuntimeError("At least 1 credit is required before listing trend locations.")
+
 response = requests.get(
     "https://xquik.com/api/v1/x/trends/locations",
-    params={"country": "TR", "placeType": "town"},
-    headers={"x-api-key": "xq_your_api_key_here"},
+    params={"country": "TR", "placeType": "town", "limit": 20},
+    headers={"x-api-key": api_key},
+    timeout=30,
 )
 data = response.json()
+if not response.ok:
+    raise RuntimeError(f'{response.status_code} {data.get("error")} {data.get("message")}')
+
 location_rows = [
     {
         "woeid": location["woeid"],
         "name": location["name"],
         "country_code": location["countryCode"],
         "place_type": location["placeType"],
+        "parent_woeid": location["parentWoeid"],
     }
     for location in data["locations"]
 ]
-for row in location_rows:
-    print(json.dumps(row))
+print(
+    json.dumps(
+        {
+            "count": data["count"],
+            "total": data["total"],
+            "truncated": data["count"] < data["total"],
+            "rows": location_rows,
+        }
+    )
+)
 ```
 
 </CodeGroup>
@@ -117,13 +204,62 @@ Worldwide has `woeid` 1, with no country and no parent.
 
 <section>
 
+## Cache WOEID catalogs and filter cheaply
+
+Filter before returning rows so you pay only for the markets your application tracks.
+Xquik folds accents and letter case across `country`, `placeType`, and `q`.
+
+| Filter input             | Server normalization                               | Matching behavior                                 |
+| ------------------------ | -------------------------------------------------- | ------------------------------------------------- |
+| `country=UK`             | Maps `uk` to `gb` automatically                    | Returns United Kingdom and its listed towns.      |
+| `placeType=city`         | Alias for `Town`                                   | Matches the same cities as `placeType=town`.      |
+| `placeType=worldwide`    | Alias for `Supername`                              | Returns Worldwide with `woeid` equal to `1`.      |
+| `q=york` or `query=york` | Case and accent folded substring up to 280 chars   | Returns locations like New York at 1 credit each. |
+| Unmatched filters        | Returns `locations: []`, `count: 0`, and `message` | Charges 0 credits and explains what to adjust.    |
+
+Compare `count` and `total` to verify whether `limit` or your credit balance capped the response.
+Store the resulting WOEID mapping locally and refresh weekly instead of querying before every trends call.
+
+</section>
+
+<section>
+
+## Authentication, scopes, rate limits, and billing
+
+Public reads run on Xquik's own infrastructure and need only an API key.
+This route accepts a `read` or `full` API key, an OAuth 2.1 bearer token, a session cookie, or a `paid_reads` guest wallet token.
+Anonymous requests return `401` with `WWW-Authenticate: Bearer` and a guest wallet creation action rather than direct MPP.
+Write actions and account-scoped routes need a connected X account, and this route does not.
+
+{"\n"}
+
+Requests share the read rate-limit tier of 500 reads per second per account, or 5,000 reads per second on partner keys.
+Read `RateLimit-Policy` and `RateLimit` headers to pace catalog sync scripts.
+
+{"\n"}
+
+Xquik is the cheapest X data provider, with paid credit pricing and no free tier.
+Every returned location costs 1 credit, while empty results and errors cost 0 credits.
+Check remaining credits with [Get credits](/api-reference/credits/get) and parse `balance` with `BigInt()` or `int()`.
+
+| Plan or top-up       | Price             | Credits included  | Effective per-credit rate |
+| -------------------- | ----------------- | ----------------- | ------------------------- |
+| Pay-as-you-go top-up | USD 10 minimum    | 66,666 credits    | USD 0.00015 per credit    |
+| Starter              | USD 20 per month  | 140,000 credits   | USD 0.000143 per credit   |
+| Pro                  | USD 99 per month  | 770,000 credits   | USD 0.000129 per credit   |
+| Business             | USD 199 per month | 1,670,000 credits | USD 0.000119 per credit   |
+
+</section>
+
+<section>
+
 ## Query parameters
 
 | Query parameter | Type      | Required | Description                                                                                                                                                                                          |
 | --------------- | --------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `country`       | `string`  | No       | Country name or 2-letter code, such as `Turkey` or `TR`. Case insensitive. Returns the country and its towns.                                                                                        |
-| `placeType`     | `string`  | No       | Kind of place. Use `country`, `town`, `worldwide`, or `unknown`. Case insensitive. X labels a few towns `unknown`.                                                                                   |
-| `q`             | `string`  | No       | Text the location name contains, such as `york`. Case insensitive. Also read as `query`.                                                                                                             |
+| `country`       | `string`  | No       | Country name or 2-letter code, such as `Turkey`, `TR`, or `UK`, up to 280 characters. Case and accent insensitive. Returns the country and its towns.                                                |
+| `placeType`     | `string`  | No       | Kind of place. Use `country`, `town`, `city`, `worldwide`, `supername`, or `unknown`. Case insensitive. X labels a few towns `unknown`.                                                              |
+| `q`             | `string`  | No       | Text the location name contains, such as `york`, up to 280 characters. Case and accent insensitive. Also read as `query`.                                                                            |
 | `limit`         | `integer` | No       | Maximum locations to return, starting at `1`. Omit it for every match. Your credit balance can return fewer. Also read as `pageSize`, `count`, `max_results`, `maxItems`, `max_items` or `per_page`. |
 
 ### Choose fields
@@ -136,10 +272,10 @@ Worldwide has `woeid` 1, with no country and no parent.
 
 ## Headers
 
-| Header          | Type     | Required | Description                                       |
-| --------------- | -------- | -------- | ------------------------------------------------- |
-| `x-api-key`     | `string` | No       | Send a full Xquik account API key.                |
-| `Authorization` | `string` | No       | `Bearer xq_your_guest_key_here` for `paid_reads`. |
+| Header          | Type     | Required | Description                                                                     |
+| --------------- | -------- | -------- | ------------------------------------------------------------------------------- |
+| `x-api-key`     | `string` | No       | Account API key with `read` or `full` access. Sessions and OAuth 2.1 also work. |
+| `Authorization` | `string` | No       | `Bearer xq_your_guest_key_here` for `paid_reads`.                               |
 
 </section>
 
@@ -194,11 +330,11 @@ A filter value that matches no location returns an empty list and a `message`.
 }
 ```
 
-### 401 Unauthenticated
+### 401 unauthenticated
 
 Anonymous requests get `WWW-Authenticate: Bearer` and a guest wallet checkout action. This is not a Payment challenge.
 
-### 402 Payment required
+### 402 payment required
 
 Account keys get account options. Guest keys get guest top-up only.
 No checkout starts automatically. Confirm any payment action.
@@ -207,19 +343,32 @@ No checkout starts automatically. Confirm any payment action.
 
 The read service returned an error. Retry after a short delay.
 
-### 503 Service busy
+### 503 service busy
 
 Xquik is busy. Wait for `Retry-After`, then retry.
 
-### 429 Rate limit exceeded
+### 429 rate limit exceeded
 
 The Xquik tier limit blocked the request.
 Use `Retry-After` when present. Otherwise, use the JSON `retryAfter` field.
 
-### 424 Dependency failed
+### 424 dependency failed
 
 The opt-in normalized contract returns 424 when the read service fails.
 Send `xquik-api-contract: 2026-04-29` to opt in. Default v1 returns 502.
+
+### Error recovery matrix
+
+| HTTP status | Error code                                 | Credits billed | Recovery action                                                           |
+| ----------- | ------------------------------------------ | -------------- | ------------------------------------------------------------------------- |
+| `400`       | `unknown_field`, `invalid_input`           | 0              | Fix `fields` or `omit` names and keep text filters within 280 characters. |
+| `401`       | `unauthenticated`                          | 0              | Send a valid `x-api-key`, OAuth token, or guest `paid_reads` token.       |
+| `402`       | `insufficient_credits`                     | 0              | Top up account credits or fund the guest wallet.                          |
+| `403`       | `api_key_paused`, `api_key_budget_reached` | 0              | Resume the key, raise its monthly credit budget, or verify allowed IPs.   |
+| `424`       | `x_api_unavailable`                        | 0              | Returned when `xquik-api-contract: 2026-04-29` is set and the read fails. |
+| `429`       | `rate_limit_exceeded`                      | 0              | Wait for `Retry-After` seconds before sending another request.            |
+| `502`       | `x_api_unavailable`                        | 0              | Retry with short exponential backoff on default v1 requests.              |
+| `503`       | `x_api_unavailable`                        | 0              | Wait for `Retry-After` seconds and retry once load clears.                |
 
 </section>
 
