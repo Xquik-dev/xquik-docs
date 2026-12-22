@@ -161,6 +161,7 @@ xquik:
   api-key: ${X_TWITTER_SCRAPER_API_KEY}
   base-url: ${X_TWITTER_SCRAPER_BASE_URL:}
   webhook-secret: ${XQUIK_WEBHOOK_SECRET:}
+  initial-since-date: ${XQUIK_INITIAL_SINCE_DATE:}
   min-balance-credits: 500
   timeout-seconds: 30
   max-retries: 2
@@ -204,6 +205,7 @@ public class XquikConfiguration {
     String apiKey,
     String baseUrl,
     String webhookSecret,
+    String initialSinceDate,
     long minBalanceCredits,
     long timeoutSeconds,
     int maxRetries
@@ -237,7 +239,7 @@ public class XquikConfiguration {
 
 <section>
 
-## Step 2. Add a cached Actuator credit health indicator
+## Step 2. Add a cached credit health indicator
 
 Call `client.account().retrieve()` inside a Spring Boot Actuator `HealthIndicator` to monitor remaining credits and active hourly burn at 0 credits.
 Cache the response for 60 seconds so Kubernetes readiness probes never hammer the account route.
@@ -320,26 +322,27 @@ Reject empty secrets, verify the 5-minute window, compare digests with `MessageD
 
 ```sql schema.sql
 CREATE TABLE IF NOT EXISTS xquik_webhook_nonces (
-  webhook_id TEXT NOT NULL,
+  route_key TEXT NOT NULL,
   nonce_hash TEXT NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL,
-  PRIMARY KEY (webhook_id, nonce_hash)
+  PRIMARY KEY (route_key, nonce_hash)
 );
 
 CREATE TABLE IF NOT EXISTS xquik_webhook_inbox (
-  webhook_id TEXT NOT NULL,
+  route_key TEXT NOT NULL,
   delivery_id TEXT NOT NULL,
   stream_event_id TEXT NOT NULL,
   event_type TEXT NOT NULL,
   payload JSONB NOT NULL,
   received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY (webhook_id, delivery_id),
+  PRIMARY KEY (route_key, delivery_id),
   UNIQUE (stream_event_id)
 );
 
 CREATE TABLE IF NOT EXISTS xquik_search_checkpoints (
   job_key TEXT PRIMARY KEY,
   since_id TEXT,
+  since_date TEXT,
   pending_high_id TEXT,
   cursor TEXT,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -362,14 +365,15 @@ public class WebhookSecretStore {
     this.props = props;
   }
 
-  public void save(String webhookId, String secret) {
-    if (webhookId != null && !webhookId.isBlank() && secret != null && !secret.isBlank()) {
-      secrets.put(webhookId, secret);
+  public void save(String routeKey, String secret) {
+    if (routeKey == null || routeKey.isBlank() || secret == null || secret.isBlank()) {
+      throw new IllegalArgumentException("routeKey and secret must not be blank.");
     }
+    secrets.put(routeKey, secret);
   }
 
-  public String resolve(String webhookId) {
-    String stored = secrets.get(webhookId);
+  public String resolve(String routeKey) {
+    String stored = routeKey != null ? secrets.get(routeKey) : null;
     return stored != null ? stored : props.webhookSecret();
   }
 }
@@ -403,7 +407,7 @@ import org.springframework.web.bind.annotation.RestController;
 public class XquikWebhookController {
   private static final long REPLAY_WINDOW_MS = 300_000L;
 
-  public record VerifiedXquikEvent(String webhookId, String streamEventId, String eventType, JsonNode payload) {}
+  public record VerifiedXquikEvent(String routeKey, String streamEventId, String eventType, JsonNode payload) {}
 
   private final WebhookSecretStore secretStore;
   private final JdbcTemplate jdbc;
@@ -422,24 +426,24 @@ public class XquikWebhookController {
     this.publisher = publisher;
   }
 
-  @PostMapping("/webhooks/xquik/{webhookId}")
+  @PostMapping("/webhooks/xquik/{routeKey}")
   @Transactional
   public ResponseEntity<String> receive(
-    @PathVariable("webhookId") String webhookId,
+    @PathVariable("routeKey") String routeKey,
     @RequestHeader(value = "X-Xquik-Timestamp", required = false) String timestamp,
     @RequestHeader(value = "X-Xquik-Nonce", required = false) String nonce,
     @RequestHeader(value = "X-Xquik-Signature", required = false) String signature,
     @RequestBody byte[] rawBody
   ) {
-    if (!verifySignature(rawBody, timestamp, nonce, signature, secretStore.resolve(webhookId))) {
+    if (!verifySignature(rawBody, timestamp, nonce, signature, secretStore.resolve(routeKey))) {
       return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("invalid signature");
     }
 
     String nonceHash = sha256Hex(nonce);
     OffsetDateTime expiresAt = Instant.now().plusMillis(REPLAY_WINDOW_MS).atOffset(ZoneOffset.UTC);
     int claimedNonce = jdbc.update(
-      "INSERT INTO xquik_webhook_nonces (webhook_id, nonce_hash, expires_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-      webhookId, nonceHash, expiresAt
+      "INSERT INTO xquik_webhook_nonces (route_key, nonce_hash, expires_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+      routeKey, nonceHash, expiresAt
     );
     if (claimedNonce == 0) {
       return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("replayed nonce");
@@ -464,15 +468,15 @@ public class XquikWebhookController {
     }
 
     int inserted = jdbc.update(
-      "INSERT INTO xquik_webhook_inbox (webhook_id, delivery_id, stream_event_id, event_type, payload) "
+      "INSERT INTO xquik_webhook_inbox (route_key, delivery_id, stream_event_id, event_type, payload) "
         + "VALUES (?, ?, ?, ?, CAST(? AS jsonb)) ON CONFLICT DO NOTHING",
-      webhookId, deliveryId, streamEventId, eventType, new String(rawBody, StandardCharsets.UTF_8)
+      routeKey, deliveryId, streamEventId, eventType, new String(rawBody, StandardCharsets.UTF_8)
     );
     if (inserted == 0) {
       return ResponseEntity.ok("duplicate ignored");
     }
 
-    publisher.publishEvent(new VerifiedXquikEvent(webhookId, streamEventId, eventType, body));
+    publisher.publishEvent(new VerifiedXquikEvent(routeKey, streamEventId, eventType, body));
     return ResponseEntity.accepted().body("queued");
   }
 
@@ -531,13 +535,15 @@ After fixing receiver downtime, call `client.webhooks().resume(webhookId)` at 0 
 ## Step 4. Schedule incremental searches and event backfill
 
 Use `@Scheduled` for quieter queries under 30 tweets per hour where search costs less than a 1-second monitor.
-Persist `since_id`, `pending_high_id`, and `cursor` in PostgreSQL `xquik_search_checkpoints` so pod restarts never repeat billed pages.
-Keep `since_id` fixed while `cursor` is non-null, and promote `pending_high_id` to `since_id` only after the final page completes.
+Persist `since_id`, `since_date`, `pending_high_id`, and `cursor` in PostgreSQL `xquik_search_checkpoints` so pod restarts never repeat billed pages.
+When no `since_id` exists yet, bound the first run with a UTC `since_date` so it never walks back through years of old posts.
+Keep `since_id` and `since_date` fixed while `cursor` is non-null, and promote `pending_high_id` to `since_id` only after the final page completes.
 In `x-twitter-scraper-java:0.10.3`, `SearchTweet` returns primitive `long` counters and `Optional<UserProfile>` for `author()`.
 
 ```java XquikCollectorJob.java
 package com.example.xquik.scheduler;
 
+import com.example.xquik.config.XquikConfiguration.XquikProperties;
 import com.x_twitter_scraper.api.client.XTwitterScraperClient;
 import com.x_twitter_scraper.api.errors.RateLimitException;
 import com.x_twitter_scraper.api.errors.XTwitterScraperServiceException;
@@ -548,6 +554,8 @@ import com.x_twitter_scraper.api.models.events.Event;
 import com.x_twitter_scraper.api.models.events.EventListParams;
 import com.x_twitter_scraper.api.models.x.tweets.TweetSearchParams;
 import com.x_twitter_scraper.api.models.x.tweets.TweetSearchParams.QueryType;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -560,20 +568,27 @@ public class XquikCollectorJob {
   private static final Logger LOG = LoggerFactory.getLogger(XquikCollectorJob.class);
   private static final String JOB_KEY = "spring-mentions";
 
-  private record Checkpoint(String sinceId, String pendingHighId, String cursor) {}
+  private record Checkpoint(String sinceId, String sinceDate, String pendingHighId, String cursor) {}
 
   private final XTwitterScraperClient client;
   private final JdbcTemplate jdbc;
+  private final XquikProperties props;
 
-  public XquikCollectorJob(XTwitterScraperClient client, JdbcTemplate jdbc) {
+  public XquikCollectorJob(XTwitterScraperClient client, JdbcTemplate jdbc, XquikProperties props) {
     this.client = client;
     this.jdbc = jdbc;
+    this.props = props;
   }
 
   @Scheduled(fixedDelayString = "PT5M")
   public void collectMentions() {
     Checkpoint checkpoint = loadCheckpoint();
     String sinceId = checkpoint.sinceId();
+    String sinceDate = checkpoint.sinceDate();
+    if ((sinceId == null || sinceId.isBlank()) && (sinceDate == null || sinceDate.isBlank())) {
+      sinceDate = resolveInitialSinceDate();
+      saveCheckpoint(null, sinceDate, null, null);
+    }
     String pendingHighId = checkpoint.pendingHighId() != null ? checkpoint.pendingHighId() : sinceId;
     String cursor = checkpoint.cursor();
 
@@ -584,7 +599,11 @@ public class XquikCollectorJob {
         .language("en")
         .minFaves(5L)
         .limit(100L);
-      if (sinceId != null && !sinceId.isBlank()) params.sinceId(sinceId);
+      if (sinceId != null && !sinceId.isBlank()) {
+        params.sinceId(sinceId);
+      } else if (sinceDate != null && !sinceDate.isBlank()) {
+        params.sinceDate(LocalDate.parse(sinceDate));
+      }
       if (cursor != null && !cursor.isBlank()) params.cursor(cursor);
 
       PaginatedTweets page;
@@ -600,9 +619,9 @@ public class XquikCollectorJob {
           return;
         }
         if (cursor != null && (apiError.statusCode() == 400 || apiError.statusCode() == 410)) {
-          LOG.warn("cursor expired or rejected with HTTP {}, resetting cursor while keeping sinceId={}",
-            apiError.statusCode(), sinceId);
-          saveCheckpoint(sinceId, null, null);
+          LOG.warn("cursor expired or rejected with HTTP {}, resetting cursor while keeping sinceId={} sinceDate={}",
+            apiError.statusCode(), sinceId, sinceDate);
+          saveCheckpoint(sinceId, sinceDate, null, null);
           return;
         }
         throw apiError;
@@ -619,11 +638,15 @@ public class XquikCollectorJob {
 
       String nextCursor = page.hasNextPage() && !page.nextCursor().isEmpty() ? page.nextCursor() : null;
       if (nextCursor == null) {
-        saveCheckpoint(pendingHighId, null, null);
+        if (pendingHighId != null && !pendingHighId.isBlank()) {
+          saveCheckpoint(pendingHighId, null, null, null);
+        } else {
+          saveCheckpoint(sinceId, sinceDate, null, null);
+        }
         break;
       }
       cursor = nextCursor;
-      saveCheckpoint(sinceId, pendingHighId, cursor);
+      saveCheckpoint(sinceId, sinceDate, pendingHighId, cursor);
     }
   }
 
@@ -644,23 +667,31 @@ public class XquikCollectorJob {
     return count;
   }
 
-  private Checkpoint loadCheckpoint() {
-    List<Checkpoint> rows = jdbc.query(
-      "SELECT since_id, pending_high_id, cursor FROM xquik_search_checkpoints WHERE job_key = ?",
-      (rs, rowNum) -> new Checkpoint(rs.getString(1), rs.getString(2), rs.getString(3)),
-      JOB_KEY
-    );
-    return rows.isEmpty() ? new Checkpoint(null, null, null) : rows.get(0);
+  private String resolveInitialSinceDate() {
+    String configured = props.initialSinceDate();
+    if (configured != null && !configured.isBlank()) {
+      return LocalDate.parse(configured.trim()).toString();
+    }
+    return LocalDate.now(ZoneOffset.UTC).toString();
   }
 
-  private void saveCheckpoint(String sinceId, String pendingHighId, String cursor) {
+  private Checkpoint loadCheckpoint() {
+    List<Checkpoint> rows = jdbc.query(
+      "SELECT since_id, since_date, pending_high_id, cursor FROM xquik_search_checkpoints WHERE job_key = ?",
+      (rs, rowNum) -> new Checkpoint(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)),
+      JOB_KEY
+    );
+    return rows.isEmpty() ? new Checkpoint(null, null, null, null) : rows.get(0);
+  }
+
+  private void saveCheckpoint(String sinceId, String sinceDate, String pendingHighId, String cursor) {
     jdbc.update(
-      "INSERT INTO xquik_search_checkpoints (job_key, since_id, pending_high_id, cursor, updated_at) "
-        + "VALUES (?, ?, ?, ?, now()) "
+      "INSERT INTO xquik_search_checkpoints (job_key, since_id, since_date, pending_high_id, cursor, updated_at) "
+        + "VALUES (?, ?, ?, ?, ?, now()) "
         + "ON CONFLICT (job_key) DO UPDATE SET "
-        + "since_id = EXCLUDED.since_id, pending_high_id = EXCLUDED.pending_high_id, "
-        + "cursor = EXCLUDED.cursor, updated_at = now()",
-      JOB_KEY, sinceId, pendingHighId, cursor
+        + "since_id = EXCLUDED.since_id, since_date = EXCLUDED.since_date, "
+        + "pending_high_id = EXCLUDED.pending_high_id, cursor = EXCLUDED.cursor, updated_at = now()",
+      JOB_KEY, sinceId, sinceDate, pendingHighId, cursor
     );
   }
 
@@ -672,7 +703,9 @@ public class XquikCollectorJob {
 
 {"\n"}
 
-Keep `q`, `queryType`, `language`, `minFaves`, `sinceId`, and `limit` unchanged when continuing from a saved `cursor`.
+Keep `q`, `queryType`, `language`, `minFaves`, `sinceId`, `sinceDate`, and `limit` unchanged when continuing from a saved `cursor`.
+By default, `resolveInitialSinceDate` starts from the current UTC date so a new deployment avoids buying historical pages.
+Set `XQUIK_INITIAL_SINCE_DATE` to an earlier `YYYY-MM-DD` date only when you want a backfill at 1 credit per matching tweet.
 Promoting `pending_high_id` only after `hasNextPage` returns `false` prevents `400 invalid_coverage_cursor` errors across scheduled runs.
 Call `backfillMonitorEvents` after long maintenance windows to recover stored monitor events up to 30 days back at 0 credits.
 
@@ -680,10 +713,11 @@ Call `backfillMonitorEvents` after long maintenance windows to recover stored mo
 
 <section>
 
-## Step 5. Provision monitors and test webhooks from Spring
+## Step 5. Provision monitors and test webhooks
 
-Register your 1-second keyword monitor and webhook destination once during bootstrap.
-Persist `webhook.secret()` before calling `client.webhooks().test(...)` so your webhook controller can verify the signed test delivery immediately.
+Register the webhook under a path label you choose, save `webhook.secret()` under that label, and run `client.webhooks().test(...)` first.
+Wait until the signed test delivery returns HTTP `200` before creating the 1-second keyword monitor.
+That order ensures a failed setup never bills 30 credits an hour.
 
 ```java XquikBootstrapService.java
 package com.example.xquik.setup;
@@ -700,6 +734,9 @@ import org.springframework.stereotype.Service;
 @Service
 public class XquikBootstrapService {
   private static final Logger LOG = LoggerFactory.getLogger(XquikBootstrapService.class);
+
+  public record BootstrapResult(String monitorId, String webhookId, String routeKey) {}
+
   private final XTwitterScraperClient client;
   private final WebhookSecretStore secretStore;
 
@@ -708,14 +745,16 @@ public class XquikBootstrapService {
     this.secretStore = secretStore;
   }
 
-  public void setupKeywordAlerts(String query, String webhookUrl) {
-    var monitor = client.monitors().keywords().create(
-      KeywordCreateParams.builder()
-        .query(query)
-        .addEventType(EventType.TWEET_NEW)
-        .addEventType(EventType.TWEET_MENTION)
-        .build()
-    );
+  public BootstrapResult setupKeywordAlerts(String query, String webhookBaseUrl, String routeKey) {
+    if (routeKey == null || !routeKey.matches("[A-Za-z0-9_-]+")) {
+      throw new IllegalArgumentException("routeKey must use letters, digits, underscores, or hyphens.");
+    }
+    String normalizedBase = webhookBaseUrl == null ? "" : webhookBaseUrl.replaceAll("/+$", "");
+    if (normalizedBase.isBlank()) {
+      throw new IllegalArgumentException("webhookBaseUrl must not be blank.");
+    }
+    String webhookUrl = normalizedBase + "/webhooks/xquik/" + routeKey;
+
     var webhook = client.webhooks().create(
       WebhookCreateParams.builder()
         .url(webhookUrl)
@@ -724,20 +763,30 @@ public class XquikBootstrapService {
         .build()
     );
 
-    secretStore.save(webhook.id(), webhook.secret());
-    LOG.info("created monitorId={} webhookId={}", monitor.id(), webhook.id());
+    secretStore.save(routeKey, webhook.secret());
 
     var probe = client.webhooks().test(webhook.id());
     if (!probe.success()) {
       throw new IllegalStateException("Webhook test failed with HTTP " + probe.statusCode());
     }
+
+    var monitor = client.monitors().keywords().create(
+      KeywordCreateParams.builder()
+        .query(query)
+        .addEventType(EventType.TWEET_NEW)
+        .addEventType(EventType.TWEET_MENTION)
+        .build()
+    );
+
+    LOG.info("created monitorId={} webhookId={} routeKey={}", monitor.id(), webhook.id(), routeKey);
+    return new BootstrapResult(monitor.id(), webhook.id(), routeKey);
   }
 }
 ```
 
 {"\n"}
 
-Back `WebhookSecretStore` with your secret manager in production so `webhook.secret()` survives restarts, because Xquik returns it once.
+Back `WebhookSecretStore` with your secret manager under `routeKey` in production so `webhook.secret()` survives restarts, because Xquik returns it once.
 Never print `webhook.secret()` in application logs or startup banners.
 
 </section>

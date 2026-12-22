@@ -123,7 +123,8 @@ The `/api/v1/api-keys` routes accept only dashboard sessions (`cookieSession`), 
 
 Wrap cron jobs with `flock -n` so a slow run never overlaps the next scheduled trigger.
 Persist every page and its cursor atomically after each call so a mid-run `402` or `429` never discards paid tweets.
-Keep `since_id` unchanged while `cursor` is non-empty, and promote `pending_high_id` to `since_id` only after `has_next_page` returns `false`.
+When no `since_id` exists yet, bound the first run with a UTC `since_date` so it never walks back through years of old posts.
+Keep `since_id` and `since_date` unchanged while `cursor` is non-empty, and promote `pending_high_id` to `since_id` only after `has_next_page` returns `false`.
 With `--format-error json`, `x-twitter-scraper` writes the HTTP status line to stderr and the JSON error body to stdout.
 Parse both streams to branch on `402` and `429`.
 
@@ -137,6 +138,7 @@ STATE_DIR="${ARCHIVE_STATE_DIR:-/var/lib/tweet-archiver}"
 ARCHIVE_DIR="${ARCHIVE_OUTPUT_DIR:-/var/backups/tweet-archiver}"
 MAX_PAGES="${ARCHIVE_MAX_PAGES:-10}"
 RETRY_BASE="${ARCHIVE_RETRY_BASE_SEC:-5}"
+INITIAL_SINCE_DATE="${ARCHIVE_SINCE_DATE:-$(date -u +%Y-%m-%d)}"
 
 mkdir -p "$STATE_DIR" "$ARCHIVE_DIR"
 exec 9>"$STATE_DIR/archive.lock"
@@ -147,10 +149,12 @@ fi
 
 STATE_FILE="$STATE_DIR/checkpoint.json"
 SINCE_ID=""
+SINCE_DATE=""
 PENDING_HIGH_ID=""
 CURSOR=""
 if [ -s "$STATE_FILE" ]; then
   SINCE_ID=$(jq -r '.since_id // empty' "$STATE_FILE")
+  SINCE_DATE=$(jq -r '.since_date // empty' "$STATE_FILE")
   PENDING_HIGH_ID=$(jq -r '.pending_high_id // empty' "$STATE_FILE")
   CURSOR=$(jq -r '.cursor // empty' "$STATE_FILE")
 fi
@@ -158,11 +162,17 @@ fi
 save_checkpoint() {
   jq -nc \
     --arg since_id "$1" \
-    --arg pending_high_id "$2" \
-    --arg cursor "$3" \
-    '{since_id: $since_id, pending_high_id: $pending_high_id, cursor: $cursor}' > "${STATE_FILE}.tmp"
+    --arg since_date "$2" \
+    --arg pending_high_id "$3" \
+    --arg cursor "$4" \
+    '{since_id: $since_id, since_date: $since_date, pending_high_id: $pending_high_id, cursor: $cursor}' > "${STATE_FILE}.tmp"
   mv "${STATE_FILE}.tmp" "$STATE_FILE"
 }
+
+if [ -z "$SINCE_ID" ] && [ -z "$SINCE_DATE" ]; then
+  SINCE_DATE="$INITIAL_SINCE_DATE"
+  save_checkpoint "" "$SINCE_DATE" "" ""
+fi
 
 is_newer_id() {
   local candidate="$1" current="$2"
@@ -189,6 +199,8 @@ while [ "$PAGES_FETCHED" -lt "$MAX_PAGES" ]; do
   )
   if [ -n "$SINCE_ID" ]; then
     ARGS+=(--since-id "$SINCE_ID")
+  elif [ -n "$SINCE_DATE" ]; then
+    ARGS+=(--since-date "$SINCE_DATE")
   fi
   if [ -n "$CURSOR" ]; then
     ARGS+=(--cursor "$CURSOR")
@@ -209,7 +221,7 @@ while [ "$PAGES_FETCHED" -lt "$MAX_PAGES" ]; do
     if [ -n "$CURSOR" ] && { [ "$ERR_CODE" = "invalid_coverage_cursor" ] || [ "$ERR_CODE" = "coverage_cursor_gone" ]; }; then
       CURSOR=""
       PENDING_HIGH_ID=""
-      save_checkpoint "$SINCE_ID" "" ""
+      save_checkpoint "$SINCE_ID" "$SINCE_DATE" "" ""
       RESET_CURSOR=1
       break
     fi
@@ -259,26 +271,29 @@ while [ "$PAGES_FETCHED" -lt "$MAX_PAGES" ]; do
   if [ "$HAS_NEXT" != "true" ] || [ -z "$NEXT_CURSOR" ] || [ "$NEXT_CURSOR" = "$CURSOR" ]; then
     if [ -n "$PENDING_HIGH_ID" ]; then
       SINCE_ID="$PENDING_HIGH_ID"
+      SINCE_DATE=""
     fi
     PENDING_HIGH_ID=""
     CURSOR=""
-    save_checkpoint "$SINCE_ID" "" ""
+    save_checkpoint "$SINCE_ID" "$SINCE_DATE" "" ""
     break
   fi
 
   CURSOR="$NEXT_CURSOR"
-  save_checkpoint "$SINCE_ID" "$PENDING_HIGH_ID" "$CURSOR"
+  save_checkpoint "$SINCE_ID" "$SINCE_DATE" "$PENDING_HIGH_ID" "$CURSOR"
 done
 
 find "$ARCHIVE_DIR" -name 'tweets-*.jsonl' ! -name "tweets-$DAY_STAMP.jsonl" -exec gzip -f {} +
-printf '{"event":"archived","day":"%s","sinceId":"%s","cursorPending":%s}\n' \
-  "$DAY_STAMP" "$SINCE_ID" "$([ -n "$CURSOR" ] && echo true || echo false)"
+printf '{"event":"archived","day":"%s","sinceId":"%s","sinceDate":"%s","cursorPending":%s}\n' \
+  "$DAY_STAMP" "$SINCE_ID" "$SINCE_DATE" "$([ -n "$CURSOR" ] && echo true || echo false)"
 ```
 
 {"\n"}
 
-Numeric string length comparison (`${#candidate}`) handles 64-bit Snowflake Tweet IDs safely in Bash without integer overflow.
-When more than `MAX_PAGES` pages wait, the next scheduled trigger resumes with the saved `cursor` and unchanged `since_id` until the full backlog finishes.
+Numeric string length comparison handles 64-bit Snowflake Tweet IDs safely in Bash without integer overflow.
+By default, `ARCHIVE_SINCE_DATE` uses the current UTC date so a fresh archive never paginates through historical posts.
+Set `ARCHIVE_SINCE_DATE` to an earlier `YYYY-MM-DD` value only when you want a backfill at 1 credit per matching tweet.
+When more than `MAX_PAGES` pages wait, the next trigger resumes with the saved `cursor` and unchanged bounds until the backlog finishes.
 Finished days compress automatically with `gzip`, while the active UTC day stays deduplicated by `tweet_id`.
 
 </section>
