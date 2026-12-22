@@ -27,7 +27,8 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 <LlmsDirective />
 
-Diagnose empty X (Twitter) scraper runs without guessing or wasting retries. Tweet Scraper 1.12.109 records filtering evidence in its `run-report`.
+Diagnose empty X (Twitter) scraper runs without guessing or wasting retries.
+Tweet Scraper 1.12.109 records filtering evidence in its `run-report`.
 Final empty-result and partial diagnostics include the same `filtering` object.
 Page logs include these counts for each processed page.
 
@@ -74,10 +75,10 @@ These counts alone do not prove that every matching tweet was available.
 {"\n"}
 
 Filtered rows and diagnostics never incur result charges.
-Xquik is the cheapest X scraper API at USD 0.00015 per unique matching result.
+Xquik is the cheapest X (Twitter) API and scraper service at USD 0.00015 per unique, delivered, filter-matching result.
 Apify platform usage remains separate and requires a paid Apify plan.
 No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
-Public reads require only an API key or prepaid guest key.
+Public reads run on Xquik's own infrastructure with an API key or prepaid guest key alone.
 Connected X accounts serve only posting and write actions.
 For interrupted runs, follow the diagnostic's `retryable` value and `nextAction`.
 
@@ -92,14 +93,25 @@ See [Actor diagnostics](/guides/tweet-profile-api-fields#read-actor-diagnostics)
 ## Verify filters via REST before retrying
 
 Before paying for another Apify Actor start, test the same query over Xquik REST.
-Call `POST /api/v1/extractions/estimate` at 0 credits to check expected volume and credit balance.
-Then inspect `filtered_count`, `readBackTo`, `windowComplete`, and `X-Xquik-Credits-Charged` on `GET /api/v1/x/tweets/search`.
+Check `creditInfo.balance` with `BigInt()` or `int()` on `GET /api/v1/account`, then call `POST /api/v1/extractions/estimate` at 0 credits.
+Inspect `filtered_count`, `readBackTo`, `windowComplete`, and `X-Xquik-Credits-Charged` on `GET /api/v1/x/tweets/search`.
+Use `mediaType=images`, `videos`, `gifs`, or `any` when filtering media tweets.
+When launching `POST /api/v1/extractions`, persist a dynamic UUID v4 `Idempotency-Key` in a mode-0600 file under `XQUIK_STATE_DIR` or `~/.xquik`.
+Poll `GET /api/v1/extractions/{id}` with `wait=10`, delete the key file after terminal completion, and exit non-zero on `failed`, `canceled`, `expired`, or timeout.
 
 <CodeGroup>
 
 ```bash cURL
-curl -fsS -X POST "https://xquik.com/api/v1/extractions/estimate" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+set -euo pipefail
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:-}"
+if [ -z "$(printf '%s' "$API_KEY" | tr -d '[:space:]')" ]; then
+  echo "Set a non-empty XQUIK_API_KEY before running." >&2
+  exit 1
+fi
+
+curl -fsS --max-time 30 -X POST "$BASE_URL/extractions/estimate" \
+  -H "x-api-key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "toolType": "tweet_search_extractor",
@@ -108,18 +120,27 @@ curl -fsS -X POST "https://xquik.com/api/v1/extractions/estimate" \
     "untilDate": "2026-10-07",
     "minFaves": 50,
     "resultsLimit": 200
-  }' | jq
+  }' | jq '{allowed, creditsRequired, estimatedResults}'
 
-curl -fsS -D - -G "https://xquik.com/api/v1/x/tweets/search" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+curl -fsS --max-time 30 -G "$BASE_URL/x/tweets/search" \
+  -H "x-api-key: $API_KEY" \
   --data-urlencode "q=from:NASA -filter:nativeretweets" \
   --data-urlencode "sinceDate=2026-10-01" \
   --data-urlencode "untilDate=2026-10-07" \
   --data-urlencode "minLikes=50" \
-  --data-urlencode "limit=20"
+  --data-urlencode "mediaType=images" \
+  --data-urlencode "limit=20" | jq '{
+    matched: (.tweets | length),
+    filteredCount: (.filtered_count // 0),
+    windowComplete: (.windowComplete // false)
+  }'
 ```
 
-```typescript TypeScript
+```ts TypeScript
+interface AccountSummary {
+  creditInfo?: { balance?: string };
+}
+
 interface SearchProbePage {
   tweets: Array<{ id: string; text: string; createdAt?: string }>;
   has_next_page: boolean;
@@ -131,88 +152,159 @@ interface SearchProbePage {
   endReason?: "stalled";
 }
 
-async function verifySearchFilters(apiKey: string): Promise<void> {
-  const params = new URLSearchParams({
-    q: "from:NASA -filter:nativeretweets",
-    sinceDate: "2026-10-01",
-    untilDate: "2026-10-07",
-    minLikes: "50",
-    limit: "20",
-  });
-  const response = await fetch(`https://xquik.com/api/v1/x/tweets/search?${params.toString()}`, {
-    headers: { "x-api-key": apiKey },
-  });
-  if (!response.ok) {
-    throw new Error(`Probe failed with HTTP ${String(response.status)}: ${await response.text()}`);
-  }
-  const creditsCharged = response.headers.get("x-xquik-credits-charged") ?? "0";
-  const page = (await response.json()) as SearchProbePage;
-  process.stdout.write(
-    `${JSON.stringify({
-      matched: page.tweets.length,
-      filteredCount: page.filtered_count ?? 0,
-      readBackTo: page.readBackTo ?? null,
-      windowComplete: page.windowComplete ?? false,
-      hiddenTimeline: page.hiddenTimeline ?? false,
-      endReason: page.endReason ?? null,
-      creditsCharged,
-    })}\n`,
-  );
+function parseTweetTimestamp(raw: string | undefined): string | null {
+  if (!raw || raw.trim() === "") return null;
+  const parsed = Date.parse(raw.trim());
+  return Number.isNaN(parsed) ? null : new Date(parsed).toISOString();
 }
 
-await verifySearchFilters(process.env.XQUIK_API_KEY ?? "");
+const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1").replace(/\/+$/, "");
+const apiKey = (process.env.XQUIK_API_KEY ?? "").trim();
+if (apiKey === "") {
+  throw new Error("Set a non-empty XQUIK_API_KEY before running.");
+}
+
+const accountRes = await fetch(`${baseUrl}/account`, {
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(30_000),
+});
+if (!accountRes.ok) {
+  throw new Error(`Account check failed with HTTP ${String(accountRes.status)}`);
+}
+const account = (await accountRes.json()) as AccountSummary;
+const balance = BigInt(account.creditInfo?.balance ?? "0");
+if (balance < 20n) {
+  throw new Error(`Insufficient balance for search probe: ${balance.toString()}`);
+}
+
+const params = new URLSearchParams({
+  q: "from:NASA -filter:nativeretweets",
+  sinceDate: "2026-10-01",
+  untilDate: "2026-10-07",
+  minLikes: "50",
+  mediaType: "images",
+  limit: "20",
+});
+const response = await fetch(`${baseUrl}/x/tweets/search?${params.toString()}`, {
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(30_000),
+});
+if (!response.ok) {
+  throw new Error(`Probe failed with HTTP ${String(response.status)} ${await response.text()}`);
+}
+const creditsCharged = response.headers.get("x-xquik-credits-charged") ?? "0";
+const page = (await response.json()) as SearchProbePage;
+process.stdout.write(
+  `${JSON.stringify({
+    balance: balance.toString(),
+    matched: page.tweets.length,
+    firstCreatedAtIso: parseTweetTimestamp(page.tweets[0]?.createdAt),
+    filteredCount: page.filtered_count ?? 0,
+    readBackTo: page.readBackTo ?? null,
+    windowComplete: page.windowComplete ?? false,
+    hiddenTimeline: page.hiddenTimeline ?? false,
+    endReason: page.endReason ?? null,
+    creditsCharged,
+  })}\n`,
+);
 ```
 
 ```python Python
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import time
 from uuid import uuid4
 import requests
 
-api_key = os.environ["XQUIK_API_KEY"]
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1").rstrip("/")
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise RuntimeError("Set a non-empty XQUIK_API_KEY before running.")
+
 headers = {"x-api-key": api_key}
 
+account_res = requests.get(f"{base_url}/account", headers=headers, timeout=30)
+account_res.raise_for_status()
+balance = int(account_res.json().get("creditInfo", {}).get("balance", "0"))
+
+payload = {
+    "toolType": "tweet_search_extractor",
+    "searchQuery": "from:NASA -filter:nativeretweets",
+    "sinceDate": "2026-10-01",
+    "untilDate": "2026-10-07",
+    "minFaves": 50,
+    "resultsLimit": 200,
+}
+
 estimate_res = requests.post(
-    "https://xquik.com/api/v1/extractions/estimate",
+    f"{base_url}/extractions/estimate",
     headers={**headers, "Content-Type": "application/json"},
-    json={
-        "toolType": "tweet_search_extractor",
-        "searchQuery": "from:NASA -filter:nativeretweets",
-        "sinceDate": "2026-10-01",
-        "untilDate": "2026-10-07",
-        "minFaves": 50,
-        "resultsLimit": 200,
-    },
+    json=payload,
     timeout=30,
 )
 estimate_res.raise_for_status()
 estimate = estimate_res.json()
-if not estimate.get("allowed"):
-    raise RuntimeError(f"Insufficient credits: {json.dumps(estimate)}")
+required = int(str(estimate.get("creditsRequired", "0")))
+if not estimate.get("allowed") or balance < required:
+    raise RuntimeError(f"Insufficient credits: need {required}, have {balance}")
 
-key_file = Path("nasa-filter-check.idempotency-key")
-if key_file.exists():
+custom_state = os.environ.get("XQUIK_STATE_DIR", "").strip()
+state_dir = Path(custom_state) if custom_state else Path.home() / ".xquik"
+state_dir.mkdir(parents=True, exist_ok=True)
+os.chmod(state_dir, 0o700)
+key_file = state_dir / "nasa-filter-check.idempotency"
+
+if key_file.exists() and key_file.read_text(encoding="utf-8").strip():
     idempotency_key = key_file.read_text(encoding="utf-8").strip()
 else:
     idempotency_key = str(uuid4())
-    key_file.write_text(f"{idempotency_key}\n", encoding="utf-8")
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{idempotency_key}\n")
+    os.chmod(key_file, 0o600)
 
 create_res = requests.post(
-    "https://xquik.com/api/v1/extractions",
+    f"{base_url}/extractions",
     headers={**headers, "Idempotency-Key": idempotency_key},
-    json={
-        "toolType": "tweet_search_extractor",
-        "searchQuery": "from:NASA -filter:nativeretweets",
-        "sinceDate": "2026-10-01",
-        "untilDate": "2026-10-07",
-        "minFaves": 50,
-        "resultsLimit": 200,
-    },
+    json=payload,
     timeout=30,
 )
 create_res.raise_for_status()
-print(json.dumps(create_res.json()))
+job_id = create_res.json()["id"]
+
+status = "running"
+for _ in range(120):
+    poll_res = requests.get(
+        f"{base_url}/extractions/{job_id}",
+        headers=headers,
+        params={"wait": 10, "limit": 1, "outputMode": "compact"},
+        timeout=30,
+    )
+    poll_res.raise_for_status()
+    poll_body = poll_res.json()
+    status = poll_body["job"]["status"]
+    if status in {"completed", "failed", "canceled", "expired"}:
+        key_file.unlink(missing_ok=True)
+        break
+    delay_ms = max(int(poll_body.get("pollAfterMs") or 1000), 25)
+    time.sleep(delay_ms / 1000.0)
+else:
+    raise TimeoutError(f"Extraction job {job_id} timed out.")
+
+if status != "completed":
+    raise RuntimeError(f"Extraction job {job_id} ended with status {status}.")
+
+print(
+    json.dumps(
+        {
+            "job_id": job_id,
+            "status": status,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+)
 ```
 
 </CodeGroup>
@@ -229,7 +321,7 @@ Follow these state rules when auditing empty runs or switching from Apify Actors
 - **Guard against cursor repeats.** Store every returned `next_cursor` in a set and stop if a cursor repeats.
 - **Deduplicate by string ID.** Track returned string `tweet.id` values before persisting rows across retries or restarts.
 - **Respect cursor lifetimes.** Search cursors stay valid for 7 days after last use. Reusing one within 10 minutes replays that page at 0 credits.
-- **Persist extraction keys.** Save one UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions`. Reuse it only to retry that exact job.
+- **Persist extraction keys.** Save one dynamic UUID v4 `Idempotency-Key` in a mode-0600 file under `XQUIK_STATE_DIR` or `~/.xquik` before calling `POST /api/v1/extractions`. Delete it only after terminal completion.
 - **Never restart canceled runs.** On Apify, inspect `run-report` first and adjust filters instead of restarting a canceled customer run.
 
 </section>
@@ -240,22 +332,23 @@ Follow these state rules when auditing empty runs or switching from Apify Actors
 
 Match the HTTP status and canonical error code to decide whether to retry or change filters.
 
-| HTTP status | Error code                                  | Cause                                            | Recovery action                                                    |
-| ----------- | ------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------ |
-| `400`       | `invalid_input` or `invalid_cursor`         | Malformed date, filter range, or expired cursor. | Fix the query parameters or restart without `cursor`.              |
-| `401`       | `unauthenticated`                           | Missing, revoked, or malformed `x-api-key`.      | Supply a valid key from the API keys dashboard.                    |
-| `402`       | `insufficient_credits` or `no_credits`      | Balance cannot cover the requested read or job.  | Top up credits or check `POST /api/v1/extractions/estimate` first. |
-| `403`       | `x_account_protected` or `api_key_paused`   | Target account is private or API key is paused.  | Switch to a public target or resume the key in the dashboard.      |
-| `404`       | `user_not_found` or `tweet_not_found`       | Handle or post does not exist on X.              | Verify the handle or status ID. Charged 0 credits.                 |
-| `409`       | `coverage_cursor_unavailable`               | The requested search page is still in progress.  | Wait `Retry-After` seconds, then resend the same cursor.           |
-| `410`       | `coverage_cursor_gone`                      | Cursor passed its 7-day expiry window.           | Restart cursorless and deduplicate by stored tweet IDs.            |
-| `424`/`502` | `x_api_unavailable` or `pagination_stalled` | Upstream X read failed or pagination stalled.    | Keep returned rows and retry after backoff or 30 seconds.          |
-| `429`       | `rate_limit_exceeded`                       | Request rate exceeded per-second API allowance.  | Wait `Retry-After` seconds before sending the next page.           |
-| `503`       | `x_api_unavailable` (with `X-Xquik-Busy`)   | Endpoint is temporarily overloaded.              | Respect `Retry-After` and retry until your job deadline.           |
+| HTTP status | Error code                                       | Cause                                            | Recovery action                                                      |
+| ----------- | ------------------------------------------------ | ------------------------------------------------ | -------------------------------------------------------------------- |
+| `400`       | `invalid_input` or `invalid_cursor`              | Malformed date, filter range, or expired cursor. | Fix the query parameters or restart without `cursor`.                |
+| `401`       | `unauthenticated`                                | Missing, revoked, or malformed `x-api-key`.      | Supply a valid key from the API keys dashboard.                      |
+| `402`       | `insufficient_credits` or `no_credits`           | Balance cannot cover the requested read or job.  | Top up credits or check `POST /api/v1/extractions/estimate` first.   |
+| `403`       | `x_account_protected` or `api_key_paused`        | Target account is private or API key is paused.  | Switch to a public target or resume the key in the dashboard.        |
+| `403`       | `api_key_budget_reached` or `insufficient_scope` | Key hit its monthly cap or lacks required scope. | Raise `monthlyBudgetCredits` or switch to a `read` or `exports` key. |
+| `404`       | `user_not_found` or `tweet_not_found`            | Handle or post does not exist on X.              | Verify the handle or status ID. Charged 0 credits.                   |
+| `409`       | `coverage_cursor_unavailable`                    | The requested search page is still in progress.  | Wait `Retry-After` seconds, then resend the same cursor.             |
+| `410`       | `coverage_cursor_gone`                           | Cursor passed its 7-day expiry window.           | Restart cursorless and deduplicate by stored tweet IDs.              |
+| `424`/`502` | `x_api_unavailable` or `pagination_stalled`      | X read service failed or pagination stalled.     | Keep returned rows and retry after backoff or 30 seconds.            |
+| `429`       | `rate_limit_exceeded`                            | Request rate exceeded per-second API allowance.  | Wait `Retry-After` seconds before sending the next page.             |
+| `503`       | `x_api_unavailable` with `X-Xquik-Busy` header   | Endpoint is temporarily overloaded.              | Respect `Retry-After` and retry until your job deadline.             |
 
 {"\n"}
 
-If an empty run contradicts live public X results, file a free ticket via [Create Support Ticket](/api-reference/support/create) (`POST /api/v1/support/tickets`).
+If an empty run contradicts live public X results, file a free ticket via [Create Support Ticket](/api-reference/support/create) at `POST /api/v1/support/tickets`.
 Include the Apify run ID, `x-request-id`, and the `filtering` JSON block from `run-report`.
 
 </section>
