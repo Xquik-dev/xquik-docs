@@ -109,8 +109,14 @@ Reuse that exact key across retries so customers never receive duplicate replies
 <CodeGroup>
 
 ```bash cURL
-curl -s -X POST "https://xquik.com/api/v1/x/analysis/classify" \
-  -H "x-api-key: xq_your_api_key_here" \
+set -euo pipefail
+
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:-xq_your_api_key_here}"
+KEY_FILE="${XQUIK_REPLY_KEY_FILE:-./support-reply-4821.idempotency-key}"
+
+curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/x/analysis/classify" \
+  -H "x-api-key: ${API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
     "query": "(@YourSupport OR \"YourBrand down\" OR \"YourBrand outage\") -from:YourSupport -filter:nativeretweets",
@@ -139,28 +145,126 @@ curl -s -X POST "https://xquik.com/api/v1/x/analysis/classify" \
     }
   }' | jq '{queues: .analysisSummary.questions.queue.counts, urgent: [.results[] | select(.answers.urgent >= 0.7) | {id: .tweet.id, authorId: .tweet.author.id, queue: .answers.queue}]}'
 
-IDEMPOTENCY_KEY="550e8400-e29b-41d4-a716-446655440000"
+umask 077
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+else
+  IDEMPOTENCY_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+  chmod 600 "$KEY_FILE"
+fi
 
-curl -s -X POST "https://xquik.com/api/v1/x/tweets" \
-  -H "x-api-key: xq_your_api_key_here" \
+ACTION=$(curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/x/tweets" \
+  -H "x-api-key: ${API_KEY}" \
   -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
+  -H "Prefer: wait=30" \
   -H "Content-Type: application/json" \
   -d '{
     "account": "YourSupport",
     "reply_to_tweet_id": "2102882545427714266",
     "text": "Thanks for flagging this. We opened case SUP-4821 and sent a DM to check your account ID."
-  }' | jq '{id, status, terminal, statusUrl, chargedCredits: .billing.chargedCredits}'
+  }')
+
+STATUS_URL=$(jq -r '.statusUrl' <<<"$ACTION")
+TERMINAL=$(jq -r '.terminal' <<<"$ACTION")
+
+for _ in $(seq 1 30); do
+  if [ "$TERMINAL" = "true" ]; then
+    break
+  fi
+  sleep "${XQUIK_POLL_SLEEP_SECONDS:-1}"
+  ACTION=$(curl --fail-with-body -sS "${BASE_URL}${STATUS_URL}" -H "x-api-key: ${API_KEY}")
+  TERMINAL=$(jq -r '.terminal' <<<"$ACTION")
+done
+
+STATUS=$(jq -r '.status' <<<"$ACTION")
+SAFE_TO_RETRY=$(jq -r '.safeToRetry // false' <<<"$ACTION")
+
+if [ "$TERMINAL" = "true" ] && [ "$STATUS" = "success" ]; then
+  rm -f "$KEY_FILE"
+  jq '{id, status, terminal, statusUrl, chargedCredits: (.billing.chargedCredits // .chargedCredits // "0")}' <<<"$ACTION"
+  exit 0
+fi
+
+if [ "$TERMINAL" = "true" ] && [ "$STATUS" = "failed" ] && [ "$SAFE_TO_RETRY" = "true" ]; then
+  rm -f "$KEY_FILE"
+fi
+
+printf 'Reply write action ended with terminal=%s status=%s\n' "$TERMINAL" "$STATUS" >&2
+exit 1
 ```
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 
+interface WriteAction {
+  readonly id: string;
+  readonly status: string;
+  readonly terminal: boolean;
+  readonly safeToRetry?: boolean;
+  readonly statusUrl: string;
+  readonly pollAfterMs?: number | null;
+  readonly error?: string;
+}
+
+const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
+const apiKey = process.env.XQUIK_API_KEY ?? "";
 const headers = {
-  "x-api-key": process.env.XQUIK_API_KEY ?? "",
+  "x-api-key": apiKey,
   "Content-Type": "application/json",
 };
 
-const triageRes = await fetch("https://xquik.com/api/v1/x/analysis/classify", {
+async function loadOrCreateKey(path: string): Promise<string> {
+  try {
+    const saved = (await readFile(path, "utf8")).trim();
+    if (saved) return saved;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const fresh = randomUUID();
+  await writeFile(path, `${fresh}\n`, { mode: 0o600 });
+  await chmod(path, 0o600);
+  return fresh;
+}
+
+async function pollWriteAction(initial: WriteAction, keyPath: string): Promise<WriteAction> {
+  let current = initial;
+  const deadline = Date.now() + Number(process.env.XQUIK_POLL_TIMEOUT_MS ?? "30000");
+  while (!current.terminal) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Write action ${current.id} timed out`);
+    }
+    const waitMs = Number(
+      process.env.XQUIK_POLL_MS ?? String(Math.min(current.pollAfterMs ?? 500, 2000)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    const pollRes = await fetch(`${baseUrl}${current.statusUrl}`, {
+      headers: { "x-api-key": apiKey },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (pollRes.status === 429 || pollRes.status === 503) continue;
+    const polled = (await pollRes.json()) as WriteAction;
+    if (!pollRes.ok) throw new Error(`Poll failed with HTTP ${String(pollRes.status)}`);
+    current = polled;
+  }
+  if (current.status === "success") {
+    await rm(keyPath, { force: true });
+    return current;
+  }
+  if (current.status === "failed" && current.safeToRetry === true) {
+    await rm(keyPath, { force: true });
+  }
+  throw new Error(`Write action ${current.id} ended with status ${current.status}`);
+}
+
+const creditsRes = await fetch(`${baseUrl}/api/v1/credits`, { headers: { "x-api-key": apiKey } });
+const credits = (await creditsRes.json()) as { balance?: string };
+if (!creditsRes.ok || BigInt(credits.balance ?? "0") < 40n) {
+  throw new Error(`Balance ${credits.balance ?? "0"} is below 40 credits for reply and DM`);
+}
+
+const triageRes = await fetch(`${baseUrl}/api/v1/x/analysis/classify`, {
   method: "POST",
   headers,
   body: JSON.stringify({
@@ -198,37 +302,53 @@ const topTicket = (triage.results ?? []).find(
 );
 
 if (topTicket) {
-  const savedReplyKey = randomUUID();
-  const replyRes = await fetch("https://xquik.com/api/v1/x/tweets", {
+  const replyKeyPath =
+    process.env.XQUIK_REPLY_KEY_FILE ?? `./reply-${topTicket.tweet.id}.idempotency-key`;
+  const replyKey = await loadOrCreateKey(replyKeyPath);
+  const replyRes = await fetch(`${baseUrl}/api/v1/x/tweets`, {
     method: "POST",
-    headers: { ...headers, "Idempotency-Key": savedReplyKey },
+    headers: { ...headers, "Idempotency-Key": replyKey, Prefer: "wait=30" },
     body: JSON.stringify({
       account: "YourSupport",
       reply_to_tweet_id: topTicket.tweet.id,
       text: "We opened a support case for this issue. Check your DMs to verify your workspace.",
     }),
   });
-  const replyAction = await replyRes.json();
-  if (!replyRes.ok) throw new Error(JSON.stringify(replyAction));
+  const replyInit = (await replyRes.json()) as WriteAction;
+  if (!replyRes.ok) throw new Error(JSON.stringify(replyInit));
+  const replyFinal = await pollWriteAction(replyInit, replyKeyPath);
 
-  const savedDmKey = randomUUID();
-  const dmRes = await fetch(`https://xquik.com/api/v1/x/dm/${topTicket.tweet.author.id}`, {
-    method: "POST",
-    headers: { ...headers, "Idempotency-Key": savedDmKey },
-    body: JSON.stringify({
-      account: "YourSupport",
-      text: "Hi there. Reply here with your order or workspace email so we can fix this fast.",
-    }),
-  });
-  const dmAction = await dmRes.json();
-  if (!dmRes.ok && dmAction.error !== "x_dm_not_allowed") {
-    throw new Error(JSON.stringify(dmAction));
+  const dmKeyPath =
+    process.env.XQUIK_DM_KEY_FILE ?? `./dm-${topTicket.tweet.author.id}.idempotency-key`;
+  const dmKey = await loadOrCreateKey(dmKeyPath);
+  const dmRes = await fetch(
+    `${baseUrl}/api/v1/x/dm/${encodeURIComponent(topTicket.tweet.author.id)}`,
+    {
+      method: "POST",
+      headers: { ...headers, "Idempotency-Key": dmKey, Prefer: "wait=30" },
+      body: JSON.stringify({
+        account: "YourSupport",
+        text: "Hi there. Reply here with your order or workspace email so we can fix this fast.",
+      }),
+    },
+  );
+  const dmInit = (await dmRes.json()) as WriteAction;
+  let dmStatus = dmInit.status ?? dmInit.error ?? "unknown";
+  if (dmRes.ok) {
+    const dmFinal = await pollWriteAction(dmInit, dmKeyPath);
+    dmStatus = dmFinal.status;
+  } else if (dmInit.error === "x_dm_not_allowed") {
+    await rm(dmKeyPath, { force: true });
+    dmStatus = "x_dm_not_allowed";
+  } else {
+    throw new Error(JSON.stringify(dmInit));
   }
+
   process.stdout.write(
     `${JSON.stringify({
       ticketTweetId: topTicket.tweet.id,
-      replyActionId: replyAction.id,
-      dmStatus: dmAction.status ?? dmAction.error,
+      replyActionId: replyFinal.id,
+      dmStatus,
     })}\n`,
   );
 }
@@ -237,13 +357,16 @@ if (topTicket) {
 ```python Python
 import json
 import os
+import time
 import uuid
+from pathlib import Path
 import requests
 
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
 headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
 
 triage = requests.post(
-    "https://xquik.com/api/v1/x/analysis/classify",
+    f"{base_url}/api/v1/x/analysis/classify",
     headers=headers,
     json={
         "query": '(@YourSupport OR "YourBrand down") -from:YourSupport -filter:nativeretweets',
@@ -280,19 +403,47 @@ urgent_rows = [
 
 if urgent_rows:
     target = urgent_rows[0]
-    saved_key = str(uuid.uuid4())
+    key_path = Path(os.environ.get("XQUIK_REPLY_KEY_FILE", f"./reply-{target['tweet']['id']}.idempotency-key"))
+    if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+        saved_key = key_path.read_text(encoding="utf-8").strip()
+    else:
+        saved_key = str(uuid.uuid4())
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{saved_key}\n")
+        os.chmod(key_path, 0o600)
+
     reply = requests.post(
-        "https://xquik.com/api/v1/x/tweets",
-        headers={**headers, "Idempotency-Key": saved_key},
+        f"{base_url}/api/v1/x/tweets",
+        headers={**headers, "Idempotency-Key": saved_key, "Prefer": "wait=30"},
         json={
             "account": "YourSupport",
             "reply_to_tweet_id": target["tweet"]["id"],
             "text": "Thanks for reporting this. Our support engineer is investigating now.",
         },
-        timeout=30,
+        timeout=45,
     )
     reply.raise_for_status()
-    print(json.dumps({"tweet_id": target["tweet"]["id"], "action_id": reply.json()["id"]}))
+    action = reply.json()
+
+    deadline = time.monotonic() + float(os.environ.get("XQUIK_POLL_TIMEOUT_SEC", "30"))
+    while not action.get("terminal"):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Reply action {action['id']} timed out")
+        time.sleep(float(os.environ.get("XQUIK_POLL_SLEEP_SECONDS", "0.5")))
+        poll = requests.get(f"{base_url}{action['statusUrl']}", headers=headers, timeout=15)
+        if poll.status_code in (429, 503):
+            continue
+        poll.raise_for_status()
+        action = poll.json()
+
+    if action.get("status") == "success":
+        key_path.unlink(missing_ok=True)
+        print(json.dumps({"tweet_id": target["tweet"]["id"], "action_id": action["id"]}))
+    else:
+        if action.get("status") == "failed" and action.get("safeToRetry") is True:
+            key_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Reply action {action['id']} ended with status {action.get('status')}")
 ```
 
 </CodeGroup>
@@ -328,6 +479,52 @@ Direct MPP does not cover `GET /api/v1/x/tweets/search` or timelines.
 Use a [guest wallet](/guides/guest-wallets) covering 93 paid-read routes for accountless mention search and AI classification.
 Connect support AI agents in Claude, Cursor, or Codex to Remote MCP at `https://xquik.com/mcp` to summarize threads before an agent drafts a reply.
 Review [webhooks overview](/webhooks/overview) and [signature verification](/webhooks/verification) for full receiver rules.
+
+</section>
+
+<section>
+
+## Verify helpdesk webhooks and handle support API errors
+
+Reject blank webhook secrets, verify timestamps within 5 minutes, and compare HMAC-SHA256 digests in constant time before opening tickets.
+Missing connected X accounts return `404 account_not_found` on `POST /api/v1/x/tweets` and `POST /api/v1/x/dm/{userId}`.
+
+| HTTP status | Common error code            | Route                                 | Recovery action                                                    |
+| ----------- | ---------------------------- | ------------------------------------- | ------------------------------------------------------------------ |
+| `400`       | `missing_idempotency_key`    | `POST /x/tweets` or `POST /x/dm/{id}` | Persist a UUID v4 `Idempotency-Key` before submitting any reply.   |
+| `402`       | `insufficient_credits`       | Classify, monitors, replies, or DMs   | Top up credits before resuming triage or outbound support writes.  |
+| `403`       | `account_needs_reauth`       | `POST /x/tweets` or `POST /x/dm/{id}` | Re-authenticate the connected support account before retrying.     |
+| `404`       | `account_not_found`          | `POST /x/tweets` or `POST /x/dm/{id}` | Connect the support X account at `/dashboard/x-accounts` first.    |
+| `404`       | `x_target_not_found`         | `POST /x/tweets`                      | Customer tweet was deleted or hidden. Close the reply attempt.     |
+| `409`       | `idempotency_conflict`       | `POST /x/tweets` or `POST /x/dm/{id}` | Poll `statusUrl` or generate a new key for a changed message body. |
+| `422`       | `x_dm_not_allowed`           | `POST /x/dm/{userId}`                 | Customer blocks DMs from non-followers. Post a public ticket link. |
+| `422`       | `x_reply_not_allowed`        | `POST /x/tweets`                      | Author restricted replies. Route through a web ticket or DM.       |
+| `429`       | `x_rate_limited`             | `POST /x/tweets` or `POST /x/dm/{id}` | Wait `Retry-After` seconds before sending the next outbound reply. |
+| `503`       | `write_tracking_unavailable` | `POST /x/tweets` or `POST /x/dm/{id}` | Retry with the exact same persisted `Idempotency-Key`.             |
+
+### Verify signed helpdesk webhook deliveries
+
+Validate a non-blank signing secret, reject stale timestamps, and deduplicate by `streamEventId`.
+
+```ts TypeScript
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+export function verifySupportWebhook(
+  secret: string,
+  timestamp: string,
+  nonce: string,
+  rawBody: string,
+  signatureHeader: string,
+): boolean {
+  if (!secret.trim() || !timestamp.trim() || !nonce.trim()) return false;
+  const ageMs = Math.abs(Date.now() - Number(timestamp));
+  if (!Number.isFinite(ageMs) || ageMs > 300_000) return false;
+  const expected = `sha256=${createHmac("sha256", secret).update(`${timestamp}.${nonce}.${rawBody}`).digest("hex")}`;
+  const left = Buffer.from(expected, "utf8");
+  const right = Buffer.from(signatureHeader, "utf8");
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+```
 
 </section>
 
