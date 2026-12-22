@@ -136,21 +136,45 @@ async function readStreamOnce(): Promise<"reconnect" | "stop"> {
           }),
       );
       if (fields["data"] === undefined) continue;
-      const event = JSON.parse(fields["data"]) as { id: string; type: string };
-      const frameId = fields["id"] ?? event.id;
-      if (seenIds.has(frameId)) continue;
-      seenIds.add(frameId);
-      lastEventId = frameId;
-      saveCheckpoint(frameId);
-      process.stdout.write(`${JSON.stringify({ id: event.id, type: event.type })}\n`);
+      const event = JSON.parse(fields["data"]) as {
+        id?: string;
+        monitorId?: string;
+        type?: string;
+      };
+      const frameId =
+        typeof fields["id"] === "string" && fields["id"] !== ""
+          ? fields["id"]
+          : typeof event.id === "string" && event.id !== ""
+            ? event.id
+            : undefined;
+      if (frameId !== undefined) {
+        if (seenIds.has(frameId)) continue;
+        seenIds.add(frameId);
+        lastEventId = frameId;
+        saveCheckpoint(frameId);
+      }
+      process.stdout.write(
+        `${JSON.stringify({
+          id: event.id ?? null,
+          monitorId: event.monitorId ?? null,
+          type: event.type ?? fields["event"] ?? null,
+        })}\n`,
+      );
     }
   }
   return "reconnect";
 }
 
-const outcome = await readStreamOnce();
-if (outcome === "stop") {
-  process.exit(1);
+for (;;) {
+  try {
+    const outcome = await readStreamOnce();
+    if (outcome === "stop") {
+      process.exit(1);
+    }
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
 }
 ```
 
@@ -159,6 +183,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import requests
 
 api_key = os.environ["XQUIK_API_KEY"]
@@ -177,35 +202,65 @@ def save_checkpoint(event_id: str) -> None:
         handle.write(f"{event_id}\n")
 
 
-headers = {"x-api-key": api_key}
-if last_event_id:
-    headers["Last-Event-ID"] = last_event_id
+def read_stream_once() -> str:
+    global last_event_id
+    headers = {"x-api-key": api_key}
+    if last_event_id:
+        headers["Last-Event-ID"] = last_event_id
 
-response = requests.get(
-    "https://xquik.com/api/v1/events/stream",
-    params={"lookBack": "true", "include": "post_metrics"},
-    headers=headers,
-    timeout=60,
-)
-if not response.ok:
-    problem = response.json()
-    print(f"{response.status_code} {problem.get('error')} {problem.get('message')}", file=sys.stderr)
-    sys.exit(1)
+    with requests.get(
+        "https://xquik.com/api/v1/events/stream",
+        params={"lookBack": "true", "include": "post_metrics"},
+        headers=headers,
+        stream=True,
+        timeout=(10, 60),
+    ) as response:
+        if not response.ok:
+            problem = response.json()
+            code = problem.get("error", "stream_error")
+            print(f"{response.status_code} {code} {problem.get('message', '')}", file=sys.stderr)
+            if response.status_code in (400, 401, 403) or code == "too_many_streams":
+                return "stop"
+            return "reconnect"
 
-fields: dict[str, str] = {}
-for line in response.text.splitlines():
-    if line == "":
-        if "data" in fields:
-            event = json.loads(fields["data"])
-            frame_id = fields.get("id", event["id"])
-            if frame_id not in seen_ids:
-                seen_ids.add(frame_id)
-                save_checkpoint(frame_id)
-                print(json.dumps({"id": event["id"], "type": event["type"]}))
-        fields = {}
-    elif not line.startswith(":"):
-        name, _, value = line.partition(":")
-        fields[name] = value.lstrip(" ")
+        fields: dict[str, str] = {}
+        for line in response.iter_lines(decode_unicode=True):
+            if line == "":
+                if "data" in fields:
+                    event = json.loads(fields["data"])
+                    raw_id = fields.get("id") or event.get("id")
+                    frame_id = str(raw_id) if raw_id else ""
+                    if frame_id:
+                        if frame_id in seen_ids:
+                            fields = {}
+                            continue
+                        seen_ids.add(frame_id)
+                        last_event_id = frame_id
+                        save_checkpoint(frame_id)
+                    print(
+                        json.dumps(
+                            {
+                                "id": event.get("id"),
+                                "monitorId": event.get("monitorId"),
+                                "type": event.get("type") or fields.get("event"),
+                            }
+                        ),
+                        flush=True,
+                    )
+                fields = {}
+            elif not line.startswith(":"):
+                name, _, value = line.partition(":")
+                fields[name] = value.lstrip(" ")
+    return "reconnect"
+
+
+while True:
+    try:
+        if read_stream_once() == "stop":
+            sys.exit(1)
+    except requests.RequestException as err:
+        print(str(err), file=sys.stderr)
+    time.sleep(3)
 ```
 
 ```go Go
@@ -226,7 +281,12 @@ func saveCheckpoint(path string, eventID string) error {
 	return os.WriteFile(path, []byte(eventID+"\n"), 0o600)
 }
 
-func readStreamOnce(client *http.Client, apiKey string, lastEventID string) (string, bool, error) {
+func readStreamOnce(
+	client *http.Client,
+	apiKey string,
+	lastEventID string,
+	seenIDs map[string]struct{},
+) (string, bool, error) {
 	req, err := http.NewRequest(
 		http.MethodGet,
 		"https://xquik.com/api/v1/events/stream?lookBack=true&include=post_metrics",
@@ -259,7 +319,6 @@ func readStreamOnce(client *http.Client, apiKey string, lastEventID string) (str
 		return lastEventID, fatal, fmt.Errorf("%d %s %s", resp.StatusCode, problem.Error, problem.Message)
 	}
 
-	seenIDs := map[string]struct{}{}
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	fields := map[string]string{}
@@ -271,17 +330,28 @@ func readStreamOnce(client *http.Client, apiKey string, lastEventID string) (str
 				if err := json.Unmarshal([]byte(data), &event); err == nil {
 					frameID := fields["id"]
 					if frameID == "" {
-						frameID = fmt.Sprint(event["id"])
+						if idStr, ok := event["id"].(string); ok {
+							frameID = idStr
+						}
 					}
-					if _, dup := seenIDs[frameID]; !dup {
+					if frameID != "" {
+						if _, dup := seenIDs[frameID]; dup {
+							clear(fields)
+							continue
+						}
 						seenIDs[frameID] = struct{}{}
 						lastEventID = frameID
 						_ = saveCheckpoint("stream-last-event.id", frameID)
-						_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-							"id":   event["id"],
-							"type": event["type"],
-						})
 					}
+					eventType := event["type"]
+					if eventType == nil && fields["event"] != "" {
+						eventType = fields["event"]
+					}
+					_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+						"id":        event["id"],
+						"monitorId": event["monitorId"],
+						"type":      eventType,
+					})
 				}
 			}
 			clear(fields)
@@ -304,25 +374,31 @@ func main() {
 	}
 	rawSaved, _ := os.ReadFile("stream-last-event.id")
 	lastEventID := strings.TrimSpace(string(rawSaved))
+	seenIDs := map[string]struct{}{}
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	client := &http.Client{Transport: transport}
 
-	_, fatal, err := readStreamOnce(client, apiKey, lastEventID)
-	if err != nil {
-		if fatal {
-			log.Fatalf("fatal stream error: %v", err)
+	for {
+		var fatal bool
+		var err error
+		lastEventID, fatal, err = readStreamOnce(client, apiKey, lastEventID, seenIDs)
+		if err != nil {
+			if fatal {
+				log.Fatalf("fatal stream error: %v", err)
+			}
+			log.Printf("retryable stream close: %v", err)
 		}
-		log.Printf("retryable stream close: %v", err)
+		time.Sleep(3 * time.Second)
 	}
 }
 ```
 
 </CodeGroup>
 
-These examples persist the latest processed event ID to a mode-0600 checkpoint file and deduplicate replayed frames when `lookBack=true`.
-Wrap the single-connection function in a supervisor loop with bounded backoff, and exit non-zero immediately on `400`, `401`, `403`, or `429 too_many_streams`.
+These examples persist the latest frame `id` to a mode-0600 checkpoint file, ignore `post.metrics` frames with no `id` when saving checkpoints, and deduplicate replayed events.
+The loop reconnects after clean 30-minute closes or transient errors, and exits non-zero immediately on `400`, `401`, `403`, or `429 too_many_streams`.
 
 </section>
 
@@ -344,7 +420,7 @@ Connection setup also uses the read rate-limit tier of 500 reads per second per 
 
 Streaming stored monitor events costs 0 credits and runs on Xquik's monitor event pipeline.
 Active account, keyword, and post monitors bill 30 credits per monitor-hour.
-Connected X accounts serve only posting and write actions.
+Write actions and account-scoped routes need a connected X account.
 Xquik is the cheapest X (Twitter) API option, with paid credit pricing and no free tier on xquik.com or marketplaces.
 
 </section>

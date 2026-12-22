@@ -33,7 +33,7 @@ Open your own post on X and select **View post engagements**.
 Open [See Who Liked Your Tweet](https://xquik.com/en/see-who-liked-a-tweet) for web exports.
 Or call `GET /api/v1/x/tweets/{id}/favoriters` using an [API keys dashboard](https://dashboard.xquik.com/en/api-keys) key.
 Public reads such as reposts, replies, and quote tweets run on Xquik's own infrastructure and need only an API key.
-Connected X accounts serve only posting and write actions.
+Write actions and account-scoped routes need a connected X account.
 
 <Note>
 
@@ -299,28 +299,35 @@ Download finished files free from `GET /api/v1/extractions/{id}/export`, or pagi
 <CodeGroup>
 
 ```bash cURL persisted extraction
+set -euo pipefail
+
 KEY_FILE="favoriters-job.idem.key"
 API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
 if [ -s "$KEY_FILE" ]; then
-  IDEM_KEY=$(cat "$KEY_FILE")
+  IDEM_KEY="$(tr -d '[:space:]' < "$KEY_FILE")"
 else
-  IDEM_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  IDEM_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
   (umask 077 && printf '%s\n' "$IDEM_KEY" > "$KEY_FILE")
 fi
+chmod 600 "$KEY_FILE"
 
-JOB=$(curl -fsS -X POST "https://xquik.com/api/v1/extractions" \
+JOB="$(curl -sS --fail-with-body -X POST "https://xquik.com/api/v1/extractions" \
   -H "x-api-key: $API_KEY" \
   -H "Idempotency-Key: $IDEM_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"toolType":"favoriters","targetTweetId":"2106061652617568263","resultsLimit":1000}')
+  -d '{"toolType":"favoriters","targetTweetId":"2106061652617568263","resultsLimit":1000}')"
 
-JOB_ID=$(printf '%s' "$JOB" | jq -r '.id')
-WAIT_URL=$(printf '%s' "$JOB" | jq -r '.waitUrl')
+JOB_ID="$(printf '%s' "$JOB" | jq -er '.id')"
+WAIT_URL="$(printf '%s' "$JOB" | jq -er '.waitUrl')"
 
-while true; do
-  STATE=$(curl -fsS "https://xquik.com${WAIT_URL}" -H "x-api-key: $API_KEY")
-  STATUS=$(printf '%s' "$STATE" | jq -r '.job.status')
+COMPLETED=0
+POLLS=0
+while [ "$POLLS" -lt 60 ]; do
+  POLLS=$((POLLS + 1))
+  STATE="$(curl -sS --fail-with-body "https://xquik.com${WAIT_URL}" -H "x-api-key: $API_KEY")"
+  STATUS="$(printf '%s' "$STATE" | jq -er '.job.status')"
   if [ "$STATUS" = "completed" ]; then
+    COMPLETED=1
     break
   fi
   if [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then
@@ -328,9 +335,19 @@ while true; do
     printf 'Extraction ended with status %s\n' "$STATUS" >&2
     exit 1
   fi
+  NEXT_WAIT="$(printf '%s' "$STATE" | jq -r '.waitUrl // empty')"
+  if [ -n "$NEXT_WAIT" ]; then
+    WAIT_URL="$NEXT_WAIT"
+  fi
+  sleep 0.1
 done
 
-curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
+if [ "$COMPLETED" -ne 1 ]; then
+  printf 'Extraction %s did not complete within 60 polls\n' "$JOB_ID" >&2
+  exit 1
+fi
+
+curl -sS --fail-with-body "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
   -H "x-api-key: $API_KEY" -o favoriters.csv
 rm -f -- "$KEY_FILE"
 ```
@@ -388,7 +405,8 @@ if (!startRes.ok) {
 const started = (await startRes.json()) as ExtractionStart;
 let waitPath = started.waitUrl;
 
-while (true) {
+let completed = false;
+for (let attempt = 0; attempt < 60; attempt += 1) {
   const pollRes = await fetch(`https://xquik.com${waitPath}`, {
     headers: { "x-api-key": apiKey },
     signal: AbortSignal.timeout(30_000),
@@ -398,6 +416,7 @@ while (true) {
   }
   const poll = (await pollRes.json()) as ExtractionPoll;
   if (poll.job.status === "completed") {
+    completed = true;
     break;
   }
   if (poll.job.status === "failed" || poll.job.status === "canceled") {
@@ -405,6 +424,9 @@ while (true) {
     throw new Error(`Extraction ended with ${poll.job.status}: ${poll.job.errorMessage ?? ""}`);
   }
   waitPath = poll.waitUrl ?? waitPath;
+}
+if (!completed) {
+  throw new Error(`Extraction ${started.id} did not finish within 60 polls`);
 }
 
 const exportRes = await fetch(

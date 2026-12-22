@@ -43,7 +43,7 @@ Browser extensions scrape logged-in tabs and break whenever X updates web markup
 TwitterAudit runs in Fedica Research at USD 129 monthly, or USD 79 billed annually.
 Xquik is the cheapest X (Twitter) API and exposes `GET /api/v1/x/users/{id}/follower-audit` for public follower scoring.
 Reads cost 1 credit per follower plus 1 for engagement, USD 0.00015 PAYG or USD 0.000119 Business.
-Connected X accounts serve only posting and write actions such as `POST /api/v1/x/users/{id}/remove-follower` and `DELETE /api/v1/x/users/{id}/follow` at 10 credits each.
+Write actions and account-scoped routes need a connected X account, including `POST /api/v1/x/users/{id}/remove-follower` and `DELETE /api/v1/x/users/{id}/follow` at 10 credits each.
 Browser users can run checks at [Twitter Fake Follower Checker](https://xquik.com/en/twitter-fake-follower-checker) and [Remove Twitter Followers](https://xquik.com/en/remove-twitter-followers).
 
 <Info>
@@ -206,15 +206,30 @@ for (const account of flagged) {
   let receipt = (await res.json()) as {
     status?: string;
     terminal?: boolean;
+    safeToRetry?: boolean;
     statusUrl?: string;
     pollAfterMs?: number | null;
+    nextAction?: { requiresNewIdempotencyKey?: boolean; type?: string } | null;
     error?: string;
   };
   if (!res.ok) {
-    unlinkSync(keyFile);
+    if (
+      receipt.nextAction?.requiresNewIdempotencyKey === true ||
+      (receipt.status === "failed" && receipt.safeToRetry === true) ||
+      res.status === 400 ||
+      res.status === 402 ||
+      res.status === 403 ||
+      res.status === 404 ||
+      res.status === 409
+    ) {
+      unlinkSync(keyFile);
+    }
     throw new Error(`Remove refused HTTP ${String(res.status)} ${receipt.error ?? "error"}`);
   }
-  while (receipt.terminal === false && receipt.statusUrl) {
+  for (let attempt = 0; receipt.terminal === false && receipt.statusUrl; attempt += 1) {
+    if (attempt >= 60) {
+      throw new Error(`Timed out waiting for remove-follower on ${account.id}`);
+    }
     await new Promise((resolve) => setTimeout(resolve, Math.max(receipt.pollAfterMs ?? 500, 10)));
     const pollRes = await fetch(`https://xquik.com${receipt.statusUrl}`, {
       headers,
@@ -224,6 +239,15 @@ for (const account of flagged) {
       throw new Error(`Poll failed HTTP ${String(pollRes.status)}`);
     }
     receipt = (await pollRes.json()) as typeof receipt;
+  }
+  if (receipt.status !== "success") {
+    if (
+      receipt.status === "failed" &&
+      (receipt.safeToRetry === true || receipt.nextAction?.requiresNewIdempotencyKey === true)
+    ) {
+      unlinkSync(keyFile);
+    }
+    throw new Error(`Remove follower ended with status ${receipt.status ?? "unknown"}`);
   }
   unlinkSync(keyFile);
   process.stdout.write(`${JSON.stringify({ userId: account.id, status: receipt.status })}\n`);
@@ -275,16 +299,35 @@ for account in flagged:
     )
     if res.status_code >= 500 or res.status_code == 429:
         raise RuntimeError(f"Retryable error HTTP {res.status_code}; key kept at {key_file}")
+    receipt = res.json()
     if not res.ok:
-        key_file.unlink(missing_ok=True)
+        next_action = receipt.get("nextAction") or {}
+        if (
+            next_action.get("requiresNewIdempotencyKey") is True
+            or (receipt.get("status") == "failed" and receipt.get("safeToRetry") is True)
+            or res.status_code in (400, 402, 403, 404, 409)
+        ):
+            key_file.unlink(missing_ok=True)
         res.raise_for_status()
 
-    receipt = res.json()
-    while receipt.get("terminal") is False and receipt.get("statusUrl"):
+    for _ in range(60):
+        if receipt.get("terminal") is not False or not receipt.get("statusUrl"):
+            break
         time.sleep(max((receipt.get("pollAfterMs") or 500) / 1000.0, 0.01))
         poll = requests.get(f"https://xquik.com{receipt['statusUrl']}", headers=headers, timeout=15)
         poll.raise_for_status()
         receipt = poll.json()
+
+    if receipt.get("terminal") is False:
+        raise RuntimeError(f"Timed out waiting for remove-follower on {account['id']}")
+    if receipt.get("status") != "success":
+        next_action = receipt.get("nextAction") or {}
+        if receipt.get("status") == "failed" and (
+            receipt.get("safeToRetry") is True
+            or next_action.get("requiresNewIdempotencyKey") is True
+        ):
+            key_file.unlink(missing_ok=True)
+        raise RuntimeError(f"Remove follower ended with status {receipt.get('status')}")
 
     key_file.unlink(missing_ok=True)
     print(json.dumps({"user_id": account["id"], "status": receipt.get("status")}))
