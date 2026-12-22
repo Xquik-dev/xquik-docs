@@ -216,8 +216,30 @@ class XquikProxyClient {
 
 ### Expose an authenticated, rate-limited `Dart Frog` route
 
-Verify each bearer session token with `APP_SESSION_SECRET` before forwarding to Xquik.
+Provide a shared `XquikProxyClient` in `routes/_middleware.dart` so routes can read it from `RequestContext`.
+Issue bearer tokens in `<userId>.<expiry in seconds>.<hex HMAC>` format signed with `APP_SESSION_SECRET`.
 Reject blank secrets, expired timestamps, or invalid signatures fail-closed, then enforce the per-minute limit by verified user ID.
+
+```dart routes/_middleware.dart
+import 'dart:io';
+
+import 'package:dart_frog/dart_frog.dart';
+import 'package:xquik_proxy/xquik_client.dart';
+
+XquikProxyClient? _client;
+
+XquikProxyClient _sharedClient() {
+  final base = (Platform.environment['XQUIK_BASE_URL'] ?? '').trim();
+  return _client ??= XquikProxyClient(
+    Platform.environment['X_TWITTER_SCRAPER_API_KEY'] ?? '',
+    baseUrl: base.isEmpty ? 'https://xquik.com/api/v1' : base,
+  );
+}
+
+Handler middleware(Handler handler) {
+  return handler.use(provider<XquikProxyClient>((_) => _sharedClient()));
+}
+```
 
 ```dart routes/api/x/search.dart
 import 'dart:convert';
@@ -339,23 +361,43 @@ class FlutterFeedRepository {
 
 For large reply, follower, or search exports, run an asynchronous extraction job on your backend server.
 Call `POST /api/v1/extractions/estimate` first at 0 credits.
-Generate a dynamic lowercase UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions` and reuse that key on identical retries.
+Generate a lowercase UUID v4 `Idempotency-Key` and save both the key and returned `jobId` in a state file.
+If polling fails with HTTP `503`, re-running resumes the existing job instead of creating a second paid job.
 Poll `GET /api/v1/extractions/{id}` with `limit=1` until `job.status` equals `"completed"`.
-Abort immediately on `"failed"` or `"canceled"` with one `l`, and download `GET /api/v1/extractions/{id}/export` only after `completed`.
+Abort immediately on `"failed"` or `"canceled"` with one `l`, clean up the state file on terminal completion, and export only after `completed`.
 
 ```bash
 set -euo pipefail
-IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+STATE_FILE="${XQUIK_EXTRACT_STATE_FILE:-./flutter-extraction-state.json}"
+OUT_FILE="${XQUIK_EXTRACT_OUT_FILE:-./flutter-dev-videos.json}"
 PAYLOAD='{"toolType":"tweet_search_extractor","searchQuery":"#FlutterDev lang:en -is:retweet","mediaType":"videos","resultsLimit":200}'
 
-curl -fsS -X POST "$XQUIK_BASE_URL/extractions/estimate" \
-  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" -H "Content-Type: application/json" \
-  -d "$PAYLOAD" | jq -e '.allowed == true' > /dev/null
+IDEMPOTENCY_KEY=""
+JOB_ID=""
+if [ -s "$STATE_FILE" ]; then
+  IDEMPOTENCY_KEY=$(jq -r '.idempotencyKey // empty' "$STATE_FILE")
+  JOB_ID=$(jq -r '.jobId // empty' "$STATE_FILE")
+fi
+if [ -z "$IDEMPOTENCY_KEY" ]; then
+  IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  umask 077
+  jq -n --arg k "$IDEMPOTENCY_KEY" '{idempotencyKey: $k}' > "${STATE_FILE}.tmp"
+  mv "${STATE_FILE}.tmp" "$STATE_FILE"
+fi
 
-JOB_ID=$(curl -fsS -X POST "$XQUIK_BASE_URL/extractions" \
-  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
-  -H "Content-Type: application/json" -d "$PAYLOAD" | jq -r '.id // empty')
-test -n "$JOB_ID" || { echo "Missing extraction job ID." >&2; exit 1; }
+if [ -z "$JOB_ID" ]; then
+  curl -fsS -X POST "$XQUIK_BASE_URL/extractions/estimate" \
+    -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" -H "Content-Type: application/json" \
+    -d "$PAYLOAD" | jq -e '.allowed == true' > /dev/null
+
+  JOB_ID=$(curl -fsS -X POST "$XQUIK_BASE_URL/extractions" \
+    -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+    -H "Content-Type: application/json" -d "$PAYLOAD" | jq -r '.id // empty')
+  test -n "$JOB_ID" || { echo "Missing extraction job ID." >&2; exit 1; }
+  umask 077
+  jq -n --arg k "$IDEMPOTENCY_KEY" --arg id "$JOB_ID" '{idempotencyKey: $k, jobId: $id}' > "${STATE_FILE}.tmp"
+  mv "${STATE_FILE}.tmp" "$STATE_FILE"
+fi
 
 STATUS=""
 for _ in $(seq 1 30); do
@@ -363,6 +405,7 @@ for _ in $(seq 1 30); do
   STATUS=$(printf '%s' "$POLL" | jq -r '.job.status // empty')
   [ "$STATUS" = "completed" ] && break
   if [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then
+    rm -f "$STATE_FILE"
     echo "Extraction ended with status $STATUS" >&2
     exit 1
   fi
@@ -376,7 +419,9 @@ if [ "$STATUS" != "completed" ]; then
 fi
 
 curl -fsS "$XQUIK_BASE_URL/extractions/$JOB_ID/export?format=json" \
-  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" -o flutter-dev-videos.json
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" -o "${OUT_FILE}.tmp"
+mv "${OUT_FILE}.tmp" "$OUT_FILE"
+rm -f "$STATE_FILE"
 ```
 
 Extraction exports support `csv`, `json`, `xlsx`, `md`, `md-document`, `pdf`, and `txt` at 0 extra credits after completion.
@@ -461,7 +506,8 @@ class XquikWebhookVerifier {
     required String signature,
     required String secret,
   }) {
-    if (secret.trim().isEmpty || timestamp.isEmpty || nonce.isEmpty || signature.isEmpty) return false;
+    final key = secret.trim();
+    if (key.isEmpty || timestamp.isEmpty || nonce.isEmpty || signature.isEmpty) return false;
     final tsMs = int.tryParse(timestamp);
     if (tsMs == null) return false;
     final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
@@ -470,7 +516,7 @@ class XquikWebhookVerifier {
     final bytes = BytesBuilder(copy: false)
       ..add(utf8.encode('$timestamp.$nonce.'))
       ..add(rawBody);
-    final digest = Hmac(sha256, utf8.encode(secret)).convert(bytes.takeBytes()).toString();
+    final digest = Hmac(sha256, utf8.encode(key)).convert(bytes.takeBytes()).toString();
     if (!_constantTimeEquals(utf8.encode('sha256=$digest'), utf8.encode(signature))) return false;
 
     _nonces.removeWhere((_, exp) => exp <= nowMs);

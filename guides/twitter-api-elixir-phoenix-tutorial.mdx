@@ -339,8 +339,8 @@ Deduplicate `deliveryId` and `streamEventId`, and answer `200` or `202` within 1
 defmodule XquikWeb.WebhookVerifier do
   @window_ms 5 * 60 * 1_000
 
-  def verify_and_claim(raw_body, headers, secret, replay_table) do
-    trimmed = String.trim(secret || "")
+  def verify_and_claim(raw_body, headers, secret, replay_table) when is_binary(secret) do
+    trimmed = String.trim(secret)
 
     with true <- trimmed != "",
          {:ok, body_bin} <- raw_body_binary(raw_body),
@@ -361,6 +361,8 @@ defmodule XquikWeb.WebhookVerifier do
       _ -> {:error, :invalid_signature}
     end
   end
+
+  def verify_and_claim(_raw_body, _headers, _secret, _replay_table), do: {:error, :invalid_signature}
 
   def claim_event(dedupe_table, delivery_id, stream_event_id) do
     d_ok = delivery_id in [nil, ""] or :ets.insert_new(dedupe_table, {{:delivery, delivery_id}, true})
@@ -393,11 +395,54 @@ defmodule XquikWeb.WebhookVerifier do
 end
 ```
 
-Wire `CacheBodyReader` to `WebhookVerifier` in a Phoenix controller or `Plug` that flattens `conn.assigns[:raw_body]` and converts `conn.req_headers`.
+Create both named, public ETS tables under your supervision tree before the Phoenix endpoint starts.
+Owning both tables in a supervised `GenServer` keeps them alive after `Application.start/2` returns.
+
+```elixir lib/xquik_web/webhook_tables.ex
+defmodule XquikWeb.WebhookTables do
+  use GenServer
+
+  @tables [:xquik_replay_nonces, :xquik_delivery_dedupe]
+
+  def start_link(_opts) do
+    GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  end
+
+  @impl true
+  def init(:ok) do
+    for table <- @tables do
+      if :ets.whereis(table) == :undefined do
+        :ets.new(table, [:named_table, :public, :set, read_concurrency: true, write_concurrency: true])
+      end
+    end
+
+    {:ok, %{}}
+  end
+end
+```
+
+```elixir lib/xquik/application.ex
+defmodule Xquik.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      {Finch, name: Xquik.Finch},
+      XquikWeb.WebhookTables,
+      XquikWeb.Endpoint
+    ]
+
+    Supervisor.start_link(children, strategy: :one_for_one, name: Xquik.Supervisor)
+  end
+end
+```
+
+Wire `CacheBodyReader` to `WebhookVerifier` in a Phoenix controller that uses `Phoenix.Controller` for `init/1` and `call/2`.
 
 ```elixir lib/xquik_web/controllers/xquik_webhook_controller.ex
 defmodule XquikWeb.XquikWebhookController do
-  import Plug.Conn
+  use Phoenix.Controller, formats: [:json]
 
   def receive(conn, params) do
     raw_body = IO.iodata_to_binary(conn.assigns[:raw_body] || [])
