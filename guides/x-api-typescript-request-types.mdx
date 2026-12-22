@@ -12,9 +12,14 @@ keywords:
     "http request types",
     "types of api requests",
     "twitter webhook",
+    "Twitter webhooks",
     "search tweets",
+    "Twitter search API",
+    "Twitter scraper API",
     "ai tweet generator",
     "tweet writing",
+    "Twitter API",
+    "X API",
   ]
 ---
 
@@ -393,6 +398,205 @@ interface ComposeRequest {
 Draft validation ignores both flags.
 
 </Note>
+
+</section>
+
+<section>
+
+## Idempotent writes and dry-run requests across cURL, TypeScript, and Python
+
+Verify extraction cost with `dry_run=true` at 0 credits before starting a paid job.
+Persist one UUID v4 `Idempotency-Key` before every `POST /api/v1/x/tweets` or `POST /api/v1/extractions` call.
+
+<CodeGroup>
+
+```bash cURL
+curl -fsS -X POST "https://xquik.com/api/v1/extractions?dry_run=true" \
+  -H "x-api-key: xq_YOUR_KEY_HERE" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "toolType": "follower_explorer",
+    "targetUsername": "nasa",
+    "resultsLimit": 500
+  }' | jq
+
+KEY_FILE="post-release-check.idempotency-key"
+if [ -f "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+else
+  IDEMPOTENCY_KEY=$(uuidgen)
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+fi
+
+curl -fsS -X POST "https://xquik.com/api/v1/x/tweets" \
+  -H "x-api-key: xq_YOUR_KEY_HERE" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "account": "@your_connected_handle",
+    "text": "Typed Xquik API release check."
+  }' | jq
+```
+
+```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import type { CreateTweetRequest } from "./xquik-types";
+
+interface WriteActionLifecycle {
+  id: string;
+  status: string;
+  terminal: boolean;
+  safeToRetry: boolean;
+  pollAfterMs?: number;
+  tweetId?: string;
+  nextAction?: {
+    type: "poll" | "retry" | "verify_result" | "fix_request";
+    url?: string;
+    afterMs?: number;
+    requiresNewIdempotencyKey?: boolean;
+  };
+}
+
+async function loadOrCreateIdempotencyKey(filePath: string): Promise<string> {
+  try {
+    return (await readFile(filePath, "utf8")).trim();
+  } catch {
+    const key = randomUUID();
+    await writeFile(filePath, `${key}\n`, "utf8");
+    return key;
+  }
+}
+
+async function createTweetAndPoll(
+  payload: CreateTweetRequest,
+  keyFile: string,
+  apiKey: string,
+): Promise<WriteActionLifecycle> {
+  const idempotencyKey = await loadOrCreateIdempotencyKey(keyFile);
+  const response = await fetch("https://xquik.com/api/v1/x/tweets", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+      "x-api-key": apiKey,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok && response.status !== 202) {
+    throw new Error(`POST /api/v1/x/tweets failed with HTTP ${String(response.status)}`);
+  }
+
+  let state = (await response.json()) as WriteActionLifecycle;
+  while (response.status === 202 && !state.terminal) {
+    const retryAfter = Number(response.headers.get("retry-after") ?? "0");
+    const delayMs = retryAfter > 0 ? retryAfter * 1000 : (state.pollAfterMs ?? 2000);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+
+    const poll = await fetch(`https://xquik.com/api/v1/x/write-actions/${state.id}`, {
+      headers: { "x-api-key": apiKey },
+    });
+    if (!poll.ok && poll.status !== 202) {
+      throw new Error(`Write status poll failed with HTTP ${String(poll.status)}`);
+    }
+    state = (await poll.json()) as WriteActionLifecycle;
+  }
+  return state;
+}
+
+export { createTweetAndPoll, loadOrCreateIdempotencyKey };
+```
+
+```python Python
+import json
+import os
+from pathlib import Path
+from uuid import uuid4
+import requests
+
+headers = {
+    "x-api-key": os.environ["XQUIK_API_KEY"],
+    "Content-Type": "application/json",
+}
+
+dry_run = requests.post(
+    "https://xquik.com/api/v1/extractions",
+    params={"dry_run": "true"},
+    headers=headers,
+    json={
+        "toolType": "tweet_search_extractor",
+        "searchQuery": "from:nasa",
+        "resultsLimit": 250,
+    },
+    timeout=30,
+)
+dry_run.raise_for_status()
+estimate = dry_run.json()
+if not estimate.get("allowed"):
+    raise RuntimeError(f"Insufficient credits: {json.dumps(estimate)}")
+
+key_file = Path("nasa-search-extraction.idempotency-key")
+if key_file.exists():
+    idempotency_key = key_file.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid4())
+    key_file.write_text(f"{idempotency_key}\n", encoding="utf-8")
+
+create = requests.post(
+    "https://xquik.com/api/v1/extractions",
+    headers={**headers, "Idempotency-Key": idempotency_key},
+    json={
+        "toolType": "tweet_search_extractor",
+        "searchQuery": "from:nasa",
+        "resultsLimit": 250,
+    },
+    timeout=30,
+)
+create.raise_for_status()
+print(json.dumps(create.json()))
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Idempotency, write polling, and pagination rules
+
+Follow these runtime guarantees across every create and search request contract.
+
+- **Send one UUID v4 per intended write.** Replay the exact same `Idempotency-Key`, account, target, and payload after a lost response.
+- **Poll 202 writes before retrying.** Poll `GET /api/v1/x/write-actions/{id}` after `Retry-After` or `pollAfterMs` while `terminal` is `false`.
+- **Check `safeToRetry` before a new key.** Generate a new `Idempotency-Key` only when `safeToRetry` is `true` and `nextAction.requiresNewIdempotencyKey` is `true`.
+- **Keep search filters fixed while paging.** Pass the same `TweetSearchParams` fields on every page while `has_next_page` is `true` and stop if `next_cursor` repeats.
+- **Separate public reads from write accounts.** Public reads need only an API key or guest key. Connected X accounts handle posting and write actions only.
+- **Use dashboard sessions for key creation.** `POST /api/v1/api-keys` requires a dashboard session, while monitor, webhook, extraction, and write routes accept scoped API keys.
+
+</section>
+
+<section>
+
+## Error recovery for create and search requests
+
+Recover from validation, scope, conflict, and write lifecycle errors using the canonical error code.
+
+| HTTP status | Error code                                                    | Cause                                                 | Recovery action                                                         |
+| ----------- | ------------------------------------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------- |
+| `400`       | `invalid_input` or `missing_idempotency_key`                  | Bad field type, missing required field, or no key.    | Fix request fields or add a UUID v4 `Idempotency-Key`.                  |
+| `400`       | `unsupported_field` or `invalid_json`                         | Extra unknown property or malformed JSON payload.     | Remove unaccepted fields and verify JSON serialization.                 |
+| `401`       | `unauthenticated` or `x_auth_failure`                         | Invalid API key or expired connected X session.       | Verify `x-api-key` or re-authenticate the connected write account.      |
+| `402`       | `insufficient_credits` or `no_credits`                        | Credit balance cannot fund the request.               | Run `dry_run=true` or top up credits before retrying.                   |
+| `403`       | `insufficient_scope`, `api_key_paused`, or `session_required` | Key lacks scope, is paused, or route needs a session. | Grant `requiredScope`, resume the key, or use the dashboard session.    |
+| `409`       | `idempotency_conflict` or `idempotency_in_progress`           | Key reused with a changed body or still running.      | Send a new key for a new payload, or poll the in-progress action.       |
+| `413`/`415` | `body_too_large` or wrong `Content-Type`                      | Request exceeded size cap or lacked JSON header.      | Trim payload size and set `Content-Type` to `application/json`.         |
+| `422`       | `x_content_too_long` or `x_reply_not_allowed`                 | X rejected the post length or reply permissions.      | Edit text or target. Retry `422` only on `x_automation_refused`.        |
+| `429`       | `rate_limit_exceeded` or `x_daily_limit`                      | API rate cap or 24-hour X write limit reached.        | Wait `Retry-After` on API limits. Wait 24 hours on `x_daily_limit`.     |
+| `500`/`503` | `internal_error` or `x_api_unavailable`                       | Transient failure on Xquik or upstream X.             | Retry reads with backoff. Retry writes only if `safeToRetry` is `true`. |
+
+{"\n"}
+
+If a documented field returns `400 unsupported_field`, open a free ticket via [Create Support Ticket](/api-reference/support/create) (`POST /api/v1/support/tickets`) with `x-request-id`.
 
 </section>
 
