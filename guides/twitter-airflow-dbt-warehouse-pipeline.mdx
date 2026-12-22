@@ -77,7 +77,8 @@ Scheduled extractions, monitors, webhooks, and writes require an Xquik account A
 ## Verify credits and register an alert webhook
 
 Before deploying your Airflow DAG, check account credits and register a webhook for real-time ingestion alongside scheduled batch loads.
-Save the one-time webhook `secret` to a mode `0600` file before calling `POST /api/v1/webhooks/{id}/test`.
+Calling `GET /api/v1/account` requires a `full` scope API key, while a key with only the `monitors` scope receives HTTP `403`.
+Save the non-blank `secret` in a mode `0600` file and pass `POST /api/v1/webhooks/{id}/test` before creating any paid monitor.
 
 ```bash Preflight credits and register Airflow alert webhook
 set -euo pipefail
@@ -96,24 +97,35 @@ WEBHOOK_JSON=$(curl -fsS -X POST "$BASE_URL/webhooks" \
   -H "Content-Type: application/json" \
   -d "{\"url\":\"$WEBHOOK_URL\",\"eventTypes\":[\"tweet.new\"]}")
 
-WEBHOOK_ID=$(printf '%s' "$WEBHOOK_JSON" | jq -r '.id')
-WEBHOOK_SECRET=$(printf '%s' "$WEBHOOK_JSON" | jq -r '.secret')
+WEBHOOK_ID=$(printf '%s' "$WEBHOOK_JSON" | jq -r 'if (.id | type) == "string" then .id else "" end')
+WEBHOOK_SECRET=$(printf '%s' "$WEBHOOK_JSON" | jq -r 'if (.secret | type) == "string" then .secret else "" end')
+
+if [ -z "${WEBHOOK_ID//[[:space:]]/}" ] || [ -z "${WEBHOOK_SECRET//[[:space:]]/}" ]; then
+  echo "Webhook creation did not return a valid id and non-blank secret." >&2
+  exit 1
+fi
 
 umask 077
 printf '%s' "$WEBHOOK_SECRET" > "$SECRET_FILE"
 chmod 600 "$SECRET_FILE"
+
+TEST_JSON=$(curl -fsS -X POST "$BASE_URL/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $API_KEY" \
+  -H "Accept: application/json")
+printf '%s' "$TEST_JSON" | jq '{success, statusCode}'
+if ! printf '%s' "$TEST_JSON" | jq -e '.success == true' >/dev/null; then
+  echo "Webhook test failed, so no monitor was created." >&2
+  exit 1
+fi
 
 curl -fsS -X POST "$BASE_URL/monitors/keywords" \
   -H "x-api-key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"query":"\"airflow\" OR \"dbt\"","name":"Data engineering mentions","eventTypes":["tweet.new"]}' \
   | jq '{id, query, isActive}'
-
-curl -fsS -X POST "$BASE_URL/webhooks/$WEBHOOK_ID/test" \
-  -H "x-api-key: $API_KEY" \
-  -H "Accept: application/json" | jq '{success, statusCode}'
 ```
 
+The script exits non-zero if `secret` is missing, `null`, or blank, or if `success` is not `true`.
 Store `X_TWITTER_SCRAPER_API_KEY` and the webhook secret in Airflow Connections or your cloud secret backend.
 Never log either credential inside Airflow task logs or XCom payloads.
 
@@ -123,29 +135,51 @@ Never log either credential inside Airflow task logs or XCom payloads.
 
 ## Airflow extraction and search tasks in Python
 
-Keep each Airflow task callable as a pure Python function so unit tests and CI sandboxes execute the same code path as scheduled DAG runs.
+Save this module as `xquik_airflow_runner.py` on your Airflow `PYTHONPATH`.
+That keeps DAG tasks and unit tests on the same code path.
 Parse `creditInfo["balance"]` with `int()`, estimate the extraction at 0 credits, poll `waitUrl` sleeping `pollAfterMs`, and download the JSON export at 0 credits.
 
 {"\n"}
 
 For incremental search backfills, keep `q` and `limit` identical across pages.
 Continue paginating when `tweets` is empty if `has_next_page` is `True` and `next_cursor` is non-empty.
-Persist a dynamic UUID v4 `Idempotency-Key` before calling `POST /api/v1/x/tweets`, then poll `statusUrl` until `terminal` is `True`.
+Generate the UUID v4 `Idempotency-Key` in an upstream task or durable key file, then pass it into each extraction or write call.
+Delete local key files after terminal completion.
 
-```python Airflow TaskFlow extraction and search pipeline
+```python Save as xquik_airflow_runner.py
 import hashlib
 import hmac
-import json
 import os
 import sqlite3
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlparse
 
 import requests
 
 FIVE_MINUTES_MS = 5 * 60 * 1000
+
+
+def load_or_create_idempotency_key(key_path: str) -> str:
+    if os.path.exists(key_path):
+        with open(key_path, "r", encoding="utf-8") as fh:
+            saved = fh.read().strip()
+        if saved:
+            return saved
+    key = str(uuid.uuid4())
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(f"{key}\n")
+    os.chmod(key_path, 0o600)
+    return key
+
+
+def retire_idempotency_key(key_path: str) -> None:
+    try:
+        os.unlink(key_path)
+    except FileNotFoundError:
+        pass
 
 
 class AccountRequiredError(RuntimeError):
@@ -200,7 +234,9 @@ class XquikAirflowRunner:
                 time.sleep(min(delay, 5.0))
                 continue
             payload = resp.json() if resp.content else {}
-            if resp.status_code == 424 and payload.get("error") == "account_required":
+            if (resp.status_code == 404 and payload.get("error") == "account_not_found") or (
+                resp.status_code == 424 and payload.get("error") == "account_required"
+            ):
                 raise AccountRequiredError("Connect an X account via POST /api/v1/x/account-connection-links.")
             if not resp.ok:
                 raise RuntimeError(f"Xquik HTTP {resp.status_code}: {resp.text}")
@@ -218,8 +254,11 @@ class XquikAirflowRunner:
         self,
         search_query: str,
         results_limit: int,
-        persist_job_key: Callable[[str], None],
+        idempotency_key: str,
     ) -> list[dict[str, Any]]:
+        job_key = idempotency_key.strip()
+        if not job_key:
+            raise ValueError("Pass a persisted UUID v4 Idempotency-Key into task_extract_tweets_json.")
         estimate = self._request_json(
             "POST",
             "/extractions/estimate",
@@ -232,8 +271,6 @@ class XquikAirflowRunner:
         if not estimate.get("allowed"):
             raise RuntimeError(f"Extraction requires {estimate.get('creditsRequired')} credits.")
 
-        job_key = str(uuid.uuid4())
-        persist_job_key(job_key)
         created = self._request_json(
             "POST",
             "/extractions",
@@ -305,14 +342,15 @@ class XquikAirflowRunner:
         self,
         account: str,
         text: str,
-        persist_write_key: Callable[[str], None],
+        idempotency_key: str,
     ) -> dict[str, Any]:
-        idempotency_key = str(uuid.uuid4())
-        persist_write_key(idempotency_key)
+        key = idempotency_key.strip()
+        if not key:
+            raise ValueError("Pass a persisted UUID v4 Idempotency-Key into task_publish_digest.")
         action = self._request_json(
             "POST",
             "/x/tweets",
-            headers={"Idempotency-Key": idempotency_key},
+            headers={"Idempotency-Key": key},
             json_body={"account": account, "text": text},
         )
         while not action.get("terminal"):
@@ -371,7 +409,19 @@ def load_raw_bronze_rows(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -
     inserted = 0
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     for row in rows:
+        tweet_id = str(row.get("tweetId") or row.get("id") or "").strip()
+        if not tweet_id:
+            continue
         author = row.get("author") or {}
+        author_id = str(row.get("xUserId") or author.get("id") or row.get("authorId") or "")
+        author_username = str(
+            row.get("xUsername") or author.get("username") or row.get("authorUsername") or ""
+        )
+        raw_text = row.get("tweetText") if row.get("tweetText") is not None else row.get("text")
+        tweet_text = str(raw_text or "")
+        raw_likes = row.get("likeCount")
+        like_count = int(raw_likes) if raw_likes not in (None, "") else 0
+        created_at = str(row.get("tweetCreatedAt") or row.get("createdAt") or now_iso)
         cur = conn.execute(
             """
             INSERT OR REPLACE INTO raw_x_tweets
@@ -379,12 +429,12 @@ def load_raw_bronze_rows(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                str(row["id"]),
-                str(author.get("id") or row.get("authorId") or ""),
-                str(author.get("username") or row.get("authorUsername") or ""),
-                str(row.get("text") or ""),
-                int(row.get("likeCount") or 0),
-                str(row.get("createdAt") or now_iso),
+                tweet_id,
+                author_id,
+                author_username,
+                tweet_text,
+                like_count,
+                created_at,
                 now_iso,
             ),
         )
@@ -393,7 +443,65 @@ def load_raw_bronze_rows(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -
     return inserted
 ```
 
-Wrap `XquikAirflowRunner` methods inside `@task` functions in your DAG file, then trigger `dbt build` after `load_raw_bronze_rows` completes.
+Create the UUID v4 `Idempotency-Key` in its own upstream Airflow task.
+XCom persists that key across retries of the extraction task.
+Each new scheduled DAG run generates a fresh key, while retries of a failed extraction attempt reuse the same key without spending credits twice.
+
+```python Save as dags/xquik_warehouse_dag.py
+from datetime import datetime, timedelta
+import os
+import sqlite3
+import uuid
+
+from airflow.decorators import dag, task
+from airflow.operators.bash import BashOperator
+
+from xquik_airflow_runner import XquikAirflowRunner, load_raw_bronze_rows
+
+
+@dag(
+    dag_id="xquik_tweets_warehouse",
+    start_date=datetime(2026, 12, 1),
+    schedule="@daily",
+    catchup=False,
+    default_args={"retries": 2, "retry_delay": timedelta(minutes=1)},
+)
+def xquik_tweets_warehouse() -> None:
+    @task
+    def check_credits() -> int:
+        return XquikAirflowRunner().task_check_credits(1000)
+
+    @task
+    def prepare_extraction_key() -> str:
+        return str(uuid.uuid4())
+
+    @task
+    def extract_tweets(job_key: str) -> list[dict]:
+        return XquikAirflowRunner().task_extract_tweets_json('"airflow" OR "dbt"', 500, job_key)
+
+    @task
+    def load_bronze(rows: list[dict]) -> int:
+        db_path = os.environ.get("XQUIK_BRONZE_DB", "./xquik_bronze.sqlite3")
+        with sqlite3.connect(db_path) as conn:
+            return load_raw_bronze_rows(conn, rows)
+
+    build_models = BashOperator(
+        task_id="dbt_build",
+        bash_command="dbt build --select stg_x_tweets+",
+    )
+
+    credits_ok = check_credits()
+    job_key = prepare_extraction_key()
+    credits_ok >> job_key
+    extracted = extract_tweets(job_key)
+    loaded = load_bronze(extracted)
+    loaded >> build_models
+
+
+xquik_tweets_warehouse()
+```
+
+Run `dbt build --select stg_x_tweets+` right after `load_bronze` commits new rows to your warehouse.
 
 </section>
 
@@ -401,12 +509,12 @@ Wrap `XquikAirflowRunner` methods inside `@task` functions in your DAG file, the
 
 ## Model staged tweets and run dbt schema tests
 
-Structure your dbt project in two layers so raw snapshots remain replayable while gold marts expose deduplicated engagement rollups.
-Validate `tweet_id` uniqueness, non-null keys, and non-negative metrics with dbt generic tests on every scheduled build.
+Structure your dbt project in two layers linked with `source()` and `ref()` so `dbt build --select stg_x_tweets+` builds both the staging view and the mart.
+Validate `tweet_id` uniqueness, non-null keys, and non-negative `like_count` metrics with schema and singular tests on every build.
 
 <CodeGroup>
 
-```sql Staging model stg_x_tweets.sql
+```sql Staging model models/stg_x_tweets.sql
 WITH ranked AS (
   SELECT
     tweet_id,
@@ -420,7 +528,7 @@ WITH ranked AS (
       PARTITION BY tweet_id
       ORDER BY ingested_at DESC
     ) AS row_num
-  FROM raw_x_tweets
+  FROM {{ source('xquik_raw', 'raw_x_tweets') }}
   WHERE tweet_id IS NOT NULL
 )
 SELECT
@@ -435,20 +543,26 @@ FROM ranked
 WHERE row_num = 1
 ```
 
-```sql Mart model mart_author_daily_engagement.sql
+```sql Mart model models/mart_author_daily_engagement.sql
 SELECT
   SUBSTR(created_at, 1, 10) AS post_date,
   author_username,
   COUNT(*) AS tweet_count,
   SUM(like_count) AS total_likes,
   ROUND(AVG(like_count), 2) AS avg_likes
-FROM stg_x_tweets
+FROM {{ ref('stg_x_tweets') }}
 GROUP BY 1, 2
 ORDER BY total_likes DESC, author_username ASC
 ```
 
 ```yaml Schema tests models/schema.yml
 version: 2
+
+sources:
+  - name: xquik_raw
+    schema: main
+    tables:
+      - name: raw_x_tweets
 
 models:
   - name: stg_x_tweets
@@ -478,6 +592,14 @@ models:
           - not_null
 ```
 
+```sql Singular test tests/assert_non_negative_metrics.sql
+SELECT
+  tweet_id,
+  like_count
+FROM {{ ref('stg_x_tweets') }}
+WHERE like_count < 0
+```
+
 </CodeGroup>
 
 Run `dbt build --select stg_x_tweets+` inside an Airflow `BashOperator` right after your extraction loader commits new rows.
@@ -499,7 +621,7 @@ See [extraction workflow](/guides/extraction-workflow) and [ClickHouse and BigQu
 {"\n"}
 
 Handle HTTP `402` by pausing the DAG until an operator tops up credits.
-Handle HTTP `424` with `account_required` by directing the operator to create a connection link via `POST /api/v1/x/account-connection-links`.
+Handle HTTP `404` (`account_not_found`) on write calls or `424` (`account_required`) by creating a connection link via `POST /api/v1/x/account-connection-links`.
 See [error handling and idempotency](/guides/twitter-api-error-handling-idempotency) for complete retry rules.
 
 </section>

@@ -79,7 +79,8 @@ Monitors, webhooks, extractions, and write actions require an Xquik account API 
 ## Provision credentials and save the webhook secret
 
 Store the API key in your backend environment and keep the one-time webhook signing secret in a mode `0600` file or secret manager.
-Save the returned `secret` before calling `POST /api/v1/webhooks/{id}/test` so your receiver can verify the first signed probe.
+Calling `GET /api/v1/account` requires a `full` scope API key, while a key with only the `monitors` scope receives HTTP `403`.
+Create the webhook first, verify a non-blank `secret`, and pass `POST /api/v1/webhooks/{id}/test` before creating any paid monitor.
 
 ```bash Provision monitor and webhook with cURL
 set -euo pipefail
@@ -98,25 +99,35 @@ WEBHOOK_JSON=$(curl -fsS -X POST "$BASE_URL/webhooks" \
   -H "Content-Type: application/json" \
   -d "{\"url\":\"$WEBHOOK_URL\",\"eventTypes\":[\"tweet.new\"]}")
 
-WEBHOOK_ID=$(printf '%s' "$WEBHOOK_JSON" | jq -r '.id')
-WEBHOOK_SECRET=$(printf '%s' "$WEBHOOK_JSON" | jq -r '.secret')
+WEBHOOK_ID=$(printf '%s' "$WEBHOOK_JSON" | jq -r 'if (.id | type) == "string" then .id else "" end')
+WEBHOOK_SECRET=$(printf '%s' "$WEBHOOK_JSON" | jq -r 'if (.secret | type) == "string" then .secret else "" end')
+
+if [ -z "${WEBHOOK_ID//[[:space:]]/}" ] || [ -z "${WEBHOOK_SECRET//[[:space:]]/}" ]; then
+  echo "Webhook creation did not return a valid id and non-blank secret." >&2
+  exit 1
+fi
 
 umask 077
 printf '%s' "$WEBHOOK_SECRET" > "$SECRET_FILE"
 chmod 600 "$SECRET_FILE"
+
+TEST_JSON=$(curl -fsS -X POST "$BASE_URL/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $API_KEY" \
+  -H "Accept: application/json")
+printf '%s' "$TEST_JSON" | jq '{success, statusCode}'
+if ! printf '%s' "$TEST_JSON" | jq -e '.success == true' >/dev/null; then
+  echo "Webhook test failed, so no monitor was created." >&2
+  exit 1
+fi
 
 curl -fsS -X POST "$BASE_URL/monitors/keywords" \
   -H "x-api-key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"query":"\"nestjs\" OR \"fastify\"","name":"Node framework mentions","eventTypes":["tweet.new"]}' \
   | jq '{id, query, isActive}'
-
-curl -fsS -X POST "$BASE_URL/webhooks/$WEBHOOK_ID/test" \
-  -H "x-api-key: $API_KEY" \
-  -H "Accept: application/json" | jq '{success, statusCode}'
 ```
 
-The script sets `umask 077` and applies `chmod 600` before testing the webhook destination.
+The script fails closed if `secret` is missing, `null`, or blank, or if the signed test probe returns `success: false`.
 Never print the plaintext `secret` to standard output, CI logs, or error trackers.
 
 </section>
@@ -125,17 +136,33 @@ Never print the plaintext `secret` to standard output, CI logs, or error tracker
 
 ## Share one typed TypeScript client across frameworks
 
-NestJS, Fastify, and Hono can share the same framework-neutral HTTP client module.
+Save this framework-neutral HTTP client module as `xquik-service.ts` so the Fastify and Hono imports resolve directly.
 Parse `creditInfo.balance` as a `BigInt` string so balances above `Number.MAX_SAFE_INTEGER` keep full precision.
 
 {"\n"}
 
 Keep `q` and `limit` unchanged on every page request during tweet search.
 Continue paginating even when `tweets` is empty if `has_next_page` is `true` and `next_cursor` is non-empty.
-Persist a dynamic UUID v4 `Idempotency-Key` before sending any write call, then poll `statusUrl` sleeping `pollAfterMs` until `terminal` becomes `true`.
+Persist a UUID v4 `Idempotency-Key` before the first request, pass that saved key into extractions or writes, and delete it after terminal completion.
 
-```ts Shared Xquik TypeScript client
+```ts Save as xquik-service.ts
 import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+export function loadOrCreateIdempotencyKey(keyPath: string): string {
+  if (existsSync(keyPath)) {
+    const saved = readFileSync(keyPath, "utf8").trim();
+    if (saved) return saved;
+  }
+  const key = randomUUID();
+  writeFileSync(keyPath, `${key}\n`, { mode: 0o600 });
+  chmodSync(keyPath, 0o600);
+  return key;
+}
+
+export function retireIdempotencyKey(keyPath: string): void {
+  rmSync(keyPath, { force: true });
+}
 
 export interface AccountResponse {
   plan: "active" | "inactive";
@@ -202,6 +229,13 @@ export class AccountRequiredError extends Error {
   }
 }
 
+export class TerminalExtractionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TerminalExtractionError";
+  }
+}
+
 export class XquikClient {
   private readonly origin: string;
   private readonly basePath: string;
@@ -260,7 +294,10 @@ export class XquikClient {
       const raw = await response.text();
       const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
 
-      if (response.status === 424 && parsed.error === "account_required") {
+      if (
+        (response.status === 404 && parsed.error === "account_not_found") ||
+        (response.status === 424 && parsed.error === "account_required")
+      ) {
         throw new AccountRequiredError(
           "Connect an X account via POST /api/v1/x/account-connection-links.",
         );
@@ -313,7 +350,15 @@ export class XquikClient {
     return collected;
   }
 
-  async runSearchExtractionCsv(searchQuery: string, resultsLimit: number): Promise<string> {
+  async runSearchExtractionCsv(
+    searchQuery: string,
+    resultsLimit: number,
+    idempotencyKey: string,
+  ): Promise<string> {
+    const key = idempotencyKey.trim();
+    if (!key) {
+      throw new Error("Pass a saved UUID v4 Idempotency-Key before creating an extraction.");
+    }
     const { data: estimate } = await this.requestJson<{
       allowed: boolean;
       creditsRequired: number;
@@ -330,12 +375,11 @@ export class XquikClient {
       throw new Error(`Extraction requires ${estimate.creditsRequired} credits.`);
     }
 
-    const idempotencyKey = randomUUID();
     const { data: created } = await this.requestJson<ExtractionAccepted>("/extractions", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Idempotency-Key": idempotencyKey,
+        "Idempotency-Key": key,
       },
       body: JSON.stringify({
         toolType: "tweet_search_extractor",
@@ -355,7 +399,9 @@ export class XquikClient {
         break;
       }
       if (snapshot.job.status === "failed" || snapshot.job.status === "canceled") {
-        throw new Error(`Extraction ${snapshot.job.id} ended with status ${snapshot.job.status}.`);
+        throw new TerminalExtractionError(
+          `Extraction ${snapshot.job.id} ended with status ${snapshot.job.status}.`,
+        );
       }
       nextWaitUrl = snapshot.waitUrl;
       pollAfterMs = snapshot.pollAfterMs;
@@ -377,16 +423,18 @@ export class XquikClient {
   async publishTweet(
     account: string,
     text: string,
-    persistIntentKey: (key: string) => Promise<void>,
+    idempotencyKey: string,
   ): Promise<WriteActionResponse> {
-    const idempotencyKey = randomUUID();
-    await persistIntentKey(idempotencyKey);
+    const key = idempotencyKey.trim();
+    if (!key) {
+      throw new Error("Pass a saved UUID v4 Idempotency-Key before publishing a tweet.");
+    }
 
     let { data: action } = await this.requestJson<WriteActionResponse>("/x/tweets", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Idempotency-Key": idempotencyKey,
+        "Idempotency-Key": key,
       },
       body: JSON.stringify({ account, text }),
     });
@@ -401,9 +449,50 @@ export class XquikClient {
     return action;
   }
 }
+
+export async function runPersistedExtractionCsv(
+  client: XquikClient,
+  searchQuery: string,
+  resultsLimit: number,
+  keyPath: string,
+): Promise<string> {
+  const key = loadOrCreateIdempotencyKey(keyPath);
+  try {
+    const csv = await client.runSearchExtractionCsv(searchQuery, resultsLimit, key);
+    retireIdempotencyKey(keyPath);
+    return csv;
+  } catch (error) {
+    if (error instanceof TerminalExtractionError) {
+      retireIdempotencyKey(keyPath);
+    }
+    throw error;
+  }
+}
+
+export async function publishPersistedTweet(
+  client: XquikClient,
+  account: string,
+  text: string,
+  keyPath: string,
+): Promise<WriteActionResponse> {
+  const key = loadOrCreateIdempotencyKey(keyPath);
+  try {
+    const action = await client.publishTweet(account, text, key);
+    if (action.terminal) {
+      retireIdempotencyKey(keyPath);
+    }
+    return action;
+  } catch (error) {
+    if (error instanceof AccountRequiredError) {
+      retireIdempotencyKey(keyPath);
+    }
+    throw error;
+  }
+}
 ```
 
-When a route returns `424` with `account_required`, `XquikClient` throws `AccountRequiredError` so your controller can call `POST /api/v1/x/account-connection-links` and redirect the user.
+When `POST /api/v1/x/tweets` returns `404` (`account_not_found`) or another route returns `424` (`account_required`), `XquikClient` throws `AccountRequiredError`.
+Catch that error, call `POST /api/v1/x/account-connection-links`, and open the connect URL in a new tab.
 See [error handling and idempotency](/guides/twitter-api-error-handling-idempotency) for every status branch.
 
 </section>
@@ -413,7 +502,8 @@ See [error handling and idempotency](/guides/twitter-api-error-handling-idempote
 ## NestJS signed webhooks with `rawBody`
 
 NestJS parses JSON bodies before controller methods run unless you pass `rawBody: true` to `NestFactory.create`.
-Enable `rawBody: true`, read `request.rawBody`, reject empty secrets explicitly, verify HMAC-SHA256 before claiming the nonce, and return `200` on `webhook.test`.
+Enable `rawBody: true`, read `request.rawBody`, reject empty secrets explicitly, verify HMAC-SHA256 before claiming the nonce, and return `202` on `webhook.test`.
+Xquik accepts any `2xx` status code for test and live webhook deliveries.
 
 ```ts NestJS webhook controller
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -787,9 +877,9 @@ Send `Idempotency-Key` on X write routes and optional extraction jobs, never on 
 Without an explicit empty-secret guard, an HMAC helper may compute a valid digest using an empty key.
 Reject empty or whitespace secrets before computing HMAC-SHA256.
 
-### How do I handle HTTP `424` with `account_required` in my backend?
+### How do I handle a missing connected X account in my backend?
 
-HTTP `424` with `account_required` means the requested route requires a connected X account before retrying.
+`POST /api/v1/x/tweets` returns HTTP `404` with `account_not_found` when the named X account is not connected, and other routes may return HTTP `424` with `account_required`.
 Generate a hosted connect URL with `POST /api/v1/x/account-connection-links` and open it in a new tab.
 
 ### Does Xquik offer a free tier for local NestJS, Fastify, or Hono testing?
