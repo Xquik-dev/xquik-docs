@@ -285,6 +285,7 @@ Never retry `400`, `401`, `402 insufficient_credits`, `403 api_key_budget_reache
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import random
 import time
@@ -320,7 +321,7 @@ celery_app.conf.update(
             "task": "tasks.collect_keyword_search",
             "schedule": crontab(minute="*/15"),
             "args": ("python-x-api", '("twitter api" OR "x api") python -is:retweet'),
-            "kwargs": {"page_limit": 100, "max_pages": 5},
+            "kwargs": {"lookback_seconds": 900, "page_limit": 100, "max_pages": 5},
         },
     },
 )
@@ -368,6 +369,10 @@ def request_xquik_json(
     return response.json()
 
 
+def format_utc_iso(ts: int) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def max_tweet_id(current: str, tweets: list[dict[str, Any]]) -> str:
     best = int(current) if current.isdigit() else 0
     for tweet in tweets:
@@ -388,7 +393,7 @@ def collect_mentions_window(
 ) -> dict[str, Any]:
     job_key = f"mentions:{username.lower()}"
     checkpoint = store.get_checkpoint(job_key)
-    resuming = bool(checkpoint["pending_cursor"]) and checkpoint["active_until_ts"] > 0
+    resuming = checkpoint["active_until_ts"] > 0
     if resuming:
         since_ts = checkpoint["active_since_ts"]
         until_ts = checkpoint["active_until_ts"]
@@ -423,6 +428,7 @@ def collect_mentions_window(
             page = request_xquik_json(client, f"/x/users/{username}/mentions", params, api_key)
         except CursorGoneError:
             cursor = ""
+            seen_cursors.clear()
             store.save_page_and_checkpoint(
                 job_key=job_key,
                 source_kind="mentions",
@@ -484,21 +490,36 @@ def collect_keyword_window(
     store: CollectorStore,
     client: httpx.Client,
     api_key: str,
+    now_ts: int | None = None,
+    lookback_seconds: int = 900,
     page_limit: int = 100,
     max_pages: int = 5,
 ) -> dict[str, Any]:
     job_key = f"keyword:{job_name}"
     checkpoint = store.get_checkpoint(job_key)
-    resuming = bool(checkpoint["pending_cursor"])
+    run_ts = int(time.time()) if now_ts is None else now_ts
+    resuming = (
+        bool(checkpoint["pending_cursor"])
+        or checkpoint["active_since_ts"] > 0
+        or bool(checkpoint["active_since_id"])
+    )
     if resuming:
         since_id = checkpoint["active_since_id"]
+        since_ts = checkpoint["active_since_ts"]
         pending_newest_id = checkpoint["pending_newest_id"] or checkpoint["last_tweet_id"]
         cursor = checkpoint["pending_cursor"]
     else:
         since_id = checkpoint["last_tweet_id"]
+        if since_id:
+            since_ts = 0
+        elif checkpoint["last_until_ts"] > 0:
+            since_ts = max(0, checkpoint["last_until_ts"] - 60)
+        else:
+            since_ts = max(0, run_ts - lookback_seconds)
         pending_newest_id = checkpoint["last_tweet_id"]
         cursor = ""
 
+    committed_until_ts = checkpoint["last_until_ts"]
     committed_tweet_id = checkpoint["last_tweet_id"]
     seen_cursors: set[str] = set()
     saved_total = 0
@@ -512,6 +533,8 @@ def collect_keyword_window(
         }
         if since_id:
             params["sinceId"] = since_id
+        elif since_ts > 0:
+            params["sinceTime"] = format_utc_iso(since_ts)
         if cursor:
             params["cursor"] = cursor
 
@@ -519,14 +542,16 @@ def collect_keyword_window(
             page = request_xquik_json(client, "/x/tweets/search", params, api_key)
         except CursorGoneError:
             cursor = ""
+            seen_cursors.clear()
             store.save_page_and_checkpoint(
                 job_key=job_key,
                 source_kind="keyword",
                 source_key=query,
                 tweets=[],
-                last_until_ts=checkpoint["last_until_ts"],
+                last_until_ts=committed_until_ts,
                 last_tweet_id=committed_tweet_id,
                 pending_cursor="",
+                active_since_ts=since_ts,
                 active_since_id=since_id,
                 pending_newest_id=pending_newest_id,
             )
@@ -549,9 +574,10 @@ def collect_keyword_window(
                 source_kind="keyword",
                 source_key=query,
                 tweets=tweets,
-                last_until_ts=checkpoint["last_until_ts"],
+                last_until_ts=committed_until_ts,
                 last_tweet_id=committed_tweet_id,
                 pending_cursor=next_cursor,
+                active_since_ts=since_ts,
                 active_since_id=since_id,
                 pending_newest_id=pending_newest_id,
             )
@@ -562,7 +588,7 @@ def collect_keyword_window(
                 source_kind="keyword",
                 source_key=query,
                 tweets=tweets,
-                last_until_ts=int(time.time()),
+                last_until_ts=run_ts,
                 last_tweet_id=pending_newest_id,
                 pending_cursor="",
             )
@@ -607,6 +633,7 @@ def collect_keyword_search(
     self: Any,
     job_name: str,
     query: str,
+    lookback_seconds: int = 900,
     page_limit: int = 100,
     max_pages: int = 5,
 ) -> dict[str, Any]:
@@ -620,6 +647,7 @@ def collect_keyword_search(
                 store=store,
                 client=client,
                 api_key=api_key,
+                lookback_seconds=lookback_seconds,
                 page_limit=page_limit,
                 max_pages=max_pages,
             )
@@ -650,6 +678,7 @@ Estimate spend first via `POST /api/v1/extractions/estimate` at 0 credits, poll 
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import time
 import uuid
@@ -659,16 +688,20 @@ import httpx
 BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1").rstrip("/")
 
 
-def load_or_create_idempotency_key(key_file: Path) -> str:
-    if key_file.exists():
-        saved = key_file.read_text(encoding="utf-8").strip()
-        if saved:
-            return saved
-    generated = str(uuid.uuid4())
+def load_saved_idempotency_key(key_file: Path) -> str | None:
+    if not key_file.exists():
+        return None
+    saved = key_file.read_text(encoding="utf-8").strip()
+    return saved or None
+
+
+def save_idempotency_key(key_file: Path, value: str) -> None:
     tmp_file = key_file.with_suffix(".tmp")
-    tmp_file.write_text(f"{generated}\n", encoding="utf-8")
+    fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{value}\n")
+    os.chmod(tmp_file, 0o600)
     os.replace(tmp_file, key_file)
-    return generated
 
 
 def backfill_mentions_csv(
@@ -686,13 +719,16 @@ def backfill_mentions_csv(
         "resultsLimit": results_limit,
     }
 
-    est_resp = client.post(f"{BASE_URL}/extractions/estimate", headers=headers, json=body)
-    est_resp.raise_for_status()
-    estimate = est_resp.json()
-    if not estimate.get("allowed"):
-        raise RuntimeError("Insufficient credits for requested mention backfill.")
+    idem_key = load_saved_idempotency_key(key_file)
+    if idem_key is None:
+        est_resp = client.post(f"{BASE_URL}/extractions/estimate", headers=headers, json=body)
+        est_resp.raise_for_status()
+        estimate = est_resp.json()
+        if not estimate.get("allowed"):
+            raise RuntimeError("Insufficient credits for requested mention backfill.")
+        idem_key = str(uuid.uuid4())
+        save_idempotency_key(key_file, idem_key)
 
-    idem_key = load_or_create_idempotency_key(key_file)
     run_resp = client.post(
         f"{BASE_URL}/extractions",
         headers={**headers, "Idempotency-Key": idem_key},
@@ -712,6 +748,7 @@ def backfill_mentions_csv(
         if status == "completed":
             break
         if status in ("failed", "canceled"):
+            key_file.unlink(missing_ok=True)
             raise RuntimeError(f"Extraction {job_id} ended with status {status}.")
         time.sleep(2.0)
 
@@ -722,10 +759,12 @@ def backfill_mentions_csv(
     )
     export_resp.raise_for_status()
     out_csv.write_bytes(export_resp.content)
+    key_file.unlink(missing_ok=True)
     return {"jobId": job_id, "outputFile": str(out_csv)}
 ```
 
-Reusing the saved UUID v4 `Idempotency-Key` ensures Celery worker restarts replay the original extraction instead of billing a second job.
+When a saved UUID v4 `Idempotency-Key` exists, the backfill skips a repeat estimate and resumes the already-paid job.
+Delete the key file after saving the CSV or on `failed` or `canceled` status so later backfills start fresh.
 Read [Extraction workflow](/guides/extraction-workflow) for all 24 extraction tool types and export filters.
 
 </section>
