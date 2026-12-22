@@ -513,6 +513,7 @@ curl -fsS -X POST "$XQUIK_BASE_URL/monitors" \
 For internal dashboards that cannot expose a public HTTPS webhook, read `GET /api/v1/events/stream` from Nitro with `Last-Event-ID` and `lookBack=true` at 0 extra credits.
 Do not attach a 60-second `AbortSignal.timeout` to the stream, because Xquik holds connections open for up to 30 minutes.
 Reconnect automatically with `Last-Event-ID` and return collected events plus the latest ID cleanly if the caller aborts.
+Seed `seen` with the starting ID and skip IDs already stored when reconnecting with `lookBack=true`.
 
 ```ts server/api/x/stream.get.ts
 import { defineEventHandler, getHeader, getQuery } from "h3";
@@ -526,6 +527,9 @@ export interface StreamEventItem {
 
 const isAbort = (err: unknown, s?: AbortSignal) =>
   Boolean(s?.aborted) || (err instanceof Error && err.name === "AbortError");
+const isNewerEventId = (candidate: string, current: string) =>
+  !current ||
+  (/^\d+$/.test(candidate) && /^\d+$/.test(current) ? BigInt(candidate) > BigInt(current) : true);
 const waitAbortable = (ms: number, s?: AbortSignal) =>
   s?.aborted
     ? Promise.resolve()
@@ -549,7 +553,7 @@ export async function readNitroMonitorEvents(
 ): Promise<{ events: StreamEventItem[]; lastEventId: string }> {
   const { signal, maxReconnects = 5, initialBackoffMs = 1000 } = options;
   const client = createNitroXquikClient(config);
-  const seen = new Set<string>(),
+  const seen = new Set<string>(lastEventId ? [lastEventId] : []),
     events: StreamEventItem[] = [];
   let currentId = lastEventId,
     reconnects = 0,
@@ -592,11 +596,17 @@ export async function readNitroMonitorEvents(
     backoffMs = initialBackoffMs;
     const reader = res.body.getReader(),
       decoder = new TextDecoder();
-    let buffer = "";
+    let buffer = "",
+      receivedData = false;
     try {
       while (events.length < limit && !signal?.aborted) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (value && value.length > 0) {
+          receivedData = true;
+          reconnects = 0;
+          backoffMs = initialBackoffMs;
+        }
         buffer += decoder.decode(value, { stream: true }).replaceAll("\r\n", "\n");
         const frames = buffer.split("\n\n");
         buffer = frames.pop() ?? "";
@@ -617,7 +627,7 @@ export async function readNitroMonitorEvents(
           if (id && seen.has(id)) continue;
           if (id) {
             seen.add(id);
-            currentId = id;
+            if (isNewerEventId(id, currentId)) currentId = id;
           }
           events.push(item);
           if (events.length >= limit) {
@@ -627,10 +637,16 @@ export async function readNitroMonitorEvents(
         }
       }
     } catch (err) {
+      receivedData = false;
       if (isAbort(err, signal)) break;
       if (reconnects >= maxReconnects) throw err;
     }
-    if (events.length >= limit || signal?.aborted || reconnects >= maxReconnects) break;
+    if (events.length >= limit || signal?.aborted) break;
+    if (receivedData) {
+      await waitAbortable(initialBackoffMs, signal);
+      continue;
+    }
+    if (reconnects >= maxReconnects) break;
     await pauseRetry();
   }
   return { events, lastEventId: currentId };

@@ -646,6 +646,7 @@ curl -fsS -X POST "$XQUIK_BASE_URL/monitors" \
 If your Deno 2 collector runs behind a firewall without an inbound HTTPS URL, stream stored monitor events over `GET /api/v1/events/stream` at 0 extra credits.
 Do not attach a short `AbortSignal.timeout` to the stream, because Xquik holds connections open for up to 30 minutes.
 Reconnect automatically with `Last-Event-ID` and `lookBack=true`, and pass an optional `AbortSignal` to stop cleanly without losing the saved event ID.
+Seed `seenIds` with the starting ID and skip any ID already processed, because `lookBack=true` can replay recent events.
 
 ```ts src/sse_collector.ts
 import { getApiKey, getBaseUrl } from "./xquik_client.ts";
@@ -668,6 +669,10 @@ const isAbortError = (err: unknown, s?: AbortSignal) =>
   Boolean(s?.aborted) ||
   (err instanceof Error && err.name === "AbortError") ||
   (err instanceof DOMException && err.name === "AbortError");
+
+const isNewerEventId = (candidate: string, current: string) =>
+  !current ||
+  (/^\d+$/.test(candidate) && /^\d+$/.test(current) ? BigInt(candidate) > BigInt(current) : true);
 
 const sleepWithAbort = (ms: number, s?: AbortSignal) =>
   s?.aborted
@@ -695,7 +700,7 @@ export async function consumeMonitorStream(
     processed = 0,
     reconnects = 0,
     backoffMs = initialBackoffMs;
-  const seenIds = new Set<string>();
+  const seenIds = new Set<string>(initialLastEventId ? [initialLastEventId] : []);
   const pauseRetry = async (delay = backoffMs) => {
     reconnects += 1;
     await sleepWithAbort(delay, signal);
@@ -734,11 +739,17 @@ export async function consumeMonitorStream(
     backoffMs = initialBackoffMs;
     const reader = res.body.getReader(),
       decoder = new TextDecoder();
-    let buffer = "";
+    let buffer = "",
+      receivedData = false;
     try {
       while (processed < maxEvents && !signal?.aborted) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (value && value.length > 0) {
+          receivedData = true;
+          reconnects = 0;
+          backoffMs = initialBackoffMs;
+        }
         buffer += decoder.decode(value, { stream: true }).replaceAll("\r\n", "\n");
         const frames = buffer.split("\n\n");
         buffer = frames.pop() ?? "";
@@ -759,7 +770,7 @@ export async function consumeMonitorStream(
           if (eventId && seenIds.has(eventId)) continue;
           if (eventId) {
             seenIds.add(eventId);
-            lastEventId = eventId;
+            if (isNewerEventId(eventId, lastEventId)) lastEventId = eventId;
           }
           onEvent(parsed);
           processed += 1;
@@ -770,10 +781,16 @@ export async function consumeMonitorStream(
         }
       }
     } catch (err) {
+      receivedData = false;
       if (isAbortError(err, signal)) break;
       if (reconnects >= maxReconnects) throw err;
     }
-    if (processed >= maxEvents || signal?.aborted || reconnects >= maxReconnects) break;
+    if (processed >= maxEvents || signal?.aborted) break;
+    if (receivedData) {
+      await sleepWithAbort(initialBackoffMs, signal);
+      continue;
+    }
+    if (reconnects >= maxReconnects) break;
     await pauseRetry();
   }
   return lastEventId;
