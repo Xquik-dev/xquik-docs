@@ -72,9 +72,10 @@ client := xtwitterscraper.NewClient(
 Prepaid guest wallets cover `GET /api/v1/x/tweets/search`, user timelines, followers, replies, and eligible paid-read routes without an Xquik account. After the user confirms USD 10 to USD 250, create one with a unique UUID v4 `Idempotency-Key`. Never create a checkout automatically after `401` or `402`.
 
 ```bash
-curl -sS -X POST "https://xquik.com/api/v1/guest-wallets" \
+idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+curl -fsS -X POST "https://xquik.com/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Idempotency-Key: $idempotency_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}' > guest-wallet.json
 ```
 
@@ -184,10 +185,12 @@ Every method below calls a documented Xquik REST endpoint under `https://xquik.c
 | Inspect delivery log    | `client.Webhooks.ListDeliveries` | `GET /webhooks/{id}/deliveries` | 0 credits                   |
 | Resume paused webhook   | `client.Webhooks.Resume`         | `POST /webhooks/{id}/resume`    | 0 credits                   |
 | Post tweet or reply     | `client.X.Tweets.New`            | `POST /x/tweets`                | 30 credits text-only        |
+| Poll write action       | `client.X.WriteActions.Get`      | `GET /x/write-actions/{id}`     | 0 credits                   |
 | Undo a repost           | `client.X.Tweets.Retweet.Delete` | `DELETE /x/tweets/{id}/retweet` | 10 credits per call         |
 | Upload DM media         | `client.X.Media.Upload`          | `POST /x/media`                 | 10 credits per call         |
 | Send direct message     | `client.X.Dm.Send`               | `POST /x/dm/{userId}`           | 10 credits per call         |
 | Check account & balance | `client.Account.Get`             | `GET /account`                  | 0 credits                   |
+| File support ticket     | `client.Support.Tickets.New`     | `POST /support/tickets`         | 0 credits                   |
 
 Pass `PageSize` on `client.X.Users.GetTweets`, not `Limit`. Pass `tweet.RetweetedTweet.ID` (`retweeted_tweet.id`) to `client.X.Tweets.Retweet.Delete`, not the repost wrapper ID. Write responses return `Billing.ChargedCredits` (`chargedCredits` in JSON) as a string.
 
@@ -335,10 +338,60 @@ func verifyXquikWebhook(rawBody []byte, headers http.Header, secret string) bool
 ```
 
 Return `2xx` within 10 seconds and process slow work in a background worker. Deduplicate retries using `deliveryId` and process each monitor event once using `streamEventId`. Xquik retries failed deliveries for up to 30 days without pausing your webhook automatically. Call `client.Webhooks.ListDeliveries(ctx, webhook.ID)` to inspect failures and `client.Webhooks.Resume(ctx, webhook.ID)` after a fix.
+To replay missed deliveries from the last 30 days, call `POST /api/v1/webhooks/{id}/replay` with `from`, `to`, and `status` (`exhausted`, `delivered`, or `all`). Replayed deliveries carry `replay: true` and the original `occurredAt` timestamp.
 
 {"\n"}
 
-Read [Go verification](/webhooks/verification-go), [Webhook overview](/webhooks/overview), and [Webhook idempotency](/webhooks/idempotency) for full HTTP handlers.
+Read [Go verification](/webhooks/verification-go), [Replay webhook events](/api-reference/webhooks/replay), [Webhook overview](/webhooks/overview), and [Webhook idempotency](/webhooks/idempotency) for full HTTP handlers.
+
+</section>
+
+<section>
+
+## Run idempotent writes and poll status
+
+Every X write action requires a connected X account and a persisted UUID v4 `IdempotencyKey`.
+Reuse the same key only on identical retries, and send `Prefer: wait=50` when you want inline settlement.
+If `POST /api/v1/x/tweets` returns a pending write action, poll `client.X.WriteActions.Get(ctx, actionID)` until `Terminal` is true.
+Create a new key only when `Terminal` is true and `SafeToRetry` is true.
+
+```go
+var raw []byte
+_, err := client.X.Tweets.New(
+	ctx,
+	xtwitterscraper.XTweetNewParams{
+		Account:        "@myxhandle",
+		Text:           xtwitterscraper.String("Go SDK release verified."),
+		IdempotencyKey: uuid.NewString(),
+		Prefer:         xtwitterscraper.String("wait=50"),
+	},
+	option.WithResponseBodyInto(&raw),
+)
+if err != nil {
+	return err
+}
+
+var receipt struct {
+	ID string `json:"id"`
+}
+if err := json.Unmarshal(raw, &receipt); err != nil {
+	return err
+}
+
+action, err := client.X.WriteActions.Get(ctx, receipt.ID)
+if err != nil {
+	return err
+}
+for !action.Terminal {
+	waitMs := max(action.PollAfterMs, int64(1000))
+	time.Sleep(time.Duration(waitMs) * time.Millisecond)
+	action, err = client.X.WriteActions.Get(ctx, receipt.ID)
+	if err != nil {
+		return err
+	}
+}
+fmt.Printf("status=%s safe_to_retry=%t credits=%s\n", action.Status, action.SafeToRetry, action.ChargedCredits)
+```
 
 </section>
 
@@ -437,17 +490,22 @@ Common retryable cases are connection errors, 408, 409, 429, and 5xx responses.
 
 <section>
 
-## Pagination
+## Pagination and field trimming
 
 Search and list responses expose `HasNextPage` and `NextCursor`. Keep the same query and `Limit`, and pass `NextCursor` back as `Cursor`.
+Set `Fields` to keep only needed row fields without changing per-result credit cost.
+Track seen tweet IDs and cursors to stop duplicates and repeated cursor loops.
 
 ```go
 var cursor string
+seenIDs := make(map[string]struct{})
+seenCursors := make(map[string]struct{})
 
 for {
 	params := xtwitterscraper.XTweetSearchParams{
-		Q:     "from:nasa",
-		Limit: xtwitterscraper.Int(20),
+		Q:      "from:nasa -filter:retweets",
+		Limit:  xtwitterscraper.Int(20),
+		Fields: xtwitterscraper.String("id,text,createdAt,author.username,likeCount"),
 	}
 	if cursor != "" {
 		params.Cursor = xtwitterscraper.String(cursor)
@@ -458,14 +516,51 @@ for {
 		return err
 	}
 	for _, tweet := range page.Tweets {
-		fmt.Println(tweet.ID)
+		if _, exists := seenIDs[tweet.ID]; !exists {
+			seenIDs[tweet.ID] = struct{}{}
+			fmt.Println(tweet.ID)
+		}
 	}
 	if !page.HasNextPage || page.NextCursor == "" {
 		break
 	}
+	if _, seen := seenCursors[page.NextCursor]; seen {
+		break
+	}
+	seenCursors[page.NextCursor] = struct{}{}
 	cursor = page.NextCursor
 }
 ```
+
+An unknown field name in `Fields` returns `400 unknown_field` with valid names before any read, at 0 credits.
+
+</section>
+
+<section>
+
+## Report bugs or feature requests via SDK or REST
+
+Your Go services and AI agents can file free support tickets for errors, missing fields, slow calls, unclear docs, or feature requests.
+Call `client.Support.Tickets.New` with a full account API key or OAuth `mcp:tools` token.
+Supply a fresh UUID v4 `IdempotencyKey` per ticket and reuse it only for identical retries.
+
+```go
+ticket, err := client.Support.Tickets.New(ctx, xtwitterscraper.SupportTicketNewParams{
+	Subject:        "Go SDK timeline read timed out",
+	Body:           xtwitterscraper.String("Called GET /api/v1/x/users/NASA/tweets with pageSize=20. Got HTTP 504 after 30s. X-Request-Id req_example."),
+	IdempotencyKey: xtwitterscraper.String(uuid.NewString()),
+})
+if err != nil {
+	return err
+}
+fmt.Println(ticket.PublicID)
+```
+
+Include the goal, reproduction steps, endpoint or SDK method, HTTP status, error code, and `X-Request-Id`.
+Remove API keys, credentials, and private data before submitting.
+Check status and replies with `client.Support.Tickets.Get(ctx, ticket.PublicID)` and reply with `client.Support.Tickets.Reply`.
+AI agents over MCP can also call `POST /api/v1/support/tickets` with automatic idempotency headers.
+See [Create support ticket](/api-reference/support/create).
 
 </section>
 
@@ -502,6 +597,8 @@ PAYG top-ups cost USD 0.00015 per unique, delivered, filter-matching result (USD
 - [Get write action status](/api-reference/x-write/get-write-action-status)
 - [Upload media](/api-reference/x-write/upload-media)
 - [Send direct message](/api-reference/x-write/send-dm)
+- [Replay webhook events](/api-reference/webhooks/replay)
+- [Create support ticket](/api-reference/support/create)
 - [Webhook overview](/webhooks/overview)
 - [Verify HMAC signatures](/webhooks/verification)
 - [Go verification](/webhooks/verification-go)

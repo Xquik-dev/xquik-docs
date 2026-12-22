@@ -1,0 +1,766 @@
+---
+title: "Migrate TwitterAPI.io streams to Xquik webhooks"
+sidebarTitle: "TwitterAPI.io streams"
+description: "Replace discontinued TwitterAPI.io filter rules and WebSockets with Xquik 1-second monitors, HMAC-SHA256 webhooks, and SSE replay at 30 credits per hour."
+keywords:
+  [
+    "TwitterAPI.io webhook migration",
+    "TwitterAPI.io filter rules migration",
+    "TwitterAPI.io WebSocket alternative",
+    "migrate from TwitterAPI.io",
+    "TwitterAPI.io shutdown",
+    "Twitter webhook",
+    "Twitter webhooks",
+    "X webhook",
+    "Twitter keyword alerts",
+    "Twitter monitor",
+    "Twitter alerts",
+    "Twitter real time API",
+    "Twitter stream API",
+    "Twitter filter",
+    "HMAC-SHA256 webhook",
+    "SSE Last-Event-ID",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+import XquikCapabilities from "/snippets/xquik-capabilities.mdx";
+
+<LlmsDirective />
+
+TwitterAPI.io permanently discontinued its API on 2026-12-19, terminating tweet filter rules, account streams, and WebSocket pushes with HTTP `410` (`service_discontinued`).
+This cookbook migrates real-time X (Twitter) alerting services to Xquik 1-second monitors, signed HTTPS webhooks, and outbound Server-Sent Events (SSE) with 30-day replay.
+
+Public monitoring, event storage, SSE streams, and webhooks run on Xquik's own infrastructure using an `x-api-key` alone.
+You need no X developer account, no cookies, and no connected X account.
+Connected X accounts serve only posting and write actions.
+Xquik is the cheapest active X (Twitter) monitoring and webhook API.
+Each active monitor checks every 1 second and bills a flat 30 credits per active monitor-hour, or 720 credits per day.
+That equals USD 0.108 a day on pay-as-you-go (PAYG) top-ups, or USD 3.24 for 30 days.
+Business plans lower that rate to USD 0.086 a day, or USD 2.57 for 30 days.
+Monitor slots are unlimited.
+Active monitor billing includes matched tweets and posts, stored events, webhooks, Discord, Slack, Telegram, and SSE at 0 extra credits.
+No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
+Manage monitors in [Xquik monitors](https://dashboard.xquik.com/en/monitors) and endpoints in [Xquik webhooks](https://dashboard.xquik.com/en/webhooks).
+
+<Warning>
+
+TwitterAPI.io shut down permanently on 2026-12-19.
+Discontinued endpoints (`POST /oapi/tweet_filter/add_rule`, `POST /oapi/x_user_stream/add_user_to_monitor_tweet`, and `WSS /twitter/tweet/websocket`) now fail permanently.
+Compare historical pricing and refund links in the [TwitterAPI.io alternative guide](/alternatives/twitterapi-io).
+
+</Warning>
+
+<section>
+
+## Map TwitterAPI.io filter rules and WebSockets to Xquik
+
+Replace per-rule polling intervals and unauthenticated WebSocket listeners with 1-second Xquik monitors and verified delivery channels.
+
+| Discontinued TwitterAPI.io streaming route           | Xquik REST endpoint                                  | Python / TypeScript SDK call                | Key behavior and billing                                |
+| ---------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------- |
+| `POST /oapi/tweet_filter/add_rule`                   | `POST /api/v1/monitors/keywords`                     | `monitors.keywords.create`                  | Checks every 1 s, 10 tweet event types, 30 credits/hour |
+| `POST /oapi/tweet_filter/update_rule`                | `PATCH /api/v1/monitors/keywords/{id}`               | `monitors.keywords.update`                  | Toggle `isActive` or update `eventTypes` and `name`     |
+| `DELETE /oapi/tweet_filter/delete_rule`              | `DELETE /api/v1/monitors/keywords/{id}`              | `monitors.keywords.deactivate`              | Permanently stops checks and billing                    |
+| `GET /oapi/tweet_filter/get_rules`                   | `GET /api/v1/monitors/keywords`                      | `monitors.keywords.list`                    | Free inventory lookup with `cursor` pagination          |
+| `POST /oapi/x_user_stream/add_user_to_monitor_tweet` | `POST /api/v1/monitors`                              | `monitors.create` / `upsertByUsername`      | Checks every 1 s, 30 account event types, 30 credits/hr |
+| Track replies, quotes, edits, metrics on one post    | `POST /api/v1/monitors/posts`                        | `monitors.posts.create`                     | 10 post event types, 30 credits/hour                    |
+| `WSS /twitter/tweet/websocket` (public server URL)   | `POST /api/v1/webhooks`                              | `webhooks.create`                           | Free, HMAC-SHA256 signed, 30-day automatic retries      |
+| `WSS /twitter/tweet/websocket` (no public URL)       | `GET /api/v1/events/stream`                          | `events.stream` or `fetch` / `requests`     | Free SSE stream, 30-day replay via `Last-Event-ID`      |
+| Recover missed events after receiver outage          | `POST /api/v1/webhooks/{id}/replay`                  | Direct REST (`POST /webhooks/{id}/replay`)  | Free replay by ISO time window and delivery status      |
+| Audit past events and delivery attempts              | `GET /api/v1/events` and `/webhooks/{id}/deliveries` | `events.list` and `webhooks.listDeliveries` | Free lookup, join on `streamEventId` and `deliveryId`   |
+
+{"\n"}
+
+Creating or reactivating any monitor requires at least 30 available credits for its first active hour.
+Use an API key with the `monitors` or `full` scope.
+Guest wallet keys and direct MPP do not cover monitors, webhooks, or SSE streams.
+
+</section>
+
+<section>
+
+## Step 1. Port filter rules and account watches to 1-second monitors
+
+Map each TwitterAPI.io filter rule `tag` to `name` (1 to 80 characters) and `value` to `query` (up to 512 characters).
+Xquik checks every active monitor every 1 second, so drop `interval_seconds` completely.
+Account monitors support 30 event types.
+They cover 10 tweet types, 11 profile types, 3 activity types, 4 follow types, and 2 count types.
+Keyword monitors support the 10 tweet event types (`tweet.new`, `tweet.quote`, `tweet.reply`, `tweet.retweet`, `tweet.media`, `tweet.link`, `tweet.poll`, `tweet.mention`, `tweet.hashtag`, and `tweet.longform`).
+
+<CodeGroup>
+
+```python Provision monitors and webhook (Python)
+import json
+import os
+import sys
+
+from x_twitter_scraper import XTwitterScraper
+
+client = XTwitterScraper(api_key=os.environ["X_TWITTER_SCRAPER_API_KEY"])
+
+legacy_rules = [
+    {"tag": "brand-alerts", "value": "(\"acme cloud\" OR @acmecloud) -is:retweet"},
+    {"tag": "competitor-launch", "value": "(\"rival api\" launch) -is:retweet"},
+]
+
+created_keywords = []
+for rule in legacy_rules:
+    monitor = client.monitors.keywords.create(
+        name=rule["tag"],
+        query=rule["value"],
+        event_types=["tweet.new", "tweet.quote", "tweet.reply"],
+    )
+    created_keywords.append({"id": monitor.id, "query": monitor.query, "name": monitor.name})
+
+account_monitor = client.monitors.upsert_by_username(
+    "nasa",
+    name="nasa-launches",
+    event_types=["tweet.new", "tweet.quote", "space.started", "broadcast.started"],
+)
+
+webhook = client.webhooks.create(
+    url="https://alerts.example.com/webhooks/xquik",
+    event_types=["tweet.new", "tweet.quote", "tweet.reply", "space.started", "broadcast.started"],
+)
+
+# Persist webhook.secret immediately with 0600 permissions. Xquik returns it once.
+fd = os.open("webhook-secret.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    json.dump(
+        {
+            "id": webhook.id,
+            "url": webhook.url,
+            "secret": webhook.secret,
+            "eventTypes": webhook.event_types,
+        },
+        handle,
+        indent=2,
+    )
+    handle.write("\n")
+
+sys.stdout.write(
+    json.dumps(
+        {
+            "keyword_monitors": created_keywords,
+            "account_monitor_id": account_monitor.id,
+            "webhook_id": webhook.id,
+            "secret_file": "webhook-secret.json",
+        }
+    )
+    + "\n"
+)
+```
+
+```ts Provision monitors and webhook (TypeScript)
+import { writeFile } from "node:fs/promises";
+import XTwitterScraper from "x-twitter-scraper";
+
+const client = new XTwitterScraper({
+  apiKey: process.env["X_TWITTER_SCRAPER_API_KEY"],
+});
+
+const legacyRules = [
+  { tag: "brand-alerts", value: '("acme cloud" OR @acmecloud) -is:retweet' },
+  { tag: "competitor-launch", value: '("rival api" launch) -is:retweet' },
+];
+
+const keywordMonitors = [];
+for (const rule of legacyRules) {
+  const created = await client.monitors.keywords.create({
+    name: rule.tag,
+    query: rule.value,
+    eventTypes: ["tweet.new", "tweet.quote", "tweet.reply"],
+  });
+  keywordMonitors.push({ id: created.id, query: created.query, name: created.name });
+}
+
+const accountMonitor = await client.monitors.upsertByUsername("nasa", {
+  name: "nasa-launches",
+  eventTypes: ["tweet.new", "tweet.quote", "space.started", "broadcast.started"],
+});
+
+const webhook = await client.webhooks.create({
+  url: "https://alerts.example.com/webhooks/xquik",
+  eventTypes: ["tweet.new", "tweet.quote", "tweet.reply", "space.started", "broadcast.started"],
+});
+
+// Persist webhook.secret immediately with 0600 permissions. Xquik returns it once.
+await writeFile(
+  "webhook-secret.json",
+  `${JSON.stringify(
+    {
+      id: webhook.id,
+      url: webhook.url,
+      secret: webhook.secret,
+      eventTypes: webhook.eventTypes,
+    },
+    null,
+    2,
+  )}\n`,
+  { encoding: "utf8", mode: 0o600 },
+);
+
+process.stdout.write(
+  `${JSON.stringify({
+    keywordMonitors,
+    accountMonitorId: accountMonitor.id,
+    webhookId: webhook.id,
+    secretFile: "webhook-secret.json",
+  })}\n`,
+);
+```
+
+```bash Provision via REST (cURL)
+curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
+  -H "x-api-key: ${XQUIK_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "brand-alerts",
+    "query": "(\"acme cloud\" OR @acmecloud) -is:retweet",
+    "eventTypes": ["tweet.new", "tweet.quote", "tweet.reply"]
+  }' | jq '{id, query, isActive, nextBillingAt}'
+
+umask 077
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
+  -H "x-api-key: ${XQUIK_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://alerts.example.com/webhooks/xquik",
+    "eventTypes": ["tweet.new", "tweet.quote", "tweet.reply"]
+  }' > webhook-secret.json
+jq '{id, url, eventTypes}' webhook-secret.json
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Xquik returns `webhook.secret` only once at creation.
+Store `secret` from `webhook-secret.json` in your receiver as `XQUIK_WEBHOOK_SECRET` in Step 2 before running the test endpoint.
+If you send alerts straight to Slack or Discord, pass the Slack incoming webhook URL or Discord channel webhook URL to `POST /api/v1/webhooks`.
+For Telegram alerts, call `POST /api/v1/webhooks/telegram` to generate a managed `@XquikBot` link.
+
+</section>
+
+<section>
+
+## Step 2. Verify HMAC-SHA256 webhooks and deduplicate retries
+
+TwitterAPI.io webhook receivers often checked a static key or trusted payloads without replay protection.
+Xquik signs every HTTPS delivery using HMAC-SHA256 over `<timestamp>.<nonce>.<rawBody>` and sends `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature`.
+Read the raw request bytes before parsing JSON.
+Verify the signature within 5 minutes, reject repeated nonces, and return `2xx` within 10 seconds.
+
+<CodeGroup>
+
+```ts Verified Node.js receiver (TypeScript)
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { createServer } from "node:http";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1_000;
+const seenNonces = new Map<string, number>();
+const processedDeliveries = new Set<string>();
+const processedEvents = new Set<string>();
+
+function verifySignature(
+  rawBody: Buffer,
+  timestamp: string,
+  nonce: string,
+  signature: string,
+  secret: string,
+): boolean {
+  const tsMs = Number(timestamp);
+  if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > FIVE_MINUTES_MS) {
+    return false;
+  }
+
+  const expected = `sha256=${createHmac("sha256", secret)
+    .update(`${timestamp}.${nonce}.`)
+    .update(rawBody)
+    .digest("hex")}`;
+
+  const a = Buffer.from(expected);
+  const b = Buffer.from(signature);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return false;
+  }
+
+  const now = Date.now();
+  for (const [key, expiresAt] of seenNonces) {
+    if (expiresAt <= now) seenNonces.delete(key);
+  }
+  if (seenNonces.has(nonce)) return false;
+  seenNonces.set(nonce, now + FIVE_MINUTES_MS);
+  return true;
+}
+
+const secret = process.env["XQUIK_WEBHOOK_SECRET"] ?? "";
+
+const server = createServer(async (req, res) => {
+  if (req.method !== "POST" || req.url !== "/webhooks/xquik") {
+    res.writeHead(404).end();
+    return;
+  }
+
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const rawBody = Buffer.concat(chunks);
+
+  const ok = verifySignature(
+    rawBody,
+    String(req.headers["x-xquik-timestamp"] ?? ""),
+    String(req.headers["x-xquik-nonce"] ?? ""),
+    String(req.headers["x-xquik-signature"] ?? ""),
+    secret,
+  );
+  if (!ok) {
+    res.writeHead(401).end("invalid signature");
+    return;
+  }
+
+  const payload = JSON.parse(rawBody.toString("utf8")) as {
+    eventType: string;
+    deliveryId?: string;
+    streamEventId?: string;
+    monitorName?: string;
+    query?: string;
+    username?: string;
+    data?: Record<string, unknown>;
+  };
+
+  if (payload.deliveryId && processedDeliveries.has(payload.deliveryId)) {
+    res.writeHead(200).end("duplicate delivery");
+    return;
+  }
+  if (payload.deliveryId) processedDeliveries.add(payload.deliveryId);
+
+  if (payload.streamEventId && !processedEvents.has(payload.streamEventId)) {
+    processedEvents.add(payload.streamEventId);
+    process.stdout.write(
+      `${JSON.stringify({
+        eventType: payload.eventType,
+        monitorName: payload.monitorName ?? null,
+        tweetId: payload.data?.["id"] ?? null,
+      })}\n`,
+    );
+  }
+
+  res.writeHead(202).end("accepted");
+});
+
+server.listen(Number(process.env["PORT"] ?? "8080"));
+```
+
+```python Verified Python verifier (Python)
+import hashlib
+import hmac
+import time
+
+FIVE_MINUTES_MS = 5 * 60 * 1000
+_seen_nonces: dict[str, int] = {}
+
+
+def verify_xquik_webhook(raw_body: bytes, headers: dict[str, str], secret: str) -> bool:
+    timestamp = headers.get("X-Xquik-Timestamp") or headers.get("x-xquik-timestamp") or ""
+    nonce = headers.get("X-Xquik-Nonce") or headers.get("x-xquik-nonce") or ""
+    signature = headers.get("X-Xquik-Signature") or headers.get("x-xquik-signature") or ""
+    if not (timestamp and nonce and signature):
+        return False
+
+    try:
+        ts_ms = int(timestamp)
+    except ValueError:
+        return False
+
+    now_ms = int(time.time() * 1000)
+    if abs(now_ms - ts_ms) > FIVE_MINUTES_MS:
+        return False
+
+    signing_bytes = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), signing_bytes, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        return False
+
+    for seen, expires_at in list(_seen_nonces.items()):
+        if expires_at <= now_ms:
+            _seen_nonces.pop(seen, None)
+    if nonce in _seen_nonces:
+        return False
+    _seen_nonces[nonce] = now_ms + FIVE_MINUTES_MS
+    return True
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Store `deliveryId` in Redis or Postgres to skip duplicate retries and `streamEventId` to process each monitor event once.
+Use `monitorName`, `monitorType`, and `monitorId` together when routing alerts from multiple monitors on one webhook URL.
+Start your receiver with `XQUIK_WEBHOOK_SECRET` from `webhook-secret.json`.
+Then send a signed test event to confirm delivery.
+
+<CodeGroup>
+
+```python Test configured webhook (Python)
+import json
+import os
+import sys
+from pathlib import Path
+
+from x_twitter_scraper import XTwitterScraper
+
+saved = json.loads(Path("webhook-secret.json").read_text(encoding="utf-8"))
+client = XTwitterScraper(api_key=os.environ["X_TWITTER_SCRAPER_API_KEY"])
+
+probe = client.webhooks.test(saved["id"])
+if not probe.success:
+    raise RuntimeError(f"Webhook test failed with HTTP {probe.status_code}")
+
+sys.stdout.write(
+    json.dumps({"webhook_id": saved["id"], "success": probe.success, "status_code": probe.status_code})
+    + "\n"
+)
+```
+
+```ts Test configured webhook (TypeScript)
+import { readFile } from "node:fs/promises";
+import XTwitterScraper from "x-twitter-scraper";
+
+const saved = JSON.parse(await readFile("webhook-secret.json", "utf8")) as { id: string };
+const client = new XTwitterScraper({
+  apiKey: process.env["X_TWITTER_SCRAPER_API_KEY"],
+});
+
+const probe = await client.webhooks.test(saved.id);
+if (!probe.success) {
+  throw new Error(`Webhook test failed with status ${String(probe.statusCode)}`);
+}
+
+process.stdout.write(
+  `${JSON.stringify({
+    webhookId: saved.id,
+    success: probe.success,
+    statusCode: probe.statusCode,
+  })}\n`,
+);
+```
+
+```bash Test configured webhook (cURL)
+WEBHOOK_ID=$(jq -r '.id' webhook-secret.json)
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/${WEBHOOK_ID}/test" \
+  -H "x-api-key: ${XQUIK_API_KEY}" | jq '{success, statusCode, error: (.error // null)}'
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 3. Replace WebSocket listeners with SSE and `Last-Event-ID`
+
+If your worker runs inside a private VPC or behind NAT without a public HTTPS endpoint, replace `WSS /twitter/tweet/websocket` with `GET /api/v1/events/stream`.
+The SSE stream costs 0 extra credits, sends `retry: 3000` on connect, and sends `: keep-alive` every 15 seconds.
+Each connection closes after 30 minutes so clients reconnect with `Last-Event-ID`.
+Pass `lookBack=true` to rewind 30 seconds before `Last-Event-ID` when catching late-arriving events, then deduplicate by event `id`.
+
+<CodeGroup>
+
+```python Resumable SSE consumer (Python)
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import requests
+
+CURSOR_FILE = Path("sse-last-event-id.txt")
+STREAM_URL = "https://xquik.com/api/v1/events/stream?lookBack=true"
+
+
+def read_last_id() -> str | None:
+    if CURSOR_FILE.exists():
+        value = CURSOR_FILE.read_text(encoding="utf-8").strip()
+        return value or None
+    return None
+
+
+def write_last_id(event_id: str) -> None:
+    tmp = CURSOR_FILE.with_suffix(".tmp")
+    tmp.write_text(f"{event_id}\n", encoding="utf-8")
+    tmp.replace(CURSOR_FILE)
+
+
+def consume_once(api_key: str, seen_ids: set[str]) -> None:
+    headers = {"x-api-key": api_key}
+    last_id = read_last_id()
+    if last_id:
+        headers["Last-Event-ID"] = last_id
+
+    with requests.get(STREAM_URL, headers=headers, stream=True, timeout=(10, 60)) as resp:
+        if not resp.ok:
+            problem = resp.json()
+            raise RuntimeError(f'{resp.status_code} {problem.get("error")}: {problem.get("message")}')
+
+        fields: dict[str, str] = {}
+        for line in resp.iter_lines(decode_unicode=True):
+            if line == "":
+                if "data" in fields:
+                    event = json.loads(fields["data"])
+                    event_id = fields.get("id") or str(event.get("id", ""))
+                    if event_id and event_id not in seen_ids:
+                        seen_ids.add(event_id)
+                        write_last_id(event_id)
+                        sys.stdout.write(
+                            json.dumps(
+                                {
+                                    "id": event_id,
+                                    "type": event.get("type"),
+                                    "monitorType": event.get("monitorType"),
+                                    "monitorName": event.get("monitorName"),
+                                }
+                            )
+                            + "\n"
+                        )
+                        sys.stdout.flush()
+                fields = {}
+            elif line and not line.startswith(":"):
+                name, _, value = line.partition(":")
+                fields[name] = value.lstrip(" ")
+
+
+if __name__ == "__main__":
+    api_key = os.environ["X_TWITTER_SCRAPER_API_KEY"]
+    seen: set[str] = set()
+    while True:
+        try:
+            consume_once(api_key, seen)
+        except (requests.RequestException, RuntimeError) as exc:
+            print(f"stream reconnect: {exc}", file=sys.stderr)
+        time.sleep(3)
+```
+
+```ts Resumable SSE consumer (TypeScript)
+import { readFile, rename, writeFile } from "node:fs/promises";
+
+const CURSOR_FILE = "sse-last-event-id.txt";
+const STREAM_URL = "https://xquik.com/api/v1/events/stream?lookBack=true";
+
+async function readLastId(): Promise<string | undefined> {
+  try {
+    const value = (await readFile(CURSOR_FILE, "utf8")).trim();
+    return value || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeLastId(eventId: string): Promise<void> {
+  const tempFile = `${CURSOR_FILE}.tmp`;
+  await writeFile(tempFile, `${eventId}\n`, "utf8");
+  await rename(tempFile, CURSOR_FILE);
+}
+
+async function consumeOnce(apiKey: string, seenIds: Set<string>): Promise<void> {
+  const lastId = await readLastId();
+  const res = await fetch(STREAM_URL, {
+    headers: {
+      "x-api-key": apiKey,
+      ...(lastId ? { "Last-Event-ID": lastId } : {}),
+    },
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for await (const chunk of res.body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    const frames = buffer.split("\n\n");
+    buffer = frames.pop() ?? "";
+
+    for (const frame of frames) {
+      const fields: Record<string, string> = {};
+      for (const line of frame.split("\n")) {
+        if (!line || line.startsWith(":")) continue;
+        const sep = line.indexOf(":");
+        if (sep === -1) continue;
+        fields[line.slice(0, sep)] = line.slice(sep + 1).replace(/^ /, "");
+      }
+      if (!fields["data"]) continue;
+      const event = JSON.parse(fields["data"]) as {
+        id: string;
+        type: string;
+        monitorType: string;
+        monitorName?: string;
+      };
+      const eventId = fields["id"] ?? event.id;
+      if (seenIds.has(eventId)) continue;
+      seenIds.add(eventId);
+      await writeLastId(eventId);
+      process.stdout.write(
+        `${JSON.stringify({
+          id: eventId,
+          type: event.type,
+          monitorType: event.monitorType,
+          monitorName: event.monitorName ?? null,
+        })}\n`,
+      );
+    }
+  }
+}
+
+const apiKey = process.env["X_TWITTER_SCRAPER_API_KEY"] ?? "";
+const seenIds = new Set<string>();
+for (;;) {
+  await consumeOnce(apiKey, seenIds).catch((err: unknown) => {
+    process.stderr.write(`stream reconnect: ${String(err)}\n`);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Keep up to 200 concurrent SSE streams open per account.
+A 201st connection returns `429 too_many_streams` at 0 credits.
+
+</section>
+
+<section>
+
+## Step 4. Recover missed events with 30-day retries and replay
+
+Xquik retries failed webhook deliveries for up to 30 days and keeps stored monitor events for 30 days after creation.
+After fixing a receiver outage, call `POST /api/v1/webhooks/{id}/resume` to flush waiting deliveries, or replay a past window with `POST /api/v1/webhooks/{id}/replay`.
+
+<CodeGroup>
+
+```bash Replay exhausted deliveries (cURL)
+jq -n 'now | floor as $end | {
+  from: ($end - 3600 | todateiso8601),
+  to: ($end | todateiso8601),
+  status: "exhausted",
+  eventTypes: ["tweet.new"]
+}' | curl -fsS -X POST "https://xquik.com/api/v1/webhooks/15/replay" \
+  -H "x-api-key: ${XQUIK_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d @- | jq '{queued}'
+```
+
+```ts Replay via REST (TypeScript)
+const now = Date.now();
+const res = await fetch("https://xquik.com/api/v1/webhooks/15/replay", {
+  method: "POST",
+  headers: {
+    "x-api-key": process.env["X_TWITTER_SCRAPER_API_KEY"] ?? "",
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    from: new Date(now - 3_600_000).toISOString(),
+    to: new Date(now).toISOString(),
+    status: "exhausted",
+    eventTypes: ["tweet.new"],
+  }),
+});
+if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+const { queued } = (await res.json()) as { queued: number };
+process.stdout.write(`${JSON.stringify({ queued })}\n`);
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Every replayed webhook payload includes `"replay": true` beside the original `deliveryId` and `occurredAt`.
+Check `GET /api/v1/webhooks/{id}/deliveries` and `GET /api/v1/events` at 0 credits to reconcile every alert.
+
+</section>
+
+<section>
+
+## Flat monitor cost versus discontinued TwitterAPI.io streams
+
+Before shutting down on 2026-12-19, TwitterAPI.io charged from USD 29 a month for 6 account streams plus USD 0.00015 per pushed filter-rule tweet.
+Xquik bills a flat 30 credits per active monitor-hour regardless of matched tweet volume.
+
+| Real-time monitoring workload (30 days)  | Discontinued TwitterAPI.io (historical) | Xquik PAYG (USD 0.15/1k) | Xquik Business (USD 0.119/1k) |
+| ---------------------------------------- | --------------------------------------- | ------------------------ | ----------------------------- |
+| 1 keyword monitor, 5,000 tweets per day  | USD 22.50/month (USD 0.00015 per tweet) | USD 3.24/30 days         | USD 2.57/30 days              |
+| 1 keyword monitor, 50,000 tweets per day | USD 225.00/month                        | USD 3.24/30 days         | USD 2.57/30 days              |
+| 6 account monitors (1-second checks)     | From USD 29.00/month                    | USD 19.44/30 days        | USD 15.44/30 days             |
+| Pause an unused campaign monitor         | Required deleting rule or plan          | USD 0.00 while paused    | USD 0.00 while paused         |
+
+{"\n"}
+
+For quiet queries under 30 tweets per hour without 1-second alerts, use scheduled `GET /api/v1/x/tweets/search` polling instead.
+Polling costs 1 credit per matched tweet and 0 credits on empty windows.
+Pause any finished monitor with `PATCH /api/v1/monitors/keywords/{id}` (`{"isActive": false}`) to drop hourly burn to 0 credits immediately.
+
+<XquikCapabilities />
+
+</section>
+
+<section>
+
+## Streaming and webhook migration FAQ
+
+### How does Xquik replace TwitterAPI.io `interval_seconds` on filter rules?
+
+Every active Xquik keyword, account, and post monitor checks every 1 second automatically.
+You set no `interval_seconds` field and pay 30 credits per active monitor-hour regardless of how many matching tweets arrive.
+
+### Do I need a public HTTPS server to replace TwitterAPI.io WebSockets?
+
+No. Use `GET /api/v1/events/stream` for an outbound SSE connection from private servers, laptops, or containers.
+Persist the last event ID and send `Last-Event-ID` on reconnect to replay missed events from the past 30 days.
+
+### How long does Xquik retry failed webhooks and store monitor events?
+
+Xquik retries failed webhook deliveries for up to 30 days without auto-pausing your endpoint.
+Stored monitor events expire 30 days after Xquik creates them.
+
+### Can one webhook URL receive alerts from multiple monitors?
+
+Yes. Subscribe one HTTPS webhook to the event types you want, then route events by `monitorType`, `monitorId`, and `monitorName`.
+Each event arrives as its own signed POST request.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Webhooks overview" icon="webhook" href="/webhooks/overview">
+
+    Review every payload schema, Discord and Slack routing, and delivery states.
+
+  </Card>
+  <Card title="Stream events API" icon="radio" href="/api-reference/events/stream">
+
+    Inspect SSE headers, `lookBack`, keep-alive frames, and error codes.
+
+  </Card>
+  <Card title="Migrate Python bots and scrapers" icon="code" href="/guides/migrate-twitterapi-io-python-sdk">
+
+    Port Python `requests`, `snscrape`, and `twscrape` scripts to `x_twitter_scraper`.
+
+  </Card>
+  <Card title="Migrate Node.js and TypeScript" icon="terminal" href="/guides/migrate-twitterapi-io-nodejs-typescript">
+
+    Switch Node.js fetch services, cursor loops, and writes to `x-twitter-scraper`.
+
+  </Card>
+</CardGroup>
+
+</section>
