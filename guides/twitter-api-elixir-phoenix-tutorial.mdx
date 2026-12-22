@@ -37,18 +37,7 @@ Create an API key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 ## Supervision tree and endpoint map
 
 Supervise a dedicated `Finch` pool alongside your `GenServer` paginator and ETS replay tables so webhook ingestion stays responsive during read backoff.
-
-| Elixir task        | Xquik REST endpoint                      | OTP or Phoenix module          |
-| ------------------ | ---------------------------------------- | ------------------------------ |
-| Balance preflight  | `GET /api/v1/account`                    | `Req` + `Finch`                |
-| Tweet search       | `GET /api/v1/x/tweets/search`            | `GenServer` (`limit`)          |
-| User timelines     | `GET /api/v1/x/users/{id}/tweets`        | `Req` (`pageSize`)             |
-| Bulk extractions   | `POST /api/v1/extractions` + `/estimate` | `Req` + UUID v4 key            |
-| Extraction exports | `GET /api/v1/extractions/{id}/export`    | `Req` streaming sink           |
-| Webhooks, monitors | `POST /api/v1/webhooks` + `/test`        | Mix task + `monitors/keywords` |
-| Webhook verify     | Incoming `POST /hooks/xquik`             | `Plug` body reader + `:crypto` |
-| Style compose      | `POST /api/v1/compose`                   | `Req` (`styleUsername`)        |
-| Idempotent publish | `POST /api/v1/x/tweets`                  | `GenServer` + UUID v4          |
+This guide wires `GET /api/v1/account`, `GET /api/v1/x/tweets/search`, `GET /api/v1/x/users/{id}/tweets`, `POST /api/v1/extractions/estimate`, `POST /api/v1/extractions`, `GET /api/v1/extractions/{id}/export`, `POST /api/v1/webhooks`, `POST /api/v1/webhooks/{id}/test`, `POST /api/v1/monitors/keywords`, `POST /api/v1/compose`, and `POST /api/v1/x/tweets`.
 
 </section>
 
@@ -336,7 +325,7 @@ defmodule XquikWeb.WebhookVerifier do
          digest = :crypto.mac(:hmac, :sha256, trimmed, signing_iodata) |> Base.encode16(case: :lower),
          expected = "sha256=" <> digest,
          true <- Plug.Crypto.secure_compare(expected, signature),
-         true <- claim_nonce(replay_table, nonce, now_ms) do
+         :ok <- claim_nonce(replay_table, nonce, now_ms) do
       :ok
     else
       _ -> {:error, :invalid_signature}
@@ -364,15 +353,21 @@ defmodule XquikWeb.WebhookVerifier do
   defp claim_nonce(table, nonce, now_ms) do
     expires_at = now_ms + @window_ms
 
-    case :ets.lookup(table, {:nonce, nonce}) do
-      [{{:nonce, ^nonce}, exp}] when exp > now_ms ->
-        false
-
-      _ ->
-        :ets.insert(table, {{:nonce, nonce}, expires_at})
-        true
+    if :ets.insert_new(table, {{:nonce, nonce}, expires_at}) do
+      :ok
+    else
+      replace_expired_nonce(:ets.lookup(table, {:nonce, nonce}), table, nonce, now_ms, expires_at)
     end
   end
+
+  defp replace_expired_nonce([{{:nonce, nonce}, exp}], table, nonce, now_ms, expires_at)
+       when exp <= now_ms do
+    :ets.delete_object(table, {{:nonce, nonce}, exp})
+
+    if :ets.insert_new(table, {{:nonce, nonce}, expires_at}), do: :ok, else: :error
+  end
+
+  defp replace_expired_nonce(_, _table, _nonce, _now_ms, _expires_at), do: :error
 end
 ```
 
@@ -635,22 +630,11 @@ Keep the saved `Idempotency-Key` if a write ends unconfirmed with `safeToRetry` 
 
 ## Credit pricing and API key boundaries
 
-Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result.
 Check balances via `GET /api/v1/account` at 0 credits and manage plans at [Xquik billing](https://dashboard.xquik.com/en/billing).
 
-| Plan     | Price      | Credits   | Per result   | Carry-over   |
-| -------- | ---------- | --------- | ------------ | ------------ |
-| PAYG     | USD 10 min | 66,666    | USD 0.00015  | Never expire |
-| Starter  | USD 20/mo  | 140,000   | USD 0.000143 | Carries over |
-| Pro      | USD 99/mo  | 770,000   | USD 0.000129 | Carries over |
-| Business | USD 199/mo | 1,670,000 | USD 0.000119 | Carries over |
-
-Per-operation credit costs on PAYG cover every endpoint.
-
-- Standard reads cost 1 credit per result (USD 0.00015), AI post analysis costs 2 credits (USD 0.0003), and X Articles cost 5 credits (USD 0.00075).
-- Standard writes cost 10 credits (USD 0.0015), and tweets or replies cost 30 credits base (USD 0.0045) plus 2 credits per started MB of media.
-- Active 1-second monitors cost 30 credits per active monitor hour (USD 0.108 per day).
-- Compose planning costs 0 credits, draft generation costs 1 credit when verified drafts return, and webhooks, exports, connect links, and failures cost 0 credits.
+- Standard reads cost 1 credit per result (USD 0.00015), AI post analysis costs 2 credits, and X Articles cost 5 credits.
+- Standard writes cost 10 credits, and tweets or replies cost 30 credits plus 2 credits per started MB of media.
+- Compose planning costs 0 credits, verified draft generation costs 1 credit, and webhooks, exports, connect links, and failures cost 0 credits.
 
 Session-only key creation and spending cap endpoints return `403 session_required` for API keys.
 Manage scopes in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and review [Xquik benchmarks](https://xquik.com/en/benchmarks).
@@ -684,28 +668,9 @@ No, share 5-minute nonces and 30-day `deliveryId` and `streamEventId` keys in Po
 
 ## Next steps
 
-<CardGroup cols={2}>
-
-  <Card title="Webhooks overview" icon="webhook" href="/webhooks/overview">
-
-    Account, keyword, and post monitor event payloads.
-
-  </Card>
-  <Card title="Webhook security and signing" icon="shield-check" href="/guides/twitter-webhook-security-signing">
-
-    Constant-time HMAC checks and 30-day retries.
-
-  </Card>
-  <Card title="Create keyword monitor" icon="search" href="/api-reference/monitors/create-keyword">
-
-    1-second keyword monitors at 30 credits/hr.
-
-  </Card>
-  <Card title="Pricing and billing" icon="coins" href="/guides/billing">
-
-    PAYG, monthly plans, guest wallets, and MPP.
-
-  </Card>
-</CardGroup>
+- [Webhooks overview](/webhooks/overview) for account, keyword, and post monitor event payloads.
+- [Webhook security and signing](/guides/twitter-webhook-security-signing) for constant-time HMAC checks and 30-day retries.
+- [Create keyword monitor](/api-reference/monitors/create-keyword) for 1-second keyword monitors at 30 credits/hr.
+- [Pricing and billing](/guides/billing) for PAYG, monthly plans, guest wallets, and MPP.
 
 </section>
