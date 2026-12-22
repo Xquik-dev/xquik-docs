@@ -119,6 +119,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -145,18 +146,18 @@ func main() {
 	ctx := context.Background()
 	client := xtwitterscraper.NewClient(option.WithAPIKey(os.Getenv("X_TWITTER_SCRAPER_API_KEY")))
 
-	account, err := client.Account.Get(ctx)
+	acct, err := client.Account.Get(ctx)
 	if err != nil {
 		panic(err)
 	}
-	balance, err := strconv.ParseInt(account.CreditInfo.Balance, 10, 64)
+	balance, err := strconv.ParseInt(acct.CreditInfo.Balance, 10, 64)
 	if err != nil || balance < 50 {
-		panic("low credits: " + account.CreditInfo.Balance)
+		panic("low credits: " + acct.CreditInfo.Balance)
 	}
 
 	var cursor string
 	total := 0
-	for pageNum := 0; pageNum < 2; pageNum++ {
+	for i := 0; i < 2; i++ {
 		params := xtwitterscraper.XTweetSearchParams{Q: "from:nasa lang:en", Limit: xtwitterscraper.Int(20)}
 		if cursor != "" {
 			params.Cursor = xtwitterscraper.String(cursor)
@@ -172,38 +173,35 @@ func main() {
 		cursor = page.NextCursor
 	}
 
-	writeKey, err := loadOrCreateKey("xquik-go-write.idempotency-key")
+	keyPath := "xquik-go-write.idempotency-key"
+	writeKey, err := loadOrCreateKey(keyPath)
 	if err != nil {
 		panic(err)
 	}
-	var created *xtwitterscraper.XTweetNewResponse
-	for attempt := 0; attempt < 2; attempt++ {
-		created, err = client.X.Tweets.New(ctx, xtwitterscraper.XTweetNewParams{
-			Account:        "@your_connected_handle",
-			Text:           xtwitterscraper.String("Migrated Go backend to Xquik."),
-			IdempotencyKey: writeKey,
-		})
-		if err == nil {
-			break
+	created, err := client.X.Tweets.New(ctx, xtwitterscraper.XTweetNewParams{
+		Account: "@your_connected_handle", Text: xtwitterscraper.String("Migrated Go worker to Xquik."), IdempotencyKey: writeKey,
+	})
+	if err != nil {
+		var apiErr *xtwitterscraper.Error
+		if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != 408 && apiErr.StatusCode != 429 {
+			_ = os.Remove(keyPath)
 		}
-	}
-	if err != nil {
 		panic(err)
 	}
-	actionID, terminal, pollMs := created.ID, created.Terminal, created.PollAfterMs
-	finalStatus, finalTweetID := string(created.Status), created.TweetID
-	for !terminal {
+	id, done, pollMs, status, tweetID := created.ID, created.Terminal, created.PollAfterMs, string(created.Status), created.TweetID
+	for !done {
 		time.Sleep(time.Duration(max(pollMs, 500)) * time.Millisecond)
-		st, err := client.X.WriteActions.Get(ctx, actionID)
+		st, err := client.X.WriteActions.Get(ctx, id)
 		if err != nil {
 			panic(err)
 		}
-		terminal, pollMs, finalStatus, finalTweetID = st.Terminal, st.PollAfterMs, string(st.Status), st.TweetID
+		done, pollMs, status, tweetID = st.Terminal, st.PollAfterMs, string(st.Status), st.TweetID
 	}
-	if finalStatus == "failed" || finalStatus == "expired" {
-		panic(fmt.Sprintf("write %s: %s", actionID, finalStatus))
+	_ = os.Remove(keyPath)
+	if status != "success" {
+		panic(fmt.Sprintf("write %s: %s", id, status))
 	}
-	fmt.Printf("balance=%d fetched=%d writeActionId=%s status=%s tweetId=%s\n", balance, total, actionID, finalStatus, finalTweetID)
+	fmt.Printf("balance=%d fetched=%d writeActionId=%s status=%s tweetId=%s\n", balance, total, id, status, tweetID)
 }
 ```
 
@@ -223,25 +221,11 @@ import (
 	"time"
 )
 
-type accountResp struct {
-	Plan       string `json:"plan"`
-	CreditInfo struct {
-		Balance string `json:"balance"`
-	} `json:"creditInfo"`
-}
-
-type searchResp struct {
-	Tweets      []struct{ ID string `json:"id"` } `json:"tweets"`
-	HasNextPage bool                              `json:"has_next_page"`
-	NextCursor  string                            `json:"next_cursor"`
-}
-
 type writeResp struct {
 	WriteActionID string `json:"writeActionId"`
 	Status        string `json:"status"`
 	Terminal      bool   `json:"terminal"`
 	PollAfterMs   *int64 `json:"pollAfterMs"`
-	TweetID       string `json:"tweetId"`
 }
 
 func loadOrCreateKey(path string) (string, error) {
@@ -261,23 +245,35 @@ func loadOrCreateKey(path string) (string, error) {
 }
 
 func run() error {
-	baseURL := os.Getenv("XQUIK_BASE_URL")
-	if baseURL == "" {
-		baseURL = "https://xquik.com/api/v1"
+	base := os.Getenv("XQUIK_BASE_URL")
+	if base == "" {
+		base = "https://xquik.com/api/v1"
 	}
 	apiKey := os.Getenv("X_TWITTER_SCRAPER_API_KEY")
 	hc := &http.Client{Timeout: 30 * time.Second}
-
-	req, _ := http.NewRequest("GET", baseURL+"/account", nil)
-	req.Header.Set("x-api-key", apiKey)
-	res, err := hc.Do(req)
-	if err != nil {
-		return err
+	call := func(method, u string, body []byte, idem string, out any) (int, error) {
+		req, _ := http.NewRequest(method, u, bytes.NewReader(body))
+		req.Header.Set("x-api-key", apiKey)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if idem != "" {
+			req.Header.Set("Idempotency-Key", idem)
+		}
+		res, err := hc.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer res.Body.Close()
+		if res.StatusCode == 200 || res.StatusCode == 202 {
+			return res.StatusCode, json.NewDecoder(res.Body).Decode(out)
+		}
+		return res.StatusCode, fmt.Errorf("HTTP %d", res.StatusCode)
 	}
-	defer res.Body.Close()
-	var acct accountResp
-	if res.StatusCode != 200 || json.NewDecoder(res.Body).Decode(&acct) != nil {
-		return fmt.Errorf("account HTTP %d", res.StatusCode)
+
+	var acct struct{ CreditInfo struct{ Balance string `json:"balance"` } `json:"creditInfo"` }
+	if _, err := call("GET", base+"/account", nil, "", &acct); err != nil {
+		return fmt.Errorf("account: %w", err)
 	}
 	balance, err := strconv.ParseInt(acct.CreditInfo.Balance, 10, 64)
 	if err != nil || balance < 50 {
@@ -291,17 +287,13 @@ func run() error {
 		if cursor != "" {
 			q.Set("cursor", cursor)
 		}
-		sReq, _ := http.NewRequest("GET", baseURL+"/x/tweets/search?"+q.Encode(), nil)
-		sReq.Header.Set("x-api-key", apiKey)
-		sRes, err := hc.Do(sReq)
-		if err != nil {
-			return err
+		var page struct {
+			Tweets      []struct{ ID string `json:"id"` } `json:"tweets"`
+			HasNextPage bool                              `json:"has_next_page"`
+			NextCursor  string                            `json:"next_cursor"`
 		}
-		var page searchResp
-		decErr := json.NewDecoder(sRes.Body).Decode(&page)
-		sRes.Body.Close()
-		if decErr != nil || sRes.StatusCode != 200 {
-			return fmt.Errorf("search HTTP %d", sRes.StatusCode)
+		if _, err := call("GET", base+"/x/tweets/search?"+q.Encode(), nil, "", &page); err != nil {
+			return fmt.Errorf("search: %w", err)
 		}
 		total += len(page.Tweets)
 		if !page.HasNextPage || page.NextCursor == "" {
@@ -310,40 +302,25 @@ func run() error {
 		cursor = page.NextCursor
 	}
 
-	writeKey, err := loadOrCreateKey("xquik-go-http-write.idempotency-key")
+	keyPath := "xquik-go-http-write.idempotency-key"
+	writeKey, err := loadOrCreateKey(keyPath)
 	if err != nil {
 		return err
 	}
-	payload, _ := json.Marshal(map[string]string{
-		"account": "@your_connected_handle",
-		"text":    "Migrated Go net/http worker to Xquik.",
-	})
+	payload, _ := json.Marshal(map[string]string{"account": "@your_connected_handle", "text": "Migrated Go net/http to Xquik."})
 	var wr writeResp
 	var lastErr error
 	accepted := false
-	for attempt := 0; attempt < 2; attempt++ {
-		wReq, _ := http.NewRequest("POST", baseURL+"/x/tweets", bytes.NewReader(payload))
-		wReq.Header.Set("x-api-key", apiKey)
-		wReq.Header.Set("Content-Type", "application/json")
-		wReq.Header.Set("Idempotency-Key", writeKey)
-		wRes, err := hc.Do(wReq)
-		if err != nil {
-			lastErr = err
-			time.Sleep(time.Second)
-			continue
-		}
-		decErr := json.NewDecoder(wRes.Body).Decode(&wr)
-		wRes.Body.Close()
-		if wRes.StatusCode == 200 || wRes.StatusCode == 202 {
-			if decErr != nil {
-				return decErr
-			}
+	for i := 0; i < 2; i++ {
+		code, err := call("POST", base+"/x/tweets", payload, writeKey, &wr)
+		if err == nil {
 			accepted = true
 			break
 		}
-		lastErr = fmt.Errorf("write HTTP %d", wRes.StatusCode)
-		if wRes.StatusCode != 408 && wRes.StatusCode != 409 && wRes.StatusCode != 429 && wRes.StatusCode < 500 {
-			return lastErr
+		lastErr = err
+		if code >= 400 && code < 500 && code != 408 && code != 429 {
+			_ = os.Remove(keyPath)
+			return fmt.Errorf("write: %w", err)
 		}
 		time.Sleep(time.Second)
 	}
@@ -356,18 +333,11 @@ func run() error {
 			waitMs = *wr.PollAfterMs
 		}
 		time.Sleep(time.Duration(waitMs) * time.Millisecond)
-		pReq, _ := http.NewRequest("GET", baseURL+"/x/write-actions/"+url.PathEscape(wr.WriteActionID), nil)
-		pReq.Header.Set("x-api-key", apiKey)
-		pRes, err := hc.Do(pReq)
-		if err != nil {
-			return err
-		}
-		decErr := json.NewDecoder(pRes.Body).Decode(&wr)
-		pRes.Body.Close()
-		if decErr != nil || (pRes.StatusCode != 200 && pRes.StatusCode != 202) {
-			return fmt.Errorf("poll HTTP %d", pRes.StatusCode)
+		if _, err := call("GET", base+"/x/write-actions/"+url.PathEscape(wr.WriteActionID), nil, "", &wr); err != nil {
+			return fmt.Errorf("poll: %w", err)
 		}
 	}
+	_ = os.Remove(keyPath)
 	if wr.Status != "success" {
 		return fmt.Errorf("write %s: %s", wr.WriteActionID, wr.Status)
 	}
@@ -426,116 +396,103 @@ use uuid::Uuid;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AccountResponse {
-    plan: String,
-    credit_info: Option<CreditInfo>,
+struct Account {
+  plan: String,
+  credit_info: Option<CreditInfo>,
 }
 
 #[derive(Deserialize)]
 struct CreditInfo {
-    balance: String,
+  balance: String,
 }
 
 #[derive(Deserialize)]
-struct SearchResponse {
-    tweets: Vec<serde_json::Value>,
-    has_next_page: bool,
-    #[serde(default)]
-    next_cursor: Option<String>,
+struct SearchPage {
+  tweets: Vec<serde_json::Value>,
+  has_next_page: bool,
+  #[serde(default)]
+  next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WriteAction {
-    write_action_id: String,
-    status: String,
-    terminal: bool,
-    #[serde(default)]
-    poll_after_ms: Option<u64>,
-    #[serde(default)]
-    tweet_id: Option<String>,
+  write_action_id: String,
+  status: String,
+  terminal: bool,
+  #[serde(default)]
+  poll_after_ms: Option<u64>,
+  #[serde(default)]
+  tweet_id: Option<String>,
 }
 
 fn load_or_create_key(path: &Path) -> Result<String, Box<dyn Error>> {
-    if let Ok(raw) = fs::read_to_string(path) {
-        if !raw.trim().is_empty() {
-            return Ok(raw.trim().to_owned());
-        }
+  if let Ok(raw) = fs::read_to_string(path) {
+    if !raw.trim().is_empty() {
+      return Ok(raw.trim().to_owned());
     }
-    let key = Uuid::new_v4().to_string();
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, format!("{key}\n"))?;
-    fs::rename(&tmp, path)?;
-    Ok(key)
+  }
+  let key = Uuid::new_v4().to_string();
+  let tmp = path.with_extension("tmp");
+  fs::write(&tmp, format!("{key}\n"))?;
+  fs::rename(&tmp, path)?;
+  Ok(key)
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let base_url = env::var("XQUIK_BASE_URL").unwrap_or_else(|_| "https://xquik.com/api/v1".into());
-    let api_key = env::var("X_TWITTER_SCRAPER_API_KEY")?;
-    let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
+  let base = env::var("XQUIK_BASE_URL").unwrap_or_else(|_| "https://xquik.com/api/v1".into());
+  let api_key = env::var("X_TWITTER_SCRAPER_API_KEY")?;
+  let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
 
-    let account: AccountResponse = client
-        .get(format!("{base_url}/account"))
-        .header("x-api-key", &api_key)
-        .send().await?.error_for_status()?.json().await?;
-    let balance: i64 = account.credit_info.as_ref().map(|i| i.balance.as_str()).unwrap_or("0").parse()?;
-    if balance < 50 {
-        return Err(format!("insufficient credits: {balance}").into());
-    }
+  let acct: Account = client.get(format!("{base}/account"))
+    .header("x-api-key", &api_key).send().await?.error_for_status()?.json().await?;
+  let balance: i64 = acct.credit_info.as_ref().map(|i| i.balance.as_str()).unwrap_or("0").parse()?;
+  if balance < 50 { return Err(format!("low credits: {balance}").into()); }
 
-    let mut cursor = String::new();
-    let mut fetched = 0usize;
-    for _ in 0..2 {
-        let mut req = client.get(format!("{base_url}/x/tweets/search"))
-            .header("x-api-key", &api_key)
-            .query(&[("q", "from:nasa lang:en"), ("limit", "20")]);
-        if !cursor.is_empty() {
-            req = req.query(&[("cursor", cursor.as_str())]);
-        }
-        let page: SearchResponse = req.send().await?.error_for_status()?.json().await?;
-        fetched += page.tweets.len();
-        cursor = page.next_cursor.unwrap_or_default();
-        if !page.has_next_page || cursor.is_empty() {
-            break;
-        }
-    }
+  let (mut cursor, mut fetched) = (String::new(), 0usize);
+  for _ in 0..2 {
+    let mut req = client.get(format!("{base}/x/tweets/search"))
+      .header("x-api-key", &api_key).query(&[("q", "from:nasa lang:en"), ("limit", "20")]);
+    if !cursor.is_empty() { req = req.query(&[("cursor", cursor.as_str())]); }
+    let page: SearchPage = req.send().await?.error_for_status()?.json().await?;
+    fetched += page.tweets.len();
+    cursor = page.next_cursor.unwrap_or_default();
+    if !page.has_next_page || cursor.is_empty() { break; }
+  }
 
-    let key = load_or_create_key(Path::new("xquik-rust-write.idempotency-key"))?;
-    let mut action: Option<WriteAction> = None;
-    for _ in 0..2 {
-        let resp = client.post(format!("{base_url}/x/tweets"))
-            .header("x-api-key", &api_key)
-            .header("Idempotency-Key", &key)
-            .json(&json!({ "account": "@your_connected_handle", "text": "Migrated Rust worker to Xquik." }))
-            .send().await?;
-        if resp.status().is_success() {
-            action = Some(resp.json().await?);
-            break;
-        }
-        let code = resp.status().as_u16();
-        if matches!(code, 408 | 409 | 429) || resp.status().is_server_error() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        }
-        resp.error_for_status()?;
+  let key_path = Path::new("xquik-rust-write.idempotency-key");
+  let key = load_or_create_key(key_path)?;
+  let mut action: Option<WriteAction> = None;
+  for _ in 0..2 {
+    let resp = match client.post(format!("{base}/x/tweets"))
+      .header("x-api-key", &api_key).header("Idempotency-Key", &key)
+      .json(&json!({ "account": "@your_connected_handle", "text": "Migrated Rust worker to Xquik." }))
+      .send().await {
+      Ok(r) => r,
+      Err(_) => { tokio::time::sleep(Duration::from_secs(1)).await; continue; }
+    };
+    if resp.status().is_success() { action = Some(resp.json().await?); break; }
+    let code = resp.status().as_u16();
+    if matches!(code, 408 | 429) || resp.status().is_server_error() {
+      tokio::time::sleep(Duration::from_secs(1)).await;
+      continue;
     }
+    let _ = fs::remove_file(key_path);
+    resp.error_for_status()?;
+  }
 
-    let mut cur = action.ok_or("write request did not complete")?;
-    while !cur.terminal {
-        tokio::time::sleep(Duration::from_millis(cur.poll_after_ms.unwrap_or(1000).max(500))).await;
-        cur = client.get(format!("{base_url}/x/write-actions/{}", cur.write_action_id))
-            .header("x-api-key", &api_key)
-            .send().await?.error_for_status()?.json().await?;
-    }
-    if cur.status != "success" {
-        return Err(format!("write {}: {}", cur.write_action_id, cur.status).into());
-    }
-    println!(
-        "plan={} balance={} fetched={} writeActionId={} status={} tweetId={}",
-        account.plan, balance, fetched, cur.write_action_id, cur.status, cur.tweet_id.unwrap_or_default()
-    );
-    Ok(())
+  let mut cur = action.ok_or("write request did not complete")?;
+  while !cur.terminal {
+    tokio::time::sleep(Duration::from_millis(cur.poll_after_ms.unwrap_or(1000).max(500))).await;
+    cur = client.get(format!("{base}/x/write-actions/{}", cur.write_action_id))
+      .header("x-api-key", &api_key).send().await?.error_for_status()?.json().await?;
+  }
+  let _ = fs::remove_file(key_path);
+  if cur.status != "success" { return Err(format!("write {}: {}", cur.write_action_id, cur.status).into()); }
+  println!("plan={} balance={} fetched={} writeActionId={} status={} tweetId={}",
+    acct.plan, balance, fetched, cur.write_action_id, cur.status, cur.tweet_id.unwrap_or_default());
+  Ok(())
 }
 ```
 
@@ -565,116 +522,133 @@ dependencies {
 ```java Java SDK
 import com.x_twitter_scraper.api.client.XTwitterScraperClient;
 import com.x_twitter_scraper.api.client.okhttp.XTwitterScraperOkHttpClient;
+import com.x_twitter_scraper.api.errors.XTwitterScraperServiceException;
 import com.x_twitter_scraper.api.models.x.tweets.*;
 import java.nio.file.*;
 import java.util.UUID;
 
 public final class TwitterApiMigration {
-    private static String loadOrCreateKey(Path p) throws Exception {
-        if (Files.exists(p) && !Files.readString(p).isBlank()) return Files.readString(p).trim();
-        String key = UUID.randomUUID().toString();
-        Path tmp = p.resolveSibling(p.getFileName() + ".tmp");
-        Files.writeString(tmp, key + "\n");
-        Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING);
-        return key;
+  private static String loadOrCreateKey(Path p) throws Exception {
+    if (Files.exists(p) && !Files.readString(p).isBlank()) return Files.readString(p).trim();
+    String key = UUID.randomUUID().toString();
+    Path tmp = p.resolveSibling(p.getFileName() + ".tmp");
+    Files.writeString(tmp, key + "\n");
+    Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING);
+    return key;
+  }
+
+  public static void main(String[] args) throws Exception {
+    XTwitterScraperClient client = XTwitterScraperOkHttpClient.fromEnv();
+    try {
+      var acct = client.account().retrieve();
+      long balance = Long.parseLong(acct.creditInfo().map(i -> i.balance()).orElse("0"));
+      if (balance < 50L) throw new IllegalStateException("Low credits: " + balance);
+
+      String cursor = null;
+      int total = 0;
+      for (int i = 0; i < 2; i++) {
+        var b = TweetSearchParams.builder().q("from:nasa lang:en").limit(20L);
+        if (cursor != null && !cursor.isEmpty()) b.cursor(cursor);
+        var page = client.x().tweets().search(b.build()).asPaginatedTweets();
+        total += page.tweets().size();
+        if (!page.hasNextPage() || page.nextCursor().isEmpty()) break;
+        cursor = page.nextCursor();
+      }
+
+      Path keyPath = Path.of("xquik-java-write.idempotency-key");
+      TweetCreateResponse created;
+      try {
+        created = client.x().tweets().create(TweetCreateParams.builder()
+          .account("@your_connected_handle").text("Migrated Java worker to Xquik.")
+          .idempotencyKey(loadOrCreateKey(keyPath)).build());
+      } catch (XTwitterScraperServiceException e) {
+        int code = e.statusCode();
+        if (code >= 400 && code < 500 && code != 408 && code != 429) Files.deleteIfExists(keyPath);
+        throw e;
+      }
+      String actionId = created.writeActionId();
+      boolean terminal = created.terminal();
+      long pollMs = created.pollAfterMs().orElse(1000L);
+      String status = created.status().asString();
+      while (!terminal) {
+        Thread.sleep(Math.max(pollMs, 500L));
+        var st = client.x().writeActions().retrieve(actionId);
+        terminal = st.terminal();
+        pollMs = st.pollAfterMs().orElse(1000L);
+        status = st.status().asString();
+      }
+      Files.deleteIfExists(keyPath);
+      if (!"success".equals(status)) throw new IllegalStateException("write " + actionId + ": " + status);
+      System.out.println("balance=" + balance + " fetched=" + total + " writeActionId=" + actionId + " status=" + status);
+    } finally {
+      client.close();
     }
-
-    public static void main(String[] args) throws Exception {
-        XTwitterScraperClient client = XTwitterScraperOkHttpClient.fromEnv();
-        try {
-            var account = client.account().retrieve();
-            long balance = Long.parseLong(account.creditInfo().map(i -> i.balance()).orElse("0"));
-            if (balance < 50L) throw new IllegalStateException("Low credits: " + balance);
-
-            String cursor = null;
-            int total = 0;
-            for (int i = 0; i < 2; i++) {
-                var b = TweetSearchParams.builder().q("from:nasa lang:en").limit(20L);
-                if (cursor != null && !cursor.isEmpty()) b.cursor(cursor);
-                var page = client.x().tweets().search(b.build()).asPaginatedTweets();
-                total += page.tweets().size();
-                if (!page.hasNextPage() || page.nextCursor().isEmpty()) break;
-                cursor = page.nextCursor();
-            }
-
-            String key = loadOrCreateKey(Path.of("xquik-java-write.idempotency-key"));
-            var created = client.x().tweets().create(TweetCreateParams.builder()
-                .account("@your_connected_handle")
-                .text("Migrated Java worker to Xquik.")
-                .idempotencyKey(key)
-                .build());
-            String actionId = created.writeActionId();
-            boolean terminal = created.terminal();
-            long pollMs = created.pollAfterMs().orElse(1000L);
-            while (!terminal) {
-                Thread.sleep(Math.max(pollMs, 500L));
-                var st = client.x().writeActions().retrieve(actionId);
-                terminal = st.terminal();
-                pollMs = st.pollAfterMs().orElse(1000L);
-            }
-            System.out.println("balance=" + balance + " fetched=" + total + " writeActionId=" + actionId);
-        } finally {
-            client.close();
-        }
-    }
+  }
 }
 ```
 
 ```kotlin Kotlin SDK
 import com.x_twitter_scraper.api.client.okhttp.XTwitterScraperOkHttpClient
+import com.x_twitter_scraper.api.errors.XTwitterScraperServiceException
 import com.x_twitter_scraper.api.models.x.tweets.TweetCreateParams
 import com.x_twitter_scraper.api.models.x.tweets.TweetSearchParams
 import java.io.File
 import java.util.UUID
 
 private fun loadOrCreateKey(file: File): String {
-    if (file.exists() && file.readText().isNotBlank()) return file.readText().trim()
-    val key = UUID.randomUUID().toString()
-    File("${file.path}.tmp").apply { writeText("$key\n") }.renameTo(file)
-    return key
+  if (file.exists() && file.readText().isNotBlank()) return file.readText().trim()
+  val key = UUID.randomUUID().toString()
+  File("${file.path}.tmp").apply { writeText("$key\n") }.renameTo(file)
+  return key
 }
 
 fun main() {
-    val client = XTwitterScraperOkHttpClient.fromEnv()
-    try {
-        val balance = client.account().retrieve().creditInfo()?.balance()?.toLong() ?: 0L
-        require(balance >= 50L) { "Low credits: $balance" }
+  val client = XTwitterScraperOkHttpClient.fromEnv()
+  try {
+    val balance = client.account().retrieve().creditInfo()?.balance()?.toLong() ?: 0L
+    require(balance >= 50L) { "Low credits: $balance" }
 
-        var cursor: String? = null
-        var fetched = 0
-        for (pageNum in 0 until 2) {
-            val b = TweetSearchParams.builder().q("from:nasa lang:en").limit(20L)
-            if (!cursor.isNullOrEmpty()) b.cursor(cursor)
-            val page = client.x().tweets().search(b.build()).asPaginatedTweets()
-            fetched += page.tweets().size
-            if (!page.hasNextPage() || page.nextCursor().isEmpty()) break
-            cursor = page.nextCursor()
-        }
-
-        val key = loadOrCreateKey(File("xquik-kotlin-write.idempotency-key"))
-        val created = client.x().tweets().create(
-            TweetCreateParams.builder()
-                .account("@your_connected_handle")
-                .text("Migrated Kotlin worker to Xquik.")
-                .idempotencyKey(key)
-                .build()
-        )
-        var terminal = created.terminal()
-        var pollMs = created.pollAfterMs() ?: 1000L
-        while (!terminal) {
-            Thread.sleep(maxOf(pollMs, 500L))
-            val st = client.x().writeActions().retrieve(created.writeActionId())
-            terminal = st.terminal()
-            pollMs = st.pollAfterMs() ?: 1000L
-        }
-        println("balance=$balance fetched=$fetched writeActionId=${created.writeActionId()}")
-    } finally {
-        client.close()
+    var cursor: String? = null
+    var fetched = 0
+    for (i in 0 until 2) {
+      val b = TweetSearchParams.builder().q("from:nasa lang:en").limit(20L)
+      if (!cursor.isNullOrEmpty()) b.cursor(cursor)
+      val page = client.x().tweets().search(b.build()).asPaginatedTweets()
+      fetched += page.tweets().size
+      if (!page.hasNextPage() || page.nextCursor().isEmpty()) break
+      cursor = page.nextCursor()
     }
+
+    val keyFile = File("xquik-kotlin-write.idempotency-key")
+    val created = try {
+      client.x().tweets().create(TweetCreateParams.builder()
+        .account("@your_connected_handle").text("Migrated Kotlin worker to Xquik.")
+        .idempotencyKey(loadOrCreateKey(keyFile)).build())
+    } catch (e: XTwitterScraperServiceException) {
+      if (e.statusCode() in 400..499 && e.statusCode() != 408 && e.statusCode() != 429) keyFile.delete()
+      throw e
+    }
+    var terminal = created.terminal()
+    var pollMs = created.pollAfterMs() ?: 1000L
+    var status = created.status().asString()
+    while (!terminal) {
+      Thread.sleep(maxOf(pollMs, 500L))
+      val st = client.x().writeActions().retrieve(created.writeActionId())
+      terminal = st.terminal()
+      pollMs = st.pollAfterMs() ?: 1000L
+      status = st.status().asString()
+    }
+    keyFile.delete()
+    check(status == "success") { "write ${created.writeActionId()}: $status" }
+    println("balance=$balance fetched=$fetched writeActionId=${created.writeActionId()} status=$status")
+  } finally {
+    client.close()
+  }
 }
 ```
 
 ```java Java 11 HttpClient
+import java.io.IOException;
 import java.net.*;
 import java.net.http.*;
 import java.nio.charset.StandardCharsets;
@@ -684,44 +658,72 @@ import java.util.UUID;
 import java.util.regex.*;
 
 public final class XquikMigrationHttp {
-    private static String extractString(String json, String key) {
-        Matcher m = Pattern.compile("\"" + key + "\"\\s*:\\s*\"([^\"]*)\"").matcher(json);
-        return m.find() ? m.group(1) : "";
-    }
+  private static String find(String j, String p) {
+    Matcher m = Pattern.compile(p).matcher(j);
+    return m.find() ? m.group(1) : "";
+  }
+  private static String loadOrCreateKey(Path p) throws Exception {
+    if (Files.exists(p) && !Files.readString(p).isBlank()) return Files.readString(p).trim();
+    String key = UUID.randomUUID().toString();
+    Path tmp = p.resolveSibling(p.getFileName() + ".tmp");
+    Files.writeString(tmp, key + "\n");
+    Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING);
+    return key;
+  }
+  private static HttpResponse<String> get(HttpClient h, String u, String k) throws Exception {
+    return h.send(HttpRequest.newBuilder(URI.create(u)).header("x-api-key", k).GET().build(), HttpResponse.BodyHandlers.ofString());
+  }
 
-    private static String loadOrCreateKey(Path p) throws Exception {
-        if (Files.exists(p) && !Files.readString(p).isBlank()) return Files.readString(p).trim();
-        String key = UUID.randomUUID().toString();
-        Path tmp = p.resolveSibling(p.getFileName() + ".tmp");
-        Files.writeString(tmp, key + "\n");
-        Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING);
-        return key;
-    }
+  public static void main(String[] args) throws Exception {
+    String base = System.getenv().getOrDefault("XQUIK_BASE_URL", "https://xquik.com/api/v1");
+    String apiKey = System.getenv("X_TWITTER_SCRAPER_API_KEY");
+    HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
 
-    public static void main(String[] args) throws Exception {
-        String base = System.getenv().getOrDefault("XQUIK_BASE_URL", "https://xquik.com/api/v1");
-        String apiKey = System.getenv("X_TWITTER_SCRAPER_API_KEY");
-        HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+    var acct = get(http, base + "/account", apiKey);
+    if (acct.statusCode() != 200) throw new IllegalStateException("account: " + acct.statusCode());
+    long balance = Long.parseLong(find(acct.body(), "\"balance\"\\s*:\\s*\"([^\"]*)\""));
+    if (balance < 50L) throw new IllegalStateException("low credits: " + balance);
 
-        var acctRes = http.send(HttpRequest.newBuilder(URI.create(base + "/account")).header("x-api-key", apiKey).GET().build(), HttpResponse.BodyHandlers.ofString());
-        if (acctRes.statusCode() != 200) throw new IllegalStateException("account failed: " + acctRes.statusCode());
-        long balance = Long.parseLong(extractString(acctRes.body(), "balance"));
-        if (balance < 50L) throw new IllegalStateException("low credits: " + balance);
+    String q = URLEncoder.encode("from:nasa lang:en", StandardCharsets.UTF_8);
+    var search = get(http, base + "/x/tweets/search?q=" + q + "&limit=20", apiKey);
+    if (search.statusCode() != 200) throw new IllegalStateException("search: " + search.statusCode());
 
-        String q = URLEncoder.encode("from:nasa lang:en", StandardCharsets.UTF_8);
-        var searchRes = http.send(HttpRequest.newBuilder(URI.create(base + "/x/tweets/search?q=" + q + "&limit=20")).header("x-api-key", apiKey).GET().build(), HttpResponse.BodyHandlers.ofString());
-        if (searchRes.statusCode() != 200) throw new IllegalStateException("search failed: " + searchRes.statusCode());
-
-        String key = loadOrCreateKey(Path.of("xquik-java-http-write.idempotency-key"));
-        String body = "{\"account\":\"@your_connected_handle\",\"text\":\"Migrated JVM HTTP client to Xquik.\"}";
-        var writeRes = http.send(HttpRequest.newBuilder(URI.create(base + "/x/tweets"))
-            .header("x-api-key", apiKey).header("Content-Type", "application/json").header("Idempotency-Key", key)
-            .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
-        if (writeRes.statusCode() != 200 && writeRes.statusCode() != 202) {
-            throw new IllegalStateException("write failed: " + writeRes.statusCode());
+    Path keyPath = Path.of("xquik-java-http-write.idempotency-key");
+    String key = loadOrCreateKey(keyPath), state = null;
+    String body = "{\"account\":\"@your_connected_handle\",\"text\":\"Migrated JVM HTTP to Xquik.\"}";
+    for (int i = 0; i < 2; i++) {
+      try {
+        var r = http.send(HttpRequest.newBuilder(URI.create(base + "/x/tweets"))
+          .header("x-api-key", apiKey).header("Content-Type", "application/json").header("Idempotency-Key", key)
+          .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+        int code = r.statusCode();
+        if (code == 200 || code == 202) { state = r.body(); break; }
+        if (code != 408 && code != 429 && code < 500) {
+          Files.deleteIfExists(keyPath);
+          throw new IllegalStateException("write: " + code);
         }
-        System.out.println("balance=" + balance + " writeActionId=" + extractString(writeRes.body(), "writeActionId"));
+        if (i == 1) throw new IllegalStateException("write: " + code);
+      } catch (IOException e) {
+        if (i == 1) throw e;
+      }
+      Thread.sleep(1000L);
     }
+    String actionId = find(state, "\"writeActionId\"\\s*:\\s*\"([^\"]*)\"");
+    String status = find(state, "\"status\"\\s*:\\s*\"([^\"]*)\"");
+    boolean done = "true".equals(find(state, "\"terminal\"\\s*:\\s*(true|false)"));
+    while (!done) {
+      String ms = find(state, "\"pollAfterMs\"\\s*:\\s*(\\d+)");
+      Thread.sleep(Math.max(ms.isEmpty() ? 1000L : Long.parseLong(ms), 500L));
+      var p = get(http, base + "/x/write-actions/" + URLEncoder.encode(actionId, StandardCharsets.UTF_8), apiKey);
+      if (p.statusCode() != 200 && p.statusCode() != 202) throw new IllegalStateException("poll: " + p.statusCode());
+      state = p.body();
+      done = "true".equals(find(state, "\"terminal\"\\s*:\\s*(true|false)"));
+      status = find(state, "\"status\"\\s*:\\s*\"([^\"]*)\"");
+    }
+    Files.deleteIfExists(keyPath);
+    if (!"success".equals(status)) throw new IllegalStateException("write " + actionId + ": " + status);
+    System.out.println("balance=" + balance + " writeActionId=" + actionId + " status=" + status);
+  }
 }
 ```
 
@@ -742,7 +744,10 @@ Each active monitor costs 30 credits per active monitor-hour and includes matche
 Run the cURL sequence below to recreate one keyword monitor and one signed webhook receiver.
 
 ```bash cURL
-curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
+set -euo pipefail
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+
+curl -fsS -X POST "${BASE_URL}/monitors/keywords" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -752,17 +757,17 @@ curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
   }' | jq '{id, query, isActive, nextBillingAt}'
 
 SECRET_FILE="xquik-webhook.secret"
-WEBHOOK_JSON=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
+WEBHOOK_JSON=$(curl -fsS -X POST "${BASE_URL}/webhooks" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://your-service.example.com/webhooks/xquik",
     "eventTypes": ["tweet.new", "tweet.quote"]
-  }') || exit 1
+  }')
 
 (
   umask 077
-  SECRET=$(printf '%s' "$WEBHOOK_JSON" | jq -er '.secret | select(type == "string" and length > 0)') \
+  SECRET=$(printf '%s' "$WEBHOOK_JSON" | jq -er '.secret | select(type == "string") | gsub("^[[:space:]]+|[[:space:]]+$"; "") | select(length > 0)') \
     && printf '%s\n' "$SECRET" > "${SECRET_FILE}.tmp" \
     && mv "${SECRET_FILE}.tmp" "$SECRET_FILE"
 ) || { echo "Missing webhook secret" >&2; exit 1; }
@@ -788,8 +793,8 @@ Complete these 5 checks before retiring your legacy `api.twitterapi.io` client c
 
 1. Confirm every `GET /api/v1/account` decoder parses `creditInfo.balance` as a string into a 64-bit integer.
 2. Verify all search calls send `q` and `limit`, and all timeline or follower calls send `pageSize` (`1` to `10,000`).
-3. Persist a fresh UUID v4 `Idempotency-Key` before each write and reuse that exact key on retries.
-4. Retry only network errors, `408`, `409`, `429` (honoring `Retry-After`), and `5xx`, never `400`, `401`, `402`, or `422`.
+3. Persist a fresh UUID v4 `Idempotency-Key` before each write, reuse it on retries, and delete it once terminal.
+4. Retry only network errors, `408`, `429` (honoring `Retry-After`), and `5xx`, never `400`, `401`, `402`, `409`, or `422`.
 5. Connect an X account in [X accounts](https://dashboard.xquik.com/en/x-accounts) only if your service posts tweets or sends DMs.
 
 {"\n"}
