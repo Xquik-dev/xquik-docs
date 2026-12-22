@@ -124,10 +124,11 @@ Xquik gives AI agents live X search, writes, webhooks, and accountless payment r
 
 ## Postly to Xquik publishing, search, and verified webhook setup
 
-Replace Postly X-Pro publishing and missing X research with Xquik REST calls using an API key scoped to `["read", "write", "monitors"]`.
+Replace Postly X-Pro publishing and missing X research with Xquik REST calls using a `full` access API key.
+Both `GET /api/v1/account` and `POST /api/v1/drafts` require `full` access.
 Check `creditInfo.balance` with `BigInt` or `int`.
-Persist one mode-`0600` UUID v4 `Idempotency-Key` across `503` retries and poll `statusUrl` separately from search pagination.
-Validate that `POST /api/v1/webhooks` returns a non-blank `secret` and pass `POST /api/v1/webhooks/{id}/test` before creating any paid monitor.
+Persist one mode-`0600` UUID v4 `Idempotency-Key` until `terminal` is `true` and `status` is `success`.
+Save the non-blank webhook `secret` to a private file before calling `POST /api/v1/webhooks/{id}/test` or creating a monitor.
 Public reads and monitors run on Xquik's own infrastructure and need only an API key.
 Connected X accounts serve only posting and write actions.
 
@@ -136,64 +137,55 @@ Connected X accounts serve only posting and write actions.
 ```bash Idempotent post, polling, and verified monitor (cURL)
 set -euo pipefail
 BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
-KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-./.xquik-postly-post.key}"
+KF="${XQUIK_IDEMPOTENCY_FILE:-./.xquik-postly-post.key}"
+SF="${XQUIK_WEBHOOK_SECRET_FILE:-./.xquik-postly-webhook.secret}"
 umask 077
-if [ ! -s "$KEY_FILE" ]; then
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE"
-  else
-    node -e 'console.log(crypto.randomUUID())' > "$KEY_FILE"
-  fi
-fi
-chmod 600 "$KEY_FILE"
-IDEMP_KEY="$(tr -d '\r\n' < "$KEY_FILE")"
+[ -s "$KF" ] || (python3 -c 'import uuid; print(uuid.uuid4())' 2>/dev/null || node -e 'console.log(crypto.randomUUID())') > "$KF"
+chmod 600 "$KF"
+IK="$(tr -d '\r\n' < "$KF")"
 
 curl -fsS "$BASE/account" -H "x-api-key: ${XQUIK_API_KEY}" | jq -r '.creditInfo.balance'
-
-curl -fsS -X POST "$BASE/drafts" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
+curl -fsS -X POST "$BASE/drafts" -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" \
   -d '{"text":"Shipping our X API integration today.","topic":"X API","goal":"engagement"}' | jq -r '.id'
 
-BODY_FILE="$(mktemp)"
-STATUS=""
-for ATTEMPT in 1 2 3; do
-  STATUS="$(curl -sS -o "$BODY_FILE" -w '%{http_code}' -X POST "$BASE/x/tweets" \
-    -H "x-api-key: ${XQUIK_API_KEY}" \
-    -H "Idempotency-Key: $IDEMP_KEY" \
-    -H "Content-Type: application/json" \
+BF="$(mktemp)"; ST=""
+for _ in 1 2 3; do
+  ST="$(curl -sS -o "$BF" -w '%{http_code}' -X POST "$BASE/x/tweets" -H "x-api-key: ${XQUIK_API_KEY}" \
+    -H "Idempotency-Key: $IK" -H "Content-Type: application/json" \
     -d "{\"account\":\"${XQUIK_ACCOUNT:-@example}\",\"text\":\"Shipping our X API integration today.\"}")"
-  if [ "$STATUS" != "503" ]; then
-    break
-  fi
+  if [ "$ST" != "503" ]; then break; fi
   sleep 1
 done
-test "$STATUS" = "200" -o "$STATUS" = "202"
-ACTION_ID="$(jq -r '.writeActionId // .id' "$BODY_FILE")"
-TERMINAL="$(jq -r '.terminal' "$BODY_FILE")"
-rm -f "$BODY_FILE" "$KEY_FILE"
+if [ "$ST" != "200" ] && [ "$ST" != "202" ]; then
+  if jq -e '(.nextAction.requiresNewIdempotencyKey==true)or(.status=="failed" and .safeToRetry==true)' "$BF" >/dev/null 2>&1; then rm -f "$KF"; fi
+  cat "$BF" >&2; rm -f "$BF"; exit 1
+fi
+PJ="$(cat "$BF")"; rm -f "$BF"
+AID="$(printf '%s' "$PJ" | jq -r '.writeActionId // .id')"
+TERM="$(printf '%s' "$PJ" | jq -r '.terminal // false')"
 
-while [ "$TERMINAL" != "true" ]; do
+for _ in $(seq 1 60); do
+  if [ "$TERM" = "true" ]; then break; fi
   sleep 1
-  POLL_JSON="$(curl -fsS "$BASE/x/write-actions/$ACTION_ID" -H "x-api-key: ${XQUIK_API_KEY}")"
-  TERMINAL="$(printf '%s' "$POLL_JSON" | jq -r '.terminal')"
+  PJ="$(curl -fsS "$BASE/x/write-actions/$AID" -H "x-api-key: ${XQUIK_API_KEY}")"
+  TERM="$(printf '%s' "$PJ" | jq -r '.terminal // false')"
 done
+if [ "$TERM" != "true" ]; then echo "Timed out: $AID" >&2; exit 1; fi
+FST="$(printf '%s' "$PJ" | jq -r '.status // empty')"
+if [ "$FST" != "success" ]; then
+  if [ "$FST" = "failed" ] && printf '%s' "$PJ" | jq -e '(.safeToRetry==true)or(.nextAction.requiresNewIdempotencyKey==true)' >/dev/null 2>&1; then rm -f "$KF"; fi
+  echo "Write $AID ended: $FST" >&2; exit 1
+fi
+rm -f "$KF"
 
-WH_JSON="$(curl -fsS -X POST "$BASE/webhooks" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
+WJ="$(curl -fsS -X POST "$BASE/webhooks" -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" \
   -d "{\"url\":\"${XQUIK_WEBHOOK_URL:-https://example.com/webhooks/xquik}\",\"eventTypes\":[\"tweet.new\",\"tweet.reply\"]}")"
-WH_ID="$(printf '%s' "$WH_JSON" | jq -r '.id')"
-WH_SECRET="$(printf '%s' "$WH_JSON" | jq -r '.secret')"
-test -n "${WH_SECRET//[[:space:]]/}"
+WID="$(printf '%s' "$WJ" | jq -er '.id | select(type == "string" and test("\\S"))')"
+WSEC="$(printf '%s' "$WJ" | jq -er '.secret | select(type == "string" and test("\\S"))')"
+printf '%s\n' "$WSEC" > "$SF"; chmod 600 "$SF"
 
-TEST_OK="$(curl -fsS -X POST "$BASE/webhooks/$WH_ID/test" \
-  -H "x-api-key: ${XQUIK_API_KEY}" | jq -r '.success')"
-test "$TEST_OK" = "true"
-
-curl -fsS -X POST "$BASE/monitors/keywords" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
+test "$(curl -fsS -X POST "$BASE/webhooks/$WID/test" -H "x-api-key: ${XQUIK_API_KEY}" | jq -r '.success')" = "true"
+curl -fsS -X POST "$BASE/monitors/keywords" -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" \
   -d '{"query":"xquik OR \"x api\"","name":"Brand mentions","eventTypes":["tweet.new"]}' | jq -r '.id'
 ```
 
@@ -202,82 +194,81 @@ from datetime import datetime
 import json, os, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
 
 base = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
-headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
-key_path = os.environ.get("XQUIK_IDEMPOTENCY_FILE", os.path.join(tempfile.gettempdir(), "xquik-postly-py.key"))
+hdr = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+kp = os.environ.get("XQUIK_IDEMPOTENCY_FILE", os.path.join(tempfile.gettempdir(), "xquik-postly-py.key"))
+sp = os.environ.get("XQUIK_WEBHOOK_SECRET_FILE", os.path.join(tempfile.gettempdir(), "xquik-postly-py.secret"))
 
-def load_key(path: str) -> str:
+def load_key(p: str) -> str:
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        key = str(uuid.uuid4())
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(key)
-        return key
+        fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        k = str(uuid.uuid4())
+        with os.fdopen(fd, "w", encoding="utf-8") as f: f.write(f"{k}\n")
+        return k
     except FileExistsError:
-        os.chmod(path, 0o600)
-        with open(path, encoding="utf-8") as f:
-            key = f.read().strip()
-        if not key:
-            raise ValueError("Empty key")
-        return key
+        os.chmod(p, 0o600)
+        k = open(p, encoding="utf-8").read().strip()
+        if not k: raise ValueError("Empty key")
+        return k
 
-def req(method: str, url: str, body: dict | None = None, extra: dict | None = None) -> tuple[int, dict]:
-    h = {**headers, **(extra or {})}
-    data = None
-    if body is not None:
-        h["Content-Type"] = "application/json"
-        data = json.dumps(body).encode()
-    r = urllib.request.Request(url, data=data, headers=h, method=method)
+def clear_key(p: str, d: dict) -> None:
+    if ((d.get("nextAction") or {}).get("requiresNewIdempotencyKey") is True or (d.get("status") == "failed" and d.get("safeToRetry") is True)) and os.path.exists(p):
+        os.unlink(p)
+
+def req(m: str, u: str, b: dict | None = None, ex: dict | None = None) -> tuple[int, dict]:
+    h = {**hdr, **(ex or {})}
+    data = json.dumps(b).encode() if b is not None else None
+    if data is not None: h["Content-Type"] = "application/json"
     try:
-        with urllib.request.urlopen(r, timeout=30) as resp:
-            return resp.status, json.loads(resp.read().decode())
-    except urllib.error.HTTPError as err:
-        return err.code, json.loads(err.read().decode() or "{}")
+        with urllib.request.urlopen(urllib.request.Request(u, data=data, headers=h, method=m), timeout=30) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode() or "{}")
 
 st, acc = req("GET", f"{base}/account")
-if st != 200:
-    raise RuntimeError(f"account {st}")
-balance = int(acc["creditInfo"]["balance"])
+if st != 200: raise RuntimeError(f"account {st}")
+bal = int(acc["creditInfo"]["balance"])
 
-ik = load_key(key_path)
-payload = {"account": os.environ.get("XQUIK_ACCOUNT", "@example"), "text": "Shipping our X API integration today."}
+ik = load_key(kp)
+body = {"account": os.environ.get("XQUIK_ACCOUNT", "@example"), "text": "Shipping our X API integration today."}
 for _ in range(3):
-    st, act = req("POST", f"{base}/x/tweets", payload, {"Idempotency-Key": ik})
-    if st != 503:
-        break
+    st, act = req("POST", f"{base}/x/tweets", body, {"Idempotency-Key": ik})
+    if st != 503: break
     time.sleep(1)
-if st not in (200, 202):
-    raise RuntimeError(f"post {st}")
-os.unlink(key_path)
+if st not in (200, 202): clear_key(kp, act); raise RuntimeError(f"post {st}")
 
-while not act["terminal"]:
+for _ in range(60):
+    if act.get("terminal") is True: break
     time.sleep(max(1, int((act.get("pollAfterMs") or 1000) / 1000)))
-    st, act = req("GET", f"{base}/x/write-actions/{act['writeActionId']}")
-    if st not in (200, 202):
-        raise RuntimeError(f"poll {st}")
+    st, act = req("GET", f"{base}/x/write-actions/{act.get('writeActionId') or act['id']}")
+    if st not in (200, 202): raise RuntimeError(f"poll {st}")
+if act.get("terminal") is not True: raise RuntimeError("post timed out")
+if act.get("status") != "success": clear_key(kp, act); raise RuntimeError(f"post {act.get('status')}")
+os.unlink(kp)
 
 st, wh = req("POST", f"{base}/webhooks", {"url": os.environ.get("XQUIK_WEBHOOK_URL", "https://example.com/webhooks/xquik"), "eventTypes": ["tweet.new"]})
-if st != 201 or not str(wh.get("secret", "")).strip():
-    raise RuntimeError("blank webhook secret")
-st, probe = req("POST", f"{base}/webhooks/{wh['id']}/test")
-if st != 200 or probe.get("success") is not True:
-    raise RuntimeError("webhook test failed")
+sec = wh.get("secret")
+if st != 201 or not isinstance(sec, str) or not sec.strip(): raise RuntimeError("blank webhook secret")
+with os.fdopen(os.open(sp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+    f.write(f"{sec.strip()}\n")
+os.chmod(sp, 0o600)
+
+st, pr = req("POST", f"{base}/webhooks/{wh['id']}/test")
+if st != 200 or pr.get("success") is not True: raise RuntimeError("webhook test failed")
 st, mon = req("POST", f"{base}/monitors/keywords", {"query": 'xquik OR "x api"', "name": "Brand mentions", "eventTypes": ["tweet.new"]})
-if st != 201:
-    raise RuntimeError(f"monitor {st}")
+if st != 201: raise RuntimeError(f"monitor {st}")
 
-cursor, times = "", []
+cur, seen, times = "", set(), []
 for _ in range(2):
-    qs = {"q": "xquik", "queryType": "Latest", "limit": 5, **({"cursor": cursor} if cursor else {})}
-    st, page = req("GET", f"{base}/x/tweets/search?{urllib.parse.urlencode(qs)}")
-    if st != 200:
-        raise RuntimeError(f"search {st}")
-    for tw in page.get("tweets", []):
+    qs = {"q": "xquik", "queryType": "Latest", "limit": 5, **({"cursor": cur} if cur else {})}
+    st, pg = req("GET", f"{base}/x/tweets/search?{urllib.parse.urlencode(qs)}")
+    if st != 200: raise RuntimeError(f"search {st}")
+    for tw in pg.get("tweets", []):
         times.append(datetime.strptime(tw["createdAt"], "%a %b %d %H:%M:%S %z %Y").isoformat())
-    if not page.get("hasNextPage") or not page.get("nextCursor"):
-        break
-    cursor = page["nextCursor"]
+    nc = pg.get("next_cursor") or ""
+    if not pg.get("has_next_page") or not nc or nc in seen: break
+    seen.add(nc); cur = nc
 
-print(balance, act["status"], mon["id"], len(times))
+print(bal, act["status"], mon["id"], len(times))
 ```
 
 ```js Node.js (Xquik REST)
@@ -287,14 +278,16 @@ import os from "node:os";
 import path from "node:path";
 
 const base = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
-const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "" };
-const keyPath = process.env.XQUIK_IDEMPOTENCY_FILE ?? path.join(os.tmpdir(), "xquik-postly-js.key");
+const hdr = { "x-api-key": process.env.XQUIK_API_KEY ?? "" };
+const kp = process.env.XQUIK_IDEMPOTENCY_FILE ?? path.join(os.tmpdir(), "xquik-postly-js.key");
+const sp =
+  process.env.XQUIK_WEBHOOK_SECRET_FILE ?? path.join(os.tmpdir(), "xquik-postly-js.secret");
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function loadKey(p) {
   try {
     const k = crypto.randomUUID();
-    fs.writeFileSync(p, k, { mode: 0o600, flag: "wx" });
+    fs.writeFileSync(p, `${k}\n`, { mode: 0o600, flag: "wx" });
     return k;
   } catch (e) {
     if (e.code !== "EEXIST") throw e;
@@ -305,38 +298,56 @@ function loadKey(p) {
   }
 }
 
-const accRes = await fetch(`${base}/account`, { headers });
-if (!accRes.ok) throw new Error(`account ${accRes.status}`);
-const balance = BigInt((await accRes.json()).creditInfo.balance);
+const clearKey = (d) => {
+  if (
+    d?.nextAction?.requiresNewIdempotencyKey === true ||
+    (d?.status === "failed" && d?.safeToRetry === true)
+  ) {
+    fs.rmSync(kp, { force: true });
+  }
+};
 
-const ik = loadKey(keyPath);
-let postRes;
+const accRes = await fetch(`${base}/account`, { headers: hdr });
+if (!accRes.ok) throw new Error(`account ${accRes.status}`);
+const bal = BigInt((await accRes.json()).creditInfo.balance);
+
+const ik = loadKey(kp);
+let pRes;
 for (let i = 0; i < 3; i += 1) {
-  postRes = await fetch(`${base}/x/tweets`, {
+  pRes = await fetch(`${base}/x/tweets`, {
     method: "POST",
-    headers: { ...headers, "Content-Type": "application/json", "Idempotency-Key": ik },
+    headers: { ...hdr, "Content-Type": "application/json", "Idempotency-Key": ik },
     body: JSON.stringify({
       account: process.env.XQUIK_ACCOUNT ?? "@example",
       text: "Shipping our X API integration today.",
     }),
   });
-  if (postRes.status !== 503) break;
+  if (pRes.status !== 503) break;
   await wait(1000);
 }
-if (!postRes || ![200, 202].includes(postRes.status)) throw new Error(`post ${postRes?.status}`);
-let act = await postRes.json();
-fs.unlinkSync(keyPath);
+if (!pRes) throw new Error("post failed");
+let act = await pRes.json().catch(() => ({}));
+if (![200, 202].includes(pRes.status)) {
+  clearKey(act);
+  throw new Error(`post ${pRes.status}`);
+}
 
-while (!act.terminal) {
+for (let i = 0; i < 60 && act.terminal !== true; i += 1) {
   await wait(Math.max(1000, act.pollAfterMs ?? 1000));
-  const r = await fetch(`${base}/x/write-actions/${act.writeActionId}`, { headers });
+  const r = await fetch(`${base}/x/write-actions/${act.writeActionId ?? act.id}`, { headers: hdr });
   if (![200, 202].includes(r.status)) throw new Error(`poll ${r.status}`);
   act = await r.json();
 }
+if (act.terminal !== true) throw new Error("post timed out");
+if (act.status !== "success") {
+  clearKey(act);
+  throw new Error(`post ${act.status}`);
+}
+fs.rmSync(kp, { force: true });
 
 const whRes = await fetch(`${base}/webhooks`, {
   method: "POST",
-  headers: { ...headers, "Content-Type": "application/json" },
+  headers: { ...hdr, "Content-Type": "application/json" },
   body: JSON.stringify({
     url: process.env.XQUIK_WEBHOOK_URL ?? "https://example.com/webhooks/xquik",
     eventTypes: ["tweet.new"],
@@ -345,13 +356,15 @@ const whRes = await fetch(`${base}/webhooks`, {
 const wh = await whRes.json();
 if (whRes.status !== 201 || typeof wh.secret !== "string" || !wh.secret.trim())
   throw new Error("bad webhook");
+fs.writeFileSync(sp, `${wh.secret.trim()}\n`, { encoding: "utf8", mode: 0o600 });
+fs.chmodSync(sp, 0o600);
 
-const tRes = await fetch(`${base}/webhooks/${wh.id}/test`, { method: "POST", headers });
+const tRes = await fetch(`${base}/webhooks/${wh.id}/test`, { method: "POST", headers: hdr });
 if (!tRes.ok || (await tRes.json()).success !== true) throw new Error("webhook test failed");
 
 const mRes = await fetch(`${base}/monitors/keywords`, {
   method: "POST",
-  headers: { ...headers, "Content-Type": "application/json" },
+  headers: { ...hdr, "Content-Type": "application/json" },
   body: JSON.stringify({
     query: 'xquik OR "x api"',
     name: "Brand mentions",
@@ -361,24 +374,27 @@ const mRes = await fetch(`${base}/monitors/keywords`, {
 if (mRes.status !== 201) throw new Error(`monitor ${mRes.status}`);
 const mon = await mRes.json();
 
-let cursor = "";
+let cur = "";
+const seen = new Set();
 const times = [];
 for (let p = 0; p < 2; p += 1) {
   const qs = new URLSearchParams({ q: "xquik", queryType: "Latest", limit: "5" });
-  if (cursor) qs.set("cursor", cursor);
-  const sRes = await fetch(`${base}/x/tweets/search?${qs}`, { headers });
+  if (cur) qs.set("cursor", cur);
+  const sRes = await fetch(`${base}/x/tweets/search?${qs}`, { headers: hdr });
   if (!sRes.ok) throw new Error(`search ${sRes.status}`);
-  const page = await sRes.json();
-  for (const tw of page.tweets ?? []) {
+  const pg = await sRes.json();
+  for (const tw of pg.tweets ?? []) {
     const dt = new Date(tw.createdAt);
     if (Number.isNaN(dt.getTime())) throw new Error("bad createdAt");
     times.push(dt.toISOString());
   }
-  if (!page.hasNextPage || !page.nextCursor) break;
-  cursor = page.nextCursor;
+  const nc = pg.next_cursor ?? "";
+  if (!pg.has_next_page || !nc || seen.has(nc)) break;
+  seen.add(nc);
+  cur = nc;
 }
 
-console.log(balance.toString(), act.status, mon.id, times.length);
+console.log(bal.toString(), act.status, mon.id, times.length);
 ```
 
 </CodeGroup>
@@ -498,13 +514,13 @@ Xquik provides full public X tweet search (`GET /api/v1/x/tweets/search`), uncap
 ## Next steps
 
 Replace Postly X-Pro stacks and bring-your-own X Developer keys with a USD 10 Xquik PAYG top-up.
-Generate a scoped API key in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) to run reads, writes, and verified webhooks together.
+Generate a `full` key for `GET /api/v1/account` and drafts, or scoped keys, in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 
 <CardGroup cols={2}>
 
   <Card title="Generate an API key" icon="key-round" href="https://dashboard.xquik.com/en/api-keys">
 
-    Create keys scoped to `read`, `write`, `monitors`, `exports`, or `billing`.
+    Create a `full` key or scoped keys for `read`, `write`, `monitors`, `exports`, or `billing`.
 
   </Card>
   <Card title="Xquik pricing and billing" icon="credit-card" href="/guides/billing">
