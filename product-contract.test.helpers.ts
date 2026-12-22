@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { it } from "vitest";
 
-import { findProductRoot } from "./scripts/lib/product-root.ts";
+import { findProductRoot, staleRemoteRef } from "./scripts/lib/product-root.ts";
 import { isList, isRecord } from "./scripts/lib/json-shape.ts";
 import { documentedFields, leafName } from "./scripts/lib/documented-fields.ts";
 
@@ -119,7 +119,7 @@ function productRootTest(
     return;
   }
   it(name, (): Promise<void> | void => {
-    if (!existsSync(join(PRODUCT_ROOT, file))) {
+    if (!existsSync(join(PRODUCT_ROOT, file)) && staleRemoteRef(PRODUCT_ROOT, file) === undefined) {
       throw new Error(`${PRODUCT_ROOT} predates ${file}, so update it to xquik master`);
     }
     return run(PRODUCT_ROOT);

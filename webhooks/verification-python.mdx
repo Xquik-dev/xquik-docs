@@ -1,28 +1,69 @@
 ---
-title: "Verify X (Twitter) webhook signatures in Python"
+title: "Twitter webhook signature verification in Python"
 sidebarTitle: "Verify in Python"
-description: "Verify Xquik webhook signatures in Python with hmac and hashlib. Reject bad deliveries before your receiver trusts the body of any X (Twitter) monitor event."
+description: "Verify X (Twitter) webhook HMAC-SHA256 signatures in Python with hmac and hashlib. Read raw bytes with request.get_data before trusting monitor events."
 keywords:
-  ["webhook signature verification", "Python webhook", "Twitter webhook", "HMAC verification"]
+  [
+    "Python webhook signature verification",
+    "Twitter webhook Python",
+    "Twitter API for Python",
+    "Twitter API Python",
+    "Python Twitter API",
+    "Twitter API in Python",
+    "X API Python",
+    "HMAC-SHA256 Python",
+    "Flask webhook verification",
+    "FastAPI webhook verification",
+    "webhook signature verification",
+    "Twitter webhook",
+    "X webhook",
+    "Twitter alerts",
+  ]
 ---
 
 import LlmsDirective from "/snippets/llms-directive.mdx";
 
 <LlmsDirective />
 
-This handler verifies each delivery before it trusts the body. See [signature verification](/webhooks/verification) for the headers and each check.
+Verify X (Twitter) monitor webhook signatures in Python using `hmac` and `hashlib`.
+Read exact raw request bytes before calling `request.get_json()` or `await request.json()`.
+See [signature verification](/webhooks/verification) for every header check.
+
+Manage endpoints on [Xquik webhooks](https://dashboard.xquik.com/en/webhooks) and keys on [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+<section>
+
+## Python verification rules
+
+| Check            | Source or function                             | Requirement                                            |
+| ---------------- | ---------------------------------------------- | ------------------------------------------------------ |
+| Raw bytes        | `request.get_data()` or `await request.body()` | Read unparsed bytes before parsing JSON                |
+| Signing string   | `f"{timestamp}.{nonce}.".encode() + raw_body`  | Concatenate ASCII prefix and exact UTF-8 payload bytes |
+| Signature check  | `hmac.compare_digest(expected, signature)`     | Compare `sha256=<hex>` in constant time                |
+| Timestamp window | `abs(now_ms - int(timestamp)) <= 300_000`      | Reject `X-Xquik-Timestamp` outside 5 minutes           |
+| Nonce replay     | Store `X-Xquik-Nonce` for 300 seconds          | Claim nonce only after `hmac.compare_digest` succeeds  |
+| Delivery window  | Return `2xx` within 10 seconds                 | Failed deliveries retry for up to 30 days              |
+
+</section>
 
 <section>
 
 ## Python implementation
 
-```python
-import hmac
+Copy the Flask, FastAPI, Redis, or pytest handler that matches your Python stack.
+
+<CodeGroup>
+
+```python Flask (stdlib)
 import hashlib
+import hmac
+import json
+import os
 import time
 from flask import Flask, request
 
 app = Flask(__name__)
+WEBHOOK_SECRET = os.environ["XQUIK_WEBHOOK_SECRET"]
 FIVE_MINUTES_MS = 5 * 60 * 1000
 _seen_nonces: dict[str, int] = {}
 
@@ -43,9 +84,9 @@ def verify_webhook(req, secret: str) -> bool:
     if abs(now_ms - ts) > FIVE_MINUTES_MS:
         return False
 
-    signing_string = f"{timestamp}.{nonce}.".encode() + raw_body
+    signing_string = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
     expected = "sha256=" + hmac.new(
-        secret.encode(), signing_string, hashlib.sha256
+        secret.encode("utf-8"), signing_string, hashlib.sha256
     ).hexdigest()
     if not hmac.compare_digest(expected, signature):
         return False
@@ -62,10 +103,178 @@ def verify_webhook(req, secret: str) -> bool:
 def webhook():
     if not verify_webhook(request, WEBHOOK_SECRET):
         return "Invalid signature", 401
-    event = request.get_json()
-    # Process event...
+    event = json.loads(request.get_data().decode("utf-8"))
+    if event.get("eventType") == "webhook.test":
+        return "Test accepted", 200
     return "OK", 200
 ```
+
+```python FastAPI (async)
+import hashlib
+import hmac
+import json
+import os
+import time
+from fastapi import FastAPI, HTTPException, Request
+
+app = FastAPI()
+WEBHOOK_SECRET = os.environ["XQUIK_WEBHOOK_SECRET"]
+FIVE_MINUTES_MS = 5 * 60 * 1000
+
+def verify_raw_signature(
+    raw_body: bytes,
+    timestamp: str,
+    nonce: str,
+    signature: str,
+    secret: str,
+) -> bool:
+    if not (timestamp and nonce and signature):
+        return False
+    try:
+        ts = int(timestamp)
+    except ValueError:
+        return False
+    now_ms = int(time.time() * 1000)
+    if abs(now_ms - ts) > FIVE_MINUTES_MS:
+        return False
+
+    signing_string = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    expected = "sha256=" + hmac.new(
+        secret.encode("utf-8"), signing_string, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(expected, signature)
+
+@app.post("/webhook")
+async def webhook(request: Request):
+    raw_body = await request.body()
+    timestamp = request.headers.get("x-xquik-timestamp", "")
+    nonce = request.headers.get("x-xquik-nonce", "")
+    signature = request.headers.get("x-xquik-signature", "")
+
+    if not verify_raw_signature(raw_body, timestamp, nonce, signature, WEBHOOK_SECRET):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+    event = json.loads(raw_body.decode("utf-8"))
+    if event.get("eventType") == "webhook.test":
+        return {"status": "test_accepted"}
+    return {"status": "accepted", "deliveryId": event.get("deliveryId")}
+```
+
+```python Redis nonce store
+import hashlib
+import hmac
+import time
+import redis
+
+FIVE_MINUTES_MS = 5 * 60 * 1000
+NONCE_TTL_SECONDS = 300
+redis_client = redis.Redis.from_url("redis://localhost:6379/0")
+
+def verify_and_claim_nonce(
+    raw_body: bytes,
+    timestamp: str,
+    nonce: str,
+    signature: str,
+    secret: str,
+    webhook_id: str,
+) -> bool:
+    if not (timestamp and nonce and signature):
+        return False
+    try:
+        ts = int(timestamp)
+    except ValueError:
+        return False
+    now_ms = int(time.time() * 1000)
+    if abs(now_ms - ts) > FIVE_MINUTES_MS:
+        return False
+
+    signing_string = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    expected = "sha256=" + hmac.new(
+        secret.encode("utf-8"), signing_string, hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        return False
+
+    nonce_hash = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+    key = f"webhook:{webhook_id}:nonce:{nonce_hash}"
+    return bool(redis_client.set(key, "1", nx=True, ex=NONCE_TTL_SECONDS))
+```
+
+```python pytest unit test
+import hashlib
+import hmac
+import secrets
+import time
+from types import SimpleNamespace
+
+def build_signed_request(body: bytes, secret: str, offset_ms: int = 0):
+    timestamp = str(int(time.time() * 1000) + offset_ms)
+    nonce = secrets.token_hex(16)
+    signing_string = f"{timestamp}.{nonce}.".encode("utf-8") + body
+    signature = "sha256=" + hmac.new(
+        secret.encode("utf-8"), signing_string, hashlib.sha256
+    ).hexdigest()
+    headers = {
+        "X-Xquik-Timestamp": timestamp,
+        "X-Xquik-Nonce": nonce,
+        "X-Xquik-Signature": signature,
+    }
+    return SimpleNamespace(headers=headers, get_data=lambda: body)
+
+def test_valid_and_replayed_delivery(verify_webhook):
+    secret = "test_secret_value"
+    req = build_signed_request(b'{"eventType":"webhook.test"}', secret)
+    assert verify_webhook(req, secret) is True
+    assert verify_webhook(req, secret) is False
+
+def test_stale_timestamp_rejected(verify_webhook):
+    secret = "test_secret_value"
+    req = build_signed_request(b'{"eventType":"webhook.test"}', secret, offset_ms=-360_000)
+    assert verify_webhook(req, secret) is False
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Common Python pitfalls
+
+| Pitfall                                      | Why verification fails or weakens                  | Recommended fix                                           |
+| -------------------------------------------- | -------------------------------------------------- | --------------------------------------------------------- |
+| Re-serializing `request.get_json()`          | `json.dumps()` changes whitespace and key ordering | Sign `request.get_data()` or `await request.body()` raw   |
+| Using `expected == signature`                | Plain equality leaks byte timing differences       | Always use `hmac.compare_digest(expected, signature)`     |
+| Process-local `dict` under multi-worker WSGI | Workers do not share replay state across processes | Store hashed nonces in Redis or PostgreSQL for 300 s      |
+| Decoding body before HMAC concatenation      | Invalid or normalized text can shift UTF-8 bytes   | Concatenate `bytes` directly before passing to `hmac.new` |
+| Recording nonces before MAC verification     | Unauthenticated floods exhaust memory or Redis     | Claim the nonce only after `hmac.compare_digest` passes   |
+
+</section>
+
+<section>
+
+## FAQ
+
+### Why does `Flask` verification use `request.get_data` before `get_json`?
+
+`request.get_data()` returns the exact raw bytes Xquik signed.
+Calling `json.dumps(request.get_json())` alters formatting and causes valid signatures to fail.
+
+### How do I verify webhooks in FastAPI?
+
+Read exact bytes with `await request.body()` before calling `json.loads()`.
+Verify `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature` using `hmac.compare_digest`.
+
+### How should multi-worker Python apps store nonces?
+
+Store verified nonces in Redis or PostgreSQL with a 5-minute expiration.
+Process-local dictionaries do not share replay state across multiple Python workers.
+
+### Should Python handlers verify `webhook.test` and replayed events?
+
+Yes.
+Verify signatures on every delivery and accept `webhook.test` with `200`.
+Dedupe production monitor events using [webhook idempotency](/webhooks/idempotency).
 
 </section>
 
@@ -75,5 +284,8 @@ def webhook():
 
 - [Signature verification](/webhooks/verification)
 - [Webhook idempotency](/webhooks/idempotency)
+- [Verify signatures in Go](/webhooks/verification-go)
+- [Webhook testing guide](/guides/twitter-webhook-testing)
+- [Python SDK](/sdks/python)
 
 </section>

@@ -1,13 +1,26 @@
 ---
 title: "Fix X (Twitter) rate limit exceeded & 429 errors"
 sidebarTitle: "Rate limits"
-description: "Understand Xquik X (Twitter) API rate limits, recover from 429 errors, and honor Retry-After. Pace tweet and follower requests, and resume cursor exports."
+description: "Fix Twitter rate limit exceeded and HTTP 429 errors. Compare X API v2 with Xquik 500/s read limits, honor Retry-After headers, and add exponential backoff."
 keywords:
   [
     "Twitter API rate limits",
+    "X API rate limits",
     "Twitter API limits",
     "API rate limit",
     "API rate limit exceeded",
+    "Twitter rate limited",
+    "Twitter rate limit exceeded",
+    "X rate limit exceeded",
+    "rate limit exceeded on Twitter",
+    "rate limited Twitter",
+    "rate limiting Twitter",
+    "rate limit exceeded",
+    "rate limit Twitter",
+    "rate limit exceeded X",
+    "what does rate limit exceeded mean on X",
+    "how to fix rate limit exceeded on X",
+    "429 rate limit requests exceeded",
     "429 Too Many Requests",
     "Retry-After",
     "rate limit recovery",
@@ -20,10 +33,12 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 <LlmsDirective />
 
-Xquik applies fixed-window X (Twitter) API rate limits per Xquik account.
-These limits protect tweet reads, Xquik resources, and connected X accounts.
+Fix Twitter rate limit exceeded and HTTP 429 errors without losing export progress.
+Xquik allows 500 reads per second and 6,000 changes per minute.
+Connected X account write actions allow 120 requests per minute.
 Standard API keys for one account share the same buckets.
 Separate read, change, and X action buckets reset independently.
+Manage API keys in the [API keys dashboard](https://dashboard.xquik.com/en/api-keys).
 
 <Note>
 
@@ -34,16 +49,224 @@ X actions per minute. After `429`, wait for `Retry-After` before retrying.
 
 <section>
 
+## Fix HTTP 429 rate limit exceeded fast
+
+Inspect the HTTP status and `error` field before retrying.
+A `Retry-After` header tells your client how many seconds to wait.
+
+| Status and code            | Meaning                                        | Immediate client action                                                         |
+| -------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------- |
+| `429 rate_limit_exceeded`  | Your client exceeded an Xquik bucket.          | Wait `Retry-After` seconds, add jitter, then retry.                             |
+| `429 x_rate_limited`       | X throttled a connected account write.         | Wait `Retry-After` when present, or back off.                                   |
+| `429 x_daily_limit`        | The connected X account hit a daily cap.       | Pause writes on that account for 24 hours.                                      |
+| `429 login_cooldown`       | A connection attempt triggered a cooldown.     | Wait `retryAfterMs` or `Retry-After` before retrying.                           |
+| `422 x_automation_refused` | X refused a write that looked automated.       | Send the next request now. Waiting does not help.                               |
+| `502 x_api_rate_limited`   | The read service was throttled upstream.       | Retry in a few minutes with bounded backoff.                                    |
+| `402 insufficient_credits` | The account lacks credits for that page.       | Add credits in the [billing dashboard](https://dashboard.xquik.com/en/billing). |
+| `202` with `Retry-After`   | A durable write stays in progress.             | Poll `statusUrl`. Do not resend the write.                                      |
+| `503` with `Retry-After`   | A temporary write or service state needs time. | Follow `safeToRetry`, `nextAction`, and `Retry-After`.                          |
+
+Read [API Error Handling](/guides/error-handling) before retrying writes.
+An idempotency key prevents duplicate submission. It does not make every retry safe.
+
+</section>
+
+<section>
+
+## Xquik limits versus official X API limits
+
+The phrase "Twitter API limits" covers two separate systems.
+Official X API v2 enforces endpoint caps across 15-minute or 24-hour windows.
+Xquik enforces account buckets across 1-second read and 60-second write windows.
+
+| Workload or header                    | Official X API v2                                                    | Xquik API                                         |
+| ------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------- |
+| Recent tweet search                   | 450 per 15 min per app, 300 per user                                 | 500 reads per 1 second per account                |
+| Full-archive tweet search             | 1 per second, 300 per 15 min per app                                 | 500 reads per 1 second per account                |
+| User and profile lookup               | 300 per 15 min per app, 900 per user                                 | 500 reads per 1 second per account                |
+| Follower and following lists          | 300 per 15 min per app or user                                       | 500 reads per 1 second per account                |
+| Quote, repost, and liking-user lookup | 75 per 15 min per app or user                                        | 500 reads per 1 second per account                |
+| Create post                           | 100 per 15 min per user, 10,000 per 24 hr                            | 120 X actions per minute per account              |
+| Follow or remove follower             | 50 per 15 min per user                                               | 20 per minute and 400 per day, shared             |
+| Window length                         | 15 minutes or 24 hours by endpoint                                   | 1 second for reads, 60 seconds for writes         |
+| Rate-limit headers                    | `x-rate-limit-limit`, `x-rate-limit-remaining`, `x-rate-limit-reset` | `RateLimit-Policy`, `RateLimit`, `Retry-After`    |
+| Bucket scope                          | Separate cap per endpoint and auth token                             | Shared account buckets by read, change, or action |
+
+### Limit owners and upstream codes
+
+Xquik enforces the account buckets documented below.
+X also enforces upstream limits for connected accounts and service access.
+
+| Limit owner              | Typical scope                                      | Client-visible signal                           |
+| ------------------------ | -------------------------------------------------- | ----------------------------------------------- |
+| Xquik                    | Account plus HTTP method tier                      | `429 rate_limit_exceeded` and `Retry-After`     |
+| Xquik action guard       | Follow, follower removal, connection, or login     | `429` with an action-specific error or cooldown |
+| X write service          | Connected X account and write action               | `x_rate_limited` or `x_daily_limit`             |
+| X (Twitter) read service | Upstream tweet, profile, follower, or reply access | Default v1 can return `502 x_api_rate_limited`  |
+
+Official X API rate limits vary by endpoint and authentication context.
+See [X API rate limits](https://docs.x.com/x-api/fundamentals/rate-limits)
+for the current official tables.
+
+{"\n"}
+
+Do not copy official X (Twitter) limits into an Xquik client limiter.
+Use the Xquik values on this page. Handle upstream codes separately.
+
+</section>
+
+<section>
+
+## Exponential backoff and 429 retry code
+
+Honor `Retry-After` first whenever the server sends one.
+Use exponential backoff with random jitter when a `429` or `502` lacks a delay.
+Keep retries bounded at 3 attempts for idempotent `GET` reads.
+Never retry non-idempotent writes inside a generic retry loop.
+
+<CodeGroup>
+
+```javascript Node.js
+const MAX_ATTEMPTS = 3;
+const BASE_BACKOFF_MS = 1_000;
+const MAX_BACKOFF_MS = 30_000;
+
+function retryDelayMs(response, body, attempt) {
+  const headerSeconds = Number.parseInt(response.headers.get("Retry-After") ?? "", 10);
+  if (Number.isFinite(headerSeconds) && headerSeconds > 0) {
+    return headerSeconds * 1_000;
+  }
+  if (Number.isFinite(body.retryAfter) && body.retryAfter > 0) {
+    return body.retryAfter * 1_000;
+  }
+  if (Number.isFinite(body.retryAfterMs) && body.retryAfterMs > 0) {
+    return body.retryAfterMs;
+  }
+  return Math.min(BASE_BACKOFF_MS * 2 ** (attempt - 1), MAX_BACKOFF_MS);
+}
+
+async function getJsonWithRateLimit(url) {
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    const response = await fetch(url, {
+      headers: { "x-api-key": process.env.XQUIK_API_KEY },
+    });
+
+    if (response.status !== 429 && response.status !== 502) {
+      if (!response.ok) {
+        throw new Error(`Request failed with HTTP ${response.status}`);
+      }
+      return response.json();
+    }
+
+    const body = await response.json().catch(() => ({}));
+    if (attempt === MAX_ATTEMPTS) {
+      throw new Error(body.error ?? `http_${response.status}`);
+    }
+
+    const jitterMs = Math.floor(Math.random() * 250);
+    const waitMs = retryDelayMs(response, body, attempt) + jitterMs;
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+}
+```
+
+```python Python
+import os
+import random
+import time
+import urllib.error
+import urllib.request
+import json
+
+MAX_ATTEMPTS = 3
+BASE_BACKOFF_SEC = 1.0
+MAX_BACKOFF_SEC = 30.0
+
+
+def retry_delay_seconds(headers, body, attempt):
+    header = headers.get("Retry-After")
+    if header and header.isdigit() and int(header) > 0:
+        return float(header)
+    if isinstance(body.get("retryAfter"), (int, float)) and body["retryAfter"] > 0:
+        return float(body["retryAfter"])
+    if isinstance(body.get("retryAfterMs"), (int, float)) and body["retryAfterMs"] > 0:
+        return float(body["retryAfterMs"]) / 1000.0
+    return min(BASE_BACKOFF_SEC * (2 ** (attempt - 1)), MAX_BACKOFF_SEC)
+
+
+def get_json_with_rate_limit(url):
+    req = urllib.request.Request(
+        url,
+        headers={"x-api-key": os.environ["XQUIK_API_KEY"]},
+    )
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            if err.code not in (429, 502):
+                raise
+            raw = err.read().decode("utf-8") or "{}"
+            body = json.loads(raw)
+            if attempt == MAX_ATTEMPTS:
+                raise RuntimeError(body.get("error", f"http_{err.code}")) from err
+            delay = retry_delay_seconds(err.headers, body, attempt)
+            time.sleep(delay + random.uniform(0, 0.25))
+```
+
+</CodeGroup>
+
+The `Retry-After` header wins when both header and body exist.
+Jitter spreads retries across concurrent workers.
+The 3-attempt cap stops a failing queue from hiding an outage.
+
+### Steps to recover from 429
+
+<Steps>
+
+  <Step title="Classify the response">
+
+    Check the HTTP status and exact `error` value.
+
+  </Step>
+  <Step title="Read the server delay">
+
+    Prefer `Retry-After`. Fall back to `retryAfter`, `retryAfterMs`, or exponential backoff.
+
+  </Step>
+  <Step title="Keep the same read checkpoint">
+
+    Keep the query, filters, limit, and cursor unchanged.
+
+  </Step>
+  <Step title="Wait with jitter">
+
+    Add a small random delay after the required wait.
+
+  </Step>
+  <Step title="Retry a bounded number">
+
+    Stop after 3 attempts. Return the final error to the caller.
+
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
 ## X (Twitter) API rate limits at a glance
 
-| Rate-limit signal                  | Meaning                                                 | Client action                                                                        |
-| ---------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| 500 reads per second               | `GET`, `HEAD`, and `OPTIONS` share one account bucket.  | Pace tweet, profile, follower, reply, and event reads below 500 requests per second. |
-| 6,000 changes per minute           | Other methods on Xquik resources share one bucket.      | Queue monitor, webhook, key, and extraction changes below 6,000 requests per minute. |
-| 120 X (Twitter) actions per minute | Actions through a connected X account share one bucket. | Queue posts, likes, follows, and DMs below 120 requests per minute.                  |
-| `429 Too Many Requests`            | An Xquik tier or action limit blocked the request.      | Read the error code before choosing a retry delay.                                   |
-| `Retry-After` header               | The response supplies a wait in seconds.                | Pause that bucket for the supplied duration.                                         |
-| `retryAfter` or `retryAfterMs`     | The JSON body supplies a retry duration.                | Use the documented unit before resuming work.                                        |
+| Rate-limit signal                  | Meaning                                                       | Client action                                                                        |
+| ---------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| 500 reads per second               | `GET`, `HEAD`, and `OPTIONS` share one account bucket.        | Pace tweet, profile, follower, reply, and event reads below 500 requests per second. |
+| 6,000 changes per minute           | Other methods on Xquik resources share one bucket.            | Queue monitor, webhook, key, and extraction changes below 6,000 requests per minute. |
+| 120 X (Twitter) actions per minute | Write actions through a connected X account share one bucket. | Queue posts, replies, likes, follows, and DMs below 120 requests per minute.         |
+| `RateLimit-Policy` header          | Names your bucket limit and window length in seconds.         | Inspect `q` and `w`, such as `"read";q=500;w=1`.                                     |
+| `RateLimit` header                 | Names remaining requests and seconds until reset.             | Slow workers before `r` reaches `0`.                                                 |
+| `429 Too Many Requests`            | An Xquik tier or action limit blocked the request.            | Read the error code before choosing a retry delay.                                   |
+| `Retry-After` header               | The response supplies a wait in seconds.                      | Pause that bucket for the supplied duration.                                         |
+| `retryAfter` or `retryAfterMs`     | The JSON body supplies a retry duration.                      | Use the documented unit before resuming work.                                        |
 
 <CardGroup cols={3}>
 
@@ -59,15 +282,16 @@ X actions per minute. After `429`, wait for `Retry-After` before retrying.
   </Card>
   <Card title="X action bucket" icon="send">
 
-    Actions through a connected X account allow 120 requests per 60 seconds. These include posts, likes, follows, DMs, uploads, and profile edits. This keeps your X accounts safe.
+    Write actions through a connected X account allow 120 requests per 60 seconds. These include posts, replies, likes, follows, DMs, uploads, and profile edits. This keeps your X accounts safe.
 
   </Card>
 </CardGroup>
 
-The listed request count succeeds inside each window. The next request receives
-`429 rate_limit_exceeded`. Its message names the limit and the wait.
-A read burst does not count against changes. A change burst does not count
-against X (Twitter) actions.
+The listed request count succeeds inside each window.
+The next request receives `429 rate_limit_exceeded`.
+Its message names the limit and the wait.
+A read burst does not count against changes.
+A change burst does not count against X (Twitter) actions.
 
 ### Action-specific X (Twitter) API limits
 
@@ -80,55 +304,33 @@ Some actions add a narrower bucket. That bucket applies beside the method tier.
 | Login cooldown                 | Account connection and reauthentication                              | Dynamic cooldown from the login attempt                                                  | Use `retryAfterMs` or `Retry-After`.                                  |
 
 The follow bucket protects connected X accounts from rapid automation.
-It also covers follower removal. Reaching 400 actions blocks more attempts.
+It also covers follower removal.
+Reaching 400 actions blocks more attempts.
 Track the daily count instead of retrying every minute.
 
 </section>
 
 <section>
 
-## How the fixed window works
+## Rate-limit windows and headers
 
-Xquik uses fixed-window counters. It does not use a token bucket.
-The first counted request starts that bucket's window.
-
-<Steps>
-
-  <Step title="Start the window">
-
-    The first request starts a 1-second or 60-second window.
-
-  </Step>
-  <Step title="Count every request">
-
-    Each request increments its read, change, or X action counter.
-
-  </Step>
-  <Step title="Reject the overflow">
-
-    Requests above the bucket limit receive `429 Too Many Requests`.
-
-  </Step>
-  <Step title="Reset the counter">
-
-    The complete counter resets when its fixed window expires.
-
-  </Step>
-</Steps>
+Authenticated responses include `RateLimit-Policy` and `RateLimit` headers.
+Read those headers to pace traffic before hitting HTTP `429`.
+Requests above a bucket limit return `429 Too Many Requests` with `Retry-After`.
 
 ```text
 Read bucket: 500 requests per 1 second
 
-0.000s  First GET starts the window
-0.600s  Request 500 succeeds
+0.000s  First GET receives RateLimit: "read";r=499;t=1
+0.600s  Request 500 receives RateLimit: "read";r=0;t=1
 0.700s  Request 501 returns 429 with Retry-After: 1
-1.000s  The bucket resets
+1.000s  The read window resets
 1.001s  The next GET succeeds
 ```
 
 The window starts with your first request. It does not follow wall-clock seconds.
 An early retry does not extend the existing window. It still returns `429`.
-Always follow the response instead of guessing the reset time.
+Always follow `RateLimit` and `Retry-After` instead of guessing the reset time.
 
 </section>
 
@@ -137,10 +339,12 @@ Always follow the response instead of guessing the reset time.
 ## Read a 429 rate-limit response
 
 An Xquik tier limit returns a structured JSON error.
-It also returns `Retry-After` in seconds.
+It also returns `RateLimit-Policy`, `RateLimit`, and `Retry-After`.
 
 ```http
 HTTP/1.1 429 Too Many Requests
+RateLimit-Policy: "read";q=500;w=1
+RateLimit: "read";r=0;t=1
 Retry-After: 1
 Content-Type: application/json
 
@@ -151,13 +355,15 @@ Content-Type: application/json
 }
 ```
 
-| Response field    | Unit         | Meaning                                           |
-| ----------------- | ------------ | ------------------------------------------------- |
-| HTTP status `429` | None         | A request limit or cooldown blocked the request.  |
-| `Retry-After`     | Seconds      | Minimum wait before retrying that operation.      |
-| `retryAfter`      | Seconds      | JSON copy of the Xquik tier wait.                 |
-| `retryAfterMs`    | Milliseconds | Login cooldown wait for account connection flows. |
-| `error`           | String       | The exact reason, such as `rate_limit_exceeded`.  |
+| Response field     | Unit              | Meaning                                           |
+| ------------------ | ----------------- | ------------------------------------------------- |
+| HTTP status `429`  | None              | A request limit or cooldown blocked the request.  |
+| `RateLimit-Policy` | Structured header | Bucket quota `q` and window `w` in seconds.       |
+| `RateLimit`        | Structured header | Remaining requests `r` and reset `t` in seconds.  |
+| `Retry-After`      | Seconds           | Minimum wait before retrying that operation.      |
+| `retryAfter`       | Seconds           | JSON copy of the Xquik tier wait.                 |
+| `retryAfterMs`     | Milliseconds      | Login cooldown wait for account connection flows. |
+| `error`            | String            | The exact reason, such as `rate_limit_exceeded`.  |
 
 Standard read throttles return `Retry-After: 1`. Standard change and X action
 throttles return up to `Retry-After: 60`. Account connection returns the remaining
@@ -165,137 +371,10 @@ window. A login cooldown returns its own remaining duration.
 
 ### Retry-After does not always mean rate limited
 
-Inspect the status and error code together.
-
-| Status or code             | Meaning                                              | Correct action                                              |
-| -------------------------- | ---------------------------------------------------- | ----------------------------------------------------------- |
-| `429 rate_limit_exceeded`  | You exhausted the Xquik request bucket.              | Wait for `Retry-After`, then retry once.                    |
-| `429 x_rate_limited`       | X throttled a connected account write.               | Wait for `Retry-After` when present. Otherwise, back off.   |
-| `429 x_daily_limit`        | The connected X account reached a daily write limit. | Wait 24 hours before reusing that account.                  |
-| `422 x_automation_refused` | X refused a write that looked automated.             | Send the next request now. Waiting does not help.           |
-| `429 login_cooldown`       | A connection attempt triggered a cooldown.           | Wait `retryAfterMs` or `Retry-After`.                       |
-| `502 x_api_rate_limited`   | The read service was throttled upstream.             | Retry in a few minutes with bounded backoff.                |
-| `402 insufficient_credits` | The account cannot fund the requested results.       | Add credits or request fewer tweets, followers, or replies. |
-| `202` with `Retry-After`   | A durable write remains active.                      | Poll `statusUrl`. Do not resend the write.                  |
-| `503` with `Retry-After`   | A temporary write or service state needs time.       | Follow `safeToRetry`, `nextAction`, and the header.         |
-
-Read [API Error Handling](/guides/error-handling) before retrying writes.
-An idempotency key prevents duplicate submission. It does not make every retry safe.
-
-</section>
-
-<section>
-
-## Xquik limits versus official X API limits
-
-The phrase "Twitter API limits" can describe 2 separate systems.
-Xquik enforces the account buckets documented above. X also enforces upstream
-limits for connected accounts and service access.
-
-| Limit owner              | Typical scope                                      | Client-visible signal                           |
-| ------------------------ | -------------------------------------------------- | ----------------------------------------------- |
-| Xquik                    | Account plus HTTP method tier                      | `429 rate_limit_exceeded` and `Retry-After`     |
-| Xquik action guard       | Follow, follower removal, connection, or login     | `429` with an action-specific error or cooldown |
-| X write service          | Connected X account and write action               | `x_rate_limited` or `x_daily_limit`             |
-| X (Twitter) read service | Upstream tweet, profile, follower, or reply access | Default v1 can return `502 x_api_rate_limited`  |
-
-Official X API rate limits vary by endpoint and authentication context.
-They can apply per app, user token, or endpoint.
-See [X API rate limits](https://docs.x.com/x-api/fundamentals/rate-limits)
-for the current official tables.
-
-{"\n"}
-
-Do not copy official X (Twitter) limits into an Xquik client limiter.
-Use the Xquik values on this page. Handle upstream codes separately.
-
-</section>
-
-<section>
-
-## Recover from API rate limit exceeded
-
-Use bounded retries for idempotent reads. Keep cursor state before waiting.
-Never run an unbounded retry loop.
-
-<Steps>
-
-  <Step title="Classify the response">
-
-    Check the HTTP status and exact `error` value.
-
-  </Step>
-  <Step title="Read the server delay">
-
-    Prefer `Retry-After`. Fall back to `retryAfter` or `retryAfterMs`.
-
-  </Step>
-  <Step title="Keep the same read checkpoint">
-
-    Keep the query, filters, limit, and cursor.
-
-  </Step>
-  <Step title="Wait with jitter">
-
-    Add a small random delay after the required wait.
-
-  </Step>
-  <Step title="Retry a bounded number">
-
-    Stop after 3 attempts. Return the final error to the caller.
-
-  </Step>
-</Steps>
-
-### Node.js 429 recovery
-
-This helper retries `GET` requests only. It does not retry writes.
-
-```javascript
-const MAX_ATTEMPTS = 3;
-
-function retryDelayMs(response, body) {
-  const headerSeconds = Number.parseInt(response.headers.get("Retry-After") ?? "", 10);
-
-  if (Number.isFinite(headerSeconds) && headerSeconds > 0) {
-    return headerSeconds * 1_000;
-  }
-  if (Number.isFinite(body.retryAfter) && body.retryAfter > 0) {
-    return body.retryAfter * 1_000;
-  }
-  if (Number.isFinite(body.retryAfterMs) && body.retryAfterMs > 0) {
-    return body.retryAfterMs;
-  }
-  return 1_000;
-}
-
-async function getJsonWithRateLimit(url) {
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    const response = await fetch(url, {
-      headers: { "x-api-key": process.env.XQUIK_API_KEY },
-    });
-
-    if (response.status !== 429) {
-      if (!response.ok) {
-        throw new Error(`Request failed with HTTP ${response.status}`);
-      }
-      return response.json();
-    }
-
-    const body = await response.json().catch(() => ({}));
-    if (attempt === MAX_ATTEMPTS) {
-      throw new Error(body.error ?? "rate_limit_exceeded");
-    }
-
-    const jitterMs = Math.floor(Math.random() * 250);
-    const waitMs = retryDelayMs(response, body) + jitterMs;
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
-  }
-}
-```
-
-The header wins when both values exist. Jitter spreads simultaneous workers.
-The 3-attempt cap prevents a stalled queue from hiding an outage.
+A `202` response with `Retry-After` means a durable write stays active.
+Poll `statusUrl` instead of resending that write.
+A `503` response with `Retry-After` means a temporary state needs time.
+Check `safeToRetry` and `nextAction` before sending another call.
 
 </section>
 
@@ -351,8 +430,9 @@ for more checkpoint patterns.
 
 ## Pace requests before 429
 
-Leave headroom below each documented limit. Headroom absorbs network timing
-and work from other API keys. It also protects shared serverless workers.
+Leave headroom below each documented limit.
+Headroom absorbs network timing and work from other API keys.
+It also protects shared serverless workers.
 
 ### Use a shared Node.js limiter
 
@@ -402,8 +482,9 @@ Use a shared queue across multiple servers, functions, or containers.
   </Card>
 </CardGroup>
 
-A client scheduler can use another algorithm. Keep its output below Xquik's
-fixed-window limits. Configure one coordinator per Xquik account.
+A client scheduler can use another algorithm.
+Keep its output below Xquik's documented limits.
+Configure one coordinator per Xquik account.
 
 </section>
 
@@ -427,7 +508,7 @@ One request per tweet would use 100 read requests.
   <Accordion title="Batch IDs where supported">
 
     Batch tweet or profile IDs through the documented batch endpoints.
-    One batch request uses fewer read slots than individual lookups.
+    One batch request uses one read instead of individual lookups.
 
   </Accordion>
   <Accordion title="Use webhooks instead of polling">
@@ -468,6 +549,7 @@ Record enough context to explain each `429`. Never log API key values.
 | --------------------- | -------------------------------------------------- |
 | HTTP method and route | Identifies the exhausted method bucket.            |
 | `error` code          | Separates Xquik limits from upstream X throttling. |
+| `RateLimit` header    | Shows remaining requests before throttling starts. |
 | `Retry-After`         | Confirms the required pause.                       |
 | Attempt count         | Detects unbounded retry behavior.                  |
 | Worker concurrency    | Shows whether parallel jobs share excessive load.  |
@@ -484,17 +566,33 @@ Keep those alerts separate.
 
 ## X (Twitter) API rate-limit questions
 
+### What does rate limit exceeded mean on X?
+
+Your app or account sent more requests than the active window allows.
+Official X API v2 enforces 15-minute and 24-hour caps per endpoint.
+Xquik allows 500 reads per second and 6,000 changes per minute.
+Connected X account write actions allow 120 requests per minute.
+
 ### What does API rate limit exceeded mean?
 
 The client sent more requests than one active window allows.
 Xquik returns `429 rate_limit_exceeded` for its own exhausted bucket.
 Wait for `Retry-After`, then retry the same idempotent read.
 
+### How do I fix Twitter rate limit exceeded errors?
+
+Read `Retry-After` and pause that bucket until the wait passes.
+Add random jitter and cap retries at 3 attempts.
+Keep your query, filters, and `next_cursor` unchanged so pagination resumes cleanly.
+For `502 x_api_rate_limited`, back off for several minutes before retrying.
+
 ### How long does an X (Twitter) API rate limit last?
 
-Xquik read windows last 1 second. Write and delete windows last 60 seconds.
-Connection safety windows last 15 minutes. Login cooldowns use dynamic waits.
-Official X endpoint windows differ from these Xquik limits.
+Xquik read windows last 1 second.
+Change and X action windows last 60 seconds.
+Connection safety windows last 15 minutes.
+Login cooldowns use dynamic waits.
+Official X API v2 windows last 15 minutes or 24 hours.
 
 ### Why am I rate limited below 500 reads?
 
@@ -510,11 +608,12 @@ Do not use them to bypass request limits.
 
 ### Does retrying early reset the window?
 
-No. An early retry does not extend or reset the fixed window.
+No. An early retry does not extend or reset the active window.
 It still returns `429` until the original window expires.
 
 ### Does a rate-limited request consume tweet credits?
 
+No. Rate-limited `429` responses cost 0 credits.
 An Xquik tier rejection happens before the endpoint performs its work.
 It does not collect new tweets, followers, profiles, or replies.
 Successful pages completed before the rejection keep their normal charges.

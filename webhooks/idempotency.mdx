@@ -1,33 +1,111 @@
 ---
-title: "X (Twitter) webhook idempotency & retry dedupe"
+title: "Twitter webhook idempotency and retry dedupe"
 sidebarTitle: "Webhook idempotency"
-description: "Handle repeated X (Twitter) webhook deliveries safely. Xquik resends the exact body on retry, so dedupe each event and keep your receiver idempotent every time."
-keywords: ["webhook idempotency", "Twitter webhook", "webhook retries", "webhook dedupe"]
+description: "Handle X (Twitter) webhook retries safely with idempotent receivers. Xquik resends the exact body on retry. Dedupe events using deliveryId and streamEventId."
+keywords:
+  [
+    "Twitter webhook idempotency",
+    "X webhook retries",
+    "webhook dedupe",
+    "deliveryId",
+    "streamEventId",
+    "webhook idempotency",
+    "Twitter webhook",
+    "Twitter webhooks",
+    "X webhook",
+    "X webhooks",
+    "webhook retries",
+    "Twitter webhook API",
+    "Twitter alerts",
+    "Twitter alerts for keywords",
+    "Twitter keyword alerts",
+    "monitor events",
+  ]
 ---
 
 import LlmsDirective from "/snippets/llms-directive.mdx";
 
 <LlmsDirective />
 
-This guide follows [webhook signature verification](/webhooks/verification). Verify each delivery first.
+Build an idempotent X (Twitter) webhook receiver that skips duplicate 30-day retries safely.
+This guide follows [webhook signature verification](/webhooks/verification).
+Verify each delivery signature first.
+
+Manage endpoints on [Xquik webhooks](https://dashboard.xquik.com/en/webhooks) and keys on [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 
 <section>
 
-## Idempotency
+## Idempotency keys and replay fields
 
-Xquik retries failed webhook deliveries. Your endpoint may receive the same event multiple times. Each retry sends the first attempt's exact body. Only the signature headers change. Production monitor deliveries include `deliveryId` and `streamEventId`. Use `deliveryId` as the webhook delivery idempotency key. Use `streamEventId` when your system should process one monitor event only once. It applies across webhook retries or endpoint changes. Do not hash the raw request body when `deliveryId` is available.
+Xquik retries failed webhook deliveries for up to 30 days.
+Your endpoint may receive the same event multiple times.
+Each retry sends the first attempt's exact body.
+Only the signature headers change.
+
+| Field or header | Scope                               | On automatic retry | On manual replay | Recommended store rule                                 |
+| --------------- | ----------------------------------- | ------------------ | ---------------- | ------------------------------------------------------ |
+| `X-Xquik-Nonce` | Single HTTP request attempt         | Fresh hex value    | Fresh hex value  | Reject repeats per webhook ID for 5 minutes with `401` |
+| `deliveryId`    | 1 delivery on 1 webhook endpoint    | Unchanged          | Unchanged        | Persist per webhook ID for 30 days and return `200`    |
+| `streamEventId` | 1 monitor event across endpoints    | Unchanged          | Unchanged        | Persist globally for 30 days to process once           |
+| `replay`        | Manual `POST /webhooks/{id}/replay` | Omitted            | `true` in body   | Verify signature first, then apply the same dedupe     |
 
 {"\n"}
 
-`webhook.test` deliveries include `eventType`, `data`, and `timestamp`. They omit monitor idempotency fields. Use them to verify signatures and receiver reachability. Skip production event deduplication for the test request.
+Production monitor deliveries include `deliveryId` and `streamEventId`.
+Use `deliveryId` as the webhook delivery idempotency key.
+Use `streamEventId` when your system should process one monitor event only once.
+It applies across webhook retries or endpoint changes.
+Do not hash the raw request body when `deliveryId` is available.
+
+{"\n"}
+
+`webhook.test` deliveries include `eventType`, `data`, and `timestamp`.
+They omit monitor idempotency fields.
+Use them to verify signatures and receiver reachability.
+Skip production event deduplication for the test request.
+
+</section>
+
+<section>
+
+## Retry window, ordering, and recovery
+
+Xquik retries each failed delivery until your endpoint returns `2xx` or 30 days pass.
+Deliveries still failing after 30 days finish as `exhausted`.
+Stored monitor events expire 30 days after Xquik creates them.
+
+{"\n"}
+
+Deliveries can arrive out of order while retries overlap with newer monitor events.
+Order downstream state updates by `occurredAt`, then by `streamEventId`.
+Never assume higher delivery IDs always arrive after lower ones.
+
+| Receiver HTTP response | Xquik delivery outcome               | When your handler should return it                           |
+| ---------------------- | ------------------------------------ | ------------------------------------------------------------ |
+| `200` or `202`         | Marks delivery `delivered`           | After signature passes and queue row persists, or duplicate  |
+| `400`                  | Marks attempt `failed` and retries   | Payload fails schema check after valid signature             |
+| `401`                  | Marks attempt `failed` and retries   | Invalid HMAC, timestamp outside 5 minutes, or replayed nonce |
+| `5xx` or timeout       | Marks attempt `failed` up to 30 days | Database or queue write failed before durable persistence    |
+
+{"\n"}
+
+After fixing a failing receiver, call [Resume Webhook](/api-reference/webhooks/resume) to flush waiting deliveries.
+Use [Replay Webhook](/api-reference/webhooks/replay) to redeliver `exhausted` or `delivered` events within 30 days.
+Inspect attempts in [List Deliveries](/api-reference/webhooks/deliveries) and join details via [Get Event](/api-reference/events/get).
+
+</section>
+
+<section>
+
+## Production store contract
+
+Use a persistent store before acknowledging production events.
+Scope nonce, delivery, and event keys by webhook ID.
+Retries for one endpoint then never block another endpoint.
+Duplicate `deliveryId` or `streamEventId` checks should return `2xx` after verification.
+The receiver has already accepted the work.
 
 ### Production store contract
-
-Use a persistent store before acknowledging production events. Scope nonce,
-delivery, and event keys by webhook ID. Retries for one endpoint then never block
-another endpoint. Duplicate `deliveryId` or `streamEventId` checks should
-return `2xx` after verification. The receiver has already accepted the
-work.
 
 ```json
 {
@@ -53,11 +131,20 @@ work.
 }
 ```
 
-Keep raw request bytes only for signature verification. Store the nonce cache
-marker, delivery key, event key, join route, and processing status. Keep them in
-the shared table or queue. Return `2xx` only after verification and a durable
-queue write. Move slow enrichment, exports, CRM sync, or alerting to an async
-worker. The receiver can then finish within the 10-second delivery timeout.
+Keep raw request bytes only for signature verification.
+Store the nonce cache marker, delivery key, event key, join route, and processing status.
+Keep them in the shared table or queue.
+Return `2xx` only after verification and a durable queue write.
+Move slow enrichment, exports, CRM sync, or alerting to an async worker.
+The receiver can then finish within the 10-second delivery timeout.
+
+</section>
+
+<section>
+
+## Implementation examples
+
+Compare the minimal in-memory handlers with the PostgreSQL and Redis production patterns below.
 
 <CodeGroup>
 
@@ -197,13 +284,103 @@ func processSignedWebhook(w http.ResponseWriter, r *http.Request) {
 }
 ```
 
+```sql PostgreSQL (durable table)
+CREATE TABLE webhook_inbox (
+  webhook_id TEXT NOT NULL,
+  delivery_id TEXT NOT NULL,
+  stream_event_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  occurred_at TIMESTAMPTZ NOT NULL,
+  received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (webhook_id, delivery_id),
+  UNIQUE (stream_event_id)
+);
+
+INSERT INTO webhook_inbox (
+  webhook_id,
+  delivery_id,
+  stream_event_id,
+  event_type,
+  occurred_at
+)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT DO NOTHING
+RETURNING delivery_id;
+```
+
+```javascript Redis (30-day TTL)
+const DELIVERY_TTL_SECONDS = 30 * 24 * 60 * 60;
+const CLAIM_AND_QUEUE_EVENT_SCRIPT = `
+if redis.call("EXISTS", KEYS[1]) == 1 then
+  return "duplicate_delivery"
+end
+if redis.call("EXISTS", KEYS[2]) == 1 then
+  redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
+  return "duplicate_event"
+end
+redis.call("RPUSH", KEYS[3], ARGV[2])
+redis.call("SET", KEYS[1], "1", "EX", ARGV[1])
+redis.call("SET", KEYS[2], "1", "EX", ARGV[1])
+return "process"
+`;
+
+export async function claimAndQueueEvent(redis, webhookId, event) {
+  const deliveryKey = `{webhooks}:${webhookId}:delivery:${event.deliveryId}`;
+  const eventKey = `{webhooks}:event:${event.streamEventId}`;
+  const queueKey = "{webhooks}:queue";
+  return redis.eval(CLAIM_AND_QUEUE_EVENT_SCRIPT, {
+    keys: [deliveryKey, eventKey, queueKey],
+    arguments: [String(DELIVERY_TTL_SECONDS), JSON.stringify(event)],
+  });
+}
+```
+
 </CodeGroup>
+
+The PostgreSQL insert claims both keys and stores the inbox row in 1 statement.
+The Redis Lua script claims both keys and queues the event in 1 step.
+If the reply drops after the script runs, the event is already queued once and retries can return `200`.
+The fixed `{webhooks}` hash tag puts `{webhooks}:15:delivery:502`, `{webhooks}:event:9002`, and `{webhooks}:queue` in one Redis Cluster slot.
+A fixed tag instead of a webhook ID keeps cross-endpoint dedupe active.
 
 <Warning>
 
-The in-memory examples above work for single-process servers. In production, use a persistent store such as a database or Redis. The store tracks processed delivery IDs and event IDs across restarts and multiple instances.
+The in-memory examples above work for single-process servers.
+In production, use a persistent store such as PostgreSQL or Redis.
+The store tracks processed delivery IDs and event IDs across restarts and multiple instances.
 
 </Warning>
+
+</section>
+
+<section>
+
+## FAQ
+
+### Should I dedupe webhooks with deliveryId or streamEventId?
+
+Use `deliveryId` to skip retries of the same webhook delivery.
+Use `streamEventId` when downstream jobs must process one monitor event once.
+
+### Why do webhook.test events omit deliveryId and streamEventId?
+
+Test deliveries verify endpoint reachability and HMAC signatures without creating monitor events.
+Verify the signature, return `200`, and skip production event deduplication.
+
+### How long should my receiver retain processed deliveryId keys?
+
+Keep processed `deliveryId` and `streamEventId` records for at least 30 days.
+That matches Xquik's 30-day delivery retry window and 30-day event retention period.
+
+### How do manual replays affect idempotency?
+
+Manual replays from `POST /api/v1/webhooks/{id}/replay` keep the original `deliveryId` and set `replay` to `true`.
+Skip the work when your receiver already processed that `deliveryId` or `streamEventId`.
+
+### What HTTP status should duplicates return?
+
+Return `200` or `202` after the HMAC signature check passes.
+Returning a `4xx` or `5xx` causes Xquik to keep retrying the already processed delivery.
 
 </section>
 
@@ -213,5 +390,8 @@ The in-memory examples above work for single-process servers. In production, use
 
 - [Signature verification](/webhooks/verification)
 - [Webhooks overview](/webhooks/overview)
+- [Replay missed webhook events](/api-reference/webhooks/replay)
+- [Webhook quickstart](/x-api-quickstart-webhooks)
+- [Test webhook signatures and retries](/guides/twitter-webhook-testing)
 
 </section>

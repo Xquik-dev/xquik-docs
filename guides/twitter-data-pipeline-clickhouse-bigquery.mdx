@@ -1,0 +1,749 @@
+---
+title: "Twitter data pipeline for ClickHouse and BigQuery"
+sidebarTitle: "ClickHouse pipeline"
+description: "Build high-throughput X (Twitter) data pipelines into ClickHouse, BigQuery, and Snowflake using Xquik extractions and signed webhooks from USD 0.119 per 1k."
+keywords:
+  [
+    "twitter data pipeline",
+    "x data pipeline",
+    "twitter data to clickhouse",
+    "twitter data to bigquery",
+    "twitter data to snowflake",
+    "twitter ads to bigquery",
+    "data pipeline architecture",
+    "hybrid data pipeline",
+    "medallion architecture snowflake",
+    "snowflake medallion architecture",
+    "data pipeline web scraping api aggregation dashboard",
+    "twitter webhook",
+    "x webhook",
+    "x webhooks",
+    "twitter data",
+    "twitter dataset",
+    "twitter database",
+    "twitter exporter",
+    "twitter data archive",
+    "download twitter data",
+    "export twitter data",
+    "Xquik extractions",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Ingest high-throughput X (Twitter) posts, profiles, and real-time monitor events directly into ClickHouse, BigQuery, and Snowflake.
+Combine bulk Xquik extraction jobs for historical backfills with 1-second monitor webhooks for low-latency incremental updates.
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups cost USD 0.15 per 1,000 rows, and Business plans lower that rate to USD 0.119 per 1,000.
+Extraction cost estimates, paginated stored reads, file downloads, stored events, and webhook operations all cost 0 credits.
+Xquik offers no free tier on xquik.com, Apify, RapidAPI, or other marketplaces.
+Public reads need only an API key.
+Write actions and account-scoped routes need a connected X account.
+
+<Info>
+
+Active 1-second account, keyword, and post monitors bill 30 credits per active monitor-hour (720 credits a day, USD 0.108 daily PAYG).
+Webhook delivery retries continue for up to 30 days, and stored monitor events expire 30 days after creation.
+See [Extraction data handoff](/guides/extraction-data-handoff) for JSON Lines checkpoint conventions.
+
+</Info>
+
+<section>
+
+## Hybrid batch and streaming pipeline architecture
+
+Feed batch extractions and live webhooks into the same warehouse tables.
+Deduplicate both lanes on `tweet_id` and `stream_event_id`.
+
+```text
+Historical backfill lane (batch)
+  POST /api/v1/extractions/estimate (0 credits)
+    -> POST /api/v1/extractions (1 credit/row, saved UUID v4 Idempotency-Key)
+    -> GET /api/v1/extractions/{id}?limit=10000&fieldStyle=snake_case (0 credits)
+    -> NDJSON chunks -> ClickHouse JSONEachRow / BigQuery Load / Snowflake COPY INTO
+
+Real-time streaming lane (1-second monitors)
+  POST /api/v1/monitors or /monitors/keywords (30 credits/monitor-hour)
+    -> POST /api/v1/webhooks (HMAC-SHA256 signed POST, 0 credits)
+    -> Verify signature -> Return 202 within 10s -> Dedupe on deliveryId & streamEventId
+    -> Micro-batch insert into ClickHouse / BigQuery Storage Write / Snowpipe
+```
+
+{"\n"}
+
+Compare how each analytical warehouse ingests Xquik JSON payloads and deduplicates retries.
+
+| Warehouse target | Batch backfill format          | Streaming insert mechanism     | Deduplication strategy                       | Best fit                                   |
+| ---------------- | ------------------------------ | ------------------------------ | -------------------------------------------- | ------------------------------------------ |
+| ClickHouse       | `JSONEachRow` (NDJSON stream)  | Async insert or Kafka engine   | `ReplacingMergeTree(ingested_at)` on keys    | Sub-second dashboards and high-write feeds |
+| BigQuery         | `NEWLINE_DELIMITED_JSON` (GCS) | Storage Write API committed    | Staging table + `MERGE` on `tweet_id`        | SQL analytics and Google Cloud pipelines   |
+| Snowflake        | NDJSON in S3/GCS stage         | Snowpipe or Snowpipe Streaming | Bronze `VARIANT` + `MERGE` into silver table | Enterprise BI and medallion architectures  |
+
+</section>
+
+<section>
+
+## Canonical warehouse schemas for ClickHouse, BigQuery, and Snowflake
+
+Store immutable X identifiers (`tweet_id`, `author_id`, `stream_event_id`, `delivery_id`, and `extraction_id`) as strings rather than integers.
+Snowflake IDs exceed JavaScript safe integers, and string keys prevent precision loss across JSON parsers.
+Every schema below aligns directly with Xquik's `ExtractionResult` and webhook payload fields.
+
+<CodeGroup>
+
+```sql ClickHouse
+CREATE TABLE IF NOT EXISTS x_tweets_raw (
+  tweet_id String,
+  author_id String,
+  author_username String,
+  author_display_name String,
+  author_followers UInt64,
+  author_verified UInt8,
+  tweet_text String,
+  tweet_url String,
+  tweet_created_at DateTime64(3, 'UTC'),
+  like_count Nullable(UInt64),
+  retweet_count Nullable(UInt64),
+  reply_count Nullable(UInt64),
+  quote_count Nullable(UInt64),
+  view_count Nullable(UInt64),
+  bookmark_count Nullable(UInt64),
+  source_lane LowCardinality(String),
+  extraction_id String,
+  stream_event_id String,
+  ingested_at DateTime64(3, 'UTC') DEFAULT now64(3)
+)
+ENGINE = ReplacingMergeTree(ingested_at)
+ORDER BY (author_id, tweet_id, source_lane);
+
+CREATE TABLE IF NOT EXISTS x_webhook_dedupe (
+  webhook_id String,
+  delivery_id String,
+  stream_event_id String,
+  event_type LowCardinality(String),
+  occurred_at DateTime64(3, 'UTC'),
+  received_at DateTime64(3, 'UTC') DEFAULT now64(3)
+)
+ENGINE = ReplacingMergeTree(received_at)
+ORDER BY (webhook_id, delivery_id, stream_event_id);
+```
+
+```sql BigQuery
+CREATE TABLE IF NOT EXISTS analytics.x_tweets_silver (
+  tweet_id STRING NOT NULL,
+  author_id STRING,
+  author_username STRING,
+  author_display_name STRING,
+  author_followers INT64,
+  author_verified BOOL,
+  tweet_text STRING,
+  tweet_url STRING,
+  tweet_created_at TIMESTAMP,
+  like_count INT64,
+  retweet_count INT64,
+  reply_count INT64,
+  quote_count INT64,
+  view_count INT64,
+  bookmark_count INT64,
+  source_lane STRING,
+  extraction_id STRING,
+  stream_event_id STRING,
+  ingested_at TIMESTAMP NOT NULL
+)
+CLUSTER BY author_id, tweet_id;
+
+CREATE TABLE IF NOT EXISTS analytics.x_tweets_staging
+LIKE analytics.x_tweets_silver;
+
+MERGE analytics.x_tweets_silver AS target
+USING (
+  SELECT *
+  FROM analytics.x_tweets_staging
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY tweet_id
+    ORDER BY ingested_at DESC
+  ) = 1
+) AS src
+ON target.tweet_id = src.tweet_id
+WHEN MATCHED AND src.ingested_at >= target.ingested_at THEN
+  UPDATE SET
+    like_count = COALESCE(src.like_count, target.like_count),
+    retweet_count = COALESCE(src.retweet_count, target.retweet_count),
+    reply_count = COALESCE(src.reply_count, target.reply_count),
+    quote_count = COALESCE(src.quote_count, target.quote_count),
+    view_count = COALESCE(src.view_count, target.view_count),
+    bookmark_count = COALESCE(src.bookmark_count, target.bookmark_count),
+    ingested_at = src.ingested_at
+WHEN NOT MATCHED THEN
+  INSERT ROW;
+```
+
+```sql Snowflake
+CREATE TABLE IF NOT EXISTS x_tweets_bronze (
+  source_lane STRING,
+  extraction_id STRING,
+  stream_event_id STRING,
+  raw_payload VARIANT,
+  ingested_at TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE TABLE IF NOT EXISTS x_tweets_silver (
+  tweet_id STRING PRIMARY KEY,
+  author_id STRING,
+  author_username STRING,
+  tweet_text STRING,
+  tweet_created_at TIMESTAMP_TZ,
+  like_count NUMBER,
+  retweet_count NUMBER,
+  reply_count NUMBER,
+  quote_count NUMBER,
+  view_count NUMBER,
+  bookmark_count NUMBER,
+  ingested_at TIMESTAMP_TZ
+);
+
+MERGE INTO x_tweets_silver AS target
+USING (
+  SELECT
+    raw_payload:tweet_id::STRING AS tweet_id,
+    COALESCE(raw_payload:author_id::STRING, raw_payload:x_user_id::STRING) AS author_id,
+    COALESCE(raw_payload:author_username::STRING, raw_payload:x_username::STRING) AS author_username,
+    raw_payload:tweet_text::STRING AS tweet_text,
+    TRY_TO_TIMESTAMP_TZ(raw_payload:tweet_created_at::STRING) AS tweet_created_at,
+    raw_payload:like_count::NUMBER AS like_count,
+    raw_payload:retweet_count::NUMBER AS retweet_count,
+    raw_payload:reply_count::NUMBER AS reply_count,
+    raw_payload:quote_count::NUMBER AS quote_count,
+    raw_payload:view_count::NUMBER AS view_count,
+    raw_payload:bookmark_count::NUMBER AS bookmark_count,
+    ingested_at
+  FROM x_tweets_bronze
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY raw_payload:tweet_id::STRING
+    ORDER BY ingested_at DESC
+  ) = 1
+) AS src
+ON target.tweet_id = src.tweet_id
+WHEN MATCHED AND src.ingested_at >= target.ingested_at THEN UPDATE SET
+  target.like_count = COALESCE(src.like_count, target.like_count),
+  target.retweet_count = COALESCE(src.retweet_count, target.retweet_count),
+  target.reply_count = COALESCE(src.reply_count, target.reply_count),
+  target.quote_count = COALESCE(src.quote_count, target.quote_count),
+  target.view_count = COALESCE(src.view_count, target.view_count),
+  target.bookmark_count = COALESCE(src.bookmark_count, target.bookmark_count),
+  target.ingested_at = src.ingested_at
+WHEN NOT MATCHED THEN INSERT VALUES (
+  src.tweet_id, src.author_id, src.author_username, src.tweet_text,
+  src.tweet_created_at, src.like_count, src.retweet_count, src.reply_count,
+  src.quote_count, src.view_count, src.bookmark_count, src.ingested_at
+);
+```
+
+</CodeGroup>
+
+{"\n"}
+
+ClickHouse queries deduplicated rows with `argMax(like_count, ingested_at)` grouped by `tweet_id`, skipping `NULL` webhook metrics automatically.
+Keep `source_lane` in the ClickHouse `ORDER BY` key so webhook events never overwrite backfilled metric rows.
+BigQuery and Snowflake load NDJSON into staging tables and upsert with `MERGE` so repeated runs stay idempotent.
+
+</section>
+
+<section>
+
+## Load historical backfills from Xquik extractions
+
+Use `POST /api/v1/extractions` for large historical searches, account timelines, replies, or follower exports.
+Estimate cost first at 0 credits, then store one UUID v4 `Idempotency-Key`. Reuse it only on retry of the same request.
+Page up to 10,000 rows per request via `GET /api/v1/extractions/{id}` with `fieldStyle=snake_case`.
+All stored extraction reads and exports cost 0 credits once collection completes.
+
+<CodeGroup>
+
+```python Python
+import json
+import os
+import time
+import uuid
+import requests
+
+API_BASE = "https://xquik.com/api/v1"
+HEADERS = {"x-api-key": os.environ["X_TWITTER_SCRAPER_API_KEY"]}
+CLICKHOUSE_URL = os.environ["CLICKHOUSE_HTTP_URL"]
+
+payload = {
+    "toolType": "tweet_search_extractor",
+    "searchQuery": "\"clickhouse\" OR \"bigquery\" OR \"snowflake\"",
+    "language": "en",
+    "sinceDate": "2026-12-01",
+    "untilDate": "2026-12-21",
+    "retweets": "exclude",
+    "resultsLimit": 50000,
+}
+
+estimate = requests.post(
+    f"{API_BASE}/extractions/estimate",
+    headers=HEADERS,
+    json=payload,
+    timeout=30,
+).json()
+if not estimate.get("allowed"):
+    raise RuntimeError(f"Insufficient credits: need {estimate.get('creditsRequired')}")
+
+# Generate and save one UUID v4 before submission; reuse the same key on retries.
+saved_idempotency_key = os.environ.get("BACKFILL_IDEMPOTENCY_KEY") or str(uuid.uuid4())
+created = requests.post(
+    f"{API_BASE}/extractions",
+    headers={**HEADERS, "Idempotency-Key": saved_idempotency_key},
+    json=payload,
+    timeout=30,
+)
+created.raise_for_status()
+job = created.json()
+job_id = job["id"]
+
+while True:
+    poll = requests.get(
+        f"{API_BASE}/extractions/{job_id}",
+        headers=HEADERS,
+        params={"wait": 10, "limit": 1, "outputMode": "compact"},
+        timeout=30,
+    ).json()
+    status = poll["job"]["status"]
+    if status in {"completed", "failed", "canceled"}:
+        if status != "completed":
+            raise RuntimeError(f"Extraction ended with status={status}")
+        break
+    time.sleep(max(poll.get("pollAfterMs", 1000) / 1000.0, 1.0))
+
+cursor = None
+loaded = 0
+while True:
+    params = {"limit": 10000, "fieldStyle": "snake_case"}
+    if cursor:
+        params["cursor"] = cursor
+    page = requests.get(
+        f"{API_BASE}/extractions/{job_id}",
+        headers=HEADERS,
+        params=params,
+        timeout=60,
+    ).json()
+    lines = []
+    for row in page.get("results", []):
+        lines.append(
+            json.dumps(
+                {
+                    "tweet_id": row.get("tweet_id", ""),
+                    "author_id": row.get("x_user_id", ""),
+                    "author_username": row.get("x_username", ""),
+                    "author_display_name": row.get("x_display_name", ""),
+                    "author_followers": int(row.get("x_followers_count") or 0),
+                    "author_verified": 1 if row.get("x_verified") else 0,
+                    "tweet_text": row.get("tweet_text", ""),
+                    "tweet_url": row.get("tweet_url", ""),
+                    "tweet_created_at": row.get("tweet_created_at"),
+                    "like_count": int(row.get("like_count") or 0),
+                    "retweet_count": int(row.get("retweet_count") or 0),
+                    "reply_count": int(row.get("reply_count") or 0),
+                    "quote_count": int(row.get("quote_count") or 0),
+                    "view_count": int(row.get("view_count") or 0),
+                    "bookmark_count": int(row.get("bookmark_count") or 0),
+                    "source_lane": "extraction",
+                    "extraction_id": job_id,
+                    "stream_event_id": "",
+                },
+                ensure_ascii=False,
+            )
+        )
+    if lines:
+        insert_resp = requests.post(
+            f"{CLICKHOUSE_URL}/",
+            params={
+                "query": "INSERT INTO x_tweets_raw FORMAT JSONEachRow",
+                "date_time_input_format": "best_effort",
+            },
+            data=("\n".join(lines) + "\n").encode("utf-8"),
+            headers={"Content-Type": "application/x-ndjson"},
+            timeout=60,
+        )
+        insert_resp.raise_for_status()
+        loaded += len(lines)
+    if not page.get("hasMore") or not page.get("nextCursor"):
+        break
+    cursor = page["nextCursor"]
+
+print(f"Loaded {loaded} rows from extraction {job_id}")
+```
+
+```ts TypeScript
+import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+
+const apiBase = "https://xquik.com/api/v1";
+const headers = {
+  "x-api-key": process.env["X_TWITTER_SCRAPER_API_KEY"] ?? "",
+  "Content-Type": "application/json",
+};
+
+const requestBody = {
+  toolType: "tweet_search_extractor",
+  searchQuery: '"clickhouse" OR "bigquery" OR "snowflake"',
+  language: "en",
+  sinceDate: "2026-12-01",
+  untilDate: "2026-12-21",
+  retweets: "exclude",
+  resultsLimit: 50000,
+};
+
+const savedIdempotencyKey = process.env["BACKFILL_IDEMPOTENCY_KEY"] ?? randomUUID();
+const createRes = await fetch(`${apiBase}/extractions`, {
+  method: "POST",
+  headers: { ...headers, "Idempotency-Key": savedIdempotencyKey },
+  body: JSON.stringify(requestBody),
+});
+const created = await createRes.json();
+if (!createRes.ok) throw new Error(JSON.stringify(created));
+
+let jobStatus = created.status;
+while (jobStatus === "running" || jobStatus === "pending") {
+  const poll = await fetch(
+    `${apiBase}/extractions/${created.id}?wait=10&limit=1&outputMode=compact`,
+    { headers },
+  ).then((r) => r.json());
+  jobStatus = poll.job.status;
+}
+if (jobStatus !== "completed") throw new Error(`Extraction failed: ${jobStatus}`);
+
+const ndjsonLines: string[] = [];
+let cursor: string | undefined;
+do {
+  const qs = new URLSearchParams({ limit: "10000", fieldStyle: "snake_case" });
+  if (cursor) qs.set("cursor", cursor);
+  const page = await fetch(`${apiBase}/extractions/${created.id}?${qs}`, { headers }).then((r) =>
+    r.json(),
+  );
+  const ingestedAt = new Date().toISOString();
+  for (const row of page.results ?? []) {
+    ndjsonLines.push(
+      JSON.stringify({
+        tweet_id: row.tweet_id ?? "",
+        author_id: row.x_user_id ?? "",
+        author_username: row.x_username ?? "",
+        author_display_name: row.x_display_name ?? "",
+        author_followers: row.x_followers_count ?? null,
+        author_verified: Boolean(row.x_verified),
+        tweet_text: row.tweet_text ?? "",
+        tweet_url: row.tweet_url ?? "",
+        tweet_created_at: row.tweet_created_at ?? null,
+        like_count: row.like_count ?? null,
+        retweet_count: row.retweet_count ?? null,
+        reply_count: row.reply_count ?? null,
+        quote_count: row.quote_count ?? null,
+        view_count: row.view_count ?? null,
+        bookmark_count: row.bookmark_count ?? null,
+        source_lane: "extraction",
+        extraction_id: created.id,
+        stream_event_id: "",
+        ingested_at: ingestedAt,
+      }),
+    );
+  }
+  cursor = page.hasMore ? page.nextCursor : undefined;
+} while (cursor);
+
+await writeFile("x_tweets_backfill.ndjson", `${ndjsonLines.join("\n")}\n`, "utf8");
+process.stdout.write(`Wrote ${ndjsonLines.length} NDJSON rows for BigQuery or Snowflake load.\n`);
+```
+
+```bash cURL
+JOB_ID="a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+INGESTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+# Page stored extraction rows for zero credits and map to the BigQuery staging schema.
+curl -sS "https://xquik.com/api/v1/extractions/${JOB_ID}?limit=10000&fieldStyle=snake_case" \
+  -H "x-api-key: xq_your_api_key_here" \
+  | jq -c --arg job_id "$JOB_ID" --arg ingested_at "$INGESTED_AT" '.results[] | {
+      tweet_id,
+      author_id: .x_user_id,
+      author_username: .x_username,
+      author_display_name: .x_display_name,
+      author_followers: .x_followers_count,
+      author_verified: (.x_verified // false),
+      tweet_text,
+      tweet_url,
+      tweet_created_at,
+      like_count,
+      retweet_count,
+      reply_count,
+      quote_count,
+      view_count,
+      bookmark_count,
+      source_lane: "extraction",
+      extraction_id: $job_id,
+      stream_event_id: "",
+      ingested_at: $ingested_at
+    }' > x_tweets_page.ndjson
+
+# Clear staging and load NDJSON into the pre-created analytics.x_tweets_staging table.
+bq query --use_legacy_sql=false "TRUNCATE TABLE analytics.x_tweets_staging"
+bq load --source_format=NEWLINE_DELIMITED_JSON analytics.x_tweets_staging x_tweets_page.ndjson
+```
+
+</CodeGroup>
+
+{"\n"}
+
+For multi-account backfills, pass `targetUsernames` or `searchQueries` with `dedupeAcrossTargets: true` so Xquik deduplicates tweets before billing.
+Pair scheduled backfills with our [Prefect pipeline guide](/guides/prefect) if your team orchestrates Python ETL tasks.
+
+</section>
+
+<section>
+
+## Ingest real-time webhooks with 30-day retry deduplication
+
+Create 1-second monitors via `POST /api/v1/monitors`, `POST /api/v1/monitors/keywords`, or `POST /api/v1/monitors/posts` and register an HTTPS receiver via `POST /api/v1/webhooks`.
+Verify `X-Xquik-Signature` over `<timestamp>.<nonce>.<rawBody>`, enforce a 5-minute timestamp window, and reject repeated nonces.
+Acknowledge each valid event with HTTP `202` within 10 seconds, then flush micro-batches into ClickHouse, BigQuery, or Snowflake asynchronously.
+
+<CodeGroup>
+
+```ts TypeScript
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const seenNonces = new Map<string, number>();
+
+export function verifyWebhookHeaders(
+  rawBody: Buffer,
+  headers: Record<string, string | undefined>,
+  secret: string,
+): boolean {
+  const timestamp = headers["x-xquik-timestamp"];
+  const nonce = headers["x-xquik-nonce"];
+  const signature = headers["x-xquik-signature"];
+  if (!timestamp || !nonce || !signature) return false;
+
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > FIVE_MINUTES_MS) return false;
+
+  const expected = `sha256=${createHmac("sha256", secret)
+    .update(`${timestamp}.${nonce}.${rawBody.toString("utf8")}`)
+    .digest("hex")}`;
+  const left = Buffer.from(expected);
+  const right = Buffer.from(signature);
+  if (left.length !== right.length || !timingSafeEqual(left, right)) return false;
+
+  const now = Date.now();
+  for (const [key, exp] of seenNonces) {
+    if (exp <= now) seenNonces.delete(key);
+  }
+  if (seenNonces.has(nonce)) return false;
+  seenNonces.set(nonce, now + FIVE_MINUTES_MS);
+  return true;
+}
+
+export function normalizeWebhookToWarehouseRow(payload: {
+  readonly eventType: string;
+  readonly deliveryId?: string;
+  readonly streamEventId?: string;
+  readonly occurredAt?: string;
+  readonly data?: Record<string, unknown>;
+}) {
+  if (payload.eventType === "webhook.test" || !payload.streamEventId) return null;
+  const tweet = payload.data ?? {};
+  const author = (tweet["author"] as Record<string, unknown> | undefined) ?? {};
+  return {
+    tweet_id: String(tweet["id"] ?? ""),
+    author_id: String(author["id"] ?? ""),
+    author_username: String(author["username"] ?? ""),
+    tweet_text: String(tweet["text"] ?? ""),
+    tweet_created_at: String(tweet["createdAt"] ?? payload.occurredAt ?? ""),
+    like_count: null,
+    retweet_count: null,
+    reply_count: null,
+    quote_count: null,
+    view_count: null,
+    bookmark_count: null,
+    source_lane: "webhook",
+    extraction_id: "",
+    stream_event_id: payload.streamEventId,
+    delivery_id: payload.deliveryId ?? "",
+    occurred_at: payload.occurredAt ?? "",
+    ingested_at: new Date().toISOString(),
+  };
+}
+```
+
+```python Python
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import time
+
+FIVE_MINUTES_MS = 5 * 60 * 1000
+SEEN_NONCES: dict[str, int] = {}
+
+def verify_webhook(raw_body: bytes, headers: dict[str, str], secret: str) -> bool:
+    timestamp = headers.get("X-Xquik-Timestamp", "")
+    nonce = headers.get("X-Xquik-Nonce", "")
+    signature = headers.get("X-Xquik-Signature", "")
+    if not (timestamp and nonce and signature):
+        return False
+    try:
+        ts = int(timestamp)
+    except ValueError:
+        return False
+    now_ms = int(time.time() * 1000)
+    if abs(now_ms - ts) > FIVE_MINUTES_MS:
+        return False
+    signing_bytes = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), signing_bytes, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        return False
+    for key in [k for k, exp in SEEN_NONCES.items() if exp <= now_ms]:
+        del SEEN_NONCES[key]
+    if nonce in SEEN_NONCES:
+        return False
+    SEEN_NONCES[nonce] = now_ms + FIVE_MINUTES_MS
+    return True
+
+def to_ndjson_row(raw_body: bytes) -> str | None:
+    event = json.loads(raw_body.decode("utf-8"))
+    if event.get("eventType") == "webhook.test" or not event.get("streamEventId"):
+        return None
+    data = event.get("data") or {}
+    author = data.get("author") or {}
+    return json.dumps({
+        "tweet_id": str(data.get("id") or ""),
+        "author_id": str(author.get("id") or ""),
+        "author_username": str(author.get("username") or ""),
+        "tweet_text": str(data.get("text") or ""),
+        "tweet_created_at": data.get("createdAt") or event.get("occurredAt"),
+        "like_count": None,
+        "retweet_count": None,
+        "reply_count": None,
+        "quote_count": None,
+        "view_count": None,
+        "bookmark_count": None,
+        "source_lane": "webhook",
+        "extraction_id": "",
+        "stream_event_id": str(event["streamEventId"]),
+        "delivery_id": str(event.get("deliveryId") or ""),
+        "occurred_at": event.get("occurredAt"),
+        "ingested_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    })
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Deduplicate retries per endpoint on `deliveryId` and across your warehouse on `streamEventId`.
+Order downstream updates by `occurredAt`, then by `streamEventId`, because retried deliveries can arrive after newer events.
+Never insert `webhook.test` probe events into production warehouse tables.
+
+</section>
+
+<section>
+
+## Recover missed events and replay deliveries
+
+Xquik retries failed webhook deliveries for up to 30 days until your receiver returns `2xx`.
+Stored monitor events expire 30 days after Xquik creates them.
+If your ingestion service went offline during maintenance, use these three free recovery routes.
+
+| Recovery action                      | Xquik endpoint                         | Credit cost | When to use it                                        |
+| ------------------------------------ | -------------------------------------- | ----------- | ----------------------------------------------------- |
+| Flush queued and failing deliveries  | `POST /api/v1/webhooks/{id}/resume`    | 0 credits   | Right after fixing receiver outages or deploy errors. |
+| Replay delivered or exhausted events | `POST /api/v1/webhooks/{id}/replay`    | 0 credits   | Re-ingest specific missed windows within 30 days.     |
+| Inspect delivery error history       | `GET /api/v1/webhooks/{id}/deliveries` | 0 credits   | Audit HTTP status codes joined by `streamEventId`.    |
+| Stream events without a public URL   | `GET /api/v1/events/stream`            | 0 credits   | Pull over SSE and resume with `Last-Event-ID`.        |
+
+</section>
+
+<section>
+
+## Monthly cost modeling for warehouse ingestion
+
+Compare three continuous warehouse ingestion volumes across official X API pay-per-usage and Xquik plans.
+
+| Monthly warehouse workload                         | Monthly credits | Official X API cost | Xquik PAYG value | Optimal Xquik plan                       |
+| -------------------------------------------------- | --------------- | ------------------- | ---------------- | ---------------------------------------- |
+| 100k extracted tweets + 2 active 1-second monitors | 143,200         | USD 500.00+         | USD 21.48        | PAYG USD 21.48 (or Starter + USD 10 min) |
+| 1M extracted tweets + 10 active 1-second monitors  | 1,216,000       | USD 5,000.00+       | USD 182.40       | Pro USD 99 + USD 66.90 PAYG (USD 165.90) |
+| 5M extracted tweets + 25 active 1-second monitors  | 5,540,000       | Enterprise required | USD 831.00       | Business USD 199 + PAYG top-ups          |
+
+{"\n"}
+
+Create a dedicated pipeline API key with `monthlyBudgetCredits` on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) in the dashboard.
+That cap prevents a runaway backfill script from draining your account balance.
+Check [Twitter API cost calculator](/guides/twitter-api-cost-calculator-guide) for full plan crossover math.
+
+</section>
+
+<section>
+
+## FAQ
+
+### Should I use live search endpoints or extraction jobs for warehouse backfills?
+
+Use `POST /api/v1/extractions` for backfills above a few hundred rows.
+Extractions handle multi-target deduplication, run asynchronously, and let your warehouse loader page 10,000 rows per call at 0 extra credits.
+Use `GET /api/v1/x/tweets/search` when an application needs synchronous pages directly.
+
+### How does ClickHouse deduplicate Xquik webhook retries and extraction overlaps?
+
+Use `ReplacingMergeTree(ingested_at)` ordered by `(author_id, tweet_id, source_lane)` for tweet rows and `(webhook_id, delivery_id, stream_event_id)` for delivery logs.
+Query with `argMax(like_count, ingested_at)` grouped by `tweet_id` so `NULL` webhook metrics never overwrite backfilled counts.
+
+### Can I stream Xquik monitor events into a warehouse inside a private VPC?
+
+Yes. If your warehouse loader runs inside a private network with no public HTTPS ingress, connect to `GET /api/v1/events/stream` over Server-Sent Events.
+Store the last seen `streamEventId` and pass it in `Last-Event-ID` on reconnect to recover missed events within 30 days.
+
+### Do webhook deliveries or extraction file exports cost extra credits?
+
+No. Webhook registration, signed deliveries, `POST /api/v1/webhooks/{id}/resume`, `POST /api/v1/webhooks/{id}/replay`, `GET /api/v1/extractions/{id}`, and `GET /api/v1/extractions/{id}/export` all cost 0 credits.
+You pay only 1 credit per unique extracted row and 30 credits per active monitor-hour.
+
+### Do I need to connect an X account to run warehouse pipelines?
+
+No. Public reads need only an API key.
+Write actions and account-scoped routes need a connected X account.
+Historical public extractions and 1-second monitors run completely on an Xquik API key.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Extraction workflow" icon="pickaxe" href="/guides/extraction-workflow">
+
+    Explore all 24 extraction tools, 30 structured search filters, and polling contracts.
+
+  </Card>
+  <Card title="Webhook idempotency" icon="shield-check" href="/webhooks/idempotency">
+
+    Review production nonce caches, `deliveryId` and `streamEventId` rules, and replay handling.
+
+  </Card>
+  <Card title="Prefect ETL guide" icon="workflow" href="/guides/prefect">
+
+    Orchestrate scheduled Python extraction backfills and warehouse loads with Prefect.
+
+  </Card>
+  <Card title="Twitter API cost calculator" icon="calculator" href="/guides/twitter-api-cost-calculator-guide">
+
+    Model exact credit spend across PAYG, Starter, Pro, Business, and active monitors.
+
+  </Card>
+</CardGroup>
+
+</section>
