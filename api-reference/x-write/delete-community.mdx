@@ -57,10 +57,33 @@ to remove one owned Community post.
 <CodeGroup>
 
 ```bash cURL
-WRITE_KEY=$(uuidgen)
-curl -fsS -X DELETE https://xquik.com/api/v1/x/communities/1493446837214187523 \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: $WRITE_KEY" \
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+COMMUNITY_ID="1493446837214187523"
+KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-${TMPDIR:-.}/delete-community.key}"
+
+generate_uuid_v4() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 16 | awk '{printf "%s-%s-4%s-a%s-%s\n", substr($0,1,8), substr($0,9,4), substr($0,14,3), substr($0,18,3), substr($0,21,12)}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import uuid; print(uuid.uuid4())'
+  else
+    node -e 'console.log(require("node:crypto").randomUUID())'
+  fi
+}
+
+if [ ! -s "$KEY_FILE" ]; then
+  (umask 077 && generate_uuid_v4 > "$KEY_FILE")
+fi
+chmod 600 "$KEY_FILE"
+WRITE_KEY=$(cat "$KEY_FILE")
+
+curl -fsS -X DELETE "${API_BASE}/x/communities/${COMMUNITY_ID}" \
+  -H "x-api-key: ${API_KEY}" \
+  -H "Idempotency-Key: ${WRITE_KEY}" \
+  -H "Prefer: wait=30" \
   -H "Content-Type: application/json" \
   -d '{
     "account": "myxhandle",
@@ -77,27 +100,61 @@ curl -fsS -X DELETE https://xquik.com/api/v1/x/communities/1493446837214187523 \
 ```
 
 ```javascript Node.js
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
+const headers = { "x-api-key": apiKey };
+
+const accountRes = await fetch(`${apiBase}/account`, { headers });
+const account = await accountRes.json();
+if (!accountRes.ok) throw new Error(`${accountRes.status} ${account.error}: ${account.message}`);
+if (BigInt(account.creditInfo.balance) < 10n) {
+  throw new Error(`Insufficient balance: ${account.creditInfo.balance}`);
+}
+
 const communityId = "1493446837214187523";
-const writeKey = crypto.randomUUID();
-const response = await fetch(
-  `https://xquik.com/api/v1/x/communities/${encodeURIComponent(communityId)}`,
-  {
-    method: "DELETE",
-    headers: {
-      "x-api-key": "xq_YOUR_KEY_HERE",
-      "Idempotency-Key": writeKey,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      account: "myxhandle",
-      community_name: "Crypto Traders Hub",
-    }),
+const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? join(tmpdir(), "delete-community-node.key");
+if (!existsSync(keyFile)) {
+  writeFileSync(keyFile, `${randomUUID()}\n`, { mode: 0o600 });
+}
+chmodSync(keyFile, 0o600);
+const writeKey = readFileSync(keyFile, "utf8").trim();
+
+const response = await fetch(`${apiBase}/x/communities/${encodeURIComponent(communityId)}`, {
+  method: "DELETE",
+  headers: {
+    "x-api-key": apiKey,
+    "Idempotency-Key": writeKey,
+    "Content-Type": "application/json",
+    Prefer: "wait=30",
   },
-);
-const data = await response.json();
-if (!response.ok) {
+  body: JSON.stringify({
+    account: "myxhandle",
+    community_name: "Crypto Traders Hub",
+  }),
+});
+let data = await response.json();
+if (!response.ok && response.status !== 202) {
   throw new Error(`${response.status} ${data.error}: ${data.message}`);
 }
+
+for (let poll = 0; !data.terminal && poll < 15; poll += 1) {
+  await new Promise((resolve) => setTimeout(resolve, data.pollAfterMs ?? 2000));
+  const pollUrl = data.statusUrl.startsWith("http")
+    ? data.statusUrl
+    : `${apiBase.replace(/\/api\/v1$/u, "")}${data.statusUrl}`;
+  const pollRes = await fetch(pollUrl, { headers });
+  data = await pollRes.json();
+  if (!pollRes.ok && pollRes.status !== 202) {
+    throw new Error(`${pollRes.status} ${data.error}: ${data.message}`);
+  }
+}
+
 const handoff = {
   write_action_id: data.writeActionId,
   action: data.action,
@@ -111,28 +168,65 @@ process.stdout.write(`${JSON.stringify(handoff)}\n`);
 
 ```python Python
 import json
+import os
+import tempfile
+import time
 from urllib.parse import quote
 import uuid
 
 import requests
 
+api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+api_key = os.environ["XQUIK_API_KEY"]
+auth_headers = {"x-api-key": api_key}
+
+acct_resp = requests.get(f"{api_base}/account", headers=auth_headers, timeout=30)
+acct_data = acct_resp.json()
+if not acct_resp.ok:
+    raise RuntimeError(f'{acct_resp.status_code} {acct_data["error"]}: {acct_data["message"]}')
+if int(acct_data["creditInfo"]["balance"]) < 10:
+    raise RuntimeError(f'Insufficient balance: {acct_data["creditInfo"]["balance"]}')
+
 community_id = "1493446837214187523"
-write_key = str(uuid.uuid4())
+key_file = os.environ.get(
+    "XQUIK_IDEMPOTENCY_FILE",
+    os.path.join(tempfile.gettempdir(), "delete-community-py.key"),
+)
+if not os.path.exists(key_file):
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{uuid.uuid4()}\n")
+os.chmod(key_file, 0o600)
+with open(key_file, "r", encoding="utf-8") as handle:
+    write_key = handle.read().strip()
+
 response = requests.delete(
-    f"https://xquik.com/api/v1/x/communities/{quote(community_id, safe='')}",
+    f"{api_base}/x/communities/{quote(community_id, safe='')}",
     headers={
-        "x-api-key": "xq_YOUR_KEY_HERE",
+        "x-api-key": api_key,
         "Idempotency-Key": write_key,
+        "Prefer": "wait=30",
     },
     json={
         "account": "myxhandle",
         "community_name": "Crypto Traders Hub",
     },
-    timeout=30,
+    timeout=90,
 )
 data = response.json()
 if response.status_code not in {200, 202}:
     raise RuntimeError(f'{response.status_code} {data["error"]}: {data["message"]}')
+
+origin = api_base.removesuffix("/api/v1")
+for _ in range(15):
+    if data["terminal"]:
+        break
+    time.sleep((data.get("pollAfterMs") or 2000) / 1000)
+    poll_url = data["statusUrl"] if data["statusUrl"].startswith("http") else f'{origin}{data["statusUrl"]}'
+    poll_resp = requests.get(poll_url, headers=auth_headers, timeout=30)
+    data = poll_resp.json()
+    if poll_resp.status_code not in {200, 202}:
+        raise RuntimeError(f'{poll_resp.status_code} {data["error"]}: {data["message"]}')
 
 handoff = {
     "write_action_id": data["writeActionId"],
@@ -155,11 +249,20 @@ import (
     "fmt"
     "io"
     "log"
+    "math/big"
     "net/http"
     "net/url"
     "os"
+    "path/filepath"
+    "strings"
     "time"
 )
+
+type AccountBalance struct {
+    CreditInfo struct {
+        Balance string `json:"balance"`
+    } `json:"creditInfo"`
+}
 
 type WriteActionReceipt struct {
     WriteActionID string `json:"writeActionId"`
@@ -168,6 +271,7 @@ type WriteActionReceipt struct {
     Terminal      bool   `json:"terminal"`
     SafeToRetry   bool   `json:"safeToRetry"`
     StatusURL     string `json:"statusUrl"`
+    PollAfterMs   *int   `json:"pollAfterMs"`
 }
 
 func newUUIDv4() (string, error) {
@@ -180,8 +284,61 @@ func newUUIDv4() (string, error) {
     return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
+func loadOrCreateKey(path string) (string, error) {
+    if raw, err := os.ReadFile(path); err == nil {
+        trimmed := strings.TrimSpace(string(raw))
+        if trimmed != "" {
+            if err := os.Chmod(path, 0o600); err != nil {
+                return "", err
+            }
+            return trimmed, nil
+        }
+    }
+    key, err := newUUIDv4()
+    if err != nil {
+        return "", err
+    }
+    if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
+        return "", err
+    }
+    return key, nil
+}
+
 func main() {
-    writeKey, err := newUUIDv4()
+    apiBase := os.Getenv("XQUIK_API_BASE")
+    if apiBase == "" {
+        apiBase = "https://xquik.com/api/v1"
+    }
+    apiKey := os.Getenv("XQUIK_API_KEY")
+    if apiKey == "" {
+        log.Fatal("Set XQUIK_API_KEY")
+    }
+    client := &http.Client{Timeout: 90 * time.Second}
+
+    acctReq, err := http.NewRequest(http.MethodGet, apiBase+"/account", nil)
+    if err != nil {
+        log.Fatal(err)
+    }
+    acctReq.Header.Set("x-api-key", apiKey)
+    acctResp, err := client.Do(acctReq)
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer acctResp.Body.Close()
+    var acct AccountBalance
+    if err := json.NewDecoder(acctResp.Body).Decode(&acct); err != nil {
+        log.Fatal(err)
+    }
+    bal, ok := new(big.Int).SetString(acct.CreditInfo.Balance, 10)
+    if !ok || bal.Cmp(big.NewInt(10)) < 0 {
+        log.Fatalf("insufficient balance: %s", acct.CreditInfo.Balance)
+    }
+
+    keyFile := os.Getenv("XQUIK_IDEMPOTENCY_FILE")
+    if keyFile == "" {
+        keyFile = filepath.Join(os.TempDir(), "delete-community-go.key")
+    }
+    writeKey, err := loadOrCreateKey(keyFile)
     if err != nil {
         log.Fatal(err)
     }
@@ -194,16 +351,16 @@ func main() {
         log.Fatal(err)
     }
 
-    endpoint := "https://xquik.com/api/v1/x/communities/" + url.PathEscape(communityID)
+    endpoint := apiBase + "/x/communities/" + url.PathEscape(communityID)
     req, err := http.NewRequest(http.MethodDelete, endpoint, bytes.NewReader(body))
     if err != nil {
         log.Fatal(err)
     }
-    req.Header.Set("x-api-key", "xq_YOUR_KEY_HERE")
+    req.Header.Set("x-api-key", apiKey)
     req.Header.Set("Idempotency-Key", writeKey)
+    req.Header.Set("Prefer", "wait=30")
     req.Header.Set("Content-Type", "application/json")
 
-    client := &http.Client{Timeout: 30 * time.Second}
     resp, err := client.Do(req)
     if err != nil {
         log.Fatal(err)
@@ -218,6 +375,35 @@ func main() {
     var data WriteActionReceipt
     if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
         log.Fatal(err)
+    }
+    origin := strings.TrimSuffix(apiBase, "/api/v1")
+    for range 15 {
+        if data.Terminal {
+            break
+        }
+        delayMs := 2000
+        if data.PollAfterMs != nil && *data.PollAfterMs > 0 {
+            delayMs = *data.PollAfterMs
+        }
+        time.Sleep(time.Duration(delayMs) * time.Millisecond)
+        pollURL := data.StatusURL
+        if !strings.HasPrefix(pollURL, "http") {
+            pollURL = origin + pollURL
+        }
+        pollReq, err := http.NewRequest(http.MethodGet, pollURL, nil)
+        if err != nil {
+            log.Fatal(err)
+        }
+        pollReq.Header.Set("x-api-key", apiKey)
+        pollResp, err := client.Do(pollReq)
+        if err != nil {
+            log.Fatal(err)
+        }
+        if err := json.NewDecoder(pollResp.Body).Decode(&data); err != nil {
+            pollResp.Body.Close()
+            log.Fatal(err)
+        }
+        pollResp.Body.Close()
     }
     var pollURL any
     if !data.Terminal {
@@ -272,6 +458,20 @@ Store the action ID after `200` or `202`. Poll while `terminal` is `false`.
 After terminal success, call [Community Info](/api-reference/x/community-info).
 An unavailable community confirms removal. A temporary read failure does not.
 Repeat the read before starting another deletion.
+
+{"\n"}
+
+Always verify `creditInfo.balance` from `GET /account` with `BigInt()` or `int()` before sending the delete request.
+Write your UUID v4 `Idempotency-Key` to a mode-`0600` file before dispatch so timeouts replay the exact action.
+Send `Prefer: wait=30` (up to `85` seconds) to wait for terminal confirmation inline before falling back to `statusUrl` polling.
+Check the live community name from [Community Info](/api-reference/x/community-info) right before deletion so `community_name` matches character for character.
+
+| Preflight check    | Endpoint or field                     | Requirement before sending delete                            |
+| ------------------ | ------------------------------------- | ------------------------------------------------------------ |
+| Credit balance     | `GET /account` `creditInfo.balance`   | At least `10` credits (`20` if a fresh X sign-in is needed). |
+| Community metadata | `GET /x/communities/{id}/info`        | Exact `name` matches `community_name` and creator matches.   |
+| Archive completion | `has_next_page` on tweets and members | All cursors drained to `false` and saved in private storage. |
+| Idempotency file   | Mode-`0600` UUID v4 key file          | Persisted before request so retries never duplicate writes.  |
 
 </section>
 

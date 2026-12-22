@@ -54,29 +54,62 @@ Top-ups cost USD 0.00015 per credit.
 <CodeGroup>
 
 ```bash cURL
-curl https://xquik.com/api/v1/x/tweets/2102882545427714266/hidden-replies \
-  -H "x-api-key: xq_your_api_key_here" | tee page-1.json | jq
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+TWEET_ID="2102882545427714266"
 
-# Page 2
-CURSOR=$(jq -r .next_cursor page-1.json)
-curl -G https://xquik.com/api/v1/x/tweets/2102882545427714266/hidden-replies \
-  --data-urlencode "cursor=$CURSOR" \
-  -H "x-api-key: xq_your_api_key_here" | jq
+BALANCE=$(curl -fsS "${API_BASE}/account" \
+  -H "x-api-key: ${API_KEY}" | jq -r '.creditInfo.balance')
+printf 'preflight_balance=%s\n' "$BALANCE"
+
+CURSOR=""
+for _ in 1 2 3; do
+  if [ -z "$CURSOR" ]; then
+    PAGE=$(curl -fsS "${API_BASE}/x/tweets/${TWEET_ID}/hidden-replies?pageSize=20" \
+      -H "x-api-key: ${API_KEY}")
+  else
+    PAGE=$(curl -fsS -G "${API_BASE}/x/tweets/${TWEET_ID}/hidden-replies" \
+      --data-urlencode "pageSize=20" \
+      --data-urlencode "cursor=${CURSOR}" \
+      -H "x-api-key: ${API_KEY}")
+  fi
+  printf '%s\n' "$PAGE" | jq -c '.tweets[] | {id, inReplyToId: (.inReplyToId // null), createdAt: (.createdAt // null), text}'
+  HAS_NEXT=$(printf '%s' "$PAGE" | jq -r '.has_next_page')
+  CURSOR=$(printf '%s' "$PAGE" | jq -r '.next_cursor // ""')
+  if [ "$HAS_NEXT" != "true" ] || [ -z "$CURSOR" ]; then
+    break
+  fi
+done
 ```
 
 ```javascript Node.js
+const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
+const headers = { "x-api-key": apiKey };
+
+const accountRes = await fetch(`${apiBase}/account`, { headers });
+const account = await accountRes.json();
+if (!accountRes.ok) throw new Error(`${accountRes.status} ${account.error}: ${account.message}`);
+if (BigInt(account.creditInfo.balance) < 1n) {
+  throw new Error(`Insufficient balance: ${account.creditInfo.balance}`);
+}
+
 const tweetId = "2102882545427714266";
 let pageCursor = "";
 let position = 0;
 
 for (let pageIndex = 0; pageIndex < 3; pageIndex += 1) {
-  const params = pageCursor === "" ? "" : `?${new URLSearchParams({ cursor: pageCursor })}`;
-  const response = await fetch(
-    `https://xquik.com/api/v1/x/tweets/${tweetId}/hidden-replies${params}`,
-    {
-      headers: { "x-api-key": "xq_your_api_key_here" },
-    },
-  );
+  const params = new URLSearchParams({ pageSize: "20" });
+  if (pageCursor !== "") params.set("cursor", pageCursor);
+  const response = await fetch(`${apiBase}/x/tweets/${tweetId}/hidden-replies?${params}`, {
+    headers,
+  });
+  if (response.status === 429) {
+    const waitSec = Number(response.headers.get("retry-after") ?? "2");
+    await new Promise((resolve) => setTimeout(resolve, waitSec * 1000));
+    continue;
+  }
   const page = await response.json();
   if (!response.ok) throw new Error(JSON.stringify(page));
 
@@ -98,26 +131,44 @@ for (let pageIndex = 0; pageIndex < 3; pageIndex += 1) {
     process.stdout.write(`${JSON.stringify(hiddenReplyRow)}\n`);
   }
 
-  if (!page.has_next_page || page.next_cursor === "") break;
+  if (!page.has_next_page || !page.next_cursor) break;
   pageCursor = page.next_cursor;
 }
 ```
 
 ```python Python
 import json
+import os
+import time
 import requests
+
+api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+
+acct_res = requests.get(f"{api_base}/account", headers=headers, timeout=30)
+acct_body = acct_res.json()
+if not acct_res.ok:
+    raise RuntimeError(acct_body)
+if int(acct_body["creditInfo"]["balance"]) < 1:
+    raise RuntimeError(f"Insufficient balance: {acct_body['creditInfo']['balance']}")
 
 tweet_id = "2102882545427714266"
 page_cursor = ""
 position = 0
 
-for page_index in range(3):
-    params = {"cursor": page_cursor} if page_cursor else {}
+for _ in range(3):
+    params = {"pageSize": 20}
+    if page_cursor:
+        params["cursor"] = page_cursor
     response = requests.get(
-        f"https://xquik.com/api/v1/x/tweets/{tweet_id}/hidden-replies",
+        f"{api_base}/x/tweets/{tweet_id}/hidden-replies",
         params=params,
-        headers={"x-api-key": "xq_your_api_key_here"},
+        headers=headers,
+        timeout=30,
     )
+    if response.status_code == 429:
+        time.sleep(float(response.headers.get("Retry-After", "2")))
+        continue
     page = response.json()
     if not response.ok:
         raise RuntimeError(page)
@@ -142,6 +193,110 @@ for page_index in range(3):
     if not page["has_next_page"] or not page["next_cursor"]:
         break
     page_cursor = page["next_cursor"]
+```
+
+```go Go
+package main
+
+import (
+    "encoding/json"
+    "io"
+    "log"
+    "math/big"
+    "net/http"
+    "net/url"
+    "os"
+    "time"
+)
+
+type AccountBalance struct {
+    CreditInfo struct {
+        Balance string `json:"balance"`
+    } `json:"creditInfo"`
+}
+
+type HiddenReply struct {
+    ID          string  `json:"id"`
+    Text        string  `json:"text"`
+    InReplyToID *string `json:"inReplyToId"`
+    CreatedAt   *string `json:"createdAt"`
+}
+
+type HiddenRepliesPage struct {
+    Tweets      []HiddenReply `json:"tweets"`
+    HasNextPage bool          `json:"has_next_page"`
+    NextCursor  string        `json:"next_cursor"`
+}
+
+func main() {
+    apiBase := os.Getenv("XQUIK_API_BASE")
+    if apiBase == "" {
+        apiBase = "https://xquik.com/api/v1"
+    }
+    apiKey := os.Getenv("XQUIK_API_KEY")
+    if apiKey == "" {
+        log.Fatal("Set XQUIK_API_KEY")
+    }
+    client := &http.Client{Timeout: 30 * time.Second}
+
+    acctReq, err := http.NewRequest(http.MethodGet, apiBase+"/account", nil)
+    if err != nil {
+        log.Fatal(err)
+    }
+    acctReq.Header.Set("x-api-key", apiKey)
+    acctResp, err := client.Do(acctReq)
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer acctResp.Body.Close()
+    var acct AccountBalance
+    if err := json.NewDecoder(acctResp.Body).Decode(&acct); err != nil {
+        log.Fatal(err)
+    }
+    bal, ok := new(big.Int).SetString(acct.CreditInfo.Balance, 10)
+    if !ok || bal.Cmp(big.NewInt(1)) < 0 {
+        log.Fatalf("insufficient balance: %s", acct.CreditInfo.Balance)
+    }
+
+    tweetID := "2102882545427714266"
+    cursor := ""
+    encoder := json.NewEncoder(os.Stdout)
+    for range 3 {
+        params := url.Values{"pageSize": {"20"}}
+        if cursor != "" {
+            params.Set("cursor", cursor)
+        }
+        req, err := http.NewRequest(http.MethodGet, apiBase+"/x/tweets/"+tweetID+"/hidden-replies?"+params.Encode(), nil)
+        if err != nil {
+            log.Fatal(err)
+        }
+        req.Header.Set("x-api-key", apiKey)
+        resp, err := client.Do(req)
+        if err != nil {
+            log.Fatal(err)
+        }
+        if resp.StatusCode != http.StatusOK {
+            problem, _ := io.ReadAll(resp.Body)
+            resp.Body.Close()
+            log.Fatalf("HTTP %d: %s", resp.StatusCode, string(problem))
+        }
+        var page HiddenRepliesPage
+        if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+            resp.Body.Close()
+            log.Fatal(err)
+        }
+        resp.Body.Close()
+        for _, tweet := range page.Tweets {
+            if err := encoder.Encode(tweet); err != nil {
+                log.Fatal(err)
+            }
+        }
+        if !page.HasNextPage || page.NextCursor == "" {
+            break
+        }
+        cursor = page.NextCursor
+    }
+}
 ```
 
 </CodeGroup>
@@ -230,10 +385,42 @@ filters can return fewer rows than an unfiltered page.
 
 ## Headers
 
-| Header          | Type     | Required | Description                                       |
-| --------------- | -------- | -------- | ------------------------------------------------- |
-| `x-api-key`     | `string` | No       | Full account key. Sessions and OAuth also work.   |
-| `Authorization` | `string` | No       | `Bearer xq_your_guest_key_here` for `paid_reads`. |
+| Header          | Type     | Required | Description                                                                            |
+| --------------- | -------- | -------- | -------------------------------------------------------------------------------------- |
+| `x-api-key`     | `string` | No       | Any active API key (`read` or `full`). Sessions and OAuth 2.1 bearer tokens also work. |
+| `Authorization` | `string` | No       | `Bearer xq_your_guest_key_here` for guest `paid_reads`. Direct MPP is not available.   |
+
+</section>
+
+<section>
+
+## Auth scopes, rate limits, and error recovery
+
+Any active API key (`read` or `full`), OAuth 2.1 bearer token, session cookie, or guest `paid_reads` key can call this route.
+The read tier allows 500 reads per second per account, or 5,000 reads per second on partner keys.
+Public hidden-reply reads need no connected X account.
+Connected X accounts serve only posting and write actions.
+
+{"\n"}
+
+Each returned hidden reply costs 1 credit, or USD 0.00015 PAYG and USD 0.119 per 1,000 rows on Business.
+Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or marketplaces.
+Empty hidden-reply lists and `404 tweet_not_found` answers cost 0 credits.
+Parse `tweets[].createdAt` using X's native format (`Wed Oct 10 20:19:24 +0000 2018`), not ISO 8601.
+When selective row filters empty one page while `has_next_page` is `true`, keep advancing `next_cursor` until `has_next_page` is `false`.
+Invalid optional filter values are ignored rather than rejected with `400`.
+
+| Status | Error code                           | Credit charge | Recovery action                                                   |
+| ------ | ------------------------------------ | ------------- | ----------------------------------------------------------------- |
+| `400`  | `invalid_tweet_id`, `invalid_cursor` | `0`           | Send a valid tweet ID or URL and pass only server-issued cursors. |
+| `401`  | `unauthenticated`                    | `0`           | Send a valid API key, bearer token, or guest `paid_reads` key.    |
+| `402`  | `insufficient_credits`               | `0`           | Top up credits before continuing pagination.                      |
+| `403`  | `api_key_paused`, `ip_not_allowed`   | `0`           | Resume the key or add the caller IP on the API Keys dashboard.    |
+| `404`  | `tweet_not_found`                    | `0`           | Confirm the post is public and not deleted.                       |
+| `424`  | `x_api_unavailable`                  | `0`           | Retry with backoff under the opt-in normalized v1 contract.       |
+| `429`  | `rate_limit_exceeded`                | `0`           | Wait for `Retry-After` seconds before requesting the next page.   |
+| `502`  | `x_api_unavailable`                  | `0`           | Retry after a short delay with bounded exponential backoff.       |
+| `503`  | `x_api_unavailable`                  | `0`           | Wait for `Retry-After` seconds, then retry the same cursor.       |
 
 </section>
 

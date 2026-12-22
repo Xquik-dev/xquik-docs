@@ -122,11 +122,13 @@ Use the language tabs below for local testing, Express, Redis, and Next.js.
 <CodeGroup>
 
 ```bash cURL (test)
+WEBHOOK_URL="${XQUIK_WEBHOOK_URL:-http://localhost:3000/webhook}"
+WEBHOOK_SECRET="${XQUIK_WEBHOOK_SECRET:?Set XQUIK_WEBHOOK_SECRET}"
 TS=$(date +%s)000
 NONCE=$(openssl rand -hex 16)
 BODY='{"eventType":"webhook.test","data":{"message":"Test delivery from Xquik"},"timestamp":"2026-12-21T12:00:00.000Z"}'
-SIG=$(printf "%s.%s.%s" "$TS" "$NONCE" "$BODY" | openssl dgst -sha256 -hmac "your_webhook_secret" | sed 's/.*= /sha256=/')
-curl -i -X POST http://localhost:3000/webhook \
+SIG=$(printf "%s.%s.%s" "$TS" "$NONCE" "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | sed 's/.*= /sha256=/')
+curl -fsS -i -X POST "$WEBHOOK_URL" \
   -H "Content-Type: application/json" \
   -H "X-Xquik-Timestamp: $TS" \
   -H "X-Xquik-Nonce: $NONCE" \
@@ -139,7 +141,8 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import express from "express";
 
 const app = express();
-const WEBHOOK_SECRET = process.env.XQUIK_WEBHOOK_SECRET;
+const WEBHOOK_SECRET = process.env.XQUIK_WEBHOOK_SECRET ?? "";
+if (!WEBHOOK_SECRET) throw new Error("Set XQUIK_WEBHOOK_SECRET before starting the receiver.");
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
 const seenNonces = new Map();
 
@@ -148,21 +151,21 @@ function singleHeader(value) {
 }
 
 function verifyWebhook(req, secret) {
-  if (!Buffer.isBuffer(req.body)) return false;
+  if (!secret || !Buffer.isBuffer(req.body)) return false;
 
   const timestamp = singleHeader(req.headers["x-xquik-timestamp"]);
   const nonce = singleHeader(req.headers["x-xquik-nonce"]);
   const signature = singleHeader(req.headers["x-xquik-signature"]);
-  if (!timestamp || !nonce || !signature) return false;
+  if (!timestamp || !nonce || !signature || !/^\d+$/u.test(timestamp)) return false;
 
   const ts = Number(timestamp);
   if (!Number.isSafeInteger(ts) || Math.abs(Date.now() - ts) > FIVE_MINUTES_MS) {
     return false;
   }
 
-  const rawBody = req.body.toString("utf8");
-  const signingString = `${timestamp}.${nonce}.${rawBody}`;
-  const expected = "sha256=" + createHmac("sha256", secret).update(signingString).digest("hex");
+  const expected =
+    "sha256=" +
+    createHmac("sha256", secret).update(`${timestamp}.${nonce}.`).update(req.body).digest("hex");
   const expectedBuffer = Buffer.from(expected, "utf8");
   const signatureBuffer = Buffer.from(signature, "utf8");
   if (expectedBuffer.length !== signatureBuffer.length) return false;
@@ -182,7 +185,10 @@ app.post("/webhook", express.raw({ type: "application/json" }), (req, res) => {
     return res.status(401).send("Invalid signature");
   }
   const event = JSON.parse(req.body.toString("utf8"));
-  res.status(200).send("OK");
+  if (event.eventType === "webhook.test") {
+    return res.status(200).send("OK");
+  }
+  res.status(202).send("Accepted");
 });
 ```
 
@@ -193,10 +199,16 @@ const FIVE_MINUTES_MS = 5 * 60 * 1000;
 const NONCE_TTL_SECONDS = 300;
 
 export async function verifyWithRedis(rawBytes, headers, secret, webhookId, redis) {
+  if (!secret || !Buffer.isBuffer(rawBytes)) return false;
   const timestamp = headers["x-xquik-timestamp"];
   const nonce = headers["x-xquik-nonce"];
   const signature = headers["x-xquik-signature"];
-  if (typeof timestamp !== "string" || typeof nonce !== "string" || typeof signature !== "string") {
+  if (
+    typeof timestamp !== "string" ||
+    typeof nonce !== "string" ||
+    typeof signature !== "string" ||
+    !/^\d+$/u.test(timestamp)
+  ) {
     return false;
   }
 
@@ -224,16 +236,26 @@ export async function verifyWithRedis(rawBytes, headers, secret, webhookId, redi
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const seenNonces = new Map<string, number>();
 
 export async function POST(request: Request): Promise<Response> {
-  const rawBody = await request.text();
+  const secret = process.env.XQUIK_WEBHOOK_SECRET ?? "";
+  if (!secret) {
+    return new Response("Webhook secret not configured", { status: 500 });
+  }
+  const rawBytes = Buffer.from(await request.arrayBuffer());
   const timestamp = request.headers.get("x-xquik-timestamp") ?? "";
   const nonce = request.headers.get("x-xquik-nonce") ?? "";
   const signature = request.headers.get("x-xquik-signature") ?? "";
-  const secret = process.env.XQUIK_WEBHOOK_SECRET ?? "";
 
   const ts = Number(timestamp);
-  if (!timestamp || !nonce || !signature || !Number.isSafeInteger(ts)) {
+  if (
+    !timestamp ||
+    !nonce ||
+    !signature ||
+    !/^\d+$/u.test(timestamp) ||
+    !Number.isSafeInteger(ts)
+  ) {
     return new Response("Invalid signature", { status: 401 });
   }
   if (Math.abs(Date.now() - ts) > FIVE_MINUTES_MS) {
@@ -241,7 +263,7 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const expected = Buffer.from(
-    `sha256=${createHmac("sha256", secret).update(`${timestamp}.${nonce}.${rawBody}`).digest("hex")}`,
+    `sha256=${createHmac("sha256", secret).update(`${timestamp}.${nonce}.`).update(rawBytes).digest("hex")}`,
     "utf8",
   );
   const received = Buffer.from(signature, "utf8");
@@ -249,7 +271,16 @@ export async function POST(request: Request): Promise<Response> {
     return new Response("Invalid signature", { status: 401 });
   }
 
-  const event = JSON.parse(rawBody) as { eventType: string };
+  const now = Date.now();
+  for (const [stored, expiresAt] of seenNonces) {
+    if (expiresAt <= now) seenNonces.delete(stored);
+  }
+  if (seenNonces.has(nonce)) {
+    return new Response("Replayed nonce", { status: 401 });
+  }
+  seenNonces.set(nonce, now + FIVE_MINUTES_MS);
+
+  const event = JSON.parse(rawBytes.toString("utf8")) as { eventType: string };
   if (event.eventType === "webhook.test") {
     return new Response("Test accepted", { status: 200 });
   }
@@ -361,6 +392,115 @@ Xquik rejects HTTP URLs and private or loopback addresses such as `localhost` or
 Return a `2xx` status within 10 seconds after verifying and queueing the event.
 Xquik retries failed deliveries for up to 30 days until your endpoint returns `2xx`.
 Verify new endpoints with [Test Webhook](/api-reference/webhooks/test) and recover pauses with [Resume Webhook](/api-reference/webhooks/resume).
+
+</section>
+
+<section>
+
+## Rotate signing secrets and self-test verification
+
+Manage webhook endpoints with an API key holding the `monitors` or `full` scope on the 6,000 changes per minute tier.
+Create a second webhook through `POST /api/v1/webhooks` (`201 Created`) and store its one-time secret in your secret manager without printing it.
+Configure your receiver to accept both active and previous non-empty secrets during cutover, verify delivery with `POST /api/v1/webhooks/{id}/test`, and deactivate the old endpoint with `DELETE /api/v1/webhooks/{id}` (`200 OK`).
+
+<CodeGroup>
+
+```ts TypeScript (self-test)
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+
+const FIVE_MINUTES_MS = 300_000;
+const usedNonces = new Map<string, number>();
+
+function verifyDualSecret(
+  rawBytes: Buffer,
+  headers: Record<string, string | undefined>,
+  secrets: readonly string[],
+  nowMs: number,
+): { ok: true } | { ok: false; reason: string } {
+  const activeSecrets = secrets.filter((entry) => entry.trim().length > 0);
+  if (activeSecrets.length === 0) return { ok: false, reason: "missing_secret" };
+
+  const timestamp = headers["x-xquik-timestamp"] ?? "";
+  const nonce = headers["x-xquik-nonce"] ?? "";
+  const signature = headers["x-xquik-signature"] ?? "";
+  if (!timestamp || !nonce || !signature || !/^\d+$/u.test(timestamp)) {
+    return { ok: false, reason: "missing_headers" };
+  }
+  const ts = Number(timestamp);
+  if (!Number.isSafeInteger(ts) || Math.abs(nowMs - ts) > FIVE_MINUTES_MS) {
+    return { ok: false, reason: "stale_timestamp" };
+  }
+
+  const received = Buffer.from(signature, "utf8");
+  const matched = activeSecrets.some((secret) => {
+    const expected = Buffer.from(
+      `sha256=${createHmac("sha256", secret).update(`${timestamp}.${nonce}.`).update(rawBytes).digest("hex")}`,
+      "utf8",
+    );
+    return expected.length === received.length && timingSafeEqual(expected, received);
+  });
+  if (!matched) return { ok: false, reason: "invalid_signature" };
+
+  if ((usedNonces.get(nonce) ?? 0) > nowMs) return { ok: false, reason: "replayed_nonce" };
+  usedNonces.set(nonce, nowMs + FIVE_MINUTES_MS);
+  return { ok: true };
+}
+
+const primarySecret = process.env.XQUIK_WEBHOOK_SECRET ?? "";
+const previousSecret = process.env.XQUIK_WEBHOOK_PREVIOUS_SECRET ?? "";
+if (!primarySecret) throw new Error("Set XQUIK_WEBHOOK_SECRET.");
+
+const nowMs = Date.now();
+const body = Buffer.from(
+  JSON.stringify({ eventType: "webhook.test", timestamp: new Date(nowMs).toISOString() }),
+);
+const nonce = randomBytes(16).toString("hex");
+const sig = `sha256=${createHmac("sha256", primarySecret).update(`${nowMs}.${nonce}.`).update(body).digest("hex")}`;
+const headers = {
+  "x-xquik-timestamp": String(nowMs),
+  "x-xquik-nonce": nonce,
+  "x-xquik-signature": sig,
+};
+
+const accepted = verifyDualSecret(body, headers, [primarySecret, previousSecret], nowMs);
+const replayed = verifyDualSecret(body, headers, [primarySecret, previousSecret], nowMs);
+const blankRefused = verifyDualSecret(body, headers, [""], nowMs);
+const tampered = verifyDualSecret(Buffer.from("{}"), headers, [primarySecret], nowMs);
+
+process.stdout.write(
+  `${JSON.stringify({
+    accepted: accepted.ok,
+    replayBlocked: !replayed.ok,
+    blankSecretBlocked: !blankRefused.ok,
+    tamperedBlocked: !tampered.ok,
+  })}\n`,
+);
+```
+
+```bash cURL (rotate endpoint)
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+OLD_WEBHOOK_ID="${XQUIK_OLD_WEBHOOK_ID:-15}"
+RECEIVER_URL="${XQUIK_RECEIVER_URL:-https://hooks.example.com/xquik}"
+SECRET_FILE="${XQUIK_ROTATED_SECRET_FILE:-${TMPDIR:-.}/webhook-secret.txt}"
+
+CREATED=$(curl -fsS -X POST "${API_BASE}/webhooks" \
+  -H "x-api-key: ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d "{\"url\":\"${RECEIVER_URL}\",\"eventTypes\":[\"tweet.new\",\"tweet.reply\"]}")
+
+NEW_ID=$(printf '%s' "$CREATED" | jq -r '.id')
+(umask 077 && printf '%s' "$CREATED" | jq -r '.secret' > "$SECRET_FILE")
+chmod 600 "$SECRET_FILE"
+
+curl -fsS -X POST "${API_BASE}/webhooks/${NEW_ID}/test" \
+  -H "x-api-key: ${API_KEY}" | jq '{delivered: (.delivered // true)}'
+
+curl -fsS -X DELETE "${API_BASE}/webhooks/${OLD_WEBHOOK_ID}" \
+  -H "x-api-key: ${API_KEY}" | jq '{deactivated_old_id: "'"${OLD_WEBHOOK_ID}"'", new_id: "'"${NEW_ID}"'", success: (.success // true)}'
+```
+
+</CodeGroup>
 
 </section>
 
