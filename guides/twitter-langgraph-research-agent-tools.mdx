@@ -54,9 +54,9 @@ Pick LangGraph over a single-loop agent when research requires multi-step tool c
 | Dimension                | LangGraph `StateGraph`                    | LangChain `create_agent`             | CrewAI                              | Pydantic AI                              |
 | ------------------------ | ----------------------------------------- | ------------------------------------ | ----------------------------------- | ---------------------------------------- |
 | Graph control flow       | Explicit nodes and conditional edges      | Linear tool loop                     | Role-based sequential crews         | Typed dependency-injected runs           |
-| Crash and restart resume | Durable `SqliteSaver` and `PostgresSaver` | Replays from turn 1 without hook     | Task replay                         | External persistence required            |
+| Crash and restart resume | Durable `SqliteSaver` and `PostgresSaver` | Supports `checkpointer` resume       | Task replay                         | External persistence required            |
 | Hard tool-call ceiling   | Conditional edge checks `tool_calls_used` | Iteration cap middleware             | Task step limits                    | Usage limits on `RunContext`             |
-| Human write approval     | Native `interrupt()` and `Command` resume | Middleware interrupt                 | Tool-free planner + `human_input`   | Custom approval wrapper                  |
+| Human write approval     | Native `interrupt()` and `Command` resume | Middleware interrupt                 | Tool-free planner + `human_input`   | Built-in `requires_approval=True` tools  |
 | Xquik Remote MCP support | `langchain-mcp-adapters` Streamable HTTP  | `langchain-mcp-adapters`             | `MCPServerHTTP` (`streamable=True`) | `MCPServerStreamableHTTP`                |
 | Related Xquik guide      | Covered on this page                      | [LangChain guide](/guides/langchain) | [CrewAI guide](/guides/crewai)      | [Pydantic AI guide](/guides/pydantic-ai) |
 
@@ -86,6 +86,8 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install \
   "langgraph>=0.4,<1.5" \
+  "langgraph-checkpoint-sqlite>=2.0,<3.0" \
+  "langgraph-checkpoint-postgres>=2.0,<3.0" \
   "langchain-core>=0.3,<1.5" \
   "langchain-openai>=0.3,<1.5" \
   "langchain-mcp-adapters>=0.3,<0.4" \
@@ -148,10 +150,17 @@ def _xquik_request(
         if owns_client:
             http.close()
 
-    if response.status_code in (400, 401, 402, 403, 404):
+    if response.status_code in (401, 402, 403):
         return {
             "ok": False,
             "terminal": True,
+            "status": response.status_code,
+            "error": response.text[:300],
+        }
+    if response.status_code in (400, 404):
+        return {
+            "ok": False,
+            "terminal": False,
             "status": response.status_code,
             "error": response.text[:300],
         }
@@ -253,14 +262,15 @@ RESEARCH_TOOLS = [search_x_tweets, lookup_x_profile, read_x_thread, analyze_x_se
 
 Separate tool execution, deduplication, and final synthesis into distinct LangGraph nodes.
 Track `tweets_by_id`, `profiles_by_id`, `tool_calls_used`, and `terminal_error` directly inside `ResearchState`.
-Route from `planner` to `execute_tools` only while tool calls remain inside `max_tool_calls` and no terminal `402` or `403` occurred.
+Route from `execute_tools` straight to `synthesize` when `terminal_error` is set or `max_tool_calls` is reached, while emitting a `ToolMessage` for every skipped parallel call.
 
 ```mermaid
 flowchart LR
-  A["planner node"] --> B{"Tool calls within budget?"}
-  B -->|"Yes"| C["execute_tools node"]
-  C -->|"Deduplicate rows and update budget"| A
-  B -->|"No or terminal error"| D["synthesize node"]
+  A["planner node"] --> B{"Tool calls requested?"}
+  B -->|"Yes, within budget"| C["execute_tools node"]
+  C -->|"Budget left and no terminal error"| A
+  C -->|"Budget reached or terminal error"| D["synthesize node"]
+  B -->|"No"| D
   D --> E["Validated ResearchReport JSON"]
 ```
 
@@ -270,11 +280,11 @@ from __future__ import annotations
 import json
 from typing import Annotated, Any, Literal, TypedDict
 
-from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from xquik_tools import RESEARCH_TOOLS
 
@@ -325,32 +335,51 @@ def build_research_graph(model: Any, checkpointer: Any | None = None) -> Any:
         new_messages: list[BaseMessage] = []
 
         for call in getattr(last_message, "tool_calls", []):
-            if tool_calls_used >= state["max_tool_calls"]:
-                break
-            tool_fn = tools_by_name.get(call["name"])
-            if tool_fn is None:
-                output: dict[str, Any] = {"ok": False, "error": f"Unknown tool {call['name']}"}
+            if terminal_error:
+                output: dict[str, Any] = {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "terminal_api_error",
+                }
+            elif tool_calls_used >= state["max_tool_calls"]:
+                output = {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "max_tool_calls_reached",
+                }
             else:
-                output = tool_fn.invoke(call["args"])
-                tool_calls_used += 1
+                tool_fn = tools_by_name.get(call["name"])
+                if tool_fn is None:
+                    output = {"ok": False, "terminal": False, "error": f"Unknown tool {call['name']}"}
+                else:
+                    tool_calls_used += 1
+                    try:
+                        output = tool_fn.invoke(call["args"])
+                    except (ValidationError, TypeError, ValueError) as exc:
+                        output = {
+                            "ok": False,
+                            "terminal": False,
+                            "status": 400,
+                            "error": f"Invalid tool arguments: {exc}",
+                        }
 
-            if output.get("terminal"):
-                terminal_error = f"HTTP {output.get('status')} {output.get('error')}"
-            elif output.get("ok"):
-                for tweet in output.get("tweets", []):
-                    tid = str(tweet.get("id") or "")
-                    if tid:
-                        tweets_by_id[tid] = tweet
-                profile = output.get("profile")
-                if isinstance(profile, dict) and profile.get("id"):
-                    profiles_by_id[str(profile["id"])] = profile
-                shares = (
-                    ((output.get("summary") or {}).get("questions") or {})
-                    .get("sentiment", {})
-                    .get("shares")
-                )
-                if isinstance(shares, dict):
-                    sentiment_shares = {str(k): float(v) for k, v in shares.items()}
+                if output.get("terminal"):
+                    terminal_error = f"HTTP {output.get('status')} {output.get('error')}"
+                elif output.get("ok"):
+                    for tweet in output.get("tweets", []):
+                        tid = str(tweet.get("id") or "")
+                        if tid:
+                            tweets_by_id[tid] = tweet
+                    profile = output.get("profile")
+                    if isinstance(profile, dict) and profile.get("id"):
+                        profiles_by_id[str(profile["id"])] = profile
+                    shares = (
+                        ((output.get("summary") or {}).get("questions") or {})
+                        .get("sentiment", {})
+                        .get("shares")
+                    )
+                    if isinstance(shares, dict):
+                        sentiment_shares = {str(k): float(v) for k, v in shares.items()}
 
             new_messages.append(
                 ToolMessage(
@@ -359,8 +388,6 @@ def build_research_graph(model: Any, checkpointer: Any | None = None) -> Any:
                     name=str(call["name"]),
                 )
             )
-            if terminal_error:
-                break
 
         return {
             "messages": new_messages,
@@ -379,6 +406,11 @@ def build_research_graph(model: Any, checkpointer: Any | None = None) -> Any:
             return "execute_tools"
         return "synthesize"
 
+    def route_after_tools(state: ResearchState) -> Literal["planner", "synthesize"]:
+        if state["terminal_error"] or state["tool_calls_used"] >= state["max_tool_calls"]:
+            return "synthesize"
+        return "planner"
+
     def synthesize(state: ResearchState) -> dict[str, Any]:
         ranked = sorted(
             state["tweets_by_id"].values(),
@@ -389,12 +421,20 @@ def build_research_graph(model: Any, checkpointer: Any | None = None) -> Any:
             stop_reason: Literal["complete", "budget_reached", "terminal_api_error"] = (
                 "terminal_api_error"
             )
+            summary = f"Stopped on {state['terminal_error']} after {len(ranked)} unique tweets."
         elif state["tool_calls_used"] >= state["max_tool_calls"]:
             stop_reason = "budget_reached"
+            summary = f"Reached tool budget after collecting {len(ranked)} unique tweets."
         else:
             stop_reason = "complete"
+            last_message = state["messages"][-1]
+            last_text = (
+                str(getattr(last_message, "content", "") or "")
+                if isinstance(last_message, AIMessage)
+                else ""
+            )
+            summary = last_text[:1000] or f"Collected {len(ranked)} unique tweets."
 
-        last_text = str(getattr(state["messages"][-1], "content", "") or "")
         report = ResearchReport(
             topic=state["topic"],
             tweet_count=len(state["tweets_by_id"]),
@@ -402,7 +442,7 @@ def build_research_graph(model: Any, checkpointer: Any | None = None) -> Any:
             top_tweet_ids=[str(item["id"]) for item in ranked[:10]],
             sentiment_shares=state["sentiment_shares"],
             stop_reason=stop_reason,
-            summary=last_text[:1000] or f"Collected {len(ranked)} unique tweets.",
+            summary=summary,
         )
         return {"report": report.model_dump()}
 
@@ -412,13 +452,15 @@ def build_research_graph(model: Any, checkpointer: Any | None = None) -> Any:
     graph.add_node("synthesize", synthesize)
     graph.add_edge(START, "planner")
     graph.add_conditional_edges("planner", route_after_planner)
-    graph.add_edge("execute_tools", "planner")
+    graph.add_conditional_edges("execute_tools", route_after_tools)
     graph.add_edge("synthesize", END)
     return graph.compile(checkpointer=checkpointer or MemorySaver())
 ```
 
-Replace `MemorySaver()` with `SqliteSaver` or `PostgresSaver` in production and pass a stable `thread_id` in `config={"configurable": {"thread_id": "research-001"}}`.
-If a worker restarts mid-research, invoking the graph with the same `thread_id` resumes from the last completed node without re-charging earlier Xquik reads.
+Replace `MemorySaver()` with `SqliteSaver` from `langgraph-checkpoint-sqlite` or `PostgresSaver` from `langgraph-checkpoint-postgres` in production.
+Pass a stable `thread_id` in `config={"configurable": {"thread_id": "research-001"}}`.
+If a worker restarts mid-research, call `graph.invoke(None, config)` to resume from the last completed checkpoint with 0 new Xquik reads.
+Passing the original input dictionary again restarts the graph from `START` and re-charges earlier reads.
 
 </section>
 
@@ -486,11 +528,13 @@ Official X API bills USD 5.00 per 1,000 posts and USD 10.00 per 1,000 users, ver
 | ------------ | ----------------------------- | --------------------------------------------------------------- |
 | `400`        | `invalid_input`               | Return validation error to `planner` so it fixes arguments      |
 | `401`        | `unauthenticated`             | Set `terminal_error` and route straight to `synthesize`         |
-| `402`        | `insufficient_credits`        | Set `terminal_error`, report balance gap, never auto-checkout   |
-| `403`        | `api_key_budget_reached`      | Set `terminal_error` and stop calling paid tools                |
+| `402`        | `insufficient_credits`        | Set `terminal_error` and route straight to `synthesize`         |
+| `403`        | `api_key_budget_reached`      | Set `terminal_error` and route straight to `synthesize`         |
+| `404`        | `user_not_found`              | Return non-terminal error to `planner` so it adjusts the target |
 | `409`        | `coverage_cursor_unavailable` | Wait `Retry-After` seconds before retrying the same cursor      |
 | `410`        | `coverage_cursor_gone`        | Clear cursor, restart cursorless, and deduplicate on tweet `id` |
-| `429`, `503` | `rate_limit_exceeded`         | Sleep `Retry-After` seconds, then retry bounded read once       |
+| `429`        | `rate_limit_exceeded`         | Sleep `Retry-After` seconds, then retry bounded read once       |
+| `502`, `503` | `x_api_unavailable`           | Sleep `Retry-After` seconds, then retry bounded read once       |
 
 </section>
 

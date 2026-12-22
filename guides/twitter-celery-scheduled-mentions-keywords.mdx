@@ -100,7 +100,7 @@ curl -fsS "https://xquik.com/api/v1/account" \
 ## Build idempotent storage and cursor checkpoints
 
 Store tweets and collection watermarks in the same transaction so `acks_late=True` redeliveries never create duplicates or skip pages.
-Upsert tweet rows on primary key `tweet_id`, and save `since_ts`, `last_tweet_id`, and `pending_cursor` per job key.
+Upsert tweet rows on primary key `tweet_id`, and save committed watermarks alongside the active cursor window and `pending_newest_id` per job key.
 
 ```python storage.py
 from __future__ import annotations
@@ -143,7 +143,11 @@ class CollectorStore:
                     job_key TEXT PRIMARY KEY,
                     last_until_ts INTEGER NOT NULL DEFAULT 0,
                     last_tweet_id TEXT NOT NULL DEFAULT '',
-                    pending_cursor TEXT NOT NULL DEFAULT ''
+                    pending_cursor TEXT NOT NULL DEFAULT '',
+                    active_since_ts INTEGER NOT NULL DEFAULT 0,
+                    active_until_ts INTEGER NOT NULL DEFAULT 0,
+                    active_since_id TEXT NOT NULL DEFAULT '',
+                    pending_newest_id TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -151,15 +155,31 @@ class CollectorStore:
     def get_checkpoint(self, job_key: str) -> dict[str, Any]:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT last_until_ts, last_tweet_id, pending_cursor FROM job_checkpoints WHERE job_key = ?",
+                """
+                SELECT last_until_ts, last_tweet_id, pending_cursor,
+                       active_since_ts, active_until_ts, active_since_id, pending_newest_id
+                FROM job_checkpoints WHERE job_key = ?
+                """,
                 (job_key,),
             ).fetchone()
             if not row:
-                return {"last_until_ts": 0, "last_tweet_id": "", "pending_cursor": ""}
+                return {
+                    "last_until_ts": 0,
+                    "last_tweet_id": "",
+                    "pending_cursor": "",
+                    "active_since_ts": 0,
+                    "active_until_ts": 0,
+                    "active_since_id": "",
+                    "pending_newest_id": "",
+                }
             return {
                 "last_until_ts": int(row["last_until_ts"]),
                 "last_tweet_id": str(row["last_tweet_id"]),
                 "pending_cursor": str(row["pending_cursor"]),
+                "active_since_ts": int(row["active_since_ts"]),
+                "active_until_ts": int(row["active_until_ts"]),
+                "active_since_id": str(row["active_since_id"]),
+                "pending_newest_id": str(row["pending_newest_id"]),
             }
 
     def save_page_and_checkpoint(
@@ -171,6 +191,10 @@ class CollectorStore:
         last_until_ts: int,
         last_tweet_id: str,
         pending_cursor: str,
+        active_since_ts: int = 0,
+        active_until_ts: int = 0,
+        active_since_id: str = "",
+        pending_newest_id: str = "",
     ) -> int:
         with self._connect() as conn:
             rows = []
@@ -210,14 +234,30 @@ class CollectorStore:
             )
             conn.execute(
                 """
-                INSERT INTO job_checkpoints (job_key, last_until_ts, last_tweet_id, pending_cursor)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO job_checkpoints (
+                    job_key, last_until_ts, last_tweet_id, pending_cursor,
+                    active_since_ts, active_until_ts, active_since_id, pending_newest_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_key) DO UPDATE SET
                     last_until_ts = excluded.last_until_ts,
                     last_tweet_id = excluded.last_tweet_id,
-                    pending_cursor = excluded.pending_cursor
+                    pending_cursor = excluded.pending_cursor,
+                    active_since_ts = excluded.active_since_ts,
+                    active_until_ts = excluded.active_until_ts,
+                    active_since_id = excluded.active_since_id,
+                    pending_newest_id = excluded.pending_newest_id
                 """,
-                (job_key, last_until_ts, last_tweet_id, pending_cursor),
+                (
+                    job_key,
+                    last_until_ts,
+                    last_tweet_id,
+                    pending_cursor,
+                    active_since_ts,
+                    active_until_ts,
+                    active_since_id,
+                    pending_newest_id,
+                ),
             )
             return len(rows)
 ```
@@ -348,17 +388,26 @@ def collect_mentions_window(
 ) -> dict[str, Any]:
     job_key = f"mentions:{username.lower()}"
     checkpoint = store.get_checkpoint(job_key)
-    until_ts = int(time.time()) if now_ts is None else now_ts
-    since_ts = (
-        max(0, checkpoint["last_until_ts"] - 60)
-        if checkpoint["last_until_ts"] > 0
-        else until_ts - lookback_seconds
-    )
+    resuming = bool(checkpoint["pending_cursor"]) and checkpoint["active_until_ts"] > 0
+    if resuming:
+        since_ts = checkpoint["active_since_ts"]
+        until_ts = checkpoint["active_until_ts"]
+        cursor = checkpoint["pending_cursor"]
+        pending_newest_id = checkpoint["pending_newest_id"] or checkpoint["last_tweet_id"]
+    else:
+        until_ts = int(time.time()) if now_ts is None else now_ts
+        since_ts = (
+            max(0, checkpoint["last_until_ts"] - 60)
+            if checkpoint["last_until_ts"] > 0
+            else until_ts - lookback_seconds
+        )
+        cursor = ""
+        pending_newest_id = checkpoint["last_tweet_id"]
 
-    cursor = checkpoint["pending_cursor"]
+    committed_until_ts = checkpoint["last_until_ts"]
+    committed_tweet_id = checkpoint["last_tweet_id"]
     seen_cursors: set[str] = set()
     saved_total = 0
-    newest_id = checkpoint["last_tweet_id"]
 
     for _ in range(max_pages):
         params: dict[str, Any] = {
@@ -375,12 +424,21 @@ def collect_mentions_window(
         except CursorGoneError:
             cursor = ""
             store.save_page_and_checkpoint(
-                job_key, "mentions", username, [], checkpoint["last_until_ts"], newest_id, ""
+                job_key=job_key,
+                source_kind="mentions",
+                source_key=username,
+                tweets=[],
+                last_until_ts=committed_until_ts,
+                last_tweet_id=committed_tweet_id,
+                pending_cursor="",
+                active_since_ts=since_ts,
+                active_until_ts=until_ts,
+                pending_newest_id=pending_newest_id,
             )
             continue
 
         tweets = page.get("tweets") or []
-        newest_id = max_tweet_id(newest_id, tweets)
+        pending_newest_id = max_tweet_id(pending_newest_id, tweets)
         next_cursor = str(page.get("next_cursor") or "")
         has_more = bool(page.get("has_next_page")) and bool(next_cursor)
 
@@ -390,18 +448,31 @@ def collect_mentions_window(
         elif has_more:
             seen_cursors.add(next_cursor)
 
-        completed_ts = checkpoint["last_until_ts"] if has_more else until_ts
-        saved_total += store.save_page_and_checkpoint(
-            job_key=job_key,
-            source_kind="mentions",
-            source_key=username,
-            tweets=tweets,
-            last_until_ts=completed_ts,
-            last_tweet_id=newest_id,
-            pending_cursor=next_cursor if has_more else "",
-        )
-        cursor = next_cursor if has_more else ""
-        if not has_more:
+        if has_more:
+            saved_total += store.save_page_and_checkpoint(
+                job_key=job_key,
+                source_kind="mentions",
+                source_key=username,
+                tweets=tweets,
+                last_until_ts=committed_until_ts,
+                last_tweet_id=committed_tweet_id,
+                pending_cursor=next_cursor,
+                active_since_ts=since_ts,
+                active_until_ts=until_ts,
+                pending_newest_id=pending_newest_id,
+            )
+            cursor = next_cursor
+        else:
+            saved_total += store.save_page_and_checkpoint(
+                job_key=job_key,
+                source_kind="mentions",
+                source_key=username,
+                tweets=tweets,
+                last_until_ts=until_ts,
+                last_tweet_id=pending_newest_id,
+                pending_cursor="",
+            )
+            cursor = ""
             break
 
     return {"job": job_key, "saved": saved_total, "untilTs": until_ts, "pendingCursor": cursor}
@@ -418,9 +489,17 @@ def collect_keyword_window(
 ) -> dict[str, Any]:
     job_key = f"keyword:{job_name}"
     checkpoint = store.get_checkpoint(job_key)
-    cursor = checkpoint["pending_cursor"]
-    since_id = checkpoint["last_tweet_id"]
-    newest_id = since_id
+    resuming = bool(checkpoint["pending_cursor"])
+    if resuming:
+        since_id = checkpoint["active_since_id"]
+        pending_newest_id = checkpoint["pending_newest_id"] or checkpoint["last_tweet_id"]
+        cursor = checkpoint["pending_cursor"]
+    else:
+        since_id = checkpoint["last_tweet_id"]
+        pending_newest_id = checkpoint["last_tweet_id"]
+        cursor = ""
+
+    committed_tweet_id = checkpoint["last_tweet_id"]
     seen_cursors: set[str] = set()
     saved_total = 0
 
@@ -441,12 +520,20 @@ def collect_keyword_window(
         except CursorGoneError:
             cursor = ""
             store.save_page_and_checkpoint(
-                job_key, "keyword", query, [], checkpoint["last_until_ts"], newest_id, ""
+                job_key=job_key,
+                source_kind="keyword",
+                source_key=query,
+                tweets=[],
+                last_until_ts=checkpoint["last_until_ts"],
+                last_tweet_id=committed_tweet_id,
+                pending_cursor="",
+                active_since_id=since_id,
+                pending_newest_id=pending_newest_id,
             )
             continue
 
         tweets = page.get("tweets") or []
-        newest_id = max_tweet_id(newest_id, tweets)
+        pending_newest_id = max_tweet_id(pending_newest_id, tweets)
         next_cursor = str(page.get("next_cursor") or "")
         has_more = bool(page.get("has_next_page")) and bool(next_cursor)
 
@@ -456,20 +543,38 @@ def collect_keyword_window(
         elif has_more:
             seen_cursors.add(next_cursor)
 
-        saved_total += store.save_page_and_checkpoint(
-            job_key=job_key,
-            source_kind="keyword",
-            source_key=query,
-            tweets=tweets,
-            last_until_ts=int(time.time()),
-            last_tweet_id=newest_id,
-            pending_cursor=next_cursor if has_more else "",
-        )
-        cursor = next_cursor if has_more else ""
-        if not has_more:
+        if has_more:
+            saved_total += store.save_page_and_checkpoint(
+                job_key=job_key,
+                source_kind="keyword",
+                source_key=query,
+                tweets=tweets,
+                last_until_ts=checkpoint["last_until_ts"],
+                last_tweet_id=committed_tweet_id,
+                pending_cursor=next_cursor,
+                active_since_id=since_id,
+                pending_newest_id=pending_newest_id,
+            )
+            cursor = next_cursor
+        else:
+            saved_total += store.save_page_and_checkpoint(
+                job_key=job_key,
+                source_kind="keyword",
+                source_key=query,
+                tweets=tweets,
+                last_until_ts=int(time.time()),
+                last_tweet_id=pending_newest_id,
+                pending_cursor="",
+            )
+            cursor = ""
             break
 
-    return {"job": job_key, "saved": saved_total, "newestId": newest_id, "pendingCursor": cursor}
+    return {
+        "job": job_key,
+        "saved": saved_total,
+        "newestId": pending_newest_id,
+        "pendingCursor": cursor,
+    }
 
 
 @celery_app.task(bind=True, max_retries=4, rate_limit="100/s")
@@ -633,18 +738,18 @@ Xquik enforces a read tier of 500 reads per second across all standard API keys 
 Set `rate_limit` on Celery tasks so fan-out workers leave headroom below 500 reads per second.
 Configure `monthlyBudgetCredits` per API key in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) so runaway schedules halt at `403 api_key_budget_reached` with 0 credits charged.
 
-| HTTP status  | Error code                    | Celery worker action                                             |
-| ------------ | ----------------------------- | ---------------------------------------------------------------- |
-| `400`        | `invalid_input`               | Log parameters and drop task without retry                       |
-| `401`        | `unauthenticated`             | Alert operator and replace invalid API key                       |
-| `402`        | `insufficient_credits`        | Pause schedule and top up credits in dashboard billing           |
-| `403`        | `api_key_budget_reached`      | Stop retrying and raise `monthlyBudgetCredits` if intended       |
-| `403`        | `x_account_protected`         | Mark handle as protected and skip future public polls            |
-| `404`        | `user_not_found`              | Mark handle inactive and stop polling                            |
-| `409`        | `coverage_cursor_unavailable` | Retry after `Retry-After` seconds with the same cursor           |
-| `410`        | `coverage_cursor_gone`        | Clear saved cursor, restart cursorless, and dedupe on `tweet_id` |
-| `424`, `502` | `x_api_unavailable`           | Retry with bounded exponential backoff and jitter                |
-| `429`, `503` | `rate_limit_exceeded`         | Retry after `Retry-After` seconds plus random jitter             |
+| HTTP status         | Error code                    | Celery worker action                                             |
+| ------------------- | ----------------------------- | ---------------------------------------------------------------- |
+| `400`               | `invalid_input`               | Log parameters and drop task without retry                       |
+| `401`               | `unauthenticated`             | Alert operator and replace invalid API key                       |
+| `402`               | `insufficient_credits`        | Pause schedule and top up credits in dashboard billing           |
+| `403`               | `api_key_budget_reached`      | Stop retrying and raise `monthlyBudgetCredits` if intended       |
+| `403`               | `x_account_protected`         | Mark handle as protected and skip future public polls            |
+| `404`               | `user_not_found`              | Mark handle inactive and stop polling                            |
+| `409`               | `coverage_cursor_unavailable` | Retry after `Retry-After` seconds with the same cursor           |
+| `410`               | `coverage_cursor_gone`        | Clear saved cursor, restart cursorless, and dedupe on `tweet_id` |
+| `424`, `502`, `503` | `x_api_unavailable`           | Retry with bounded exponential backoff and jitter                |
+| `429`               | `rate_limit_exceeded`         | Retry after `Retry-After` seconds plus random jitter             |
 
 </section>
 

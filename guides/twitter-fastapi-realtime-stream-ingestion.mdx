@@ -130,21 +130,17 @@ Return `200` or `202` within 10 seconds and offload enrichment to an async worke
 Deduplicate webhook retries by `deliveryId` and monitor events by `streamEventId`.
 Xquik retries failed deliveries for up to 30 days, and stored monitor events expire 30 days after Xquik creates them.
 
-```python app.py
+Put `EventStore` in its own `store.py` module so both the FastAPI app and the SSE ingestor share it without circular imports.
+
+```python store.py
 from __future__ import annotations
 
-import asyncio
-from contextlib import asynccontextmanager
 import hashlib
-import hmac
 import json
 import os
 from pathlib import Path
 import sqlite3
-import time
 from typing import Any
-
-from fastapi import FastAPI, HTTPException, Query, Request
 
 FIVE_MINUTES_MS = 5 * 60 * 1000
 DB_PATH = Path(os.environ.get("XQUIK_EVENTS_DB", "xquik_stream.db"))
@@ -287,6 +283,28 @@ class EventStore:
                 """,
                 (stream_name, event_id),
             )
+```
+
+Create `app.py` next to `store.py` and `sse_ingestor.py`.
+Set `XQUIK_ENABLE_SSE=1` in the environment when you want the FastAPI lifespan worker to start `run_sse_loop` alongside the webhook endpoint.
+
+```python app.py
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import time
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+
+from sse_ingestor import run_sse_loop
+from store import DB_PATH, FIVE_MINUTES_MS, EventStore
 
 
 def verify_xquik_signature(
@@ -326,22 +344,33 @@ async def drain_event_queue(queue: asyncio.Queue[dict[str, Any]], processed: lis
             queue.task_done()
 
 
-def create_app(db_path: Path = DB_PATH) -> FastAPI:
+def create_app(db_path: Path = DB_PATH, enable_sse: bool | None = None) -> FastAPI:
     store = EventStore(db_path)
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1000)
     processed: list[str] = []
+    start_sse = (
+        os.environ.get("XQUIK_ENABLE_SSE") == "1" if enable_sse is None else enable_sse
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        worker = asyncio.create_task(drain_event_queue(queue, processed))
+        stop_event = asyncio.Event()
+        tasks: list[asyncio.Task[Any]] = [
+            asyncio.create_task(drain_event_queue(queue, processed))
+        ]
+        if start_sse:
+            tasks.append(asyncio.create_task(run_sse_loop(store, queue, stop_event)))
         application.state.store = store
         application.state.queue = queue
         application.state.processed = processed
+        application.state.stop_event = stop_event
         try:
             yield
         finally:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
+            stop_event.set()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     application = FastAPI(title="Xquik Stream Ingestion", lifespan=lifespan)
 
@@ -423,11 +452,15 @@ WEBHOOK=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
     "url": "https://stream.example.com/hooks/xquik",
     "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]
   }') || exit 1
-export WEBHOOK_ID=$(printf '%s' "$WEBHOOK" | jq -r '.id')
-printf '%s\n' "$WEBHOOK" | jq '{id, url, eventTypes}'
+WEBHOOK_ID=$(jq -er '.id | strings | select(length > 0)' <<<"$WEBHOOK") || exit 1
+WEBHOOK_SECRET=$(jq -er '.secret | strings | select(length > 0)' <<<"$WEBHOOK") || exit 1
+export WEBHOOK_ID
+install -m 0600 /dev/null xquik-webhook-secret.env
+printf 'XQUIK_WEBHOOK_SECRET=%s\n' "$WEBHOOK_SECRET" > xquik-webhook-secret.env
+jq '{id, url, eventTypes}' <<<"$WEBHOOK"
 ```
 
-Store `jq -r '.secret'` from `$WEBHOOK` into your FastAPI environment before running the probe.
+Deploy `XQUIK_WEBHOOK_SECRET` from `xquik-webhook-secret.env` into your FastAPI secret manager before running the probe.
 
 ```bash
 PROBE=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/test" \
@@ -473,9 +506,9 @@ from typing import Any
 
 import httpx
 
-from app import EventStore
+from store import EventStore
 
-STREAM_URL = "https://xquik.com/api/v1/events/stream"
+STREAM_URL = os.environ.get("XQUIK_STREAM_URL", "https://xquik.com/api/v1/events/stream")
 TERMINAL_STATUSES = {400, 401, 403}
 
 
@@ -572,8 +605,8 @@ async def run_sse_loop(
                 await asyncio.sleep(3.0)
 ```
 
-Start `run_sse_loop` inside the FastAPI `lifespan` context manager alongside `drain_event_queue`.
-When shutting down, set `stop_event`, await task cancellation, and leave the saved `Last-Event-ID` intact for zero-gap restarts.
+Set `XQUIK_ENABLE_SSE=1` before running Uvicorn to start `run_sse_loop` inside the FastAPI `lifespan` context manager alongside `drain_event_queue`.
+When shutting down, `lifespan` sets `stop_event`, cancels background tasks, and leaves the saved `Last-Event-ID` intact for zero-gap restarts.
 
 </section>
 
