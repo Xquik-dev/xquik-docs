@@ -14,10 +14,14 @@ keywords:
     "X webhook verification",
     "webhook signature verification",
     "Twitter webhook",
+    "Twitter webhooks",
     "X webhook",
     "Golang X API",
     "Twitter webhook API",
+    "webhook idempotency",
     "Twitter alerts",
+    "Twitter API",
+    "X API",
   ]
 ---
 
@@ -277,6 +281,249 @@ func TestVerifyWebhook(t *testing.T) {
 ```
 
 </CodeGroup>
+
+</section>
+
+<section>
+
+## Test, audit, and replay deliveries via REST
+
+After deploying your Go handler, register the endpoint, trigger a live test delivery, and audit failures.
+Replay missed deliveries within the 30-day event window using `POST /api/v1/webhooks/{id}/replay`.
+
+<CodeGroup>
+
+```bash cURL
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
+  -H "x-api-key: xq_YOUR_KEY_HERE" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://your-server.com/webhook",
+    "eventTypes": ["tweet.new", "post.reply.new"]
+  }' | jq
+
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/15/test" \
+  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+
+curl -fsS "https://xquik.com/api/v1/webhooks/15/deliveries?limit=50" \
+  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/15/resume" \
+  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/15/replay" \
+  -H "x-api-key: xq_YOUR_KEY_HERE" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "from": "2026-12-20T00:00:00Z",
+    "to": "2026-12-21T00:00:00Z",
+    "status": "exhausted",
+    "eventTypes": ["tweet.new"]
+  }' | jq
+```
+
+```go Go (dual-secret rotation and delivery audit)
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type deliveryPage struct {
+	Deliveries []struct {
+		ID             string `json:"id"`
+		StreamEventID  string `json:"streamEventId"`
+		Status         string `json:"status"`
+		Attempts       int    `json:"attempts"`
+		LastStatusCode *int   `json:"lastStatusCode"`
+		LastError      string `json:"lastError"`
+	} `json:"deliveries"`
+	HasMore    bool   `json:"hasMore"`
+	NextCursor string `json:"nextCursor"`
+}
+
+func verifyAnySecret(payload []byte, headers http.Header, secrets []string) bool {
+	timestamp := headers.Get("X-Xquik-Timestamp")
+	nonce := headers.Get("X-Xquik-Nonce")
+	signature := headers.Get("X-Xquik-Signature")
+	if timestamp == "" || nonce == "" || signature == "" || len(secrets) == 0 {
+		return false
+	}
+	ts, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil {
+		return false
+	}
+	diff := time.Now().UnixMilli() - ts
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > fiveMinutesMs {
+		return false
+	}
+
+	for _, rawSecret := range secrets {
+		secret := strings.TrimSpace(rawSecret)
+		if secret == "" {
+			continue
+		}
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(timestamp))
+		mac.Write([]byte("."))
+		mac.Write([]byte(nonce))
+		mac.Write([]byte("."))
+		mac.Write(payload)
+		expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if hmac.Equal([]byte(expected), []byte(signature)) {
+			return true
+		}
+	}
+	return false
+}
+
+func countFailedDeliveries(ctx context.Context, webhookID, apiKey string) (int, error) {
+	client := &http.Client{Timeout: 30 * time.Second}
+	seenCursors := make(map[string]struct{})
+	cursor := ""
+	failed := 0
+
+	for {
+		q := url.Values{"limit": {"100"}}
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		endpoint := fmt.Sprintf("https://xquik.com/api/v1/webhooks/%s/deliveries?%s", webhookID, q.Encode())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("x-api-key", apiKey)
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		var page deliveryPage
+		decodeErr := json.NewDecoder(resp.Body).Decode(&page)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return 0, fmt.Errorf("deliveries returned HTTP %d", resp.StatusCode)
+		}
+		if decodeErr != nil {
+			return 0, decodeErr
+		}
+		for _, item := range page.Deliveries {
+			if item.Status == "failed" || item.Status == "exhausted" {
+				failed++
+			}
+		}
+		if !page.HasMore || page.NextCursor == "" {
+			break
+		}
+		if _, duplicate := seenCursors[page.NextCursor]; duplicate {
+			break
+		}
+		seenCursors[page.NextCursor] = struct{}{}
+		cursor = page.NextCursor
+	}
+	return failed, nil
+}
+```
+
+```typescript TypeScript
+async function triggerWebhookTest(webhookId: string, apiKey: string): Promise<void> {
+  const response = await fetch(`https://xquik.com/api/v1/webhooks/${webhookId}/test`, {
+    method: "POST",
+    headers: { "x-api-key": apiKey },
+  });
+  if (!response.ok) {
+    throw new Error(`Webhook test returned HTTP ${String(response.status)}`);
+  }
+  const result = (await response.json()) as {
+    success: boolean;
+    statusCode: number;
+    error?: string;
+  };
+  if (!result.success) {
+    throw new Error(
+      `Receiver rejected test with ${String(result.statusCode)}: ${result.error ?? ""}`,
+    );
+  }
+}
+
+export { triggerWebhookTest };
+```
+
+```python Python
+import os
+import requests
+
+res = requests.post(
+    "https://xquik.com/api/v1/webhooks/15/replay",
+    headers={
+        "x-api-key": os.environ["XQUIK_API_KEY"],
+        "Content-Type": "application/json",
+    },
+    json={
+        "from": "2026-12-20T00:00:00Z",
+        "to": "2026-12-21T00:00:00Z",
+        "status": "exhausted",
+    },
+    timeout=30,
+)
+res.raise_for_status()
+print(res.json())
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Secret rotation, pagination, and idempotency rules
+
+Keep verification, replay protection, and delivery pagination consistent across Go replicas.
+
+- **Store nonces after `hmac.Equal`.** Reject unauthenticated requests before writing `X-Xquik-Nonce` to Redis with a 300-second TTL.
+- **Deduplicate deliveries for 30 days.** Persist `deliveryId` per webhook ID and `streamEventId` globally for 30 days. Return `200` on duplicates.
+- **Verify replayed events normally.** Manual replays from `POST /api/v1/webhooks/{id}/replay` carry fresh signature headers and `replay: true`.
+- **Rotate secrets without downtime.** Create a second webhook via `POST /api/v1/webhooks`, pass both secrets to `verifyAnySecret`, then delete the old webhook via `DELETE /api/v1/webhooks/{id}`.
+- **Order updates by `occurredAt`.** Retried deliveries can land after newer events. Break timestamp ties with `streamEventId`.
+- **Guard delivery log pagination.** Loop `GET /api/v1/webhooks/{id}/deliveries` while `hasMore` is `true` and stop if `nextCursor` repeats.
+
+</section>
+
+<section>
+
+## Error recovery for webhook verification and management
+
+Match Go receiver failures and webhook API errors to their exact fix.
+
+| Layer or HTTP status    | Signal or error code                     | Cause                                                          | Recovery action                                                          |
+| ----------------------- | ---------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Receiver `400` or `413` | `http.MaxBytesReader` limit or bad JSON  | Body exceeded cap or JSON unmarshaling failed.                 | Keep `maxBodyBytes` at 1 MiB or higher and log raw byte length.          |
+| Receiver `401`          | Signature mismatch or stale timestamp    | Body mutated before `io.ReadAll`, wrong secret, or clock skew. | Verify exact raw bytes from `io.ReadAll` and check NTP sync.             |
+| Receiver `401`          | Duplicate `X-Xquik-Nonce`                | Exact HTTP request replayed within 5 minutes.                  | Reject with `401`. Legitimate Xquik retries send a fresh nonce.          |
+| Receiver `5xx`/timeout  | Handler exceeds 10-second timeout        | Downstream DB or HTTP call blocked the handler.                | Enqueue the verified payload, return `202`, and process off-thread.      |
+| REST `400`              | `invalid_input` or failed test delivery  | Non-HTTPS URL, private IP, or non-`2xx` receiver.              | Use public HTTPS and test with `POST /api/v1/webhooks/{id}/test`.        |
+| REST `401`              | `unauthenticated`                        | Missing or revoked `x-api-key`.                                | Confirm your key on [API keys](https://dashboard.xquik.com/en/api-keys). |
+| REST `403`              | `insufficient_scope` or `api_key_paused` | Key lacks `monitors` scope or is paused.                       | Add the `monitors` scope or resume the key in the dashboard.             |
+| REST `404`              | `not_found`                              | Webhook ID does not belong to this account.                    | List valid IDs with `GET /api/v1/webhooks`.                              |
+| REST `429`              | `rate_limit_exceeded`                    | Too many webhook management calls per minute.                  | Wait `Retry-After` seconds before retrying management calls.             |
+
+{"\n"}
+
+If verified signatures fail on live deliveries, open a free ticket via [Create Support Ticket](/api-reference/support/create) (`POST /api/v1/support/tickets`).
+Include `webhookId`, `deliveryId`, and `lastError` from `GET /api/v1/webhooks/{id}/deliveries`, never the webhook secret.
 
 </section>
 
