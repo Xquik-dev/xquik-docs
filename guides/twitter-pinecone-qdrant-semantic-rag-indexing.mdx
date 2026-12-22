@@ -77,7 +77,7 @@ Compare December 2026 indexing costs when building a 250,000-tweet semantic know
 | -------------------------------- | ---------------------------- | ------------------------ | ----------------------------- |
 | 250,000 backfill posts           | USD 1,250.00                 | USD 37.50                | USD 29.79                     |
 | 50,000 monthly incremental posts | USD 250.00                   | USD 7.50                 | USD 5.96                      |
-| 1 active 1-second monitor (30d)  | Enterprise stream or webhook | USD 3.24 (21,600 cr)     | USD 2.57 (21,600 cr)          |
+| 1 active 1-second monitor (30d)  | Pay-per-use filtered stream  | USD 3.24 (21,600 cr)     | USD 2.57 (21,600 cr)          |
 | Extraction exports and polling   | Custom storage required      | USD 0.00 (0 credits)     | USD 0.00 (0 credits)          |
 
 {"\n"}
@@ -139,13 +139,17 @@ XQUIK_WEBHOOK_SECRET=YOUR_WEBHOOK_SECRET
 OPENAI_API_KEY=YOUR_OPENAI_KEY
 PINECONE_API_KEY=YOUR_PINECONE_KEY
 PINECONE_INDEX=x-semantic-rag
+RAG_TENANT=ai-infra
 QDRANT_URL=https://your-cluster.qdrant.io
 QDRANT_API_KEY=YOUR_QDRANT_KEY
 ```
 
 {"\n"}
 
-Normalize every Xquik tweet, thread, or X Article into a compact chunk with deterministic IDs and flat numeric metadata.
+Create the `x-semantic-rag` index with 1,536 dimensions and the `cosine` metric before upserting.
+`ensure_pinecone_index` creates it for you when missing.
+`GET /api/v1/extractions/{id}/export?format=json` returns flat export columns (`tweetId`, `tweetText`, `tweetCreatedAt`, `tweetUrl`, `xUsername`, `xVerified`, `repostCount`), whereas live search and webhooks return nested tweet objects (`id`, `text`, `createdAt`, `author`).
+Map export rows to the shared tweet shape first so both backfill and webhook streams write identical vector payloads.
 Store `created_ts` as a Unix integer so both Pinecone and Qdrant filter date windows quickly.
 Exclude URLs and raw tweet IDs from the embedded text so cosine similarity tracks topic semantics instead of random digits.
 
@@ -163,6 +167,27 @@ def iso_to_epoch(value: str | None) -> int:
         return 0
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return int(dt.astimezone(timezone.utc).timestamp())
+
+
+def map_export_row(row: dict) -> dict:
+    if row.get("id") and "tweetId" not in row:
+        return row
+    tweet_id = str(row.get("tweetId") or "")
+    repost_count = row.get("repostCount")
+    return {
+        "id": tweet_id,
+        "text": str(row.get("tweetText") or ""),
+        "createdAt": row.get("tweetCreatedAt") or None,
+        "url": row.get("tweetUrl") or (f"https://x.com/i/status/{tweet_id}" if tweet_id else ""),
+        "lang": row.get("lang") or "und",
+        "likeCount": row.get("likeCount"),
+        "retweetCount": repost_count if repost_count is not None else row.get("retweetCount"),
+        "viewCount": row.get("viewCount"),
+        "author": {
+            "username": str(row.get("xUsername") or ""),
+            "verified": bool(row.get("xVerified")),
+        },
+    }
 
 
 def clean_for_embedding(text: str, author_username: str | None) -> str:
@@ -188,15 +213,16 @@ def chunk_text(text: str, max_chars: int = 1200, overlap: int = 150) -> list[str
 
 
 def normalize_tweet_chunks(tweet: dict, tenant: str) -> list[dict]:
-    tweet_id = str(tweet.get("id") or "")
+    normalized = map_export_row(tweet)
+    tweet_id = str(normalized.get("id") or "")
     if not tweet_id:
         return []
-    author = tweet.get("author") or {}
-    username = author.get("username") or ""
-    raw_text = str(tweet.get("text") or "")
+    author = normalized.get("author") or {}
+    username = str(author.get("username") or author.get("userName") or "")
+    raw_text = str(normalized.get("text") or "")
     embed_body = clean_for_embedding(raw_text, username)
     pieces = chunk_text(embed_body)
-    created_ts = iso_to_epoch(tweet.get("createdAt"))
+    created_ts = iso_to_epoch(normalized.get("createdAt"))
     records: list[dict] = []
 
     for idx, piece in enumerate(pieces):
@@ -214,12 +240,12 @@ def normalize_tweet_chunks(tweet: dict, tenant: str) -> list[dict]:
                     "source_type": "tweet",
                     "author_username": username,
                     "author_verified": bool(author.get("isBlueVerified") or author.get("verified")),
-                    "lang": str(tweet.get("lang") or "und"),
-                    "like_count": int(tweet.get("likeCount") or 0),
-                    "retweet_count": int(tweet.get("retweetCount") or 0),
-                    "view_count": int(tweet.get("viewCount") or 0),
+                    "lang": str(normalized.get("lang") or "und"),
+                    "like_count": int(normalized.get("likeCount") or 0),
+                    "retweet_count": int(normalized.get("retweetCount") or 0),
+                    "view_count": int(normalized.get("viewCount") or 0),
                     "created_ts": created_ts,
-                    "url": str(tweet.get("url") or f"https://x.com/i/status/{tweet_id}"),
+                    "url": str(normalized.get("url") or f"https://x.com/i/status/{tweet_id}"),
                     "text": raw_text[:1000],
                 },
             }
@@ -241,19 +267,43 @@ Embed those rows in batches of 100 with `text-embedding-3-large` (1,536 dimensio
 
 ```python Backfill to Pinecone
 import os
+from pathlib import Path
 import time
 import uuid
 import httpx
 from openai import OpenAI
-from pinecone import Pinecone
+from pinecone import Pinecone, ServerlessSpec
 
 XQUIK_BASE = "https://xquik.com/api/v1"
 XQUIK_HEADERS = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+DEFAULT_TENANT = os.environ.get("RAG_TENANT", "ai-infra")
 EMBED_MODEL = "text-embedding-3-large"
 EMBED_DIMS = 1536
 
 
-def run_extraction_export(queries: list[str], limit: int = 5000) -> list[dict]:
+def load_or_create_idempotency_key(key_file: Path) -> str:
+    if key_file.exists():
+        return key_file.read_text(encoding="utf-8").strip()
+    key = str(uuid.uuid4())
+    key_file.write_text(f"{key}\n", encoding="utf-8")
+    return key
+
+
+def ensure_pinecone_index(pc: Pinecone, index_name: str) -> None:
+    if not pc.has_index(index_name):
+        pc.create_index(
+            name=index_name,
+            dimension=EMBED_DIMS,
+            metric="cosine",
+            spec=ServerlessSpec(cloud="aws", region="us-east-1"),
+        )
+
+
+def run_extraction_export(
+    queries: list[str],
+    limit: int = 5000,
+    key_file: Path = Path("rag-backfill.idempotency-key"),
+) -> list[dict]:
     payload = {
         "toolType": "tweet_search_extractor",
         "searchQueries": queries,
@@ -270,7 +320,7 @@ def run_extraction_export(queries: list[str], limit: int = 5000) -> list[dict]:
         if not est.json().get("allowed"):
             raise RuntimeError(f"Insufficient credits for estimate: {est.json()}")
 
-        idem_key = str(uuid.uuid4())
+        idem_key = load_or_create_idempotency_key(key_file)
         create = client.post(
             f"{XQUIK_BASE}/extractions",
             headers={**XQUIK_HEADERS, "Idempotency-Key": idem_key},
@@ -296,13 +346,15 @@ def run_extraction_export(queries: list[str], limit: int = 5000) -> list[dict]:
             params={"format": "json"},
         )
         exported.raise_for_status()
-        return exported.json()
+        return [map_export_row(row) for row in exported.json()]
 
 
-def upsert_pinecone(tweets: list[dict], tenant: str = "ai-infra") -> int:
+def upsert_pinecone(tweets: list[dict], tenant: str = DEFAULT_TENANT) -> int:
     oai = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
     pc = Pinecone(api_key=os.environ["PINECONE_API_KEY"])
-    index = pc.Index(os.environ["PINECONE_INDEX"])
+    index_name = os.environ["PINECONE_INDEX"]
+    ensure_pinecone_index(pc, index_name)
+    index = pc.Index(index_name)
 
     records = [rec for tweet in tweets for rec in normalize_tweet_chunks(tweet, tenant)]
     written = 0
@@ -394,6 +446,7 @@ Check [Twitter dataset API for LLM fine-tuning and RAG](/guides/twitter-dataset-
 ## Stream real-time updates with 1-second monitors and webhooks
 
 Create a keyword monitor with `POST /api/v1/monitors/keywords` and register an HTTPS receiver with `POST /api/v1/webhooks`.
+Set the monitor `name` to `ai-infra` so backfill rows, webhook updates, and search filters share 1 tenant value.
 Send `POST /api/v1/webhooks/{id}/test` before relying on production indexing.
 Every webhook delivery signs `<timestamp>.<nonce>.<rawBody>` with HMAC-SHA256 in `X-Xquik-Signature` and carries a stable `streamEventId` for deduplication.
 
@@ -402,7 +455,7 @@ curl -fsS -X POST https://xquik.com/api/v1/monitors/keywords \
   -H "x-api-key: xq_your_api_key_here" \
   -H "Content-Type: application/json" \
   -d '{
-    "name": "rag-vector-radar",
+    "name": "ai-infra",
     "query": "(\"Pinecone\" OR \"Qdrant\" OR \"vector database\") lang:en -filter:retweets",
     "eventTypes": ["tweet.new", "tweet.quote", "tweet.reply"]
   }' | jq '{id, query, isActive}'
@@ -434,6 +487,7 @@ from qdrant_client.models import FieldCondition, Filter, FilterSelector, MatchVa
 
 app = FastAPI()
 WEBHOOK_SECRET = os.environ["XQUIK_WEBHOOK_SECRET"]
+DEFAULT_TENANT = os.environ.get("RAG_TENANT", "ai-infra")
 FIVE_MINUTES_MS = 5 * 60 * 1000
 SEEN_NONCES: dict[str, int] = {}
 PROCESSED_EVENTS: set[str] = set()
@@ -469,7 +523,7 @@ def verify_xquik_signature(headers, raw_body: bytes) -> bool:
 def handle_vector_event(event: dict) -> None:
     event_type = event.get("eventType", "")
     data = event.get("data") or {}
-    tenant = event.get("monitorName") or "default"
+    tenant = event.get("monitorName") or DEFAULT_TENANT
     if event_type == "tweet.deleted":
         tweet_id = str(data.get("id") or "")
         if tweet_id:
@@ -515,6 +569,7 @@ See [verify webhook signatures in Python](/webhooks/verification-python) for Red
 ## Query fresh X context with freshness decay and citations
 
 Query Pinecone or Qdrant with metadata filters for recency and minimum engagement, then rerank hits by semantic score plus time decay.
+Default `min_likes` to `0` so newly arrived webhook posts appear right away before likes accumulate.
 Return exact `tweet_id`, `author_username`, and `url` fields alongside each chunk so your LLM grounds every claim in a real post.
 
 <CodeGroup>
@@ -528,7 +583,7 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchValue, Range
 
 
-def search_x_rag(question: str, tenant: str = "ai-infra", days_back: int = 14, min_likes: int = 5) -> list[dict]:
+def search_x_rag(question: str, tenant: str = "ai-infra", days_back: int = 14, min_likes: int = 0) -> list[dict]:
     oai = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
     qdrant = QdrantClient(url=os.environ["QDRANT_URL"], api_key=os.environ["QDRANT_API_KEY"])
     query_vec = oai.embeddings.create(
@@ -586,9 +641,9 @@ interface RagHit {
 
 export async function queryPineconeX(
   question: string,
-  tenant: string,
+  tenant = "ai-infra",
   daysBack = 14,
-  minLikes = 5,
+  minLikes = 0,
 ): Promise<RagHit[]> {
   const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
   const pinecone = new Pinecone({ apiKey: process.env.PINECONE_API_KEY! });

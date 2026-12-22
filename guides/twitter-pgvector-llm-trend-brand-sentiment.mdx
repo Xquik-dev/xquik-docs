@@ -75,14 +75,20 @@ Storing structured AI labels beside `vector(1536)` embeddings inside PostgreSQL 
 
 {"\n"}
 
-Compare monthly pipeline costs for tracking 50,000 brand mentions across 2 regions with hourly trend snapshots and 1 active keyword monitor.
+Compare monthly pipeline costs for 50,000 relevant mentions scored by both brand and sentiment passes, hourly regional trends, and 1 active keyword monitor.
 
-| Monthly workload item             | Official X API plus external LLM | Xquik PAYG (USD 0.15/1k) | Xquik Business (USD 0.119/1k) |
-| --------------------------------- | -------------------------------- | ------------------------ | ----------------------------- |
-| 50,000 AI-scored brand mentions   | USD 250.00 reads plus LLM bill   | USD 15.00 (100,000 cr)   | USD 11.92 (100,000 cr)        |
-| 1,440 regional X trend snapshots  | Enterprise or custom polling     | USD 0.22 (1,440 cr)      | USD 0.17 (1,440 cr)           |
-| 1 active 1-second keyword monitor | Filtered stream or webhook fee   | USD 3.24 (21,600 cr)     | USD 2.57 (21,600 cr)          |
-| Cross-platform Radar enrichment   | Separate vendor subscriptions    | USD 0.00 (0 credits)     | USD 0.00 (0 credits)          |
+| Monthly workload item                        | Official X API plus external LLM | Xquik PAYG (USD 0.15/1k) | Xquik Business (USD 0.119/1k) |
+| -------------------------------------------- | -------------------------------- | ------------------------ | ----------------------------- |
+| 50,000 relevant mentions (brand + sentiment) | USD 250.00 reads plus LLM bill   | USD 30.00 (200,000 cr)   | USD 23.83 (200,000 cr)        |
+| 1,440 regional X trend snapshots             | USD 14.40 (USD 0.010/request)    | USD 0.22 (1,440 cr)      | USD 0.17 (1,440 cr)           |
+| 1 active 1-second keyword monitor            | Pay-per-use filtered stream      | USD 3.24 (21,600 cr)     | USD 2.57 (21,600 cr)          |
+| Cross-platform Radar enrichment              | Separate vendor subscriptions    | USD 0.00 (0 credits)     | USD 0.00 (0 credits)          |
+
+{"\n"}
+
+Each relevant mention runs brand analysis (2 credits) and sentiment analysis (2 credits).
+That totals 4 credits per relevant post, or 200 credits for 50 relevant posts.
+Irrelevant mentions filtered out after the brand pass cost only 2 credits.
 
 {"\n"}
 
@@ -115,7 +121,7 @@ CREATE TABLE IF NOT EXISTS x_trend_snapshots (
 );
 
 CREATE TABLE IF NOT EXISTS x_brand_posts (
-  tweet_id TEXT PRIMARY KEY,
+  tweet_id TEXT NOT NULL,
   brand_key TEXT NOT NULL,
   author_username TEXT NOT NULL DEFAULT '',
   author_followers INTEGER NOT NULL DEFAULT 0,
@@ -127,12 +133,13 @@ CREATE TABLE IF NOT EXISTS x_brand_posts (
   brand_relevance DOUBLE PRECISION,
   brand_sentiment TEXT,
   customer_experience TEXT,
-  sentiment_intensity SMALLINT,
+  sentiment_intensity REAL,
   sarcasm_score DOUBLE PRECISION,
   primary_emotion TEXT,
   embedding vector(1536) NOT NULL,
   tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', text)) STORED,
-  ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (tweet_id, brand_key)
 );
 
 CREATE INDEX IF NOT EXISTS idx_x_brand_posts_hnsw
@@ -187,7 +194,7 @@ PGVECTOR_DSN=postgres://app:change_me@localhost:5432/x_intel
 
 Call `GET /api/v1/x/trends` for regional trend snapshots, `GET /api/v1/radar` for cross-platform context, and `POST /api/v1/x/analysis/brand` plus `POST /api/v1/x/analysis/sentiment` on your brand query.
 Pass `tweetIds` from the brand pass into `POST /api/v1/x/analysis/sentiment` so you score sarcasm and emotion only on high-relevance posts (`relevance >= 0.5`).
-Inspect `unanalyzed` for failed IDs and upsert every enriched row with `ON CONFLICT (tweet_id) DO UPDATE`.
+Inspect `unanalyzed` for failed IDs and upsert every enriched row with `ON CONFLICT (tweet_id, brand_key) DO UPDATE`.
 
 ```python Ingest X trends, AI brand and sentiment scores, and pgvector embeddings
 from datetime import datetime, timezone
@@ -309,7 +316,7 @@ def sync_brand_sentiment_pgvector(
                   %s, %s, %s, %s, %s, %s, %s, %s, %s,
                   %s, %s, %s, %s, %s, %s, %s
                 )
-                ON CONFLICT (tweet_id) DO UPDATE SET
+                ON CONFLICT (tweet_id, brand_key) DO UPDATE SET
                   like_count = EXCLUDED.like_count,
                   retweet_count = EXCLUDED.retweet_count,
                   brand_relevance = EXCLUDED.brand_relevance,
@@ -383,7 +390,7 @@ import psycopg
 
 HYBRID_RRF_SQL = """
 WITH semantic AS (
-  SELECT tweet_id, ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector) AS r_sem
+  SELECT tweet_id, brand_key, ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector) AS r_sem
   FROM x_brand_posts
   WHERE brand_key = %s
     AND created_at >= NOW() - make_interval(hours => %s)
@@ -392,7 +399,7 @@ WITH semantic AS (
   LIMIT 40
 ),
 lexical AS (
-  SELECT tweet_id, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(tsv, websearch_to_tsquery('english', %s)) DESC) AS r_lex
+  SELECT tweet_id, brand_key, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(tsv, websearch_to_tsquery('english', %s)) DESC) AS r_lex
   FROM x_brand_posts
   WHERE brand_key = %s
     AND created_at >= NOW() - make_interval(hours => %s)
@@ -403,12 +410,15 @@ lexical AS (
 fused AS (
   SELECT
     COALESCE(semantic.tweet_id, lexical.tweet_id) AS tweet_id,
+    COALESCE(semantic.brand_key, lexical.brand_key) AS brand_key,
     COALESCE(1.0 / (60 + semantic.r_sem), 0.0) + COALESCE(1.0 / (60 + lexical.r_lex), 0.0) AS rrf_score
   FROM semantic
-  FULL OUTER JOIN lexical ON semantic.tweet_id = lexical.tweet_id
+  FULL OUTER JOIN lexical
+    ON semantic.tweet_id = lexical.tweet_id AND semantic.brand_key = lexical.brand_key
 )
 SELECT
   p.tweet_id,
+  p.brand_key,
   p.author_username,
   p.brand_sentiment,
   p.customer_experience,
@@ -419,7 +429,8 @@ SELECT
   p.text,
   ROUND(fused.rrf_score::numeric, 5) AS rrf_score
 FROM fused
-JOIN x_brand_posts p ON p.tweet_id = fused.tweet_id
+JOIN x_brand_posts p
+  ON p.tweet_id = fused.tweet_id AND p.brand_key = fused.brand_key
 ORDER BY fused.rrf_score DESC
 LIMIT 12;
 """
@@ -502,7 +513,10 @@ Storing those labels beside `pgvector` embeddings lets SQL filter noisy namesake
 
 ### How much does a pgvector brand sentiment pipeline cost on Xquik?
 
-AI brand or sentiment analysis costs 2 credits per analyzed post, which is USD 0.00030 on PAYG or USD 0.00024 on Business.
+Each AI endpoint (`brand` or `sentiment`) costs 2 credits per analyzed post (USD 0.00030 PAYG or USD 0.00024 Business).
+Because this pipeline runs brand analysis and then sentiment analysis on relevant posts, each relevant post costs 4 credits (200 credits for 50 relevant posts).
+At 50,000 relevant mentions, both passes total 200,000 credits, which is USD 30.00 on PAYG or USD 23.83 on Business.
+Irrelevant posts filtered out after the brand pass cost only 2 credits.
 Regional X trends cost 1 credit per call, Radar costs 0 credits, and active 1-second monitors cost 30 credits per active hour.
 Unanalyzed posts and empty filtered searches cost 0 credits.
 
