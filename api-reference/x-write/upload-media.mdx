@@ -68,37 +68,13 @@ API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
 API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 MEDIA_FILE="${XQUIK_MEDIA_FILE:-/path/to/image.png}"
 KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-${TMPDIR:-.}/upload-media.key}"
-
-generate_uuid_v4() {
-  if [ -r /proc/sys/kernel/random/uuid ]; then
-    cat /proc/sys/kernel/random/uuid
-  elif command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 16 | awk '{printf "%s-%s-4%s-a%s-%s\n", substr($0,1,8), substr($0,9,4), substr($0,14,3), substr($0,18,3), substr($0,21,12)}'
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import uuid; print(uuid.uuid4())'
-  else
-    node -e 'console.log(require("node:crypto").randomUUID())'
-  fi
-}
-
-if [ ! -s "$KEY_FILE" ]; then
-  (umask 077 && generate_uuid_v4 > "$KEY_FILE")
-fi
-chmod 600 "$KEY_FILE"
+[ -s "$KEY_FILE" ] || (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 WRITE_KEY=$(cat "$KEY_FILE")
 
 curl -fsS -X POST "${API_BASE}/x/media" \
-  -H "x-api-key: ${API_KEY}" \
-  -H "Idempotency-Key: ${WRITE_KEY}" \
-  -H "Prefer: wait=30" \
-  -F "account=myxhandle" \
-  -F "file=@${MEDIA_FILE};type=image/png" | jq '{
-    write_action_id: .writeActionId,
-    status: .status,
-    media_id: (.mediaId // null),
-    media_url: (.mediaUrl // null),
-    status_url: .statusUrl
-  }'
+  -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${WRITE_KEY}" -H "Prefer: wait=30" \
+  -F "account=myxhandle" -F "file=@${MEDIA_FILE};type=image/png" \
+  | jq '{write_action_id: .writeActionId, status, media_id: (.mediaId // null), media_url: (.mediaUrl // null), status_url: .statusUrl}'
 ```
 
 ```javascript Node.js
@@ -110,108 +86,83 @@ import { join } from "node:path";
 const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = process.env.XQUIK_API_KEY ?? "";
 if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
+const headers = { "x-api-key": apiKey };
 const mediaFile = process.env.XQUIK_MEDIA_FILE ?? "/path/to/image.png";
 
-const acctRes = await fetch(`${apiBase}/account`, { headers: { "x-api-key": apiKey } });
-const acctBody = await acctRes.json();
-if (!acctRes.ok) throw new Error(`${acctRes.status} ${acctBody.error}: ${acctBody.message}`);
-if (BigInt(acctBody.creditInfo.balance) < 10n) {
-  throw new Error(`Insufficient balance: ${acctBody.creditInfo.balance}`);
-}
+const acctRes = await fetch(`${apiBase}/account`, { headers });
+const acct = await acctRes.json();
+if (!acctRes.ok) throw new Error(`${acctRes.status} ${acct.error}: ${acct.message}`);
+if (BigInt(acct.creditInfo.balance) < 10n) throw new Error("Insufficient credits");
 
 const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? join(tmpdir(), "upload-media-node.key");
-if (!existsSync(keyFile)) {
-  writeFileSync(keyFile, `${randomUUID()}\n`, { mode: 0o600 });
-}
+if (!existsSync(keyFile)) writeFileSync(keyFile, `${randomUUID()}\n`, { mode: 0o600 });
 chmodSync(keyFile, 0o600);
 const uploadKey = readFileSync(keyFile, "utf8").trim();
 
 const form = new FormData();
 form.append("account", "myxhandle");
 form.append("file", await openAsBlob(mediaFile, { type: "image/png" }), "image.png");
-
-const response = await fetch(`${apiBase}/x/media`, {
+const res = await fetch(`${apiBase}/x/media`, {
   method: "POST",
-  headers: {
-    "x-api-key": apiKey,
-    "Idempotency-Key": uploadKey,
-    Prefer: "wait=30",
-  },
+  headers: { ...headers, "Idempotency-Key": uploadKey, Prefer: "wait=30" },
   body: form,
 });
-if (!response.ok && response.status !== 202) {
-  throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+let data = await res.json();
+if (!res.ok && res.status !== 202) throw new Error(`${res.status} ${data.error}: ${data.message}`);
+const origin = apiBase.replace(/\/api\/v1$/u, "");
+for (let i = 0; !data.terminal && i < 15; i += 1) {
+  await new Promise((r) => setTimeout(r, data.pollAfterMs ?? 2000));
+  const poll = await fetch(
+    data.statusUrl.startsWith("http") ? data.statusUrl : `${origin}${data.statusUrl}`,
+    { headers },
+  );
+  data = await poll.json();
+  if (!poll.ok && poll.status !== 202)
+    throw new Error(`${poll.status} ${data.error}: ${data.message}`);
 }
-const { mediaId, mediaUrl } = await response.json();
-const receipt = { media_id: mediaId ?? null, media_url: mediaUrl ?? null };
-process.stdout.write(`${JSON.stringify(receipt)}\n`);
+process.stdout.write(
+  `${JSON.stringify({ media_id: data.mediaId ?? null, media_url: data.mediaUrl ?? null, status: data.status })}\n`,
+);
 ```
 
 ```python Python
-import json
-import os
-import tempfile
-import time
-import uuid
-import requests
+import json, os, tempfile, time, uuid, requests
 
 api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
-api_key = os.environ["XQUIK_API_KEY"]
+headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
 media_file = os.environ.get("XQUIK_MEDIA_FILE", "/path/to/image.png")
-auth_headers = {"x-api-key": api_key}
+acct = requests.get(f"{api_base}/account", headers=headers, timeout=30)
+acct.raise_for_status()
+if int(acct.json()["creditInfo"]["balance"]) < 10:
+    raise RuntimeError("Insufficient credits")
 
-acct_resp = requests.get(f"{api_base}/account", headers=auth_headers, timeout=30)
-acct_resp.raise_for_status()
-if int(acct_resp.json()["creditInfo"]["balance"]) < 10:
-    raise RuntimeError("Insufficient balance for media upload.")
-
-key_file = os.environ.get(
-    "XQUIK_IDEMPOTENCY_FILE",
-    os.path.join(tempfile.gettempdir(), "upload-media-py.key"),
-)
+key_file = os.environ.get("XQUIK_IDEMPOTENCY_FILE", os.path.join(tempfile.gettempdir(), "upload-media-py.key"))
 if not os.path.exists(key_file):
-    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(f"{uuid.uuid4()}\n")
+    with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+        fh.write(f"{uuid.uuid4()}\n")
 os.chmod(key_file, 0o600)
-with open(key_file, "r", encoding="utf-8") as handle:
-    upload_key = handle.read().strip()
+upload_key = open(key_file, encoding="utf-8").read().strip()
 
-with open(media_file, "rb") as handle:
-    response = requests.post(
+with open(media_file, "rb") as fh:
+    res = requests.post(
         f"{api_base}/x/media",
-        headers={
-            "x-api-key": api_key,
-            "Idempotency-Key": upload_key,
-            "Prefer": "wait=30",
-        },
+        headers={**headers, "Idempotency-Key": upload_key, "Prefer": "wait=30"},
         data={"account": "myxhandle"},
-        files={"file": ("image.png", handle, "image/png")},
+        files={"file": ("image.png", fh, "image/png")},
         timeout=90,
     )
-response.raise_for_status()
-receipt = response.json()
+res.raise_for_status()
+data = res.json()
 origin = api_base.removesuffix("/api/v1")
 for _ in range(15):
-    if receipt.get("terminal"):
+    if data.get("terminal"):
         break
-    time.sleep((receipt.get("pollAfterMs") or 2000) / 1000)
-    poll_url = receipt["statusUrl"] if receipt["statusUrl"].startswith("http") else f'{origin}{receipt["statusUrl"]}'
-    poll_resp = requests.get(poll_url, headers=auth_headers, timeout=30)
-    poll_resp.raise_for_status()
-    receipt = poll_resp.json()
-
-print(
-    json.dumps(
-        {
-            "write_action_id": receipt["writeActionId"],
-            "status": receipt["status"],
-            "media_id": receipt.get("mediaId"),
-            "media_url": receipt.get("mediaUrl"),
-            "status_url": receipt["statusUrl"],
-        }
-    )
-)
+    time.sleep((data.get("pollAfterMs") or 2000) / 1000)
+    url = data["statusUrl"] if data["statusUrl"].startswith("http") else f"{origin}{data['statusUrl']}"
+    pr = requests.get(url, headers=headers, timeout=30)
+    pr.raise_for_status()
+    data = pr.json()
+print(json.dumps({"write_action_id": data["writeActionId"], "status": data["status"], "media_id": data.get("mediaId"), "media_url": data.get("mediaUrl")}))
 ```
 
 ```go Go
@@ -220,11 +171,9 @@ package main
 import (
     "bytes"
     "crypto/rand"
-    "encoding/json"
     "fmt"
     "io"
     "log"
-    "math/big"
     "mime/multipart"
     "net/http"
     "net/textproto"
@@ -234,146 +183,52 @@ import (
     "time"
 )
 
-type AccountBalance struct {
-    CreditInfo struct {
-        Balance string `json:"balance"`
-    } `json:"creditInfo"`
-}
-
-type UploadMediaReceipt struct {
-    WriteActionID string  `json:"writeActionId"`
-    Status        string  `json:"status"`
-    Terminal      bool    `json:"terminal"`
-    MediaID       *string `json:"mediaId"`
-    MediaURL      *string `json:"mediaUrl"`
-    StatusURL     string  `json:"statusUrl"`
-    PollAfterMs   *int    `json:"pollAfterMs"`
-}
-
-func newUUIDv4() (string, error) {
-    var b [16]byte
-    if _, err := rand.Read(b[:]); err != nil {
-        return "", err
+func loadKey(p string) string {
+    if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
+        return strings.TrimSpace(string(b))
     }
-    b[6] = (b[6] & 0x0f) | 0x40
-    b[8] = (b[8] & 0x3f) | 0x80
-    return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
-}
-
-func loadOrCreateKey(path string) (string, error) {
-    if raw, err := os.ReadFile(path); err == nil {
-        trimmed := strings.TrimSpace(string(raw))
-        if trimmed != "" {
-            if err := os.Chmod(path, 0o600); err != nil {
-                return "", err
-            }
-            return trimmed, nil
-        }
-    }
-    key, err := newUUIDv4()
-    if err != nil {
-        return "", err
-    }
-    if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
-        return "", err
-    }
-    return key, nil
+    var r [16]byte
+    if _, err := rand.Read(r[:]); err != nil { log.Fatal(err) }
+    r[6], r[8] = (r[6]&0x0f)|0x40, (r[8]&0x3f)|0x80
+    k := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", r[0:4], r[4:6], r[6:8], r[8:10], r[10:16])
+    if err := os.WriteFile(p, []byte(k+"\n"), 0o600); err != nil { log.Fatal(err) }
+    return k
 }
 
 func main() {
-    apiBase := os.Getenv("XQUIK_API_BASE")
-    if apiBase == "" {
-        apiBase = "https://xquik.com/api/v1"
-    }
-    apiKey := os.Getenv("XQUIK_API_KEY")
-    if apiKey == "" {
-        log.Fatal("Set XQUIK_API_KEY")
-    }
+    apiBase, apiKey := os.Getenv("XQUIK_API_BASE"), os.Getenv("XQUIK_API_KEY")
+    if apiBase == "" { apiBase = "https://xquik.com/api/v1" }
+    if apiKey == "" { log.Fatal("Set XQUIK_API_KEY") }
     mediaFile := os.Getenv("XQUIK_MEDIA_FILE")
-    if mediaFile == "" {
-        mediaFile = "/path/to/image.png"
-    }
-    client := &http.Client{Timeout: 90 * time.Second}
-
-    acctReq, err := http.NewRequest(http.MethodGet, apiBase+"/account", nil)
-    if err != nil {
-        log.Fatal(err)
-    }
-    acctReq.Header.Set("x-api-key", apiKey)
-    acctResp, err := client.Do(acctReq)
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer acctResp.Body.Close()
-    var acct AccountBalance
-    if err := json.NewDecoder(acctResp.Body).Decode(&acct); err != nil {
-        log.Fatal(err)
-    }
-    bal, ok := new(big.Int).SetString(acct.CreditInfo.Balance, 10)
-    if !ok || bal.Cmp(big.NewInt(10)) < 0 {
-        log.Fatalf("insufficient balance: %s", acct.CreditInfo.Balance)
-    }
-
+    if mediaFile == "" { mediaFile = "/path/to/image.png" }
     keyFile := os.Getenv("XQUIK_IDEMPOTENCY_FILE")
-    if keyFile == "" {
-        keyFile = filepath.Join(os.TempDir(), "upload-media-go.key")
-    }
-    uploadKey, err := loadOrCreateKey(keyFile)
-    if err != nil {
-        log.Fatal(err)
-    }
+    if keyFile == "" { keyFile = filepath.Join(os.TempDir(), "upload-media-go.key") }
 
     var body bytes.Buffer
-    writer := multipart.NewWriter(&body)
-    if err := writer.WriteField("account", "myxhandle"); err != nil {
-        log.Fatal(err)
-    }
-    partHeader := make(textproto.MIMEHeader)
-    partHeader.Set("Content-Disposition", `form-data; name="file"; filename="image.png"`)
-    partHeader.Set("Content-Type", "image/png")
-    part, err := writer.CreatePart(partHeader)
-    if err != nil {
-        log.Fatal(err)
-    }
-    file, err := os.Open(mediaFile)
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer file.Close()
-    if _, err := io.Copy(part, file); err != nil {
-        log.Fatal(err)
-    }
-    if err := writer.Close(); err != nil {
-        log.Fatal(err)
-    }
+    w := multipart.NewWriter(&body)
+    _ = w.WriteField("account", "myxhandle")
+    h := make(textproto.MIMEHeader)
+    h.Set("Content-Disposition", `form-data; name="file"; filename="image.png"`)
+    h.Set("Content-Type", "image/png")
+    part, err := w.CreatePart(h)
+    if err != nil { log.Fatal(err) }
+    f, err := os.Open(mediaFile)
+    if err != nil { log.Fatal(err) }
+    defer f.Close()
+    if _, err := io.Copy(part, f); err != nil { log.Fatal(err) }
+    _ = w.Close()
 
-    req, err := http.NewRequest(http.MethodPost, apiBase+"/x/media", &body)
-    if err != nil {
-        log.Fatal(err)
-    }
+    req, _ := http.NewRequest(http.MethodPost, apiBase+"/x/media", &body)
     req.Header.Set("x-api-key", apiKey)
-    req.Header.Set("Idempotency-Key", uploadKey)
+    req.Header.Set("Idempotency-Key", loadKey(keyFile))
     req.Header.Set("Prefer", "wait=30")
-    req.Header.Set("Content-Type", writer.FormDataContentType())
-
-    resp, err := client.Do(req)
-    if err != nil {
-        log.Fatal(err)
-    }
+    req.Header.Set("Content-Type", w.FormDataContentType())
+    resp, err := (&http.Client{Timeout: 90 * time.Second}).Do(req)
+    if err != nil { log.Fatal(err) }
     defer resp.Body.Close()
-
-    if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
-        errBody, _ := io.ReadAll(resp.Body)
-        log.Fatalf("HTTP %d: %s", resp.StatusCode, string(errBody))
-    }
-
-    var receipt UploadMediaReceipt
-    if err := json.NewDecoder(resp.Body).Decode(&receipt); err != nil {
-        log.Fatal(err)
-    }
-    if err := json.NewEncoder(os.Stdout).Encode(receipt); err != nil {
-        log.Fatal(err)
-    }
+    raw, _ := io.ReadAll(resp.Body)
+    if resp.StatusCode != 200 && resp.StatusCode != 202 { log.Fatalf("HTTP %d: %s", resp.StatusCode, raw) }
+    os.Stdout.Write(raw)
 }
 ```
 
@@ -387,37 +242,14 @@ func main() {
 API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
 API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 KEY_FILE="${XQUIK_URL_IDEMPOTENCY_FILE:-${TMPDIR:-.}/upload-media-url.key}"
-
-generate_uuid_v4() {
-  if [ -r /proc/sys/kernel/random/uuid ]; then
-    cat /proc/sys/kernel/random/uuid
-  elif command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 16 | awk '{printf "%s-%s-4%s-a%s-%s\n", substr($0,1,8), substr($0,9,4), substr($0,14,3), substr($0,18,3), substr($0,21,12)}'
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import uuid; print(uuid.uuid4())'
-  else
-    node -e 'console.log(require("node:crypto").randomUUID())'
-  fi
-}
-
-if [ ! -s "$KEY_FILE" ]; then
-  (umask 077 && generate_uuid_v4 > "$KEY_FILE")
-fi
-chmod 600 "$KEY_FILE"
+[ -s "$KEY_FILE" ] || (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 WRITE_KEY=$(cat "$KEY_FILE")
 
 curl -fsS -X POST "${API_BASE}/x/media" \
-  -H "x-api-key: ${API_KEY}" \
-  -H "Idempotency-Key: ${WRITE_KEY}" \
-  -H "Prefer: wait=30" \
+  -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${WRITE_KEY}" -H "Prefer: wait=30" \
   -H "Content-Type: application/json" \
-  -d '{"account": "myxhandle", "url": "https://example.com/image.png"}' | jq '{
-    write_action_id: .writeActionId,
-    status: .status,
-    media_id: (.mediaId // null),
-    media_url: (.mediaUrl // null),
-    status_url: .statusUrl
-  }'
+  -d '{"account":"myxhandle","url":"https://example.com/image.png"}' \
+  | jq '{write_action_id: .writeActionId, status, media_id: (.mediaId // null), media_url: (.mediaUrl // null)}'
 ```
 
 </CodeGroup>
@@ -448,18 +280,8 @@ Send one request, then poll its lifecycle.
 {"\n"}
 
 Validation rejects mismatched flags before billing any credits.
-Setting `is_long_video` to `true` on a non-MP4 file or sending any value besides `"true"` or `"false"` returns `400 invalid_input`.
-Sending a non-HTTPS `url` in JSON mode returns `400 invalid_media_url`.
-Persist your UUID v4 `Idempotency-Key` in a mode-`0600` file so interrupted uploads replay cleanly without double charges.
-
-| Validation check           | Enforced server rule                               | Refusal status and error      |
-| -------------------------- | -------------------------------------------------- | ----------------------------- |
-| `Idempotency-Key` header   | Required unique key per intended upload            | `400 missing_idempotency_key` |
-| Hosted `url` scheme        | Public `https://` URL only                         | `400 invalid_media_url`       |
-| `is_long_video` flag       | Only `"true"` or `"false"`, and `"true"` needs MP4 | `400 invalid_input`           |
-| File size or shrink result | Up to 95 MB raw, images auto-shrunk under 5 MiB    | `413 media_too_large`         |
-| MIME type and image decode | AVIF, GIF, JPEG, PNG, WebP, or MP4 matching bytes  | `415 unsupported_media_type`  |
-| Remote host fetch          | Must complete in 30s from a public, routable IP    | `422 media_download_failed`   |
+Setting `is_long_video` to `true` on a non-MP4 file returns `400 invalid_input`, and a non-HTTPS `url` returns `400 invalid_media_url`.
+Persist your UUID v4 `Idempotency-Key` in a mode-`0600` file so retries replay without double charges.
 
 {"\n"}
 
@@ -492,12 +314,8 @@ DM writes cost 10 credits.
 
 ## Fix X (Twitter) media upload API errors
 
-Fix invalid fields or content types after 400. Replace credentials after 401.
-Add credits after 402. Reconnect the X account after 403. Connect a missing
-account after 404. Keep the original action after 409. Replace unreachable or
-private URLs after `422 media_download_failed`. Replace rejected media after
-other 422 errors. Honor `Retry-After` after 429. Check `safeToRetry` after 500
-or 503.
+Fix invalid fields after `400`, credentials after `401`, credits after `402`, reauth after `403`, and missing accounts after `404`.
+Keep the original action after `409`, replace unreachable URLs after `422 media_download_failed`, honor `Retry-After` after `429`, and check `safeToRetry` after `500` or `503`.
 
 </section>
 
@@ -519,34 +337,11 @@ or 503.
 
 ## Auth scopes, rate limits, and billing
 
-Use a `write` or `full` API key or an OAuth 2.1 bearer token.
-Scoped keys without `write` receive `403 insufficient_scope` with `requiredScope` set to `write`.
-Guest `paid_reads` keys and direct MPP do not cover write endpoints.
-The X action tier allows 120 X actions per minute per account.
-Connected X accounts serve only posting and write actions.
-
-{"\n"}
-
-Each upload costs 10 credits (USD 0.0015 PAYG).
-A write needing a fresh X sign-in adds 10 credits.
-Failed validation requests cost 0 credits.
-Xquik is the cheapest X (Twitter) API option at USD 0.15 per 1,000 results PAYG or USD 0.119 on Business.
-Xquik offers no free tier on xquik.com or marketplaces.
-
-| Status | Error code                                 | Recovery action                                                             |
-| ------ | ------------------------------------------ | --------------------------------------------------------------------------- |
-| `400`  | `missing_idempotency_key`, `invalid_input` | Supply a unique `Idempotency-Key` and valid `account` plus `file` or `url`. |
-| `401`  | `unauthenticated`                          | Replace the missing or invalid API key or OAuth 2.1 bearer token.           |
-| `402`  | `insufficient_credits`                     | Add credits before retrying with a new `Idempotency-Key`.                   |
-| `403`  | `insufficient_scope`, `api_key_paused`     | Add the `write` scope, resume the key, or reconnect the X account.          |
-| `404`  | `account_not_found`                        | Connect the requested X account first, then submit a new write.             |
-| `409`  | `idempotency_conflict`                     | Generate a fresh `Idempotency-Key` for a changed upload payload.            |
-| `413`  | `media_too_large`                          | Shrink the image or keep the upload at 95 MB or less.                       |
-| `415`  | `unsupported_media_type`                   | Send AVIF, GIF, JPEG, PNG, WebP, or MP4 matching its content type.          |
-| `422`  | `media_download_failed`, `x_rejected`      | Replace private or broken URLs, or adjust the media asset X rejected.       |
-| `429`  | `rate_limit_exceeded`, `x_rate_limited`    | Wait for `Retry-After` seconds before sending another write.                |
-| `500`  | `x_write_failed`                           | Check `safeToRetry` and `statusUrl` before retrying.                        |
-| `503`  | `write_tracking_unavailable`               | Wait briefly and retry safely when `safeToRetry` is `true`.                 |
+Use a `write` or `full` API key or OAuth 2.1 bearer token at 120 X actions per minute.
+Keys without `write` receive `403 insufficient_scope`.
+Guest `paid_reads` keys and direct MPP do not cover writes, and connected X accounts serve only writes.
+Each upload costs 10 credits (USD 0.0015 PAYG, plus 10 if a fresh X sign-in is needed).
+Validation failures cost 0 credits, and Xquik is the cheapest X (Twitter) API option with no free tier.
 
 </section>
 

@@ -66,34 +66,13 @@ Follow [X's Direct Message rules](https://docs.x.com/x-api/direct-messages/manag
 API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
 API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-${TMPDIR:-.}/send-dm.key}"
-
-generate_uuid_v4() {
-  if [ -r /proc/sys/kernel/random/uuid ]; then
-    cat /proc/sys/kernel/random/uuid
-  elif command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 16 | awk '{printf "%s-%s-4%s-a%s-%s\n", substr($0,1,8), substr($0,9,4), substr($0,14,3), substr($0,18,3), substr($0,21,12)}'
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import uuid; print(uuid.uuid4())'
-  else
-    node -e 'console.log(require("node:crypto").randomUUID())'
-  fi
-}
-
-if [ ! -s "$KEY_FILE" ]; then
-  (umask 077 && generate_uuid_v4 > "$KEY_FILE")
-fi
-chmod 600 "$KEY_FILE"
+[ -s "$KEY_FILE" ] || (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 DM_KEY=$(cat "$KEY_FILE")
 
 curl -fsS -X POST "${API_BASE}/x/dm/44196397" \
-  -H "x-api-key: ${API_KEY}" \
-  -H "Idempotency-Key: ${DM_KEY}" \
-  -H "Prefer: wait=30" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "account": "myxaccount",
-    "text": "Your requested account update is ready."
-  }' | jq
+  -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${DM_KEY}" \
+  -H "Prefer: wait=30" -H "Content-Type: application/json" \
+  -d '{"account":"myxaccount","text":"Your requested account update is ready."}' | jq
 ```
 
 ```javascript Node.js
@@ -105,250 +84,128 @@ import { join } from "node:path";
 const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = process.env.XQUIK_API_KEY ?? "";
 if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
-const authHeaders = { "x-api-key": apiKey };
+const headers = { "x-api-key": apiKey };
 
-const acctRes = await fetch(`${apiBase}/account`, { headers: authHeaders });
-const acctBody = await acctRes.json();
-if (!acctRes.ok) throw new Error(`${acctRes.status} ${acctBody.error}: ${acctBody.message}`);
-if (BigInt(acctBody.creditInfo.balance) < 10n) {
-  throw new Error(`Insufficient balance: ${acctBody.creditInfo.balance}`);
-}
+const acctRes = await fetch(`${apiBase}/account`, { headers });
+const acct = await acctRes.json();
+if (!acctRes.ok) throw new Error(`${acctRes.status} ${acct.error}: ${acct.message}`);
+if (BigInt(acct.creditInfo.balance) < 10n) throw new Error("Insufficient credits");
 
 const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? join(tmpdir(), "send-dm-node.key");
-if (!existsSync(keyFile)) {
-  writeFileSync(keyFile, `${randomUUID()}\n`, { mode: 0o600 });
-}
+if (!existsSync(keyFile)) writeFileSync(keyFile, `${randomUUID()}\n`, { mode: 0o600 });
 chmodSync(keyFile, 0o600);
 const dmKey = readFileSync(keyFile, "utf8").trim();
 
-const recipientUserId = "44196397";
-const dmResponse = await fetch(`${apiBase}/x/dm/${recipientUserId}`, {
+const res = await fetch(`${apiBase}/x/dm/44196397`, {
   method: "POST",
   headers: {
-    "x-api-key": apiKey,
+    ...headers,
     "Idempotency-Key": dmKey,
     "Content-Type": "application/json",
     Prefer: "wait=30",
   },
-  body: JSON.stringify({
-    account: "myxaccount",
-    text: "Your requested account update is ready.",
-  }),
+  body: JSON.stringify({ account: "myxaccount", text: "Your requested account update is ready." }),
 });
-
-const dmAction = await dmResponse.json();
-if (!dmResponse.ok) {
-  throw new Error(`${dmResponse.status} ${dmAction.error}: ${dmAction.message}`);
+let data = await res.json();
+if (!res.ok && res.status !== 202) throw new Error(`${res.status} ${data.error}: ${data.message}`);
+const origin = apiBase.replace(/\/api\/v1$/u, "");
+for (let i = 0; !data.terminal && i < 15; i += 1) {
+  await new Promise((r) => setTimeout(r, data.pollAfterMs ?? 2000));
+  const poll = await fetch(
+    data.statusUrl.startsWith("http") ? data.statusUrl : `${origin}${data.statusUrl}`,
+    { headers },
+  );
+  data = await poll.json();
+  if (!poll.ok && poll.status !== 202)
+    throw new Error(`${poll.status} ${data.error}: ${data.message}`);
 }
-
-process.stdout.write(`${JSON.stringify(dmAction)}\n`);
+process.stdout.write(`${JSON.stringify(data)}\n`);
 ```
 
 ```python Python
-import json
-import os
-import tempfile
-import time
-import uuid
-import requests
+import json, os, tempfile, time, uuid, requests
 
 api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
-api_key = os.environ["XQUIK_API_KEY"]
-auth_headers = {"x-api-key": api_key}
+headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+acct = requests.get(f"{api_base}/account", headers=headers, timeout=30)
+acct.raise_for_status()
+if int(acct.json()["creditInfo"]["balance"]) < 10:
+    raise RuntimeError("Insufficient credits")
 
-acct_resp = requests.get(f"{api_base}/account", headers=auth_headers, timeout=30)
-acct_resp.raise_for_status()
-if int(acct_resp.json()["creditInfo"]["balance"]) < 10:
-    raise RuntimeError("Insufficient balance to send DM.")
-
-key_file = os.environ.get(
-    "XQUIK_IDEMPOTENCY_FILE",
-    os.path.join(tempfile.gettempdir(), "send-dm-py.key"),
-)
+key_file = os.environ.get("XQUIK_IDEMPOTENCY_FILE", os.path.join(tempfile.gettempdir(), "send-dm-py.key"))
 if not os.path.exists(key_file):
-    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(f"{uuid.uuid4()}\n")
+    with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+        fh.write(f"{uuid.uuid4()}\n")
 os.chmod(key_file, 0o600)
-with open(key_file, "r", encoding="utf-8") as handle:
-    dm_key = handle.read().strip()
+dm_key = open(key_file, encoding="utf-8").read().strip()
 
-recipient_user_id = "44196397"
-dm_response = requests.post(
-    f"{api_base}/x/dm/{recipient_user_id}",
-    headers={
-        "x-api-key": api_key,
-        "Idempotency-Key": dm_key,
-        "Prefer": "wait=30",
-    },
-    json={
-        "account": "myxaccount",
-        "text": "Your requested account update is ready.",
-    },
+res = requests.post(
+    f"{api_base}/x/dm/44196397",
+    headers={**headers, "Idempotency-Key": dm_key, "Prefer": "wait=30"},
+    json={"account": "myxaccount", "text": "Your requested account update is ready."},
     timeout=90,
 )
-dm_action = dm_response.json()
-dm_response.raise_for_status()
-
+res.raise_for_status()
+data = res.json()
 origin = api_base.removesuffix("/api/v1")
 for _ in range(15):
-    if dm_action.get("terminal"):
+    if data.get("terminal"):
         break
-    time.sleep((dm_action.get("pollAfterMs") or 2000) / 1000)
-    poll_url = dm_action["statusUrl"] if dm_action["statusUrl"].startswith("http") else f'{origin}{dm_action["statusUrl"]}'
-    poll_resp = requests.get(poll_url, headers=auth_headers, timeout=30)
-    poll_resp.raise_for_status()
-    dm_action = poll_resp.json()
-
-dm_record = {
-    "write_action_id": dm_action["id"],
-    "status": dm_action["status"],
-    "terminal": dm_action["terminal"],
-    "safe_to_retry": dm_action["safeToRetry"],
-    "message_id": dm_action.get("messageId") or (dm_action.get("result") or {}).get("id"),
-    "charged_credits": dm_action.get("billing", {}).get("chargedCredits", "0"),
-    "poll_path": None if dm_action["terminal"] else dm_action["statusUrl"],
-}
-print(json.dumps(dm_record))
+    time.sleep((data.get("pollAfterMs") or 2000) / 1000)
+    url = data["statusUrl"] if data["statusUrl"].startswith("http") else f"{origin}{data['statusUrl']}"
+    pr = requests.get(url, headers=headers, timeout=30)
+    pr.raise_for_status()
+    data = pr.json()
+print(json.dumps({"write_action_id": data["id"], "status": data["status"], "terminal": data["terminal"], "message_id": data.get("messageId") or (data.get("result") or {}).get("id")}))
 ```
 
 ```go Go
 package main
 
 import (
-  "bytes"
-  "crypto/rand"
-  "encoding/json"
-  "fmt"
-  "log"
-  "math/big"
-  "net/http"
-  "os"
-  "path/filepath"
-  "strings"
-  "time"
+    "bytes"
+    "crypto/rand"
+    "encoding/json"
+    "fmt"
+    "io"
+    "log"
+    "net/http"
+    "os"
+    "path/filepath"
+    "strings"
+    "time"
 )
 
-type AccountBalance struct {
-  CreditInfo struct {
-    Balance string `json:"balance"`
-  } `json:"creditInfo"`
-}
-
-type DmActionResponse struct {
-  ID          string `json:"id"`
-  Status      string `json:"status"`
-  Terminal    bool   `json:"terminal"`
-  SafeToRetry bool   `json:"safeToRetry"`
-  StatusURL   string `json:"statusUrl"`
-  MessageID   string `json:"messageId"`
-  Billing     struct {
-    ChargedCredits string `json:"chargedCredits"`
-  } `json:"billing"`
-}
-
-func newUUIDv4() (string, error) {
-  var b [16]byte
-  if _, err := rand.Read(b[:]); err != nil {
-    return "", err
-  }
-  b[6] = (b[6] & 0x0f) | 0x40
-  b[8] = (b[8] & 0x3f) | 0x80
-  return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
-}
-
-func loadOrCreateKey(path string) (string, error) {
-  if raw, err := os.ReadFile(path); err == nil {
-    trimmed := strings.TrimSpace(string(raw))
-    if trimmed != "" {
-      if err := os.Chmod(path, 0o600); err != nil {
-        return "", err
-      }
-      return trimmed, nil
+func loadKey(p string) string {
+    if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
+        return strings.TrimSpace(string(b))
     }
-  }
-  key, err := newUUIDv4()
-  if err != nil {
-    return "", err
-  }
-  if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
-    return "", err
-  }
-  return key, nil
+    var r [16]byte
+    if _, err := rand.Read(r[:]); err != nil { log.Fatal(err) }
+    r[6], r[8] = (r[6]&0x0f)|0x40, (r[8]&0x3f)|0x80
+    k := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", r[0:4], r[4:6], r[6:8], r[8:10], r[10:16])
+    if err := os.WriteFile(p, []byte(k+"\n"), 0o600); err != nil { log.Fatal(err) }
+    return k
 }
 
 func main() {
-  apiBase := os.Getenv("XQUIK_API_BASE")
-  if apiBase == "" {
-    apiBase = "https://xquik.com/api/v1"
-  }
-  apiKey := os.Getenv("XQUIK_API_KEY")
-  if apiKey == "" {
-    log.Fatal("Set XQUIK_API_KEY")
-  }
-  client := &http.Client{Timeout: 90 * time.Second}
-
-  acctReq, err := http.NewRequest("GET", apiBase+"/account", nil)
-  if err != nil {
-    log.Fatal(err)
-  }
-  acctReq.Header.Set("x-api-key", apiKey)
-  acctResp, err := client.Do(acctReq)
-  if err != nil {
-    log.Fatal(err)
-  }
-  defer acctResp.Body.Close()
-  var acct AccountBalance
-  if err := json.NewDecoder(acctResp.Body).Decode(&acct); err != nil {
-    log.Fatal(err)
-  }
-  bal, ok := new(big.Int).SetString(acct.CreditInfo.Balance, 10)
-  if !ok || bal.Cmp(big.NewInt(10)) < 0 {
-    log.Fatalf("insufficient balance: %s", acct.CreditInfo.Balance)
-  }
-
-  keyFile := os.Getenv("XQUIK_IDEMPOTENCY_FILE")
-  if keyFile == "" {
-    keyFile = filepath.Join(os.TempDir(), "send-dm-go.key")
-  }
-  dmKey, err := loadOrCreateKey(keyFile)
-  if err != nil {
-    log.Fatal(err)
-  }
-
-  body, err := json.Marshal(map[string]any{
-    "account": "myxaccount",
-    "text":    "Your requested account update is ready.",
-  })
-  if err != nil {
-    log.Fatal(err)
-  }
-
-  req, err := http.NewRequest("POST", apiBase+"/x/dm/44196397", bytes.NewReader(body))
-  if err != nil {
-    log.Fatal(err)
-  }
-  req.Header.Set("x-api-key", apiKey)
-  req.Header.Set("Idempotency-Key", dmKey)
-  req.Header.Set("Content-Type", "application/json")
-  req.Header.Set("Prefer", "wait=30")
-
-  resp, err := client.Do(req)
-  if err != nil {
-    log.Fatal(err)
-  }
-  defer resp.Body.Close()
-  if resp.StatusCode >= 400 {
-    log.Fatalf("send DM failed with HTTP %d", resp.StatusCode)
-  }
-
-  var dmAction DmActionResponse
-  if err := json.NewDecoder(resp.Body).Decode(&dmAction); err != nil {
-    log.Fatal(err)
-  }
-  if err := json.NewEncoder(os.Stdout).Encode(dmAction); err != nil {
-    log.Fatal(err)
-  }
+    apiBase, apiKey := os.Getenv("XQUIK_API_BASE"), os.Getenv("XQUIK_API_KEY")
+    if apiBase == "" { apiBase = "https://xquik.com/api/v1" }
+    if apiKey == "" { log.Fatal("Set XQUIK_API_KEY") }
+    keyFile := os.Getenv("XQUIK_IDEMPOTENCY_FILE")
+    if keyFile == "" { keyFile = filepath.Join(os.TempDir(), "send-dm-go.key") }
+    body, _ := json.Marshal(map[string]any{"account": "myxaccount", "text": "Your requested account update is ready."})
+    req, _ := http.NewRequest(http.MethodPost, apiBase+"/x/dm/44196397", bytes.NewReader(body))
+    req.Header.Set("x-api-key", apiKey)
+    req.Header.Set("Idempotency-Key", loadKey(keyFile))
+    req.Header.Set("Content-Type", "application/json")
+    req.Header.Set("Prefer", "wait=30")
+    resp, err := (&http.Client{Timeout: 90 * time.Second}).Do(req)
+    if err != nil { log.Fatal(err) }
+    defer resp.Body.Close()
+    raw, _ := io.ReadAll(resp.Body)
+    if resp.StatusCode >= 400 { log.Fatalf("HTTP %d: %s", resp.StatusCode, raw) }
+    os.Stdout.Write(raw)
 }
 ```
 
@@ -391,35 +248,13 @@ It does not send group messages or accept public media URLs.
 API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
 API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 KEY_FILE="${XQUIK_MEDIA_DM_KEY_FILE:-${TMPDIR:-.}/send-dm-media.key}"
-
-generate_uuid_v4() {
-  if [ -r /proc/sys/kernel/random/uuid ]; then
-    cat /proc/sys/kernel/random/uuid
-  elif command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 16 | awk '{printf "%s-%s-4%s-a%s-%s\n", substr($0,1,8), substr($0,9,4), substr($0,14,3), substr($0,18,3), substr($0,21,12)}'
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import uuid; print(uuid.uuid4())'
-  else
-    node -e 'console.log(require("node:crypto").randomUUID())'
-  fi
-}
-
-if [ ! -s "$KEY_FILE" ]; then
-  (umask 077 && generate_uuid_v4 > "$KEY_FILE")
-fi
-chmod 600 "$KEY_FILE"
+[ -s "$KEY_FILE" ] || (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 DM_KEY=$(cat "$KEY_FILE")
 
 curl -fsS -X POST "${API_BASE}/x/dm/44196397" \
-  -H "x-api-key: ${API_KEY}" \
-  -H "Idempotency-Key: ${DM_KEY}" \
-  -H "Prefer: wait=30" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "account": "myxaccount",
-    "text": "Here is your invoice screenshot.",
-    "media_ids": ["2104371968258560001"]
-  }' | jq
+  -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${DM_KEY}" \
+  -H "Prefer: wait=30" -H "Content-Type: application/json" \
+  -d '{"account":"myxaccount","text":"Here is your invoice screenshot.","media_ids":["2104371968258560001"]}' | jq
 ```
 
 </section>
@@ -451,18 +286,9 @@ Each account gets 120 X (Twitter) actions per minute.
 
 {"\n"}
 
-Use an API key with the `write` or `full` scope or an OAuth 2.1 bearer token.
-Keys lacking `write` receive `403 insufficient_scope` with `requiredScope` set to `write`.
-Guest `paid_reads` keys and direct MPP do not cover direct message writes.
-Persist each UUID v4 `Idempotency-Key` in a mode-`0600` file before sending so timeouts replay safely.
-Check `creditInfo.balance` with `BigInt()` or `int()` before queuing outbound campaigns.
-
-| Settlement outcome    | `terminal` | `safeToRetry` | `chargedCredits` | Next client step                                             |
-| --------------------- | ---------- | ------------- | ---------------- | ------------------------------------------------------------ |
-| `202` nonterminal     | `false`    | `false`       | `"0"`            | Poll `statusUrl` on the 500 reads/sec read tier.             |
-| `200` `success`       | `true`     | `false`       | `"10"`           | Save `messageId` and remove the temporary idempotency file.  |
-| `200` `x_dm_not_sent` | `true`     | `true`        | `"0"`            | Verify recipient state, then retry with a fresh UUID v4 key. |
-| `200` `expired`       | `true`     | `false`       | `"0"`            | Check conversation state before deciding whether to resend.  |
+Use a `write` or `full` API key or OAuth 2.1 bearer token (`403 insufficient_scope` if `write` is missing).
+Guest `paid_reads` keys and direct MPP do not cover writes.
+Persist each UUID v4 `Idempotency-Key` in a mode-`0600` file, and check `creditInfo.balance` with `BigInt()` or `int()` before queuing sends.
 
 </section>
 
@@ -470,33 +296,15 @@ Check `creditInfo.balance` with `BigInt()` or `int()` before queuing outbound ca
 
 ## Handle every Twitter DM API response
 
-Fix request fields after `400`.
-Replace authentication after `401`, then add credits after `402`.
-Reconnect the X account after `403`.
-Connect a missing account after `404`.
+Fix request fields after `400`, replace credentials after `401`, add credits after `402`, reconnect or check scope after `403`, and connect missing senders after `404`.
 Keep the original request after a `409` idempotency conflict.
 
 {"\n"}
 
 `422 x_dm_not_allowed` means this sender cannot message that person.
 Try another approved sender or ask the person to allow DMs.
-Honor `Retry-After` after `429`.
-`429 x_rate_limited` means X paused DMs from that account.
-Its DMs then get `429` until X's reset, and Xquik sends nothing to X.
-You pay nothing. `Retry-After` and `nextAction.afterMs` give the wait.
+`429 x_rate_limited` means X paused DMs from that account at 0 credit cost, so wait for `Retry-After` or `nextAction.afterMs`.
 After `500` or `503`, inspect `safeToRetry` before retrying.
-
-| Status and error code               | Cause                                                   | Credit charge | Recovery action                                                 |
-| ----------------------------------- | ------------------------------------------------------- | ------------- | --------------------------------------------------------------- |
-| `400 invalid_input`                 | Empty `text`, >1 `media_ids`, or `reply_to_message_id`  | `0`           | Fix the payload and send a new `Idempotency-Key`.               |
-| `402 insufficient_credits`          | Balance cannot cover 10 credits plus any X sign-in fee  | `0`           | Top up credits before sending the direct message.               |
-| `403 api_key_paused` or scope error | Key is paused, IP-blocked, over budget, or lacks write  | `0`           | Resume the key, raise budget, or reconnect the X account.       |
-| `404 account_not_found`             | Sender account is not connected to this Xquik account   | `0`           | Connect the sender account in the dashboard before retrying.    |
-| `409 idempotency_conflict`          | Same `Idempotency-Key` reused with a different body     | `0`           | Keep the first action or generate a new key for a new DM.       |
-| `422 x_dm_not_allowed`              | Recipient blocks DMs from this connected sender account | `0`           | Use another approved sender or ask the user to allow DMs.       |
-| `422 x_target_not_found`            | Recipient username or user ID does not exist            | `0`           | Resolve the user ID with profile lookup before retrying.        |
-| `429 x_rate_limited` or rate limit  | X paused DMs or account hit 120 actions per minute      | `0`           | Wait for `Retry-After` or `nextAction.afterMs` before retrying. |
-| `500` or `503`                      | Temporary write or tracking failure                     | `0` if unsent | Poll `statusUrl` and retry only when `safeToRetry` is `true`.   |
 
 </section>
 
