@@ -123,7 +123,7 @@ Send a unique UUID v4 `Idempotency-Key` generated with `$(uuidgen)` to `POST /ap
 
 ```bash
 idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+curl -fsS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}'
@@ -232,6 +232,135 @@ Compare dated speed and cost proofs on [Xquik benchmarks](https://xquik.com/en/b
 | [Tweet search](/sdks/java-tweet-search)       | Search tweets, follow cursors & save JSON Lines, CSV, or XLSX files. |
 | [Follower export](/sdks/java-follower-export) | Run a follower extraction & save CSV, JSON, or XLSX files.           |
 | [Media tweets](/sdks/java-media-tweets)       | Upload media, post media tweets & send DM attachments.               |
+
+</section>
+
+<section>
+
+## Verified SDK endpoint map
+
+Every Java method below calls a documented Xquik REST endpoint under `https://xquik.com/api/v1`.
+
+| Task                    | Java SDK method                        | REST endpoint                   | Cost                        |
+| ----------------------- | -------------------------------------- | ------------------------------- | --------------------------- |
+| Search tweets           | `client.x().tweets().search`           | `GET /x/tweets/search`          | 1 credit per tweet          |
+| Look up profile         | `client.x().users().retrieve`          | `GET /x/users/{id}`             | 1 credit per call           |
+| List followers          | `client.x().users().retrieveFollowers` | `GET /x/users/{id}/followers`   | 1 credit per follower       |
+| Run extraction          | `client.extractions().run`             | `POST /extractions`             | 1 credit per result         |
+| Create account monitor  | `client.monitors().create`             | `POST /monitors`                | 30 credits per monitor-hour |
+| Register signed webhook | `client.webhooks().create`             | `POST /webhooks`                | 0 credits                   |
+| Test or resume webhook  | `client.webhooks().test` & `resume`    | `POST /webhooks/{id}/test`      | 0 credits                   |
+| Inspect delivery log    | `client.webhooks().listDeliveries`     | `GET /webhooks/{id}/deliveries` | 0 credits                   |
+| Post tweet or reply     | `client.x().tweets().create`           | `POST /x/tweets`                | 30 credits text-only        |
+| Poll write action       | `client.x().writeActions().retrieve`   | `GET /x/write-actions/{id}`     | 0 credits                   |
+| Undo repost             | `client.x().tweets().retweet().delete` | `DELETE /x/tweets/{id}/retweet` | 10 credits per call         |
+| Upload DM media         | `client.x().media().upload`            | `POST /x/media`                 | 10 credits per call         |
+| Send direct message     | `client.x().dm().send`                 | `POST /x/dm/{userId}`           | 10 credits per call         |
+| Check account & balance | `client.account().retrieve`            | `GET /account`                  | 0 credits                   |
+| File support ticket     | `client.support().tickets().create`    | `POST /support/tickets`         | 0 credits                   |
+
+</section>
+
+<section>
+
+## Webhook delivery, HMAC verification, and replay
+
+Create a signed HTTPS webhook, test delivery, and start an account monitor in Java.
+Store `webhook.secret()` immediately in a secret manager because Xquik returns it once at creation.
+Registering webhooks, testing deliveries, and replaying events cost 0 credits.
+
+```java
+import com.x_twitter_scraper.api.models.EventType;
+import com.x_twitter_scraper.api.models.monitors.MonitorCreateParams;
+import com.x_twitter_scraper.api.models.webhooks.WebhookCreateParams;
+import com.x_twitter_scraper.api.models.webhooks.WebhookCreateResponse;
+import com.x_twitter_scraper.api.models.webhooks.WebhookTestResponse;
+import java.util.List;
+
+WebhookCreateResponse webhook = client.webhooks().create(
+    WebhookCreateParams.builder()
+        .url("https://your-server.com/webhook")
+        .eventTypes(List.of(EventType.TWEET_NEW, EventType.TWEET_REPLY))
+        .build()
+);
+
+WebhookTestResponse probe = client.webhooks().test(webhook.id());
+if (!probe.success()) {
+    throw new IllegalStateException("Webhook test failed with status " + probe.statusCode());
+}
+
+client.monitors().create(
+    MonitorCreateParams.builder()
+        .username("nasa")
+        .eventTypes(List.of(EventType.TWEET_NEW, EventType.TWEET_REPLY))
+        .build()
+);
+```
+
+Verify `X-Xquik-Signature` over the raw request bytes before parsing JSON.
+Xquik computes HMAC-SHA256 over `<timestamp>.<nonce>.<rawBody>` and rejects timestamps outside 5 minutes.
+
+```java
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+boolean verifyWebhook(byte[] rawBody, String ts, String nonce, String sig, String secret) throws Exception {
+    if (ts == null || nonce == null || sig == null || !sig.startsWith("sha256=")) return false;
+    long ageMs = Math.abs(System.currentTimeMillis() - Long.parseLong(ts));
+    if (ageMs > 300_000L) return false;
+    Mac mac = Mac.getInstance("HmacSHA256");
+    mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+    mac.update((ts + "." + nonce + ".").getBytes(StandardCharsets.UTF_8));
+    String expected = "sha256=" + HexFormat.of().formatHex(mac.doFinal(rawBody));
+    return MessageDigest.isEqual(
+        expected.getBytes(StandardCharsets.UTF_8),
+        sig.getBytes(StandardCharsets.UTF_8)
+    );
+}
+```
+
+After recovering from a receiver outage, call `client.webhooks().resume(webhookId)` and replay missed events through `POST /api/v1/webhooks/{id}/replay`.
+Choose a window within 30 days and `status` (`exhausted`, `delivered`, or `all`).
+Replayed deliveries carry `replay: true` and the original `occurredAt` timestamp.
+See [Replay webhook events](/api-reference/webhooks/replay) and [Verify HMAC signatures](/webhooks/verification).
+
+</section>
+
+<section>
+
+## Run idempotent writes and poll status
+
+Every X write action requires a connected X account and a persisted UUID v4 `Idempotency-Key`.
+Reuse the same key only for identical network retries.
+Poll `client.x().writeActions().retrieve(actionId)` while `terminal` is false.
+Mint a new key only when `terminal` is true and `safeToRetry` is true.
+
+```java
+import com.x_twitter_scraper.api.models.x.tweets.TweetCreateParams;
+import com.x_twitter_scraper.api.models.x.writeactions.WriteActionRetrieveResponse;
+import java.util.UUID;
+
+String idempotencyKey = UUID.randomUUID().toString();
+var raw = client.x().tweets().withRawResponse().create(
+    TweetCreateParams.builder()
+        .account("@myxhandle")
+        .text("Java SDK release verified.")
+        .idempotencyKey(idempotencyKey)
+        .build()
+);
+
+String actionId = raw.parse()._additionalProperties().get("id").asStringOrThrow();
+WriteActionRetrieveResponse action = client.x().writeActions().retrieve(actionId);
+while (!action.terminal()) {
+    Thread.sleep(Math.max(action.pollAfterMs(), 2000L));
+    action = client.x().writeActions().retrieve(actionId);
+}
+```
+
+Store `action.id()`, `action.status()`, `action.safeToRetry()`, and `action.billing().chargedCredits()` before exiting.
 
 </section>
 
@@ -354,16 +483,77 @@ Read [error handling](/guides/error-handling) for write idempotency and 402 reco
 
 <section>
 
-## Pagination
+## Pagination and field trimming
 
 Paginated responses expose `hasNextPage()` and `nextCursor()`.
-Pass the cursor parameter from the API reference to fetch later pages.
+Pass `.fields(...)` to trim payloads to needed properties without changing per-result credit cost.
+Track seen tweet IDs and cursors so retries never loop or write duplicate rows.
 
 ```java
-if (page.hasNextPage()) {
-    System.err.println("More results are available");
+import java.util.HashSet;
+import java.util.Set;
+
+String cursor = null;
+Set<String> seenIds = new HashSet<>();
+Set<String> seenCursors = new HashSet<>();
+
+while (true) {
+    TweetSearchParams.Builder builder = TweetSearchParams.builder()
+        .q("from:nasa -filter:retweets")
+        .limit(20L)
+        .fields("id,text,createdAt,author.username,likeCount");
+    if (cursor != null) {
+        builder.cursor(cursor);
+    }
+
+    PaginatedTweets page = client.x().tweets().search(builder.build()).asPaginatedTweets();
+    for (SearchTweet tweet : page.tweets()) {
+        if (seenIds.add(tweet.id())) {
+            System.out.println(tweet.id());
+        }
+    }
+
+    String nextCursor = page.nextCursor().orElse("");
+    if (!page.hasNextPage() || nextCursor.isEmpty() || !seenCursors.add(nextCursor)) {
+        break;
+    }
+    cursor = nextCursor;
 }
 ```
+
+An unknown field name in `fields` returns `400 unknown_field` with the valid names before any read, at 0 credits.
+
+</section>
+
+<section>
+
+## Report bugs or feature requests via SDK or REST
+
+Java workers and AI agents can file free support tickets for bugs, missing fields, slow calls, unclear docs, or feature requests.
+Use `client.support().tickets().create` with a full account API key or OAuth `mcp:tools` token.
+Supply a fresh UUID v4 `idempotencyKey` per submission and reuse it only for identical retries.
+
+```java
+import com.x_twitter_scraper.api.models.support.tickets.TicketCreateParams;
+import com.x_twitter_scraper.api.models.support.tickets.TicketCreateResponse;
+import java.util.UUID;
+
+TicketCreateResponse ticket = client.support().tickets().create(
+    TicketCreateParams.builder()
+        .subject("Java SDK search missing expected field")
+        .body("Called GET /api/v1/x/tweets/search with fields=id,text,author.username. HTTP 200 omitted author.username. X-Request-Id req_example.")
+        .idempotencyKey(UUID.randomUUID().toString())
+        .build()
+);
+
+System.out.println(ticket.publicId());
+```
+
+Include the goal, reproduction steps, endpoint or SDK method, HTTP status, error code, and `X-Request-Id`.
+Remove API keys, credentials, and private data first.
+Check replies with `client.support().tickets().retrieve(ticket.publicId())` and follow up with `client.support().tickets().reply(...)`.
+AI agents running over MCP can also file tickets through `POST /api/v1/support/tickets` without manual idempotency headers.
+See [Create support ticket](/api-reference/support/create).
 
 </section>
 
@@ -410,6 +600,8 @@ Read endpoints allow 500 calls per second per account.
 - [Upload Media](/api-reference/x-write/upload-media)
 - [Send Direct Message](/api-reference/x-write/send-dm)
 - [Create Monitor](/api-reference/monitors/create)
+- [Replay Webhook Events](/api-reference/webhooks/replay)
+- [Create Support Ticket](/api-reference/support/create)
 - [Webhook Overview](/webhooks/overview)
 - [Verify HMAC Signatures](/webhooks/verification)
 - [REST API Overview](/api-reference/overview)

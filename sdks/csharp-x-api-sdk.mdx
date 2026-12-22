@@ -74,7 +74,7 @@ Prepaid [guest wallets](/guides/guest-wallets) cover tweet search, timelines, an
 
 ```bash
 idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+curl -fsS -X POST https://xquik.com/api/v1/guest-wallets \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}'
@@ -156,10 +156,12 @@ Every method below calls a documented Xquik REST endpoint under `https://xquik.c
 | Inspect delivery log    | `client.Webhooks.ListDeliveries`   | `GET /webhooks/{id}/deliveries` | 0 credits                   |
 | Resume paused webhook   | `client.Webhooks.Resume`           | `POST /webhooks/{id}/resume`    | 0 credits                   |
 | Post tweet or reply     | `client.X.Tweets.Create`           | `POST /x/tweets`                | 30 credits text-only        |
+| Poll write action       | `client.X.WriteActions.Retrieve`   | `GET /x/write-actions/{id}`     | 0 credits                   |
 | Undo repost             | `client.X.Tweets.Retweet.Delete`   | `DELETE /x/tweets/{id}/retweet` | 10 credits per call         |
 | Upload DM media         | `client.X.Media.Upload`            | `POST /x/media`                 | 10 credits per call         |
 | Send direct message     | `client.X.Dm.Send`                 | `POST /x/dm/{userId}`           | 10 credits per call         |
 | Check account & balance | `client.Account.Retrieve`          | `GET /account`                  | 0 credits                   |
+| File support ticket     | `client.Support.Tickets.Create`    | `POST /support/tickets`         | 0 credits                   |
 
 `client.Webhooks.Create` sends REST `eventTypes` from `EventTypes`. When undoing a repost from a timeline or search record, pass the source tweet ID (`retweeted_tweet.id`) as `id`. Write action responses return `chargedCredits` as a decimal string.
 
@@ -278,10 +280,53 @@ static class XquikWebhookVerifier
 ```
 
 Return `2xx` within 10 seconds and offload slow work to a background worker. Deduplicate retries using `deliveryId` and process each monitor event once using `streamEventId`. Xquik retries failed deliveries for up to 30 days without pausing your webhook automatically. Call `client.Webhooks.ListDeliveries(webhook.ID)` to inspect failures and `client.Webhooks.Resume(webhook.ID)` after a fix.
+To replay missed deliveries from the last 30 days, call `POST /api/v1/webhooks/{id}/replay` with `from`, `to`, and `status` (`exhausted`, `delivered`, or `all`). Replayed deliveries carry `replay: true` and the original `occurredAt` timestamp.
 
 {"\n"}
 
-Read [Webhook overview](/webhooks/overview), [Verify HMAC signatures](/webhooks/verification), and [Webhook idempotency](/webhooks/idempotency) for full receiver checklists.
+Read [Webhook overview](/webhooks/overview), [Replay webhook events](/api-reference/webhooks/replay), [Verify HMAC signatures](/webhooks/verification), and [Webhook idempotency](/webhooks/idempotency) for full receiver checklists.
+
+</section>
+
+<section>
+
+## Run idempotent writes and poll status
+
+Every X write action requires a connected X account and a unique UUID v4 `IdempotencyKey`.
+Persist the key before sending `client.X.Tweets.WithRawResponse.Create` and reuse it only on identical retries.
+Poll `client.X.WriteActions.Retrieve(actionId)` while `Terminal` is false.
+Start a new attempt with a new key only when `Terminal` is true and `SafeToRetry` is true.
+
+```csharp
+using System.Text.Json;
+using XTwitterScraper.Models.X.Tweets;
+
+string idempotencyKey = Guid.NewGuid().ToString();
+using var raw = await client.X.Tweets.WithRawResponse.Create(
+    new TweetCreateParams
+    {
+        Account = "@myxhandle",
+        Text = "C# SDK release verified.",
+        IdempotencyKey = idempotencyKey,
+    }
+);
+
+using JsonDocument doc = JsonDocument.Parse(await raw.ReadAsString());
+string actionId = doc.RootElement.GetProperty("id").GetString()
+    ?? throw new InvalidOperationException("Missing write action ID.");
+
+var action = await client.X.WriteActions.Retrieve(actionId);
+while (!action.Terminal)
+{
+    int delayMs = (int)Math.Max(action.PollAfterMs ?? 2000L, 1000L);
+    await Task.Delay(delayMs);
+    action = await client.X.WriteActions.Retrieve(actionId);
+}
+
+await Console.Out.WriteLineAsync(
+    JsonSerializer.Serialize(new { action.ID, action.Status, action.SafeToRetry })
+);
+```
 
 </section>
 
@@ -423,32 +468,78 @@ Use the [error handling guide](/guides/error-handling) for response body fields 
 
 <section>
 
-## Pagination
+## Pagination and field trimming
 
 Search and list responses expose `HasNextPage` and `NextCursor`. Keep the same query and `Limit`, and pass `NextCursor` back as `Cursor`.
+Set `Fields` to keep only required fields in each row without changing per-result credit cost.
+Track seen IDs and cursors to stop duplicates and stalled cursor loops.
 
 ```csharp
 string? cursor = null;
+HashSet<string> seenIds = [];
+HashSet<string> seenCursors = [];
 
 do
 {
     PaginatedTweets page = await client.X.Tweets.Search(
         new TweetSearchParams
         {
-            Q = "from:nasa",
+            Q = "from:nasa -filter:retweets",
             Limit = 20,
+            Fields = "id,text,createdAt,author.username,likeCount",
             Cursor = cursor,
         }
     );
 
     foreach (SearchTweet tweet in page.Tweets)
     {
-        await Console.Out.WriteLineAsync(tweet.ID);
+        if (seenIds.Add(tweet.ID))
+        {
+            await Console.Out.WriteLineAsync(tweet.ID);
+        }
     }
 
-    cursor = page.HasNextPage ? page.NextCursor : null;
-} while (!string.IsNullOrEmpty(cursor));
+    string? nextCursor = page.HasNextPage ? page.NextCursor : null;
+    if (string.IsNullOrEmpty(nextCursor) || !seenCursors.Add(nextCursor))
+    {
+        break;
+    }
+    cursor = nextCursor;
+} while (true);
 ```
+
+An unknown field name in `Fields` returns `400 unknown_field` with valid field names before any read, at 0 credits.
+
+</section>
+
+<section>
+
+## Report bugs or feature requests via SDK or REST
+
+.NET services and AI agents can file free support tickets for errors, missing fields, slow calls, unclear docs, or feature requests.
+Call `client.Support.Tickets.Create` with a full account API key or OAuth `mcp:tools` token.
+Supply a fresh UUID v4 `IdempotencyKey` per ticket and reuse it only for identical retries.
+
+```csharp
+using XTwitterScraper.Models.Support.Tickets;
+
+TicketCreateResponse ticket = await client.Support.Tickets.Create(
+    new TicketCreateParams
+    {
+        Subject = "C# SDK search returned unexpected cursor",
+        Body = "Called GET /api/v1/x/tweets/search with q=from:nasa and limit=20. Repeated next_cursor on page 3. X-Request-Id req_example.",
+        IdempotencyKey = Guid.NewGuid().ToString(),
+    }
+);
+
+await Console.Out.WriteLineAsync(ticket.PublicID);
+```
+
+Include the goal, reproduction steps, endpoint or SDK method, HTTP status, error code, and `X-Request-Id`.
+Remove API keys, credentials, and private data before submitting.
+Check status and replies with `client.Support.Tickets.Retrieve(ticket.PublicID)` and reply with `client.Support.Tickets.Reply`.
+AI agents over MCP can also submit `POST /api/v1/support/tickets` with automatic idempotency headers.
+See [Create support ticket](/api-reference/support/create).
 
 </section>
 
@@ -485,6 +576,8 @@ PAYG top-ups cost USD 0.00015 per credit, or USD 0.15 per 1,000 unique results. 
 - [Upload media](/api-reference/x-write/upload-media)
 - [Send direct message](/api-reference/x-write/send-dm)
 - [Create monitor](/api-reference/monitors/create)
+- [Replay webhook events](/api-reference/webhooks/replay)
+- [Create support ticket](/api-reference/support/create)
 - [Webhook overview](/webhooks/overview)
 - [Verify HMAC signatures](/webhooks/verification)
 - [Webhook idempotency](/webhooks/idempotency)
