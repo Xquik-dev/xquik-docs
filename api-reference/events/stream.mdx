@@ -68,7 +68,7 @@ them.
 <CodeGroup>
 
 ```bash cURL
-curl -N "https://xquik.com/api/v1/events/stream" \
+curl -fsS -N "https://xquik.com/api/v1/events/stream" \
   -H "x-api-key: xq_YOUR_KEY_HERE" \
   -H "Last-Event-ID: 42"
 ```
@@ -83,7 +83,12 @@ async function readStream() {
       ...(lastEventId === undefined ? {} : { "Last-Event-ID": lastEventId }),
     },
   });
-  if (!response.ok) throw new Error(`Stream refused: ${response.status}`);
+  if (!response.ok) {
+    const problem = await response.json().catch(() => ({}));
+    throw new Error(
+      `${response.status} ${problem.error ?? "stream_error"}: ${problem.message ?? "Stream refused"}`,
+    );
+  }
   const decoder = new TextDecoder();
   let buffer = "";
   for await (const chunk of response.body) {
@@ -95,30 +100,37 @@ async function readStream() {
         frame
           .split("\n")
           .filter((line) => line !== "" && !line.startsWith(":"))
-          .map((line) => [line.slice(0, line.indexOf(":")), line.slice(line.indexOf(":") + 2)]),
+          .map((line) => {
+            const sep = line.indexOf(":");
+            const rawValue = sep === -1 ? "" : line.slice(sep + 1);
+            return [sep === -1 ? line : line.slice(0, sep), rawValue.replace(/^ /, "")];
+          }),
       );
       if (fields.data === undefined) continue;
-      lastEventId = fields.id;
+      lastEventId = fields.id ?? lastEventId;
       const event = JSON.parse(fields.data);
       process.stdout.write(`${JSON.stringify({ id: event.id, type: event.type })}\n`);
     }
   }
 }
 
-// The stream ends after 30 minutes. Reconnect with the last ID.
 for (;;) {
-  await readStream().catch((error) => console.error(error.message));
+  await readStream().catch((error) => {
+    process.stderr.write(`${error.message}\n`);
+  });
   await new Promise((resolve) => setTimeout(resolve, 3000));
 }
 ```
 
 ```python Python
 import json
+import sys
 import time
 
 import requests
 
 last_event_id = None
+
 
 def read_stream():
     global last_event_id
@@ -131,26 +143,117 @@ def read_stream():
         stream=True,
         timeout=(10, 60),
     ) as response:
-        response.raise_for_status()
+        if not response.ok:
+            problem = response.json()
+            raise RuntimeError(
+                f'{response.status_code} {problem["error"]}: {problem["message"]}'
+            )
         fields = {}
         for line in response.iter_lines(decode_unicode=True):
             if line == "":
                 if "data" in fields:
-                    last_event_id = fields.get("id")
+                    last_event_id = fields.get("id", last_event_id)
                     event = json.loads(fields["data"])
                     print(json.dumps({"id": event["id"], "type": event["type"]}))
                 fields = {}
-            elif not line.startswith(":"):
-                name, _, value = line.partition(": ")
-                fields[name] = value
+            elif line and not line.startswith(":"):
+                name, _, value = line.partition(":")
+                fields[name] = value.lstrip(" ")
 
-# The stream ends after 30 minutes. Reconnect with the last ID.
+
 while True:
     try:
         read_stream()
-    except requests.RequestException as error:
-        print(error)
+    except (requests.RequestException, RuntimeError) as error:
+        print(error, file=sys.stderr)
     time.sleep(3)
+```
+
+```go Go
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+func readStream(client *http.Client, lastEventID string) (string, error) {
+	req, err := http.NewRequest("GET", "https://xquik.com/api/v1/events/stream", nil)
+	if err != nil {
+		return lastEventID, err
+	}
+	req.Header.Set("x-api-key", "xq_YOUR_KEY_HERE")
+	if lastEventID != "" {
+		req.Header.Set("Last-Event-ID", lastEventID)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return lastEventID, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		var problem struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {
+			return lastEventID, fmt.Errorf("stream refused with %d", resp.StatusCode)
+		}
+		return lastEventID, fmt.Errorf("%d %s: %s", resp.StatusCode, problem.Error, problem.Message)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	fields := map[string]string{}
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if data, ok := fields["data"]; ok {
+				if id, hasID := fields["id"]; hasID && id != "" {
+					lastEventID = id
+				}
+				var event map[string]any
+				if err := json.Unmarshal([]byte(data), &event); err == nil {
+					summary := map[string]any{"id": event["id"], "type": event["type"]}
+					_ = json.NewEncoder(os.Stdout).Encode(summary)
+				}
+			}
+			clear(fields)
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if name, value, found := strings.Cut(line, ":"); found {
+			fields[name] = strings.TrimPrefix(value, " ")
+		}
+	}
+	return lastEventID, scanner.Err()
+}
+
+func main() {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	client := &http.Client{Transport: transport}
+	lastEventID := ""
+
+	for {
+		var err error
+		lastEventID, err = readStream(client, lastEventID)
+		if err != nil {
+			log.Printf("stream reconnect: %v", err)
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
 ```
 
 </CodeGroup>
@@ -158,6 +261,29 @@ while True:
 These examples print 1 line per event. They keep the last event ID for the next connection.
 Store that ID if your process restarts.
 With it, the first connection after a restart replays what it missed.
+
+</section>
+
+<section>
+
+## Authentication, scopes, rate limits, and billing
+
+Send an `x-api-key` header with the `monitors` or `full` scope, or an OAuth 2.1 `Authorization` bearer token.
+Scoped keys without `monitors` receive `403 insufficient_scope` with `requiredScope` set to `monitors`.
+Guest wallet keys and direct MPP do not cover monitor event streams.
+
+{"\n"}
+
+Keep up to 200 concurrent streams open per account.
+Exceeding 200 open streams returns `429 too_many_streams`.
+Connection setup also uses the read rate-limit tier of 500 reads per second per account.
+
+{"\n"}
+
+Streaming stored monitor events costs 0 credits and needs no connected X account.
+Active account, keyword, and post monitors bill 30 credits per monitor-hour.
+Connected X accounts serve only posting and write actions.
+Xquik is the cheapest X (Twitter) API option, with paid credit pricing and no free tier on xquik.com or marketplaces.
 
 </section>
 
@@ -220,6 +346,18 @@ The API key is paused, blocked by IP rules, or lacks monitors scope.
 `too_many_streams` means the account has 200 streams open. Close 1, then
 connect again. `rate_limit_exceeded` means too many requests. Wait for the
 `Retry-After` header before you retry.
+
+| HTTP status | `error` code          | Credits | Recovery action                                                                           |
+| ----------- | --------------------- | ------- | ----------------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`       | 0       | Set `include` to `post_metrics` only and `lookBack` to `true` or `false`.                 |
+| `401`       | `unauthenticated`     | 0       | Replace the missing or invalid `x-api-key` or OAuth bearer token.                         |
+| `403`       | `insufficient_scope`  | 0       | Add the `monitors` scope on the [API Keys page](https://dashboard.xquik.com/en/api-keys). |
+| `403`       | `api_key_paused`      | 0       | Resume the key on the dashboard or switch to an active key.                               |
+| `429`       | `too_many_streams`    | 0       | Close an idle SSE connection so open streams stay at 200 or fewer.                        |
+| `429`       | `rate_limit_exceeded` | 0       | Wait for `Retry-After` seconds, add jitter, then reconnect with `Last-Event-ID`.          |
+
+Never enter a tight reconnect loop after `400`, `401`, `403`, or `429 too_many_streams`.
+Save the last processed event ID before reconnecting, and deduplicate by event `id` when using `lookBack=true`.
 
 <Note>
 
