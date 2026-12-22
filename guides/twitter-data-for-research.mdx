@@ -111,7 +111,7 @@ printf 'Checkout URL %s\n' "$CHECKOUT_URL"
 
 MAX_POLLS="${XQUIK_MAX_POLLS:-60}"
 for _ in $(seq 1 "$MAX_POLLS"); do
-  STATUS_JSON=$(curl -sS --fail-with-body --retry 3 --retry-all-errors \
+  STATUS_JSON=$(curl -sS --fail --retry 3 --retry-all-errors \
     "${BASE_URL}/guest-wallets/status" \
     -H "Authorization: Bearer ${GUEST_KEY}")
   USABLE=$(jq -r '.usable' <<<"$STATUS_JSON")
@@ -212,7 +212,7 @@ with open("pilot-tweets.jsonl", "w", encoding="utf-8") as out:
 ```bash cURL slim sample
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
 
-curl -sS --fail-with-body --retry 3 --retry-all-errors -G "${BASE_URL}/x/tweets/search" \
+curl -sS --fail --retry 3 --retry-all-errors -G "${BASE_URL}/x/tweets/search" \
   -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" \
   --data-urlencode "q=heatwave lang:en since:2026-07-01 until:2026-07-08" \
   --data-urlencode "queryType=Latest" \
@@ -304,22 +304,17 @@ JOB_ID=$(jq -r '.id // empty' <<<"$CREATED")
 MAX_POLLS="${XQUIK_MAX_POLLS:-60}"
 STATUS=""
 for _ in $(seq 1 "$MAX_POLLS"); do
-  POLL=$(curl -sS --fail-with-body --retry 3 --retry-all-errors \
+  POLL=$(curl -sS --fail --retry 3 --retry-all-errors \
     "${BASE_URL}/extractions/${JOB_ID}?wait=10&limit=1&outputMode=compact" \
     -H "x-api-key: ${XQUIK_API_KEY}")
   STATUS=$(jq -r '.job.status' <<<"$POLL")
   case "$STATUS" in
     completed)
-      rm -f "$KEY_FILE"
       break
       ;;
-    failed)
+    failed|canceled)
       rm -f "$KEY_FILE"
-      echo "Extraction ${JOB_ID} failed; skipping export" >&2
-      exit 1
-      ;;
-    canceled)
-      echo "Extraction ${JOB_ID} was canceled; skipping export" >&2
+      echo "Extraction ${JOB_ID} ended as ${STATUS}; skipping export" >&2
       exit 1
       ;;
   esac
@@ -327,10 +322,12 @@ for _ in $(seq 1 "$MAX_POLLS"); do
 done
 [ "$STATUS" = "completed" ] || { echo "Timed out polling extraction ${JOB_ID}" >&2; exit 1; }
 
-curl -sS --fail-with-body --retry 3 --retry-all-errors \
+curl -sS --fail --retry 3 --retry-all-errors \
   "${BASE_URL}/extractions/${JOB_ID}/export?format=csv&sinceDate=2026-07-01&untilDate=2026-07-07" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
-  -o "dataset-${JOB_ID}.csv"
+  -o "dataset-${JOB_ID}.csv.tmp" || exit 1
+mv "dataset-${JOB_ID}.csv.tmp" "dataset-${JOB_ID}.csv"
+rm -f "$KEY_FILE"
 ```
 
 ```python Python bulk export
@@ -412,26 +409,37 @@ for _ in range(max_polls):
     status_body = poll_res.json()
     job_status = status_body["job"]["status"]
     if job_status == "completed":
-        key_file.unlink(missing_ok=True)
         break
-    if job_status == "failed":
+    if job_status in ("failed", "canceled"):
         key_file.unlink(missing_ok=True)
-        raise RuntimeError(f"Extraction {job_id} failed; skipping export.")
-    if job_status == "canceled":
-        raise RuntimeError(f"Extraction {job_id} was canceled; skipping export.")
+        raise RuntimeError(f"Extraction {job_id} ended as {job_status}; skipping export.")
     time.sleep(max(0.05, (status_body.get("pollAfterMs") or 2000) / 1000))
 
 if job_status != "completed":
     raise RuntimeError(f"Extraction {job_id} timed out before completion.")
 
-export = requests.get(
-    f"{base_url}/extractions/{job_id}/export",
-    headers=headers,
-    params={"format": "csv", "sinceDate": "2026-07-01", "untilDate": "2026-07-07"},
-    timeout=120,
-)
-export.raise_for_status()
-Path(f"dataset-{job_id}.csv").write_bytes(export.content)
+export = None
+for attempt in range(4):
+    res = requests.get(
+        f"{base_url}/extractions/{job_id}/export",
+        headers=headers,
+        params={"format": "csv", "sinceDate": "2026-07-01", "untilDate": "2026-07-07"},
+        timeout=120,
+    )
+    if res.status_code in (429, 502, 503) and attempt < 3:
+        retry_after = res.headers.get("Retry-After")
+        time.sleep(int(retry_after) if retry_after and retry_after.isdigit() else 2 ** attempt)
+        continue
+    res.raise_for_status()
+    export = res
+    break
+if export is None:
+    raise RuntimeError(f"Export failed for extraction {job_id}.")
+out_path = Path(f"dataset-{job_id}.csv")
+tmp_out = out_path.with_suffix(".csv.tmp")
+tmp_out.write_bytes(export.content)
+os.replace(tmp_out, out_path)
+key_file.unlink(missing_ok=True)
 print(json.dumps({"job_id": job_id, "bytes": len(export.content)}))
 ```
 

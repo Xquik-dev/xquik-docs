@@ -66,12 +66,19 @@ if [ -e "$KF" ]; then K=$(cat "$KF"); [ -n "$K" ] || exit 1; else
   K=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
   printf '%s\n' "$K" > "$KF.tmp" && chmod 600 "$KF.tmp" && mv "$KF.tmp" "$KF"
 fi
-R=$(curl -sS --fail-with-body -X POST "$BASE/x/users/44196397/remove-follower" -H "x-api-key: ${XQUIK_API_KEY:?}" -H "Idempotency-Key: $K" -H "Prefer: wait=30" -H "Content-Type: application/json" -d '{"account":"myxaccount"}')
+TB=$(mktemp); trap 'rm -f "$TB"' EXIT
+HC=$(curl -sS -o "$TB" -w '%{http_code}' -X POST "$BASE/x/users/44196397/remove-follower" -H "x-api-key: ${XQUIK_API_KEY:?}" -H "Idempotency-Key: $K" -H "Prefer: wait=30" -H "Content-Type: application/json" -d '{"account":"myxaccount"}')
+R=$(cat "$TB")
+if [ "$HC" -ge 400 ]; then
+  SF=$(jq -r 'if has("safeToRetry") then .safeToRetry else "" end' <<<"$R" 2>/dev/null || true)
+  [ "$HC" -lt 500 ] && { [ "$SF" = "true" ] || { [ "$HC" = "402" -o "$HC" = "403" ] && [ "$SF" != "false" ]; }; } && rm -f "$KF"
+  printf '%s\n' "$R" >&2; exit 1
+fi
 ID=$(jq -r '.id // empty' <<<"$R"); [ -n "$ID" ] || exit 1
 for _ in $(seq 1 "${XQUIK_MAX_POLLS:-30}"); do
   [ "$(jq -r '.terminal' <<<"$R")" = "true" ] && break
   sleep "$(( ($(jq -r '.pollAfterMs // 2000' <<<"$R") + 999) / 1000 ))"
-  R=$(curl -sS --fail-with-body --retry 3 --retry-all-errors "$BASE/x/write-actions/$ID" -H "x-api-key: $XQUIK_API_KEY")
+  R=$(curl -sS --fail --retry 3 --retry-all-errors "$BASE/x/write-actions/$ID" -H "x-api-key: $XQUIK_API_KEY")
 done
 [ "$(jq -r '.terminal' <<<"$R")" = "true" ] || exit 1
 ST=$(jq -r '.status' <<<"$R"); SF=$(jq -r '.safeToRetry' <<<"$R")
@@ -109,7 +116,17 @@ const response = await fetch(`${base}/x/users/44196397/remove-follower`, {
   signal: AbortSignal.timeout(45_000),
 });
 const removalReceipt = await response.json();
-if (!response.ok) throw new Error(`${response.status} ${removalReceipt.error}`);
+if (!response.ok && response.status !== 202) {
+  if (
+    response.status < 500 &&
+    (removalReceipt.safeToRetry === true ||
+      ((response.status === 402 || response.status === 403) &&
+        removalReceipt.safeToRetry !== false))
+  ) {
+    await unlink(kf).catch(() => undefined);
+  }
+  throw new Error(`${response.status} ${removalReceipt.error}`);
+}
 let cur = removalReceipt;
 for (let i = 0; !cur.terminal && i < Number(process.env.XQUIK_MAX_POLLS ?? "30"); i += 1) {
   await new Promise((r) => setTimeout(r, cur.pollAfterMs ?? 2000));
@@ -148,8 +165,10 @@ else:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.write(fd, f"{idem}\n".encode()); os.close(fd); os.chmod(tmp, 0o600); os.replace(tmp, kf)
 response = requests.post(f"{base}/x/users/44196397/remove-follower", headers={"x-api-key": api_key, "Idempotency-Key": idem, "Prefer": "wait=30"}, json={"account": "myxaccount"}, timeout=45)
-response.raise_for_status()
 removal_receipt = response.json()
+if response.status_code >= 400:
+    if response.status_code < 500 and (removal_receipt.get("safeToRetry") is True or (response.status_code in (402, 403) and removal_receipt.get("safeToRetry") is not False)): kf.unlink(missing_ok=True)
+    response.raise_for_status()
 for _ in range(int(os.environ.get("XQUIK_MAX_POLLS", "30"))):
     if removal_receipt.get("terminal"): break
     time.sleep(max(0.05, (removal_receipt.get("pollAfterMs") or 2000) / 1000))
@@ -201,9 +220,14 @@ func main() {
   req, _ := http.NewRequest("POST", base+"/x/users/44196397/remove-follower", bytes.NewReader([]byte(`{"account":"myxaccount"}`)))
   req.Header.Set("x-api-key", apiKey); req.Header.Set("Idempotency-Key", keyFor(kf)); req.Header.Set("Prefer", "wait=30"); req.Header.Set("Content-Type", "application/json")
   resp, err := c.Do(req); if err != nil { log.Fatal(err) }
-  defer resp.Body.Close(); if resp.StatusCode >= 400 { log.Fatalf("HTTP %d", resp.StatusCode) }
+  defer resp.Body.Close()
   var removalReceipt map[string]interface{}
-  if err := json.NewDecoder(resp.Body).Decode(&removalReceipt); err != nil { log.Fatal(err) }
+  _ = json.NewDecoder(resp.Body).Decode(&removalReceipt)
+  if resp.StatusCode >= 400 {
+    safe, hasSafe := removalReceipt["safeToRetry"].(bool)
+    if resp.StatusCode < 500 && ((hasSafe && safe) || ((resp.StatusCode == 402 || resp.StatusCode == 403) && (!hasSafe || safe))) { _ = os.Remove(kf) }
+    log.Fatalf("HTTP %d", resp.StatusCode)
+  }
   id, _ := removalReceipt["id"].(string)
   for i := 0; i < 30; i++ {
     if t, _ := removalReceipt["terminal"].(bool); t { break }
