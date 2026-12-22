@@ -27,16 +27,11 @@ You need no X account for public tweet reads, searches, timelines, extractions, 
 Connected X accounts serve only posting and write actions.
 
 Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result.
-Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits that never expire, at USD 0.00015 per result.
-Starter costs USD 20 per month for 140,000 credits (USD 0.000143 per result).
-Pro costs USD 99 per month for 770,000 credits (USD 0.000129 per result).
-Business costs USD 199 per month for 1,670,000 credits (USD 0.000119 per result).
-Unused subscription credits carry over between billing periods.
-Active 1-second monitors cost 30 credits per active monitor-hour, or 720 credits per day (USD 0.108 PAYG).
-AI post analysis costs 2 credits per analyzed post, and X Articles cost 5 credits per article.
-Standard writes cost 10 credits, and text-only tweets cost 30 credits plus 2 credits per started MB of media.
-Compose drafts cost 1 credit when verified drafts return and 0 credits when none return.
-Failed calls, invalid inputs, empty filtered searches, cost estimates, polling, exports, webhooks, and SSE streams cost 0 credits.
+Pay-as-you-go top-ups start at USD 10 for 66,666 never-expiring credits at USD 0.00015 per result, and Business lowers that to USD 0.000119.
+Active 1-second monitors cost 30 credits per active monitor-hour, or 720 credits per day.
+AI post analysis costs 2 credits per post, X Articles cost 5 credits, standard writes cost 10 credits, and tweets cost 30 credits plus 2 credits per started MB of media.
+Compose costs 1 credit when verified drafts return and 0 credits when none return.
+Failed calls, invalid inputs, empty filtered searches, estimates, polling, exports, webhooks, and SSE streams cost 0 credits.
 Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
 Create an API key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 
@@ -668,28 +663,25 @@ export interface StreamOptions {
   initialBackoffMs?: number;
 }
 
-function isAbortError(error: unknown, signal?: AbortSignal): boolean {
-  return (
-    Boolean(signal?.aborted) ||
-    (error instanceof DOMException && error.name === "AbortError") ||
-    (error instanceof Error && error.name === "AbortError")
-  );
-}
+const isAbortError = (err: unknown, s?: AbortSignal) =>
+  Boolean(s?.aborted) ||
+  (err instanceof Error && err.name === "AbortError") ||
+  (err instanceof DOMException && err.name === "AbortError");
 
-async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return;
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
+const sleepWithAbort = (ms: number, s?: AbortSignal) =>
+  s?.aborted
+    ? Promise.resolve()
+    : new Promise<void>((resolve) => {
+        const t = setTimeout(() => {
+          s?.removeEventListener("abort", done);
+          resolve();
+        }, ms);
+        const done = () => {
+          clearTimeout(t);
+          resolve();
+        };
+        s?.addEventListener("abort", done, { once: true });
+      });
 
 export async function consumeMonitorStream(
   onEvent: (event: StreamEventRecord) => void,
@@ -698,96 +690,72 @@ export async function consumeMonitorStream(
   options: StreamOptions = {},
 ): Promise<string> {
   const { signal, maxReconnects = 5, initialBackoffMs = 1000 } = options;
-  let lastEventId = initialLastEventId;
+  let lastEventId = initialLastEventId,
+    processed = 0,
+    reconnects = 0,
+    backoffMs = initialBackoffMs;
   const seenIds = new Set<string>();
-  let processed = 0;
-  let reconnects = 0;
-  let backoffMs = initialBackoffMs;
-  const params = new URLSearchParams({ include: "post_metrics", lookBack: "true" });
+  const pauseRetry = async (delay = backoffMs) => {
+    reconnects += 1;
+    await sleepWithAbort(delay, signal);
+    backoffMs = Math.min(backoffMs * 2, 30_000);
+  };
 
   while (processed < maxEvents && !signal?.aborted) {
     const headers: Record<string, string> = {
       "x-api-key": getApiKey(),
       Accept: "text/event-stream",
     };
-    if (lastEventId) {
-      headers["Last-Event-ID"] = lastEventId;
-    }
+    if (lastEventId) headers["Last-Event-ID"] = lastEventId;
 
-    let response: Response;
+    let res: Response;
     try {
-      response = await fetch(`${getBaseUrl()}/events/stream?${params.toString()}`, {
+      res = await fetch(`${getBaseUrl()}/events/stream?include=post_metrics&lookBack=true`, {
         headers,
         signal,
       });
-    } catch (error) {
-      if (isAbortError(error, signal)) {
-        break;
-      }
-      if (reconnects >= maxReconnects) {
-        throw error;
-      }
-      reconnects += 1;
-      await sleepWithAbort(backoffMs, signal);
-      backoffMs = Math.min(backoffMs * 2, 30_000);
+    } catch (err) {
+      if (isAbortError(err, signal)) break;
+      if (reconnects >= maxReconnects) throw err;
+      await pauseRetry();
       continue;
     }
 
-    if (!response.ok || !response.body) {
-      if (response.status === 429 || response.status === 502 || response.status === 503) {
-        if (reconnects >= maxReconnects) {
-          throw new Error(`Stream refused with HTTP ${response.status}.`);
-        }
-        const retryAfter = Number(response.headers.get("Retry-After") ?? "0");
-        const waitMs =
-          Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoffMs;
-        reconnects += 1;
-        await sleepWithAbort(waitMs, signal);
-        backoffMs = Math.min(backoffMs * 2, 30_000);
+    if (!res.ok || !res.body) {
+      if ([429, 502, 503].includes(res.status) && reconnects < maxReconnects) {
+        const retry = Number(res.headers.get("Retry-After") ?? "0");
+        await pauseRetry(Number.isFinite(retry) && retry > 0 ? retry * 1000 : backoffMs);
         continue;
       }
-      throw new Error(`Stream refused with HTTP ${response.status}.`);
+      throw new Error(`Stream refused with HTTP ${res.status}.`);
     }
 
     backoffMs = initialBackoffMs;
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
+    const reader = res.body.getReader(),
+      decoder = new TextDecoder();
     let buffer = "";
-
     try {
       while (processed < maxEvents && !signal?.aborted) {
         const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
+        if (done) break;
         buffer += decoder.decode(value, { stream: true }).replaceAll("\r\n", "\n");
         const frames = buffer.split("\n\n");
         buffer = frames.pop() ?? "";
-
         for (const frame of frames) {
           let frameId = "";
           const dataLines: string[] = [];
           for (const line of frame.split("\n")) {
-            if (!line || line.startsWith(":")) {
-              continue;
-            }
-            const sep = line.indexOf(":");
-            if (sep === -1) {
-              continue;
-            }
-            const field = line.slice(0, sep);
-            const val = line.slice(sep + 1).replace(/^ /, "");
-            if (field === "id") frameId = val;
-            else if (field === "data") dataLines.push(val);
+            const sep = !line || line.startsWith(":") ? -1 : line.indexOf(":");
+            if (sep === -1) continue;
+            const k = line.slice(0, sep),
+              v = line.slice(sep + 1).replace(/^ /, "");
+            if (k === "id") frameId = v;
+            else if (k === "data") dataLines.push(v);
           }
-          if (dataLines.length === 0) {
-            continue;
-          }
+          if (!dataLines.length) continue;
           const parsed = JSON.parse(dataLines.join("\n")) as StreamEventRecord;
           const eventId = frameId || parsed.id;
-          if (eventId && seenIds.has(eventId)) {
-            continue;
-          }
+          if (eventId && seenIds.has(eventId)) continue;
           if (eventId) {
             seenIds.add(eventId);
             lastEventId = eventId;
@@ -800,40 +768,22 @@ export async function consumeMonitorStream(
           }
         }
       }
-    } catch (error) {
-      if (isAbortError(error, signal)) {
-        break;
-      }
-      if (reconnects >= maxReconnects) {
-        throw error;
-      }
-      reconnects += 1;
-      await sleepWithAbort(backoffMs, signal);
-      backoffMs = Math.min(backoffMs * 2, 30_000);
-      continue;
+    } catch (err) {
+      if (isAbortError(err, signal)) break;
+      if (reconnects >= maxReconnects) throw err;
     }
-
-    if (processed >= maxEvents || signal?.aborted) {
-      break;
-    }
-    if (reconnects >= maxReconnects) {
-      break;
-    }
-    reconnects += 1;
-    await sleepWithAbort(backoffMs, signal);
-    backoffMs = Math.min(backoffMs * 2, 30_000);
+    if (processed >= maxEvents || signal?.aborted || reconnects >= maxReconnects) break;
+    await pauseRetry();
   }
-
   return lastEventId;
 }
 
 if (import.meta.main) {
   const initialId = (Deno.env.get("XQUIK_LAST_EVENT_ID") ?? "").trim();
-  const maxEventsRaw = Number(Deno.env.get("XQUIK_MAX_EVENTS") ?? "0");
-  const maxEvents =
-    Number.isFinite(maxEventsRaw) && maxEventsRaw > 0 ? maxEventsRaw : Number.POSITIVE_INFINITY;
+  const maxRaw = Number(Deno.env.get("XQUIK_MAX_EVENTS") ?? "0");
+  const maxEvents = Number.isFinite(maxRaw) && maxRaw > 0 ? maxRaw : Number.POSITIVE_INFINITY;
   const lastId = await consumeMonitorStream(
-    (event) => console.log(JSON.stringify(event)),
+    (ev) => console.log(JSON.stringify(ev)),
     initialId,
     maxEvents,
   );
