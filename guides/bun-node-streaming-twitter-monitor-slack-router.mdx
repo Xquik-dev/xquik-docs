@@ -150,18 +150,38 @@ import { dirname } from "node:path";
 interface CheckpointSnapshot {
   lastEventId: string | null;
   seenIds: string[];
+  deliveredChannels: string[];
 }
 
 const MAX_SEEN_IDS = 5_000;
+const MAX_DELIVERED_CHANNELS = 20_000;
 
 export class CheckpointStore {
   private readonly filePath: string;
   private lastEventId: string | null = null;
   private readonly seenOrder: string[] = [];
   private readonly seenSet = new Set<string>();
+  private readonly deliveredOrder: string[] = [];
+  private readonly deliveredSet = new Set<string>();
 
   constructor(filePath: string) {
     this.filePath = filePath;
+  }
+
+  private deliveryKey(eventId: string, channelName: string): string {
+    return `${eventId}::${channelName}`;
+  }
+
+  private async persist(): Promise<void> {
+    await mkdir(dirname(this.filePath), { recursive: true });
+    const tempPath = `${this.filePath}.tmp`;
+    const body: CheckpointSnapshot = {
+      lastEventId: this.lastEventId,
+      seenIds: this.seenOrder,
+      deliveredChannels: this.deliveredOrder,
+    };
+    await writeFile(tempPath, `${JSON.stringify(body)}\n`, "utf8");
+    await rename(tempPath, this.filePath);
   }
 
   async load(): Promise<void> {
@@ -173,6 +193,12 @@ export class CheckpointStore {
         if (typeof id === "string" && id.length > 0 && !this.seenSet.has(id)) {
           this.seenSet.add(id);
           this.seenOrder.push(id);
+        }
+      }
+      for (const key of parsed.deliveredChannels ?? []) {
+        if (typeof key === "string" && key.length > 0 && !this.deliveredSet.has(key)) {
+          this.deliveredSet.add(key);
+          this.deliveredOrder.push(key);
         }
       }
     } catch (error) {
@@ -189,6 +215,23 @@ export class CheckpointStore {
     return this.seenSet.has(eventId);
   }
 
+  hasDeliveredToChannel(eventId: string, channelName: string): boolean {
+    return this.deliveredSet.has(this.deliveryKey(eventId, channelName));
+  }
+
+  async recordChannelDelivered(eventId: string, channelName: string): Promise<void> {
+    const key = this.deliveryKey(eventId, channelName);
+    if (!this.deliveredSet.has(key)) {
+      this.deliveredSet.add(key);
+      this.deliveredOrder.push(key);
+      while (this.deliveredOrder.length > MAX_DELIVERED_CHANNELS) {
+        const evicted = this.deliveredOrder.shift();
+        if (evicted !== undefined) this.deliveredSet.delete(evicted);
+      }
+    }
+    await this.persist();
+  }
+
   async recordProcessed(eventId: string): Promise<void> {
     this.lastEventId = eventId;
     if (!this.seenSet.has(eventId)) {
@@ -199,14 +242,7 @@ export class CheckpointStore {
         if (evicted !== undefined) this.seenSet.delete(evicted);
       }
     }
-    await mkdir(dirname(this.filePath), { recursive: true });
-    const tempPath = `${this.filePath}.tmp`;
-    const body: CheckpointSnapshot = {
-      lastEventId: this.lastEventId,
-      seenIds: this.seenOrder,
-    };
-    await writeFile(tempPath, `${JSON.stringify(body)}\n`, "utf8");
-    await rename(tempPath, this.filePath);
+    await this.persist();
   }
 }
 ```
@@ -330,6 +366,27 @@ export function buildSlackBlockKitPayload(event: MonitorEventEnvelope): Record<s
   };
 }
 
+export class SlackDeliveryError extends Error {
+  readonly status: number;
+  readonly permanent: boolean;
+
+  constructor(status: number, body: string) {
+    super(`Slack webhook HTTP ${String(status)} ${body}`);
+    this.name = "SlackDeliveryError";
+    this.status = status;
+    this.permanent = status >= 400 && status < 500 && status !== 408 && status !== 429;
+  }
+}
+
+export interface ChannelDeliveryStore {
+  hasDeliveredToChannel(eventId: string, channelName: string): boolean;
+  recordChannelDelivered(eventId: string, channelName: string): Promise<void>;
+}
+
+export interface DeliveryLogger {
+  error(message: string): void;
+}
+
 export async function postToSlackWebhook(
   webhookUrl: string,
   payload: Record<string, unknown>,
@@ -344,7 +401,7 @@ export async function postToSlackWebhook(
 
     if (response.ok) return;
 
-    if (response.status === 429 || response.status >= 500) {
+    if (response.status === 408 || response.status === 429 || response.status >= 500) {
       const retryAfterSeconds = Number(response.headers.get("retry-after") ?? "2");
       const delayMs = Math.max(
         1_000,
@@ -357,13 +414,54 @@ export async function postToSlackWebhook(
     }
 
     const body = await response.text();
-    throw new Error(`Slack webhook HTTP ${String(response.status)} ${body}`);
+    throw new SlackDeliveryError(response.status, body);
+  }
+}
+
+export async function deliverEventToSlackChannels(
+  event: MonitorEventEnvelope,
+  eventId: string,
+  rules: readonly SlackRouteRule[],
+  store: ChannelDeliveryStore,
+  logger: DeliveryLogger = console,
+): Promise<void> {
+  const matchedRules = matchSlackRoutes(event, rules);
+  if (matchedRules.length === 0) return;
+
+  const payload = buildSlackBlockKitPayload(event);
+  let transientError: unknown = null;
+
+  for (const rule of matchedRules) {
+    if (store.hasDeliveredToChannel(eventId, rule.name)) {
+      continue;
+    }
+    try {
+      await postToSlackWebhook(rule.webhookUrl, payload);
+      await store.recordChannelDelivered(eventId, rule.name);
+    } catch (error) {
+      if (error instanceof SlackDeliveryError && error.permanent) {
+        logger.error(
+          `Permanent Slack failure for channel "${rule.name}" on event ${eventId}: ${error.message}`,
+        );
+        await store.recordChannelDelivered(eventId, rule.name);
+        continue;
+      }
+      logger.error(
+        `Transient Slack failure for channel "${rule.name}" on event ${eventId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      transientError ??= error;
+    }
+  }
+
+  if (transientError !== null) {
+    throw transientError;
   }
 }
 ```
 
-Matching rules fan out one event to multiple channels when needed.
-If a Slack webhook answers `429`, the sender waits for Slack's `Retry-After` seconds before retrying.
+Matching rules isolate delivery per channel and record each completed channel before advancing the event checkpoint.
+Permanent Slack `4xx` errors such as `410 channel_is_archived` are logged and marked final.
+One archived channel never blocks healthy channels or repeats alerts.
 
 </section>
 
@@ -379,10 +477,9 @@ Both share the same `CheckpointStore` and `SlackRouteRule` table and run identic
 ```ts src/stream-router-fetch.ts
 import { CheckpointStore } from "./checkpoint-store.ts";
 import {
-  buildSlackBlockKitPayload,
+  deliverEventToSlackChannels,
   isNoiseFollowEvent,
-  matchSlackRoutes,
-  postToSlackWebhook,
+  type DeliveryLogger,
   type MonitorEventEnvelope,
   type SlackRouteRule,
 } from "./slack-router.ts";
@@ -414,6 +511,7 @@ export interface StreamRouterConfig {
   rules: readonly SlackRouteRule[];
   store: CheckpointStore;
   signal?: AbortSignal;
+  logger?: DeliveryLogger;
   onPostMetrics?: (snapshot: Record<string, unknown>) => void;
 }
 
@@ -498,11 +596,13 @@ export async function consumeStreamOnce(config: StreamRouterConfig): Promise<num
       if (!eventId || config.store.hasProcessed(eventId)) continue;
 
       if (!isNoiseFollowEvent(event)) {
-        const matchedRules = matchSlackRoutes(event, config.rules);
-        const payload = buildSlackBlockKitPayload(event);
-        for (const rule of matchedRules) {
-          await postToSlackWebhook(rule.webhookUrl, payload);
-        }
+        await deliverEventToSlackChannels(
+          event,
+          eventId,
+          config.rules,
+          config.store,
+          config.logger ?? console,
+        );
       }
 
       await config.store.recordProcessed(eventId);
@@ -514,6 +614,7 @@ export async function consumeStreamOnce(config: StreamRouterConfig): Promise<num
 
 export async function runReconnectingStreamRouter(config: StreamRouterConfig): Promise<void> {
   await config.store.load();
+  const logger = config.logger ?? console;
 
   while (!config.signal?.aborted) {
     let delayMs = 3_000;
@@ -523,6 +624,9 @@ export async function runReconnectingStreamRouter(config: StreamRouterConfig): P
       if (error instanceof FatalStreamError || config.signal?.aborted) {
         throw error;
       }
+      logger.error(
+        `Stream router error, reconnecting: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
     if (config.signal?.aborted) break;
     const jitterMs = Math.floor(Math.random() * 1_000);
@@ -535,10 +639,9 @@ export async function runReconnectingStreamRouter(config: StreamRouterConfig): P
 import XTwitterScraper from "x-twitter-scraper";
 import { CheckpointStore } from "./checkpoint-store.ts";
 import {
-  buildSlackBlockKitPayload,
+  deliverEventToSlackChannels,
   isNoiseFollowEvent,
-  matchSlackRoutes,
-  postToSlackWebhook,
+  type DeliveryLogger,
   type MonitorEventEnvelope,
   type SlackRouteRule,
 } from "./slack-router.ts";
@@ -549,8 +652,10 @@ export async function runSdkStreamRouter(options: {
   rules: readonly SlackRouteRule[];
   store: CheckpointStore;
   signal?: AbortSignal;
+  logger?: DeliveryLogger;
 }): Promise<void> {
   await options.store.load();
+  const logger = options.logger ?? console;
   const client = new XTwitterScraper({
     apiKey: options.apiKey,
     ...(options.baseURL ? { baseURL: options.baseURL } : {}),
@@ -573,10 +678,7 @@ export async function runSdkStreamRouter(options: {
         if (options.store.hasProcessed(event.id)) continue;
 
         if (!isNoiseFollowEvent(event)) {
-          const payload = buildSlackBlockKitPayload(event);
-          for (const rule of matchSlackRoutes(event, options.rules)) {
-            await postToSlackWebhook(rule.webhookUrl, payload);
-          }
+          await deliverEventToSlackChannels(event, event.id, options.rules, options.store, logger);
         }
 
         await options.store.recordProcessed(event.id);
@@ -592,6 +694,9 @@ export async function runSdkStreamRouter(options: {
       ) {
         throw error;
       }
+      logger.error(
+        `SDK stream router error, reconnecting: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
     if (options.signal?.aborted) break;
     await new Promise((resolve) => setTimeout(resolve, 3_000 + Math.floor(Math.random() * 1_000)));

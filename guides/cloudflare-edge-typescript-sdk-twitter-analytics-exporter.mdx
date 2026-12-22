@@ -299,11 +299,13 @@ Reading 24 hourly buckets from `client.monitors.posts.retrieveMetrics` adds 0 cr
 ## Step 3. Stream bulk extraction exports to object storage
 
 Large post or follower archives should never block one Cloudflare Worker request.
-Start the job once per UTC day after checking `estimateCost` and store `job.id` in KV.
-Finish the export on the next hourly tick and record the UTC date so the bulk job runs once daily.
-That caps bulk extraction at 1,000 credits, or USD 0.15 PAYG per day.
+Check `estimateCost` once per UTC day and save a UUID v4 `Idempotency-Key` in KV before calling `POST /api/v1/extractions`.
+Store `job.id` in KV, then finish the export on the next hourly tick and record the UTC date.
+Clear the KV idempotency key after the export finishes or when the job ends `failed` or `canceled`.
+That caps bulk extraction at 1,000 credits, or USD 0.15 PAYG per day, even after a lost response.
 Xquik streams exports without a `Content-Length` header, and R2 rejects unknown-length streams in `put()`.
-Buffer exports under 5 MiB into a known-length `Uint8Array`, and upload larger exports with R2 multipart parts.
+Buffer exports under 5 MiB into a known-length `Uint8Array`.
+Split larger exports into exact 5 MiB R2 multipart parts.
 
 ```ts src/extraction-r2-pipeline.ts
 import XTwitterScraper from "x-twitter-scraper";
@@ -345,13 +347,38 @@ function concatChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8A
   return merged;
 }
 
+function takeExactBytes(chunks: Uint8Array[], targetBytes: number): Uint8Array {
+  const part = new Uint8Array(targetBytes);
+  let offset = 0;
+  while (offset < targetBytes) {
+    const head = chunks[0];
+    if (!head) {
+      throw new Error("Insufficient buffered bytes for R2 multipart part");
+    }
+    const needed = targetBytes - offset;
+    if (head.byteLength <= needed) {
+      part.set(head, offset);
+      offset += head.byteLength;
+      chunks.shift();
+    } else {
+      part.set(head.subarray(0, needed), offset);
+      chunks[0] = head.subarray(needed);
+      offset += needed;
+    }
+  }
+  return part;
+}
+
 export async function uploadUnknownLengthStreamToR2(
   bucket: R2WritableBucket,
   key: string,
   stream: ReadableStream<Uint8Array>,
   contentType: string,
-  minPartBytes: number = R2_MIN_PART_BYTES,
+  partBytes: number = R2_MIN_PART_BYTES,
 ): Promise<{ mode: "single" | "multipart"; bytesUploaded: number }> {
+  if (!Number.isInteger(partBytes) || partBytes <= 0) {
+    throw new RangeError("partBytes must be a positive integer");
+  }
   const reader = stream.getReader();
   const pending: Uint8Array[] = [];
   let pendingBytes = 0;
@@ -370,16 +397,15 @@ export async function uploadUnknownLengthStreamToR2(
       pendingBytes += value.byteLength;
       totalBytes += value.byteLength;
 
-      if (pendingBytes >= minPartBytes) {
+      while (pendingBytes >= partBytes) {
         if (!upload) {
           upload = await bucket.createMultipartUpload(key, {
             httpMetadata: { contentType },
           });
         }
-        const partBytes = concatChunks(pending, pendingBytes);
-        pending.length = 0;
-        pendingBytes = 0;
-        uploadedParts.push(await upload.uploadPart(partNumber, partBytes));
+        const fixedPart = takeExactBytes(pending, partBytes);
+        pendingBytes -= partBytes;
+        uploadedParts.push(await upload.uploadPart(partNumber, fixedPart));
         partNumber += 1;
       }
     }
@@ -418,6 +444,7 @@ export async function advanceBulkExportJob(
 ): Promise<{ state: string; jobId?: string; objectKey?: string; uploadMode?: string }> {
   const utcDay = new Date().toISOString().slice(0, 10);
   const doneKey = `${checkpointKey}:done`;
+  const idemKey = `${checkpointKey}:idempotency`;
   const savedRaw = await kv.get(checkpointKey);
 
   if (!savedRaw) {
@@ -425,22 +452,44 @@ export async function advanceBulkExportJob(
       return { state: "already_exported_today" };
     }
 
-    const estimate = await client.extractions.estimateCost({
-      toolType: "post_extractor",
-      targetUsername,
-      resultsLimit,
-    });
-    if (!estimate.allowed) {
-      throw new Error(
-        `Insufficient credits for extraction (${estimate.creditsRequired} required, ${estimate.creditsAvailable} available)`,
-      );
+    let idempotencyKey = (await kv.get(idemKey))?.trim() ?? "";
+    if (!idempotencyKey) {
+      const estimate = await client.extractions.estimateCost({
+        toolType: "post_extractor",
+        targetUsername,
+        resultsLimit,
+      });
+      if (!estimate.allowed) {
+        throw new Error(
+          `Insufficient credits for extraction (${estimate.creditsRequired} required, ${estimate.creditsAvailable} available)`,
+        );
+      }
+      idempotencyKey = crypto.randomUUID();
+      await kv.put(idemKey, idempotencyKey);
     }
 
-    const job = await client.extractions.run({
-      toolType: "post_extractor",
-      targetUsername,
-      resultsLimit,
-    });
+    let job: Awaited<ReturnType<XTwitterScraper["extractions"]["run"]>>;
+    try {
+      job = await client.extractions.run({
+        toolType: "post_extractor",
+        targetUsername,
+        resultsLimit,
+        "Idempotency-Key": idempotencyKey,
+      });
+    } catch (error) {
+      if (
+        error instanceof XTwitterScraper.APIError &&
+        error.status !== undefined &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        error.status !== 409 &&
+        error.status !== 424 &&
+        error.status !== 429
+      ) {
+        await kv.delete(idemKey);
+      }
+      throw error;
+    }
     if (!("id" in job)) {
       throw new Error("Expected accepted extraction job receipt");
     }
@@ -470,6 +519,7 @@ export async function advanceBulkExportJob(
 
   if (status === "failed" || status === "canceled") {
     await kv.delete(checkpointKey);
+    await kv.delete(idemKey);
     throw new Error(`Extraction ${pending.jobId} ended with status ${status}`);
   }
 
@@ -489,6 +539,7 @@ export async function advanceBulkExportJob(
   );
   await kv.put(doneKey, pending.utcDay);
   await kv.delete(checkpointKey);
+  await kv.delete(idemKey);
 
   return {
     state: "exported",
@@ -499,7 +550,7 @@ export async function advanceBulkExportJob(
 }
 ```
 
-Small exports finish in one known-length `bucket.put()` write, while exports reaching 5 MiB flush cleanly through R2 multipart parts with automatic `abort()` on errors.
+Small exports finish in one known-length `bucket.put()` write, while larger exports upload exact 5 MiB non-final R2 multipart parts with automatic `abort()` on errors.
 
 </section>
 
