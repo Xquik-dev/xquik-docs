@@ -171,6 +171,7 @@ const HEADING_NAMES: readonly string[] = [
   "Brand24",
   "Brandwatch",
   "Bright Data",
+  "Browser Use",
   "Buffer",
   "Circleboom",
   "Claude",
