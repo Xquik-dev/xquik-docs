@@ -37,7 +37,7 @@ An accountless [guest wallet](/guides/guest-wallets) works too.
 
 <Note>
 
-**No X account needed.** Public reads run on Xquik's own infrastructure and need only an API key. Connected X accounts serve only posting and write actions. Full account keys, guest `paid_reads` tokens, and Remote MCP at `https://xquik.com/mcp` all work.
+**No X account needed.** Public retweeter reads run on Xquik's own infrastructure with an API key, OAuth token, or prepaid guest wallet. Write actions and account-scoped routes need a connected X account. Full account keys, guest `paid_reads` tokens, and Remote MCP at `https://xquik.com/mcp` all work.
 
 </Note>
 
@@ -104,16 +104,16 @@ set -euo pipefail
 
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
-TWEET_ID="2102882545427714266"
+TWEET_ID="${XQUIK_TWEET_ID:-2102882545427714266}"
 
-PAGE1="$(curl -fsS "${BASE_URL}/api/v1/x/tweets/${TWEET_ID}/retweeters?pageSize=200" \
+PAGE1="$(curl --fail-with-body -sS "${BASE_URL}/api/v1/x/tweets/${TWEET_ID}/retweeters?pageSize=200" \
   -H "x-api-key: ${API_KEY}")"
 printf '%s' "$PAGE1" | jq '{count: (.users | length), has_next_page, next_cursor}'
 
 HAS_NEXT="$(printf '%s' "$PAGE1" | jq -r '.has_next_page')"
 CURSOR="$(printf '%s' "$PAGE1" | jq -r '.next_cursor // empty')"
 if [ "$HAS_NEXT" = "true" ] && [ -n "$CURSOR" ]; then
-  curl -fsSG "${BASE_URL}/api/v1/x/tweets/${TWEET_ID}/retweeters" \
+  curl --fail-with-body -sSG "${BASE_URL}/api/v1/x/tweets/${TWEET_ID}/retweeters" \
     --data-urlencode "cursor=${CURSOR}" \
     --data-urlencode "pageSize=200" \
     -H "x-api-key: ${API_KEY}" | jq '{count: (.users | length), has_next_page}'
@@ -139,7 +139,41 @@ interface RetweetersPage {
 
 const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
 const apiKey = process.env.XQUIK_API_KEY ?? "xq_YOUR_KEY_HERE";
-const tweetId = "2102882545427714266";
+const tweetId = process.env.XQUIK_TWEET_ID ?? "2102882545427714266";
+const retryDelayOverrideMs = process.env.XQUIK_RETRY_DELAY_MS;
+
+async function getJsonWithRetry<T>(url: string, maxAttempts = 4): Promise<T> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const response = await fetch(url, {
+      headers: { "x-api-key": apiKey },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if ((response.status === 429 || response.status === 503) && attempt < maxAttempts) {
+      const retryAfter = Number.parseInt(response.headers.get("retry-after") ?? "1", 10);
+      const waitMs =
+        retryDelayOverrideMs !== undefined
+          ? Number(retryDelayOverrideMs)
+          : Math.min(Math.max(Number.isFinite(retryAfter) ? retryAfter : 1, 1) * 1000, 15_000);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
+    }
+    const body = (await response.json()) as T & { error?: string; message?: string };
+    if (!response.ok) {
+      throw new Error(
+        `HTTP ${String(response.status)} ${body.error ?? "unknown"} ${body.message ?? ""}`.trim(),
+      );
+    }
+    return body;
+  }
+  throw new Error(`GET ${url} exceeded retry budget`);
+}
+
+const credits = await getJsonWithRetry<{ balance?: string }>(`${baseUrl}/api/v1/credits`);
+const startingBalance = BigInt(credits.balance ?? "0");
+if (startingBalance < 1n) {
+  throw new Error("Insufficient credits to read retweeters");
+}
+
 const seenIds = new Set<string>();
 const seenCursors = new Set<string>();
 let cursor = "";
@@ -151,16 +185,9 @@ for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
   });
   if (cursor !== "") params.set("cursor", cursor);
 
-  const response = await fetch(
+  const page = await getJsonWithRetry<RetweetersPage>(
     `${baseUrl}/api/v1/x/tweets/${encodeURIComponent(tweetId)}/retweeters?${params}`,
-    { headers: { "x-api-key": apiKey } },
   );
-  const page = (await response.json()) as RetweetersPage & { error?: string; message?: string };
-  if (!response.ok) {
-    throw new Error(
-      `HTTP ${String(response.status)} ${page.error ?? "unknown"} ${page.message ?? ""}`.trim(),
-    );
-  }
 
   for (const user of page.users) {
     if (seenIds.has(user.id)) continue;
@@ -187,8 +214,32 @@ for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
 ```javascript Node.js
 const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
 const apiKey = process.env.XQUIK_API_KEY ?? "xq_YOUR_KEY_HERE";
-const tweetId = "2102882545427714266";
+const tweetId = process.env.XQUIK_TWEET_ID ?? "2102882545427714266";
+const seenIds = new Set();
+const seenCursors = new Set();
 let cursor = "";
+
+async function fetchRetweetersPage(params) {
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    const response = await fetch(
+      `${baseUrl}/api/v1/x/tweets/${encodeURIComponent(tweetId)}/retweeters?${params}`,
+      { headers: { "x-api-key": apiKey }, signal: AbortSignal.timeout(30_000) },
+    );
+    if ((response.status === 429 || response.status === 503) && attempt < 4) {
+      const retryAfter = Number.parseInt(response.headers.get("retry-after") ?? "1", 10);
+      const waitMs = Number(
+        process.env.XQUIK_RETRY_DELAY_MS ?? String(Math.max(retryAfter, 1) * 1000),
+      );
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
+    }
+    const page = await response.json();
+    if (!response.ok)
+      throw new Error(`HTTP ${response.status} ${page.error ?? ""}: ${page.message ?? ""}`);
+    return page;
+  }
+  throw new Error("Retweeters request exceeded retry budget");
+}
 
 for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
   const params = new URLSearchParams({
@@ -197,14 +248,11 @@ for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
   });
   if (cursor) params.set("cursor", cursor);
 
-  const response = await fetch(
-    `${baseUrl}/api/v1/x/tweets/${encodeURIComponent(tweetId)}/retweeters?${params}`,
-    { headers: { "x-api-key": apiKey } },
-  );
-  const page = await response.json();
-  if (!response.ok) throw new Error(JSON.stringify(page));
+  const page = await fetchRetweetersPage(params);
 
   for (const user of page.users) {
+    if (seenIds.has(user.id)) continue;
+    seenIds.add(user.id);
     const row = {
       source_tweet_id: tweetId,
       retweeter_id: user.id,
@@ -217,7 +265,8 @@ for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
     process.stdout.write(`${JSON.stringify(row)}\n`);
   }
 
-  if (!page.has_next_page || !page.next_cursor) break;
+  if (!page.has_next_page || !page.next_cursor || seenCursors.has(page.next_cursor)) break;
+  seenCursors.add(page.next_cursor);
   cursor = page.next_cursor;
 }
 ```
@@ -225,13 +274,16 @@ for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
 ```python Python
 import json
 import os
+import time
 from urllib.parse import quote
 
 import requests
 
 base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
 api_key = os.environ.get("XQUIK_API_KEY", "xq_YOUR_KEY_HERE")
-tweet_id = "2102882545427714266"
+tweet_id = os.environ.get("XQUIK_TWEET_ID", "2102882545427714266")
+seen_ids = set()
+seen_cursors = set()
 cursor = ""
 
 for _ in range(5):
@@ -242,17 +294,31 @@ for _ in range(5):
     if cursor:
         params["cursor"] = cursor
 
-    response = requests.get(
-        f"{base_url}/api/v1/x/tweets/{quote(tweet_id, safe='')}/retweeters",
-        params=params,
-        headers={"x-api-key": api_key},
-        timeout=30,
-    )
-    page = response.json()
-    if not response.ok:
-        raise RuntimeError(page)
+    page = None
+    for attempt in range(1, 5):
+        response = requests.get(
+            f"{base_url}/api/v1/x/tweets/{quote(tweet_id, safe='')}/retweeters",
+            params=params,
+            headers={"x-api-key": api_key},
+            timeout=30,
+        )
+        if response.status_code in (429, 503) and attempt < 4:
+            retry_after = int(response.headers.get("Retry-After", "1"))
+            wait_sec = float(os.environ.get("XQUIK_POLL_SLEEP_SECONDS", str(max(retry_after, 1))))
+            time.sleep(wait_sec)
+            continue
+        payload = response.json()
+        if not response.ok:
+            raise RuntimeError(f"HTTP {response.status_code} {payload.get('error')} {payload.get('message')}")
+        page = payload
+        break
+    if page is None:
+        raise RuntimeError("Retweeters request exceeded retry budget")
 
     for user in page["users"]:
+        if user["id"] in seen_ids:
+            continue
+        seen_ids.add(user["id"])
         row = {
             "source_tweet_id": tweet_id,
             "retweeter_id": user["id"],
@@ -264,9 +330,11 @@ for _ in range(5):
         }
         print(json.dumps(row))
 
-    if not page["has_next_page"] or not page["next_cursor"]:
+    next_cursor = page.get("next_cursor") or ""
+    if not page.get("has_next_page") or not next_cursor or next_cursor in seen_cursors:
         break
-    cursor = page["next_cursor"]
+    seen_cursors.add(next_cursor)
+    cursor = next_cursor
 ```
 
 </CodeGroup>
@@ -274,24 +342,33 @@ for _ in range(5):
 ### Fast IDs, single-user checks, and saved exports
 
 Use these compact endpoints when you do not need every profile page.
-For saved extraction jobs, persist a UUID v4 `Idempotency-Key` to disk before calling `POST /api/v1/extractions`.
-Poll `waitUrl` until `completed`, and exit non-zero on `failed` or `canceled` before calling `/export`.
+Before starting a saved extraction, call `POST /api/v1/extractions/estimate` at 0 credits to check expected rows.
+Persist a mode `0600` UUID v4 `Idempotency-Key` file before calling `POST /api/v1/extractions`.
+Poll `waitUrl` until `completed`, exit non-zero on `failed`, `canceled`, or timeout without calling `/export`, and delete the key file only after `completed`.
 
 <CodeGroup>
 
 ```bash Retweeter IDs
 set -euo pipefail
 
-curl -fsS "https://xquik.com/api/v1/x/tweets/2106061652617568263/retweeter-ids?pageSize=200" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq '{count: (.ids | length), has_next_page}'
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+TWEET_ID="${XQUIK_TWEET_ID:-2106061652617568263}"
+
+curl --fail-with-body -sS "${BASE_URL}/api/v1/x/tweets/${TWEET_ID}/retweeter-ids?pageSize=200" \
+  -H "x-api-key: ${API_KEY}" | jq '{count: (.ids | length), has_next_page}'
 ```
 
 ```bash Check one user
 set -euo pipefail
 
-curl -fsSG "https://xquik.com/api/v1/x/tweets/2098439298617856319/retweeters/check" \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+TWEET_ID="${XQUIK_TWEET_ID:-2098439298617856319}"
+
+curl --fail-with-body -sSG "${BASE_URL}/api/v1/x/tweets/${TWEET_ID}/retweeters/check" \
   --data-urlencode "user=discord" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq '{isRetweeted, retweetId, retweetedAt}'
+  -H "x-api-key: ${API_KEY}" | jq '{isRetweeted, retweetId, retweetedAt}'
 ```
 
 ```bash Saved extraction job
@@ -300,40 +377,58 @@ set -euo pipefail
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
 KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-./retweeters-export.idempotency-key}"
+MAX_POLLS="${XQUIK_MAX_POLLS:-60}"
+PAYLOAD='{"toolType":"repost_extractor","targetTweetId":"2102882545427714266","resultsLimit":5000}'
+
+curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/extractions/estimate" \
+  -H "x-api-key: ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD" | jq '{estimatedResults, estimatedCredits}'
 
 if [ ! -s "$KEY_FILE" ]; then
-  if [ -r /proc/sys/kernel/random/uuid ]; then
-    cat /proc/sys/kernel/random/uuid > "$KEY_FILE"
-  else
-    python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE"
-  fi
+  (
+    umask 077
+    if [ -r /proc/sys/kernel/random/uuid ]; then
+      cat /proc/sys/kernel/random/uuid > "$KEY_FILE"
+    else
+      python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE"
+    fi
+  )
 fi
+chmod 600 "$KEY_FILE"
 IDEMPOTENCY_KEY="$(tr -d '[:space:]' < "$KEY_FILE")"
 
-CREATED="$(curl -fsS -X POST "${BASE_URL}/api/v1/extractions" \
+CREATED="$(curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/extractions" \
   -H "x-api-key: ${API_KEY}" \
   -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{
-    "toolType": "repost_extractor",
-    "targetTweetId": "2102882545427714266",
-    "resultsLimit": 5000
-  }')"
+  -d "$PAYLOAD")"
 
 JOB_ID="$(printf '%s' "$CREATED" | jq -r '.id')"
 WAIT_URL="$(printf '%s' "$CREATED" | jq -r '.waitUrl')"
 POLL_MS="$(printf '%s' "$CREATED" | jq -r '.pollAfterMs // 1000')"
-rm -f "$KEY_FILE"
 
-while true; do
+COMPLETED="false"
+for _ in $(seq 1 "$MAX_POLLS"); do
   if [ "$POLL_MS" -gt 0 ]; then
     python3 -c "import time; time.sleep(${POLL_MS} / 1000.0)"
   fi
-  POLL="$(curl -fsS "${BASE_URL}${WAIT_URL}" -H "x-api-key: ${API_KEY}")"
-  STATUS="$(printf '%s' "$POLL" | jq -r '.job.status')"
-  WAIT_URL="$(printf '%s' "$POLL" | jq -r '.waitUrl')"
-  POLL_MS="$(printf '%s' "$POLL" | jq -r '.pollAfterMs // 1000')"
+  RAW_POLL="$(curl -sS -w '\n%{http_code}' "${BASE_URL}${WAIT_URL}" -H "x-api-key: ${API_KEY}")"
+  HTTP_CODE="$(printf '%s' "$RAW_POLL" | tail -n1)"
+  POLL_BODY="$(printf '%s' "$RAW_POLL" | sed '$d')"
+  if [ "$HTTP_CODE" = "429" ] || [ "$HTTP_CODE" = "503" ]; then
+    POLL_MS="${XQUIK_POLL_MS:-1000}"
+    continue
+  fi
+  if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+    echo "Extraction poll failed with HTTP ${HTTP_CODE}: ${POLL_BODY}" >&2
+    exit 1
+  fi
+  STATUS="$(printf '%s' "$POLL_BODY" | jq -r '.job.status')"
+  WAIT_URL="$(printf '%s' "$POLL_BODY" | jq -r '.waitUrl')"
+  POLL_MS="$(printf '%s' "$POLL_BODY" | jq -r '.pollAfterMs // 1000')"
   if [ "$STATUS" = "completed" ]; then
+    COMPLETED="true"
     break
   fi
   if [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then
@@ -342,7 +437,14 @@ while true; do
   fi
 done
 
-curl -fsS "${BASE_URL}/api/v1/extractions/${JOB_ID}/export?format=csv" \
+if [ "$COMPLETED" != "true" ]; then
+  echo "Extraction job ${JOB_ID} timed out after ${MAX_POLLS} polls" >&2
+  exit 1
+fi
+
+rm -f "$KEY_FILE"
+curl --fail-with-body -sS --retry 3 --retry-delay 1 \
+  "${BASE_URL}/api/v1/extractions/${JOB_ID}/export?format=csv" \
   -H "x-api-key: ${API_KEY}" \
   -o retweeters-export.csv
 ```
@@ -376,6 +478,24 @@ Read [User filters](/api-reference/x/user-filters) for every pre-billing user fi
 
 <section>
 
+## Reconcile retweeter lists and check entrants
+
+Pair these routes to track campaign lift or audit giveaway eligibility with minimal credit spend.
+
+1. Call `GET /api/v1/credits` first and parse `balance` as a `BigInt` string so large balances stay exact.
+2. Snapshot reposter IDs with `GET /x/tweets/{id}/retweeter-ids` and diff the ID arrays between runs to find added or removed reposts.
+3. Hydrate only new user IDs with [Batch get users](/api-reference/x/batch-users) instead of re-fetching full profiles for every page.
+4. For single-entrant giveaway verification, call `GET /x/tweets/{id}/retweeters/check` for 1 flat credit per user instead of scanning all reposters.
+5. Check `complete` in the `/retweeters/check` response. When `complete` is `false`, X capped the user's timeline history before confirming absence.
+
+Store every Tweet ID and user ID as a string so 64-bit identifiers never lose precision in JSON parsers.
+Retry only idempotent `GET` calls on `429` or `503` while honoring `Retry-After`.
+When remaining credits cover fewer rows than `pageSize`, Xquik returns only the affordable rows and bills 1 credit per returned row.
+
+</section>
+
+<section>
+
 ## Credits, guest wallets, and error codes
 
 Xquik is the cheapest X retweeters API.
@@ -396,14 +516,21 @@ Fund a [guest wallet](/guides/guest-wallets) via `POST /api/v1/guest-wallets` wi
 
 ### Common errors
 
-| Status and error           | Meaning                                                   | Next step                                                        |
-| -------------------------- | --------------------------------------------------------- | ---------------------------------------------------------------- |
-| `400 invalid_tweet_id`     | Post ID is missing or not a valid status ID or URL        | Pass a numeric post ID or URL-encoded `x.com` status link        |
-| `400 invalid_cursor`       | Cursor expired or could not be read                       | Restart pagination without `cursor` at 0 credit cost             |
-| `403 x_account_protected`  | Account checked via `/retweeters/check` is private        | Check public accounts only                                       |
-| `404 tweet_not_found`      | Post was deleted, protected, or authored by a banned user | Verify the public post URL on X                                  |
-| `402 insufficient_credits` | Balance cannot cover any returned row                     | Add credits or top up your [guest wallet](/guides/guest-wallets) |
-| `429 rate_limit_exceeded`  | Request burst hit your tier rate limit                    | Wait for the `Retry-After` header before retrying                |
+| Status and error                 | Meaning                                                       | Next step                                                          |
+| -------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `400 invalid_tweet_id`           | Post ID is missing or not a valid status ID or URL            | Pass a numeric post ID or URL-encoded `x.com` status link          |
+| `400 invalid_input`              | Query parameter, user handle, or extraction body failed check | Fix the invalid parameter or `repost_extractor` payload and retry  |
+| `400 invalid_cursor`             | Cursor expired or could not be read                           | Restart pagination without `cursor` at 0 credit cost               |
+| `401 unauthenticated`            | API key, OAuth bearer token, or guest key is missing or wrong | Send a valid `x-api-key` or `Authorization` header                 |
+| `402 insufficient_credits`       | Balance cannot cover any returned row or extraction start     | Add credits or top up your [guest wallet](/guides/guest-wallets)   |
+| `403 api_key_paused`             | API key is currently paused                                   | Resume the key at `dashboard.xquik.com/en/api-keys`                |
+| `403 x_account_protected`        | Account checked through `/retweeters/check` is private        | Check public accounts only                                         |
+| `404 tweet_not_found`            | Post was deleted, protected, or authored by a banned user     | Verify the public post URL on X at 0 credit cost                   |
+| `404 user_not_found`             | User passed to `/retweeters/check` is missing or suspended    | Verify the public handle or numeric user ID at 0 credit cost       |
+| `409 idempotency_conflict`       | Extraction `Idempotency-Key` belongs to a different payload   | Generate a fresh UUID v4 key for a new `POST /extractions` payload |
+| `424` or `502 x_api_unavailable` | X data source is temporarily unavailable at 0 credit cost     | Retry idempotent `GET` calls with bounded backoff                  |
+| `429 rate_limit_exceeded`        | Request burst hit your tier rate limit                        | Wait for the `Retry-After` header before retrying                  |
+| `503 x_api_unavailable`          | Service is temporarily busy at 0 credit cost                  | Wait for `Retry-After` and retry idempotent `GET` calls            |
 
 </section>
 
@@ -419,7 +546,7 @@ Both terms mean sharing a post to your followers with no added commentary.
 ### Do I need an X account to see who retweeted a post?
 
 No.
-Public reads run on Xquik's own infrastructure, so you need no X account.
+Public retweeter reads run on Xquik's own infrastructure, so you need no X account.
 Use an Xquik API key or a prepaid [guest wallet](/guides/guest-wallets).
 
 ### Does the retweeters list include quote tweets?
