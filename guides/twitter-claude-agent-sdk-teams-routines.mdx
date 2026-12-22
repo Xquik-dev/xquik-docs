@@ -38,7 +38,7 @@ Official X API v2 bills USD 5.00 per 1,000 post reads and USD 10.00 per 1,000 us
 Empty filtered searches, failed calls, and MCP `docs`, `search`, and `whoami` discovery calls cost 0 credits.
 Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
 Public reads, searches, exports, and monitors run on Xquik's own infrastructure with no connected X account.
-Connected X accounts serve only posting, write actions, and account-scoped routes.
+Connected X accounts serve only posting and write actions.
 
 <Info>
 
@@ -255,54 +255,223 @@ const ALLOWED_POST_PATHS = [
   /^\/api\/v1\/compose$/,
   /^\/api\/v1\/x\/analysis\/[a-z0-9-]+$/,
 ];
+const BLOCKED_IDENTIFIERS = new Set(["eval", "Function", "Reflect", "Proxy", "globalThis"]);
+const IDENT_START = /[A-Za-z_$]/;
+const IDENT_PART = /[A-Za-z0-9_$]/;
+const STATIC_KEY = /^(['"])([A-Za-z_$][A-Za-z0-9_$]*)\1$/;
+const PLAIN_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const STATIC_STR = /^(['"])([^'"\\]*)\1$/;
 
-function scanBalanced(src: string, start: number): string | null {
+function scanExecuteCode(src: string): { calls: number[]; error: string | null } {
+  const calls: number[] = [];
+  const tplBraces: number[] = [];
+  let mode: "code" | "'" | '"' | "`" = "code";
+
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (mode === "'" || mode === '"') {
+      if (ch === "\\") {
+        i += 1;
+        if (i >= src.length) return { calls, error: "Unterminated string literal." };
+      } else if (ch === mode) {
+        mode = "code";
+      }
+      continue;
+    }
+    if (mode === "`") {
+      if (ch === "\\") {
+        i += 1;
+        if (i >= src.length) return { calls, error: "Unterminated template literal." };
+      } else if (ch === "`") {
+        mode = "code";
+      } else if (ch === "$" && src[i + 1] === "{") {
+        tplBraces.push(1);
+        mode = "code";
+        i += 1;
+      }
+      continue;
+    }
+
+    if (
+      (ch === "/" && (src[i + 1] === "/" || src[i + 1] === "*")) ||
+      src.startsWith("<!--", i) ||
+      src.startsWith("-->", i)
+    ) {
+      return { calls, error: "Comments are blocked in execute code." };
+    }
+    if (ch === "\\") {
+      return { calls, error: "Unicode escapes in code are blocked." };
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      mode = ch;
+      continue;
+    }
+    if (tplBraces.length > 0) {
+      if (ch === "{") tplBraces[tplBraces.length - 1] += 1;
+      else if (ch === "}") {
+        tplBraces[tplBraces.length - 1] -= 1;
+        if (tplBraces[tplBraces.length - 1] === 0) {
+          tplBraces.pop();
+          mode = "`";
+        }
+      }
+      continue;
+    }
+    if (IDENT_START.test(ch)) {
+      let end = i + 1;
+      while (end < src.length && IDENT_PART.test(src[end])) end += 1;
+      const ident = src.slice(i, end);
+      let prevIdx = i - 1;
+      while (prevIdx >= 0 && /\s/.test(src[prevIdx])) prevIdx -= 1;
+      const precededByDot = prevIdx >= 0 && src[prevIdx] === ".";
+
+      if (BLOCKED_IDENTIFIERS.has(ident) && !precededByDot) {
+        return { calls, error: `Identifier ${ident} is blocked in execute code.` };
+      }
+      if (ident === "xquik") {
+        if (precededByDot) {
+          return { calls, error: "Only direct xquik.request(...) calls are allowed." };
+        }
+        const tail = src.slice(end).match(/^\s*\.\s*request\s*\(/);
+        if (!tail) {
+          return { calls, error: "Only direct xquik.request(...) calls are allowed." };
+        }
+        calls.push(end + tail[0].length - 1);
+      }
+      i = end - 1;
+    }
+  }
+
+  if (mode !== "code" || tplBraces.length > 0) {
+    return { calls, error: "Unterminated string or template literal." };
+  }
+  return { calls, error: null };
+}
+
+function scanBalanced(
+  src: string,
+  start: number,
+  open: string,
+  close: string,
+): { content: string; end: number } | null {
   let depth = 0;
-  let quote: string | null = null;
+  let mode: "code" | "'" | '"' | "`" = "code";
+  const tplBraces: number[] = [];
   for (let i = start; i < src.length; i += 1) {
     const ch = src[i];
-    if (quote) {
+    if (mode === "'" || mode === '"') {
       if (ch === "\\") i += 1;
-      else if (ch === quote) quote = null;
+      else if (ch === mode) mode = "code";
+    } else if (mode === "`") {
+      if (ch === "\\") i += 1;
+      else if (ch === "`") mode = "code";
+      else if (ch === "$" && src[i + 1] === "{") {
+        tplBraces.push(1);
+        mode = "code";
+        i += 1;
+      }
     } else if (ch === "'" || ch === '"' || ch === "`") {
-      quote = ch;
-    } else if (ch === "(") {
+      mode = ch;
+    } else if (tplBraces.length > 0) {
+      if (ch === "{") tplBraces[tplBraces.length - 1] += 1;
+      else if (ch === "}") {
+        tplBraces[tplBraces.length - 1] -= 1;
+        if (tplBraces[tplBraces.length - 1] === 0) {
+          tplBraces.pop();
+          mode = "`";
+        }
+      }
+    } else if (ch === open) {
       depth += 1;
-    } else if (ch === ")" && (depth -= 1) === 0) {
-      return src.slice(start + 1, i).trim();
+    } else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return { content: src.slice(start + 1, i).trim(), end: i };
     }
   }
   return null;
 }
 
+function findTopLevelColon(part: string): number {
+  let depth = 0;
+  let mode: "code" | "'" | '"' | "`" = "code";
+  for (let i = 0; i < part.length; i += 1) {
+    const ch = part[i];
+    if (mode !== "code") {
+      if (ch === "\\") i += 1;
+      else if (ch === mode) mode = "code";
+    } else if (ch === "'" || ch === '"' || ch === "`") {
+      mode = ch;
+    } else if (ch === "{" || ch === "[" || ch === "(") {
+      depth += 1;
+    } else if (ch === "}" || ch === "]" || ch === ")") {
+      depth -= 1;
+    } else if (ch === ":" && depth === 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 function readTopLevelProperties(body: string): Map<string, string> | null {
   const props = new Map<string, string>();
   let depth = 0;
-  let quote: string | null = null;
+  let mode: "code" | "'" | '"' | "`" = "code";
+  const tplBraces: number[] = [];
   let start = 0;
+
   for (let i = 0; i <= body.length; i += 1) {
     const ch = body[i];
-    if (i === body.length || (ch === "," && depth === 0 && !quote)) {
+    if (
+      i === body.length ||
+      (ch === "," && depth === 0 && mode === "code" && tplBraces.length === 0)
+    ) {
       const part = body.slice(start, i).trim();
       start = i + 1;
-      if (!part) continue;
-      if (part.startsWith("...")) return null;
-      const colon = part.indexOf(":");
-      if (colon === -1) {
-        if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(part)) return null;
-        props.set(part, part);
-      } else {
-        const key = part
-          .slice(0, colon)
-          .trim()
-          .replace(/^["']|["']$/g, "");
-        props.set(key, part.slice(colon + 1).trim());
+      if (!part) {
+        if (i < body.length) return null;
+        continue;
       }
-    } else if (quote) {
+      if (part.startsWith("...") || part.startsWith("[")) return null;
+      const colon = findTopLevelColon(part);
+      let key: string;
+      let val: string;
+      if (colon === -1) {
+        if (!PLAIN_KEY.test(part)) return null;
+        key = part;
+        val = part;
+      } else {
+        const rawKey = part.slice(0, colon).trim();
+        const quoted = rawKey.match(STATIC_KEY);
+        if (quoted) key = quoted[2];
+        else if (PLAIN_KEY.test(rawKey)) key = rawKey;
+        else return null;
+        val = part.slice(colon + 1).trim();
+        if (!val) return null;
+      }
+      if (key === "__proto__" || props.has(key)) return null;
+      props.set(key, val);
+    } else if (mode === "'" || mode === '"') {
       if (ch === "\\") i += 1;
-      else if (ch === quote) quote = null;
+      else if (ch === mode) mode = "code";
+    } else if (mode === "`") {
+      if (ch === "\\") i += 1;
+      else if (ch === "`") mode = "code";
+      else if (ch === "$" && body[i + 1] === "{") {
+        tplBraces.push(1);
+        mode = "code";
+        i += 1;
+      }
     } else if (ch === "'" || ch === '"' || ch === "`") {
-      quote = ch;
+      mode = ch;
+    } else if (tplBraces.length > 0) {
+      if (ch === "{") tplBraces[tplBraces.length - 1] += 1;
+      else if (ch === "}") {
+        tplBraces[tplBraces.length - 1] -= 1;
+        if (tplBraces[tplBraces.length - 1] === 0) {
+          tplBraces.pop();
+          mode = "`";
+        }
+      }
     } else if (ch === "{" || ch === "[" || ch === "(") {
       depth += 1;
     } else if (ch === "}" || ch === "]" || ch === ")") {
@@ -312,22 +481,25 @@ function readTopLevelProperties(body: string): Map<string, string> | null {
   return props;
 }
 
-const staticStr = (expr?: string): string | null =>
-  expr?.match(/^(['"])([^'"\\]*)\1$/)?.[2] ?? null;
+const staticStr = (expr?: string): string | null => expr?.match(STATIC_STR)?.[2] ?? null;
 
 export function checkExecuteCode(code: string): string | null {
-  if (/\bxquik\s*\[|\bxquik\s*\.\s*request\b(?!\s*\()/.test(code)) {
-    return "Indirect xquik.request access is blocked.";
-  }
-  const calls = [...code.matchAll(/\bxquik\s*\.\s*request\s*\(/g)];
+  const { calls, error } = scanExecuteCode(code);
+  if (error) return error;
   if (calls.length === 0) {
     return /\b(?:POST|PUT|PATCH|DELETE)\b/i.test(code) ? "Unverified write is blocked." : null;
   }
-  for (const match of calls) {
-    const arg = scanBalanced(code, (match.index ?? 0) + match[0].length - 1);
-    if (!arg?.startsWith("{") || !arg.endsWith("}")) return "Pass a literal options object.";
-    const props = readTopLevelProperties(arg.slice(1, -1));
-    if (!props) return "Dynamic or spread options are blocked.";
+  for (const parenIndex of calls) {
+    const extracted = scanBalanced(code, parenIndex, "(", ")");
+    if (!extracted || !extracted.content.startsWith("{") || !extracted.content.endsWith("}")) {
+      return "Pass a single literal options object.";
+    }
+    const obj = scanBalanced(extracted.content, 0, "{", "}");
+    if (!obj || obj.end !== extracted.content.length - 1) {
+      return "Pass a single literal options object.";
+    }
+    const props = readTopLevelProperties(obj.content);
+    if (!props) return "Computed, duplicate, dynamic, or spread options are blocked.";
     const mExpr = props.get("method");
     const method = mExpr === undefined ? "GET" : staticStr(mExpr)?.toUpperCase();
     if (!method) return "Dynamic HTTP methods are blocked.";
@@ -400,55 +572,225 @@ ALLOWED_POST_PATHS = (
     re.compile(r"^/api/v1/compose$"),
     re.compile(r"^/api/v1/x/analysis/[a-z0-9-]+$"),
 )
+BLOCKED_IDENTIFIERS = {"eval", "Function", "Reflect", "Proxy", "globalThis"}
+PLAIN_KEY = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+STATIC_KEY = re.compile(r"""^(['"])([A-Za-z_$][A-Za-z0-9_$]*)\1$""")
 STATIC_STRING = re.compile(r"""^(['"])([^'"\\]*)\1$""")
+DIRECT_REQUEST = re.compile(r"\s*\.\s*request\s*\(")
 
 
-def extract_call_arg(code: str, start: int) -> str | None:
-    depth, quote, i = 0, None, start
-    while i < len(code):
-        ch = code[i]
-        if quote:
+def scan_execute_code(src: str) -> tuple[list[int], str | None]:
+    calls: list[int] = []
+    tpl_braces: list[int] = []
+    mode = "code"
+    i = 0
+    n = len(src)
+
+    while i < n:
+        ch = src[i]
+        if mode in ("'", '"'):
+            if ch == "\\":
+                i += 2
+                if i > n:
+                    return calls, "Unterminated string literal."
+                continue
+            if ch == mode:
+                mode = "code"
+            i += 1
+            continue
+        if mode == "`":
+            if ch == "\\":
+                i += 2
+                if i > n:
+                    return calls, "Unterminated template literal."
+                continue
+            if ch == "`":
+                mode = "code"
+            elif ch == "$" and i + 1 < n and src[i + 1] == "{":
+                tpl_braces.append(1)
+                mode = "code"
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if (
+            (ch == "/" and i + 1 < n and src[i + 1] in ("/", "*"))
+            or src.startswith("<!--", i)
+            or src.startswith("-->", i)
+        ):
+            return calls, "Comments are blocked in execute code."
+        if ch == "\\":
+            return calls, "Unicode escapes in code are blocked."
+        if ch in ("'", '"', "`"):
+            mode = ch
+            i += 1
+            continue
+        if tpl_braces:
+            if ch == "{":
+                tpl_braces[-1] += 1
+            elif ch == "}":
+                tpl_braces[-1] -= 1
+                if tpl_braces[-1] == 0:
+                    tpl_braces.pop()
+                    mode = "`"
+            i += 1
+            continue
+        if ch.isalpha() or ch in ("_", "$"):
+            end = i + 1
+            while end < n and (src[end].isalnum() or src[end] in ("_", "$")):
+                end += 1
+            ident = src[i:end]
+            prev_idx = i - 1
+            while prev_idx >= 0 and src[prev_idx].isspace():
+                prev_idx -= 1
+            preceded_by_dot = prev_idx >= 0 and src[prev_idx] == "."
+            if ident in BLOCKED_IDENTIFIERS and not preceded_by_dot:
+                return calls, f"Identifier {ident} is blocked in execute code."
+            if ident == "xquik":
+                if preceded_by_dot:
+                    return calls, "Only direct xquik.request(...) calls are allowed."
+                m = DIRECT_REQUEST.match(src, end)
+                if not m:
+                    return calls, "Only direct xquik.request(...) calls are allowed."
+                calls.append(m.end() - 1)
+            i = end
+            continue
+        i += 1
+
+    if mode != "code" or tpl_braces:
+        return calls, "Unterminated string or template literal."
+    return calls, None
+
+
+def extract_balanced(src: str, start: int, open_ch: str, close_ch: str) -> tuple[str, int] | None:
+    depth, mode, tpl_braces, i = 0, "code", [], start
+    while i < len(src):
+        ch = src[i]
+        if mode in ("'", '"'):
             i += 2 if ch == "\\" else 1
-            if ch == quote:
-                quote = None
+            if ch == mode:
+                mode = "code"
+            continue
+        if mode == "`":
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "`":
+                mode = "code"
+            elif ch == "$" and i + 1 < len(src) and src[i + 1] == "{":
+                tpl_braces.append(1)
+                mode = "code"
+                i += 2
+                continue
+            i += 1
             continue
         if ch in ("'", '"', "`"):
-            quote = ch
-        elif ch == "(":
+            mode = ch
+        elif tpl_braces:
+            if ch == "{":
+                tpl_braces[-1] += 1
+            elif ch == "}":
+                tpl_braces[-1] -= 1
+                if tpl_braces[-1] == 0:
+                    tpl_braces.pop()
+                    mode = "`"
+        elif ch == open_ch:
             depth += 1
-        elif ch == ")":
+        elif ch == close_ch:
             depth -= 1
             if depth == 0:
-                return code[start + 1 : i].strip()
+                return src[start + 1 : i].strip(), i
         i += 1
     return None
 
 
+def find_top_level_colon(part: str) -> int:
+    depth, mode, i = 0, "code", 0
+    while i < len(part):
+        ch = part[i]
+        if mode != "code":
+            i += 2 if ch == "\\" else 1
+            if ch == mode:
+                mode = "code"
+            continue
+        if ch in ("'", '"', "`"):
+            mode = ch
+        elif ch in "{[(":
+            depth += 1
+        elif ch in "}])":
+            depth -= 1
+        elif ch == ":" and depth == 0:
+            return i
+        i += 1
+    return -1
+
+
 def read_top_level_properties(body: str) -> dict[str, str] | None:
     props: dict[str, str] = {}
-    depth, quote, start, i = 0, None, 0, 0
+    depth, mode, tpl_braces, start, i = 0, "code", [], 0, 0
     while i <= len(body):
         ch = body[i] if i < len(body) else ","
-        if i == len(body) or (ch == "," and depth == 0 and quote is None):
+        if i == len(body) or (ch == "," and depth == 0 and mode == "code" and not tpl_braces):
             part = body[start:i].strip()
             start = i + 1
-            if part:
-                if part.startswith("..."):
+            if not part:
+                if i < len(body):
                     return None
-                if ":" not in part:
-                    if not re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", part):
-                        return None
-                    props[part] = part
+                i += 1
+                continue
+            if part.startswith("...") or part.startswith("["):
+                return None
+            colon = find_top_level_colon(part)
+            if colon == -1:
+                if not PLAIN_KEY.match(part):
+                    return None
+                key, val = part, part
+            else:
+                raw_key = part[:colon].strip()
+                quoted = STATIC_KEY.match(raw_key)
+                if quoted:
+                    key = quoted.group(2)
+                elif PLAIN_KEY.match(raw_key):
+                    key = raw_key
                 else:
-                    k, v = part.split(":", 1)
-                    props[k.strip().strip("\"'")] = v.strip()
-        elif quote:
-            i += 2 if ch == "\\" else 1
-            if ch == quote:
-                quote = None
+                    return None
+                val = part[colon + 1 :].strip()
+                if not val:
+                    return None
+            if key == "__proto__" or key in props:
+                return None
+            props[key] = val
+            i += 1
             continue
-        elif ch in ("'", '"', "`"):
-            quote = ch
+        if mode in ("'", '"'):
+            i += 2 if ch == "\\" else 1
+            if ch == mode:
+                mode = "code"
+            continue
+        if mode == "`":
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "`":
+                mode = "code"
+            elif ch == "$" and i + 1 < len(body) and body[i + 1] == "{":
+                tpl_braces.append(1)
+                mode = "code"
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            mode = ch
+        elif tpl_braces:
+            if ch == "{":
+                tpl_braces[-1] += 1
+            elif ch == "}":
+                tpl_braces[-1] -= 1
+                if tpl_braces[-1] == 0:
+                    tpl_braces.pop()
+                    mode = "`"
         elif ch in "{[(":
             depth += 1
         elif ch in "}])":
@@ -463,18 +805,24 @@ def static_str(expr: str | None) -> str | None:
 
 
 def check_execute_code(code: str) -> str | None:
-    if re.search(r"\bxquik\s*\[|\bxquik\s*\.\s*request\b(?!\s*\()", code):
-        return "Indirect xquik.request access is blocked."
-    calls = list(re.finditer(r"\bxquik\s*\.\s*request\s*\(", code))
+    calls, err = scan_execute_code(code)
+    if err:
+        return err
     if not calls:
         return "Unverified write is blocked." if re.search(r"\b(?:POST|PUT|PATCH|DELETE)\b", code, re.I) else None
-    for match in calls:
-        arg = extract_call_arg(code, match.end() - 1)
-        if not arg or not arg.startswith("{") or not arg.endswith("}"):
-            return "Pass a literal options object."
-        props = read_top_level_properties(arg[1:-1])
+    for paren_idx in calls:
+        extracted = extract_balanced(code, paren_idx, "(", ")")
+        if not extracted:
+            return "Pass a single literal options object."
+        arg, _ = extracted
+        if not arg.startswith("{") or not arg.endswith("}"):
+            return "Pass a single literal options object."
+        obj = extract_balanced(arg, 0, "{", "}")
+        if not obj or obj[1] != len(arg) - 1:
+            return "Pass a single literal options object."
+        props = read_top_level_properties(obj[0])
         if props is None:
-            return "Dynamic or spread options are blocked."
+            return "Computed, duplicate, dynamic, or spread options are blocked."
         m_expr = props.get("method")
         method = "GET" if m_expr is None else (static_str(m_expr) or "").upper()
         if not method:
@@ -837,7 +1185,7 @@ See [Error handling](/guides/error-handling) and [Rate limits](/guides/rate-limi
 ### Does Claude Agent SDK need an X Developer account to read tweets?
 
 No. Public reads, searches, exports, and monitors run on Xquik's own infrastructure with only an `XQUIK_API_KEY`.
-You connect an X account only when posting tweets, sending DMs, or calling account-scoped routes.
+Connected X accounts serve only posting and write actions.
 
 ### How do I stop a Claude Agent SDK worker from posting tweets accidentally?
 

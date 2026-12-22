@@ -37,11 +37,11 @@ Official X API v2 bills USD 5.00 per 1,000 post reads and USD 10.00 per 1,000 us
 Empty filtered searches, failed calls, saved private drafts (`POST /api/v1/drafts`), and MCP discovery calls cost 0 credits.
 Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
 Public reads, searches, exports, and monitors run on Xquik's own infrastructure with no connected X account.
-Connected X accounts serve only posting, write actions, and account-scoped routes.
+Connected X accounts serve only posting and write actions.
 
 <Info>
 
-Verified on 2026-12-22 against `flowise` `3.1.4`, `flowise-sdk` `1.0.9`, Python `flowise` `1.0.4`, and [docs.x.com/x-api/getting-started/pricing](https://docs.x.com/x-api/getting-started/pricing).
+Verified on 2026-12-22 against `flowise` `3.1.4`, Python `flowise` `1.0.4`, and [docs.x.com/x-api/getting-started/pricing](https://docs.x.com/x-api/getting-started/pricing).
 Check live speed and completeness on [Xquik benchmarks](https://xquik.com/en/benchmarks) and create scoped keys at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 
 </Info>
@@ -265,23 +265,22 @@ printf '%s\n' "$webhook" | jq '{ id, url, eventTypes, createdAt }'
 # Save "$webhook_secret" as XQUIK_WEBHOOK_SECRET before starting the bridge.
 ```
 
-```typescript TypeScript HMAC bridge with flowise-sdk
+```typescript TypeScript HMAC bridge with fetch
 import { createHmac, timingSafeEqual } from "node:crypto";
 import express from "express";
-import { FlowiseClient } from "flowise-sdk";
 
 const app = express();
+const PORT = Number(process.env.PORT ?? "3001");
 const WEBHOOK_SECRET = process.env.XQUIK_WEBHOOK_SECRET ?? "";
-const FLOWISE_URL = process.env.FLOWISE_BASE_URL ?? "http://localhost:3000";
+const FLOWISE_URL = (process.env.FLOWISE_BASE_URL ?? "http://localhost:3000").replace(/\/+$/, "");
 const FLOWISE_API_KEY = process.env.FLOWISE_API_KEY;
 const FLOWISE_CHATFLOW_ID = process.env.FLOWISE_CHATFLOW_ID ?? "";
+const SYNC_WAIT_MS = Number(process.env.FLOWISE_SYNC_WAIT_MS ?? "8000");
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
-const seenNonces = new Map<string, number>();
+const MAX_SEEN_EVENTS = 10_000;
 
-const flowise = new FlowiseClient({
-  baseUrl: FLOWISE_URL,
-  apiKey: FLOWISE_API_KEY,
-});
+const seenNonces = new Map<string, number>();
+const eventStates = new Map<string, "in_flight" | "done">();
 
 function verifyXquikSignature(rawBody: Buffer, headers: express.Request["headers"]): boolean {
   const timestamp =
@@ -322,6 +321,32 @@ function verifyXquikSignature(rawBody: Buffer, headers: express.Request["headers
   return true;
 }
 
+function trackEventState(key: string, state: "in_flight" | "done"): void {
+  if (!eventStates.has(key) && eventStates.size >= MAX_SEEN_EVENTS) {
+    const oldest = eventStates.keys().next().value;
+    if (oldest !== undefined) eventStates.delete(oldest);
+  }
+  eventStates.set(key, state);
+}
+
+async function triggerFlowise(question: string): Promise<void> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (FLOWISE_API_KEY) {
+    headers.Authorization = `Bearer ${FLOWISE_API_KEY}`;
+  }
+  const response = await fetch(
+    `${FLOWISE_URL}/api/v1/prediction/${encodeURIComponent(FLOWISE_CHATFLOW_ID)}`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ question }),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`Flowise returned HTTP ${response.status}`);
+  }
+}
+
 app.post("/xquik-to-flowise", express.raw({ type: "application/json" }), async (req, res) => {
   const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
   if (!verifyXquikSignature(rawBody, req.headers)) {
@@ -331,8 +356,14 @@ app.post("/xquik-to-flowise", express.raw({ type: "application/json" }), async (
 
   const payload = JSON.parse(rawBody.toString("utf8")) as {
     eventType?: string;
+    deliveryId?: string;
     streamEventId?: string;
-    data?: { tweetId?: string; text?: string; authorUsername?: string };
+    username?: string;
+    data?: {
+      id?: string;
+      text?: string;
+      author?: { id?: string; username?: string; name?: string };
+    };
   };
 
   if (payload.eventType === "webhook.test") {
@@ -340,24 +371,72 @@ app.post("/xquik-to-flowise", express.raw({ type: "application/json" }), async (
     return;
   }
 
+  const dedupeKey = payload.streamEventId || payload.deliveryId || "";
+  if (!dedupeKey) {
+    res.status(400).json({ error: "missing_event_id" });
+    return;
+  }
+
+  const existingState = eventStates.get(dedupeKey);
+  if (existingState === "done") {
+    res
+      .status(200)
+      .json({ received: true, duplicate: true, streamEventId: payload.streamEventId ?? null });
+    return;
+  }
+  if (existingState === "in_flight") {
+    res
+      .status(202)
+      .json({ accepted: true, duplicate: true, streamEventId: payload.streamEventId ?? null });
+    return;
+  }
+
+  const author = payload.data?.author?.username ?? payload.username ?? "unknown";
+  const tweetId = payload.data?.id ?? "unknown";
   const question = [
     `Triage this X event (${payload.eventType ?? "unknown"}).`,
-    `Author: ${payload.data?.authorUsername ?? "unknown"}.`,
-    `Tweet ID: ${payload.data?.tweetId ?? "unknown"}.`,
+    `Author: ${author}.`,
+    `Tweet ID: ${tweetId}.`,
     `Text: ${payload.data?.text ?? ""}`,
     "Save a suggested reply draft via POST /api/v1/drafts.",
   ].join(" ");
 
-  try {
-    await flowise.createPrediction({
-      chatflowId: FLOWISE_CHATFLOW_ID,
-      question,
-      streaming: false,
-    });
+  trackEventState(dedupeKey, "in_flight");
+
+  const flowPromise = triggerFlowise(question).then(
+    () => {
+      trackEventState(dedupeKey, "done");
+      return { outcome: "ok" as const };
+    },
+    (error: unknown) => {
+      eventStates.delete(dedupeKey);
+      return { outcome: "error" as const, error };
+    },
+  );
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<{ outcome: "timeout" }>((resolve) => {
+    timer = setTimeout(() => resolve({ outcome: "timeout" }), SYNC_WAIT_MS);
+  });
+
+  const raced = await Promise.race([flowPromise, timeoutPromise]);
+  if (timer) clearTimeout(timer);
+
+  if (raced.outcome === "ok") {
     res.status(200).json({ received: true, streamEventId: payload.streamEventId ?? null });
-  } catch {
-    res.status(502).json({ error: "flowise_unavailable" });
+    return;
   }
+  if (raced.outcome === "timeout") {
+    res
+      .status(202)
+      .json({ accepted: true, status: "processing", streamEventId: payload.streamEventId ?? null });
+    return;
+  }
+  res.status(502).json({ error: "flowise_unavailable" });
+});
+
+app.listen(PORT, () => {
+  console.log(`Flowise webhook bridge listening on port ${PORT}`);
 });
 ```
 
@@ -387,8 +466,9 @@ for chunk in completion:
 
 </CodeGroup>
 
-Return `502` when Flowise fails so Xquik retries delivery instead of dropping the event.
-For long-running flows, enqueue verified events to a durable queue before answering `202`.
+The bridge calls Flowise with `fetch` and checks `response.ok`, returning `502` when Flowise returns a non-2xx error.
+If a slow flow exceeds `FLOWISE_SYNC_WAIT_MS`, the bridge answers `202` before Xquik's 10-second cutoff and deduplicates retries by `streamEventId`.
+Back `eventStates` with Redis or PostgreSQL in production so in-flight tracking survives restarts.
 Claim the nonce only after `timingSafeEqual` succeeds.
 Read [Webhook signature verification](/webhooks/verification) and [Create keyword monitor](/api-reference/monitors/create-keyword) for replay and delivery status details.
 
@@ -498,7 +578,7 @@ Use **Custom Tools** when you want fixed routes, strict row caps, and determinis
 ### Does a Flowise chatbot need a connected X account to read tweets?
 
 No. Public reads, searches, exports, and 1-second monitors run on Xquik's own infrastructure with no connected X account.
-Connected X accounts are required only for posting, replies, DMs, and account-scoped routes.
+Connected X accounts serve only posting and write actions.
 
 ### How can I cap Xquik spending per Flowise workflow?
 
