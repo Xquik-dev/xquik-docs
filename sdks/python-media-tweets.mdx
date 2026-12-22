@@ -38,8 +38,9 @@ import SdkMediaRoutes from "/snippets/sdk-media-routes.mdx";
 Post X (Twitter) media tweets, image replies, and DM attachments in Python with `x_twitter_scraper`.
 Install with `pip install x_twitter_scraper` and create a key on the [API keys page](https://dashboard.xquik.com/en/api-keys).
 Connected X accounts serve only posting and write actions. Public reads run on Xquik's own infrastructure with zero connected X account.
-Every write call requires a unique `idempotency_key` (`Idempotency-Key` header) to prevent duplicate posts.
-Text-only tweets cost 30 credits, plus 2 credits per started MB of media. DMs and standard writes cost 10 credits.
+Xquik is the cheapest X (Twitter) data provider and has no free tier on xquik.com or marketplaces.
+Every write call requires a persisted dynamic UUID v4 `idempotency_key` sent in `Idempotency-Key` so retries never duplicate posts.
+Text-only tweets cost 30 credits, plus 2 credits per started decimal MB of attached media. Local media uploads, DMs, and DM deletes cost 10 credits.
 Failed or refused writes cost 0 credits.
 This guide builds on the [Python SDK setup](/sdks/python), which covers install and authentication.
 
@@ -55,6 +56,7 @@ Use it also to upload a local file and send one DM attachment.
 Tweet and reply media posts accept public HTTPS URLs directly on `client.x.tweets.create`.
 Mix up to 20 photos, GIFs, and MP4 videos up to 100 MB each.
 Skip `client.x.media.upload` when your tweet media URL is already public.
+Do not send `community_id` together with `reply_to_tweet_id`, because X does not place replies into a Community.
 
 ```python
 import json
@@ -73,6 +75,8 @@ def create_tweet_handoff(
     base: dict[str, Any],
 ) -> dict[str, Any]:
     result = action.get("result") or {}
+    billing = action.get("billing") or {}
+    charged_credits = int(billing.get("chargedCredits", "0"))
     return {
         "status": action["status"],
         "terminal": action["terminal"],
@@ -80,91 +84,121 @@ def create_tweet_handoff(
         "write_action_id": action["id"],
         "request_hash": action["request"]["hash"],
         "tweet_id": result.get("id") or action.get("tweetId"),
-        "charged": action["billing"]["charged"],
-        "charged_credits": action["billing"]["chargedCredits"],
+        "charged": bool(billing.get("charged", False)),
+        "charged_credits": charged_credits,
         "poll": None if action["terminal"] else action["statusUrl"],
         **base,
     }
 
 
-def wait_for_write_action(action: dict[str, Any]) -> dict[str, Any]:
+def wait_for_write_action(action: dict[str, Any], max_polls: int = 40) -> dict[str, Any]:
     current = action
-    while not current["terminal"]:
-        wait_ms = current.get("pollAfterMs") or 2000
+    for _ in range(max_polls):
+        if current["terminal"]:
+            return current
+        wait_ms = max(int(current.get("pollAfterMs") or 2000), 1000)
         time.sleep(wait_ms / 1000)
         current = client.x.write_actions.with_raw_response.retrieve(current["id"]).json()
-    return current
+    raise RuntimeError(f'Timed out waiting for write action {current["id"]}')
 ```
 
 Use `with_raw_response.create` to capture the durable write action.
-Send a unique `Idempotency-Key` (UUID v4) via `idempotency_key` on every new write attempt.
+Generate a dynamic UUID v4 via `str(uuid.uuid4())` and persist it alongside your local job record before calling the API.
+Reuse that exact stored UUID v4 only when replaying an identical request after a lost network response.
 Store `id`, `request.hash`, `billing`, `result`, and `statusUrl`.
-Note that `billing.chargedCredits` (`billing.charged_credits` on typed models) is returned as a string.
-Poll `client.x.write_actions.retrieve` while `terminal` is false.
-Retry only when `safeToRetry` is true, using a new key.
+Xquik returns `billing.chargedCredits` as a decimal string, so parse it with `int()` in Python or `BigInt()` in TypeScript.
+Poll `client.x.write_actions.retrieve` while `terminal` is `False`, honoring `pollAfterMs`.
+Retry only when `safeToRetry` is `True`, and mint a fresh UUID v4 when `nextAction.requiresNewIdempotencyKey` is `True` or when changing inputs.
 
 ### Post a media tweet or image reply
 
 ```python
+import json
+import sys
+import uuid
+from x_twitter_scraper import XTwitterScraper
+
+client = XTwitterScraper()
+persisted_tweet_key = str(uuid.uuid4())
+
 response = client.x.tweets.with_raw_response.create(
     account="@username",
     text="New demo video is live.",
     media=["https://example.com/product-demo.mp4"],
-    idempotency_key=str(uuid.uuid4()),
+    idempotency_key=persisted_tweet_key,
 )
-payload = wait_for_write_action(response.json())
+payload = response.json()
+while not payload["terminal"]:
+    payload = client.x.write_actions.with_raw_response.retrieve(payload["id"]).json()
 
-tweet_handoff = create_tweet_handoff(
-    payload,
-    {
-        "account": "@username",
-        "media": ["https://example.com/product-demo.mp4"],
-    },
-)
+charged_credits = int((payload.get("billing") or {}).get("chargedCredits", "0"))
+tweet_handoff = {
+    "status": payload["status"],
+    "write_action_id": payload["id"],
+    "charged_credits": charged_credits,
+    "account": "@username",
+    "media": ["https://example.com/product-demo.mp4"],
+}
 
 sys.stdout.write(json.dumps(tweet_handoff, ensure_ascii=False) + "\n")
 ```
 
-To post an image reply, add `reply_to_tweet_id` with a fresh `idempotency_key`.
+To post an image reply, add `reply_to_tweet_id` with a fresh persisted UUID v4 in `idempotency_key`.
 
 ```python
+import json
+import sys
+import uuid
+from x_twitter_scraper import XTwitterScraper
+
+client = XTwitterScraper()
+persisted_reply_key = str(uuid.uuid4())
+
 response = client.x.tweets.with_raw_response.create(
     account="@username",
     text="Here is the requested screenshot.",
     reply_to_tweet_id="2106061652617568263",
     media=["https://example.com/export-preview.png"],
-    idempotency_key=str(uuid.uuid4()),
+    idempotency_key=persisted_reply_key,
 )
-payload = wait_for_write_action(response.json())
+payload = response.json()
+while not payload["terminal"]:
+    payload = client.x.write_actions.with_raw_response.retrieve(payload["id"]).json()
 
-reply_handoff = create_tweet_handoff(
-    payload,
-    {
-        "account": "@username",
-        "reply_to_tweet_id": "2106061652617568263",
-        "media": ["https://example.com/export-preview.png"],
-    },
-)
+reply_handoff = {
+    "status": payload["status"],
+    "write_action_id": payload["id"],
+    "account": "@username",
+    "reply_to_tweet_id": "2106061652617568263",
+    "media": ["https://example.com/export-preview.png"],
+}
 
 sys.stdout.write(json.dumps(reply_handoff, ensure_ascii=False) + "\n")
 ```
 
 ### Upload a local file for tweets or DMs
 
-For a local file, upload it first with `client.x.media.upload` (up to 15 MB).
-For tweets, pass uploaded IDs in `media_ids` within 24 hours, never alongside `media`.
-For DM attachments, pass the returned `media.media_id` as the only `media_ids` item.
+For a local file, upload it first with `client.x.media.upload` up to 15 MB.
+`POST /x/media` accepts `image/avif`, `image/gif`, `image/jpeg`, `image/png`, `image/webp`, and `video/mp4`.
+Set `is_long_video=True` only on `video/mp4` files, because non-MP4 files reject that flag with `400 invalid_input`.
+For tweets, pass up to 20 uploaded IDs in `media_ids` within 24 hours, never alongside `media`.
+For DM attachments, pass the returned `media.media_id` as the single `media_ids` item.
 
 ```python
 import json
 import sys
 import uuid
 from pathlib import Path
+from x_twitter_scraper import XTwitterScraper
+
+client = XTwitterScraper()
+upload_key = str(uuid.uuid4())
+dm_key = str(uuid.uuid4())
 
 media = client.x.media.upload(
     account="@username",
     file=Path("./handoff.png"),
-    idempotency_key=str(uuid.uuid4()),
+    idempotency_key=upload_key,
 )
 
 dm = client.x.dm.send(
@@ -172,7 +206,7 @@ dm = client.x.dm.send(
     account="@username",
     text="Here is the asset.",
     media_ids=[media.media_id or ""],
-    idempotency_key=str(uuid.uuid4()),
+    idempotency_key=dm_key,
 )
 
 dm_handoff = {
@@ -195,7 +229,7 @@ Raw create responses also include the pending write fields above while confirmat
 
 Keep DM body text in private systems.
 Shared logs, public artifacts, queue status, and agent handoffs should omit full DM bodies. They should store `message_id`, optional `media_id`, `account`, `user_id`, and send status.
-Leave `reply_to_message_id` unset even if generated SDK types expose it. The REST endpoint rejects DM reply threading.
+Leave `reply_to_message_id` unset even if generated SDK types expose it, because `POST /x/dm/{userId}` rejects DM reply threading with `400 invalid_input`.
 
 {"\n"}
 
@@ -204,7 +238,151 @@ Leave `reply_to_message_id` unset even if generated SDK types expose it. The RES
 {"\n"}
 
 Do not pass uploaded `media.media_id` values to `client.x.tweets.create` inside the `media` array.
-That field uses `media` with public media URLs, while uploaded IDs belong in `media_ids`.
+That field uses `media` for public HTTPS URLs, while uploaded IDs belong in `media_ids`.
+
+### Pre-flight credit check and REST wire parity
+
+Before dispatching a media post batch, check `GET /credits`. Parse the string `balance` with `int()` in Python or `BigInt()` in TypeScript. Send `Prefer: wait=30` up to 85 seconds to wait synchronously for write confirmation before falling back to `202` polling.
+
+<CodeGroup>
+
+```bash cURL
+IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+curl -fsS -X POST "https://xquik.com/api/v1/x/tweets" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Prefer: wait=30" \
+  -H "Content-Type: application/json" \
+  -d '{"account":"@username","text":"New demo video is live.","media":["https://example.com/product-demo.mp4"]}' | jq
+```
+
+```typescript TypeScript
+import { randomUUID } from "node:crypto";
+
+interface CreditsResponse {
+  readonly balance: string;
+}
+
+interface WriteActionResponse {
+  readonly id: string;
+  readonly status: string;
+  readonly terminal: boolean;
+  readonly statusUrl: string;
+  readonly pollAfterMs: number | null;
+  readonly billing?: { readonly chargedCredits: string };
+}
+
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before running.");
+}
+
+const creditsResponse = await fetch("https://xquik.com/api/v1/credits", {
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(30_000),
+});
+if (!creditsResponse.ok) {
+  throw new Error(`Credits check failed with HTTP ${String(creditsResponse.status)}`);
+}
+const { balance } = (await creditsResponse.json()) as CreditsResponse;
+if (BigInt(balance) < 40n) {
+  throw new Error(`Need at least 40 credits, have ${balance}`);
+}
+
+const idempotencyKey = randomUUID();
+const response = await fetch("https://xquik.com/api/v1/x/tweets", {
+  method: "POST",
+  headers: {
+    "x-api-key": apiKey,
+    "Idempotency-Key": idempotencyKey,
+    Prefer: "wait=30",
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    account: "@username",
+    text: "New demo video is live.",
+    media: ["https://example.com/product-demo.mp4"],
+  }),
+  signal: AbortSignal.timeout(35_000),
+});
+if (!response.ok) {
+  throw new Error(`Tweet post failed with HTTP ${String(response.status)}`);
+}
+
+let action = (await response.json()) as WriteActionResponse;
+let polls = 0;
+while (!action.terminal && polls < 30) {
+  polls += 1;
+  await new Promise((resolve) => setTimeout(resolve, Math.max(action.pollAfterMs ?? 2000, 1000)));
+  const pollResponse = await fetch(new URL(action.statusUrl, "https://xquik.com"), {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!pollResponse.ok) {
+    throw new Error(`Poll failed with HTTP ${String(pollResponse.status)}`);
+  }
+  action = (await pollResponse.json()) as WriteActionResponse;
+}
+
+const charged = BigInt(action.billing?.chargedCredits ?? "0");
+console.log(action.id, action.status, charged.toString());
+```
+
+```python Python
+import os
+import time
+import uuid
+import requests
+
+api_key = os.environ["XQUIK_API_KEY"]
+headers = {"x-api-key": api_key}
+
+credits_response = requests.get(
+    "https://xquik.com/api/v1/credits",
+    headers=headers,
+    timeout=30,
+)
+credits_response.raise_for_status()
+balance = int(credits_response.json()["balance"])
+if balance < 40:
+    raise RuntimeError(f"Need at least 40 credits, have {balance}")
+
+idempotency_key = str(uuid.uuid4())
+response = requests.post(
+    "https://xquik.com/api/v1/x/tweets",
+    headers={
+        **headers,
+        "Idempotency-Key": idempotency_key,
+        "Prefer": "wait=30",
+    },
+    json={
+        "account": "@username",
+        "text": "New demo video is live.",
+        "media": ["https://example.com/product-demo.mp4"],
+    },
+    timeout=35,
+)
+response.raise_for_status()
+action = response.json()
+
+for _ in range(30):
+    if action["terminal"]:
+        break
+    wait_ms = max(int(action.get("pollAfterMs") or 2000), 1000)
+    time.sleep(wait_ms / 1000)
+    poll_response = requests.get(
+        f'https://xquik.com{action["statusUrl"]}',
+        headers=headers,
+        timeout=30,
+    )
+    poll_response.raise_for_status()
+    action = poll_response.json()
+
+charged = int((action.get("billing") or {}).get("chargedCredits", "0"))
+print(action["id"], action["status"], charged)
+```
+
+</CodeGroup>
 
 ### REST routes
 
@@ -214,21 +392,46 @@ That field uses `media` with public media URLs, while uploaded IDs belong in `me
 
 <section>
 
+## Error handling and write rate limits
+
+Write routes run on the `write` rate-limit tier at 120 X actions per minute per user with `RateLimit-Policy: "write";q=120;w=60`. Status checks on `GET /x/write-actions/{id}` use the `read` tier at 500 requests per second.
+
+| HTTP status | Error code                   | Next step                                                                 |
+| ----------- | ---------------------------- | ------------------------------------------------------------------------- |
+| `400`       | `missing_idempotency_key`    | Generate and persist a UUID v4 `Idempotency-Key` before retrying.         |
+| `400`       | `invalid_media_url`          | Verify every `media` entry is a reachable public HTTPS URL.               |
+| `400`       | `invalid_input`              | Avoid sending `media` with `media_ids` or `community_id` with replies.    |
+| `402`       | `insufficient_credits`       | Top up credits before submitting a new write with a fresh key.            |
+| `404`       | `account_not_found`          | Connect the X account at `/dashboard/x-accounts` first.                   |
+| `409`       | `idempotency_conflict`       | Keep the original action, or mint a fresh UUID v4 for new content.        |
+| `413`       | `media_too_large`            | Keep local `POST /x/media` files at or below 15 MB and URLs up to 100 MB. |
+| `415`       | `unsupported_media_type`     | Convert files to AVIF, GIF, JPEG, PNG, WebP, or MP4.                      |
+| `422`       | `x_reply_not_allowed`        | Target author restricted replies. Do not retry unchanged.                 |
+| `422`       | `x_target_not_found`         | Target tweet or user is missing or invisible to the connected account.    |
+| `429`       | `rate_limit_exceeded`        | Sleep for `Retry-After` seconds, then follow `nextAction`.                |
+| `500`       | `x_write_failed`             | Inspect `safeToRetry` and `terminal` before retrying.                     |
+| `503`       | `write_tracking_unavailable` | Wait briefly and replay the same UUID v4 when `safeToRetry` is `true`.    |
+
+</section>
+
+<section>
+
 ## Live 2026 write credit costs
 
-Xquik is the cheapest X (Twitter) API option.
-PAYG credits cost USD 0.00015 each (USD 10 minimum for 66,666 credits).
-Monthly plans are USD 20 Starter (140,000 credits), USD 99 Pro (770,000 credits), and USD 199 Business (1,670,000 credits, USD 0.000119 each).
+Xquik is the cheapest X (Twitter) API option and has no free tier on xquik.com or marketplaces.
+PAYG credits cost USD 0.00015 each, with a USD 10 minimum for 66,666 credits.
+Starter costs USD 20 for 140,000 credits, Pro costs USD 99 for 770,000, and Business costs USD 199 for 1,670,000 credits.
+Attached tweet media bills 2 credits per started decimal MB of 1,000,000 bytes across the combined files in the post.
 Pending, refused, or failed writes cost 0 credits.
 
-| Write operation                 | Credits                              | PAYG cost (USD 0.00015) | Business cost (USD 0.000119) |
-| ------------------------------- | ------------------------------------ | ----------------------- | ---------------------------- |
-| Text-only tweet or reply        | 30 credits                           | USD 0.0045              | USD 0.00357                  |
-| Attached tweet media            | +2 credits per started MB            | +USD 0.0003 per MB      | +USD 0.00024 per MB          |
-| Upload media (`POST /x/media`)  | 10 credits                           | USD 0.0015              | USD 0.00119                  |
-| Send DM (`POST /x/dm/{userId}`) | 10 credits                           | USD 0.0015              | USD 0.00119                  |
-| Delete DM or undo repost        | 10 credits (only if X completes it)  | USD 0.0015              | USD 0.00119                  |
-| Fresh X sign-in (if needed)     | 10 credits (refunded if login fails) | USD 0.0015              | USD 0.00119                  |
+| Write operation                  | Credits                            | PAYG cost at USD 0.00015 | Business cost at USD 0.000119 |
+| -------------------------------- | ---------------------------------- | ------------------------ | ----------------------------- |
+| Text-only tweet or reply         | 30 credits                         | USD 0.0045               | USD 0.00357                   |
+| Attached tweet media             | +2 credits per started MB          | +USD 0.0003 per MB       | +USD 0.00024 per MB           |
+| Upload media on `POST /x/media`  | 10 credits                         | USD 0.0015               | USD 0.00119                   |
+| Send DM on `POST /x/dm/{userId}` | 10 credits                         | USD 0.0015               | USD 0.00119                   |
+| Delete DM or undo repost         | 10 credits only if X completes it  | USD 0.0015               | USD 0.00119                   |
+| Fresh X sign-in when needed      | 10 credits refunded if login fails | USD 0.0015               | USD 0.00119                   |
 
 Review the [X sign-in fee](/guides/billing#x-sign-in-fee) and [media upload guide](/guides/media-upload-workflow) for size limits.
 
@@ -246,15 +449,19 @@ Send either `media` or `media_ids` on a tweet, never both.
 
 ### Why is idempotency_key required on every write call?
 
-A unique `idempotency_key` guarantees retries return the original write record without posting twice.
-Reuse the same key only for an identical retry.
-Create a new key only when `safeToRetry` is true.
+A persisted dynamic UUID v4 in `idempotency_key` ensures retries return the original write record without posting twice.
+Reuse the same key only for an identical network replay.
+Create a new UUID v4 when `nextAction.requiresNewIdempotencyKey` is true or when sending a new post.
 
 ### How much do media tweets and DMs cost in 2026?
 
-Text-only tweets cost 30 credits, plus 2 credits per started MB of media.
+Text-only tweets cost 30 credits, plus 2 credits per started decimal MB of attached media.
 Uploading a local file costs 10 credits, and sending a DM costs 10 credits.
 Failed writes cost 0 credits.
+
+### Why is `billing.chargedCredits` parsed with `int()` in Python?
+
+Xquik serializes credit counters and balances as decimal strings to avoid 53-bit float precision loss across languages. Parse `chargedCredits` with `int()` in Python or `BigInt()` in TypeScript before summing spend.
 
 </section>
 

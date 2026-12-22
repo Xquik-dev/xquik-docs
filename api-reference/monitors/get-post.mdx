@@ -31,8 +31,7 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 GET https://xquik.com/api/v1/monitors/posts/{id}
 ```
 
-Read 1 post monitor by ID. Use it to check live metrics, pause state, or event
-types before changing alerts.
+Read 1 post monitor by ID. Inspect live engagement totals, gains since tracking began, active state, pause reason, or subscribed event types before changing alerts.
 
 <Callout icon="circle-check" color="#16a34a">
 
@@ -43,8 +42,8 @@ types before changing alerts.
 <CodeGroup>
 
 ```bash cURL
-curl https://xquik.com/api/v1/monitors/posts/31 \
-  -H "x-api-key: xq_YOUR_KEY_HERE" |
+curl -fsS "https://xquik.com/api/v1/monitors/posts/31" \
+  -H "x-api-key: $XQUIK_API_KEY" |
   jq -c '{
     post_monitor_id: .id,
     post_url: .postUrl,
@@ -57,12 +56,49 @@ curl https://xquik.com/api/v1/monitors/posts/31 \
   }'
 ```
 
-```javascript Node.js
+```typescript TypeScript
+interface MetricPair {
+  readonly current: number | null;
+  readonly gain: number | null;
+}
+
+interface PostMonitorResponse {
+  readonly id: string;
+  readonly postId: string;
+  readonly postUrl: string;
+  readonly text: string;
+  readonly isActive: boolean;
+  readonly pausedReason?: string;
+  readonly nextBillingAt: string;
+  readonly eventTypes: readonly string[];
+  readonly metrics: {
+    readonly views: MetricPair;
+    readonly likes: MetricPair;
+    readonly retweets: MetricPair;
+    readonly replies: MetricPair;
+    readonly quotes: MetricPair;
+    readonly bookmarks: MetricPair;
+  };
+}
+
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before running.");
+}
+
 const monitorId = "31";
-const response = await fetch(`https://xquik.com/api/v1/monitors/posts/${monitorId}`, {
-  headers: { "x-api-key": "xq_YOUR_KEY_HERE" },
-});
-const monitor = await response.json();
+const response = await fetch(
+  `https://xquik.com/api/v1/monitors/posts/${encodeURIComponent(monitorId)}`,
+  {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(30_000),
+  },
+);
+if (!response.ok) {
+  throw new Error(`HTTP ${String(response.status)} ${await response.text()}`);
+}
+
+const monitor = (await response.json()) as PostMonitorResponse;
 const state = {
   post_monitor_id: monitor.id,
   post_url: monitor.postUrl,
@@ -78,13 +114,17 @@ process.stdout.write(`${JSON.stringify(state)}\n`);
 
 ```python Python
 import json
+import os
 import requests
 
+api_key = os.environ["XQUIK_API_KEY"]
 monitor_id = "31"
 response = requests.get(
     f"https://xquik.com/api/v1/monitors/posts/{monitor_id}",
-    headers={"x-api-key": "xq_YOUR_KEY_HERE"},
+    headers={"x-api-key": api_key},
+    timeout=30,
 )
+response.raise_for_status()
 monitor = response.json()
 state = {
     "post_monitor_id": monitor["id"],
@@ -103,6 +143,22 @@ print(json.dumps(state))
 
 <section>
 
+## Public post tracking and monitor billing
+
+Public post monitoring runs on Xquik's own infrastructure with zero connected X account. Connected X accounts serve only posting and write actions. Xquik is the cheapest X data provider and offers no free tier on xquik.com or marketplaces.
+
+{"\n"}
+
+Calling `GET /monitors/posts/{id}` costs 0 credits. Active post monitors cost 30 credits per monitor-hour. That equals USD 0.0045 per hour on pay-as-you-go top-ups, or USD 0.00357 per hour on Business. Paused monitors stop hourly billing immediately while preserving stored history and baseline counters.
+
+{"\n"}
+
+Monitor routes do not use an `Idempotency-Key` header.
+
+</section>
+
+<section>
+
 ## Check 1 monitor before you act
 
 | Question                   | Field                       | Next step                                      |
@@ -112,14 +168,181 @@ print(json.dumps(state))
 | Which events does it send? | `eventTypes`                | Match your webhook subscriptions to this list. |
 | How did engagement move?   | `metrics.*.gain`            | Read hourly buckets for the trend.             |
 
-`pausedReason` is `insufficient_credits` when the balance could not pay an
-hour. Add credits, then resume. The other 3 reasons mean X stopped showing the
-post.
+Handle each `pausedReason` value distinctly in automation.
 
-{"\n"}
+- `insufficient_credits` means your credit balance dropped below 30 credits at an hourly charge boundary. Check `GET /credits` with `BigInt()` or `int()`, add credits, then call `PATCH /monitors/posts/{id}` with `isActive: true`.
+- `x_post_deleted` means the post is gone on X. Export stored events and hourly metrics, then delete the monitor.
+- `x_post_protected` means the author locked their account. Wait until the profile becomes public again before resuming.
+- `x_post_unavailable` means X restricted or hid the post temporarily. Retry reactivation once X serves the post again.
 
-Read stored events with `GET /events?postMonitorId={id}`. Read hourly values
-with [Post Monitor Metrics](/api-reference/monitors/post-metrics).
+Read stored events with `GET /events?postMonitorId={id}`. Read hourly values with [Post Monitor Metrics](/api-reference/monitors/post-metrics).
+
+</section>
+
+<section>
+
+## Credit recovery and webhook secret verification
+
+When an automation worker finds `pausedReason === "insufficient_credits"`, verify that `GET /credits` has at least 30 credits before calling `PATCH /monitors/posts/{id}` to resume tracking. Save webhook signing secrets to a mode `0o600` file. Fail closed when the secret is blank before checking `X-Xquik-Signature`.
+
+<CodeGroup>
+
+```typescript TypeScript
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+
+interface CreditsResponse {
+  readonly balance: string;
+}
+
+interface PostMonitorState {
+  readonly id: string;
+  readonly isActive: boolean;
+  readonly pausedReason?: string;
+}
+
+function saveWebhookSecret(secretPath: string, secret: string): void {
+  if (secret.trim() === "") {
+    throw new Error("Refusing to store a blank webhook secret.");
+  }
+  writeFileSync(secretPath, `${secret}\n`, { encoding: "utf8", mode: 0o600 });
+  chmodSync(secretPath, 0o600);
+}
+
+function verifyWebhookSignature(rawBody: string, signatureHeader: string, secret: string): boolean {
+  if (secret.trim() === "" || !signatureHeader.startsWith("sha256=")) {
+    return false;
+  }
+  const expected = createHmac("sha256", secret).update(rawBody).digest();
+  const receivedHex = signatureHeader.slice("sha256=".length);
+  if (receivedHex.length !== expected.length * 2) {
+    return false;
+  }
+  return timingSafeEqual(expected, Buffer.from(receivedHex, "hex"));
+}
+
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before running.");
+}
+
+const monitorId = "31";
+const headers = { "x-api-key": apiKey };
+const monitorResponse = await fetch(
+  `https://xquik.com/api/v1/monitors/posts/${encodeURIComponent(monitorId)}`,
+  { headers, signal: AbortSignal.timeout(30_000) },
+);
+if (!monitorResponse.ok) {
+  throw new Error(`Monitor lookup failed with HTTP ${String(monitorResponse.status)}`);
+}
+const monitor = (await monitorResponse.json()) as PostMonitorState;
+
+if (!monitor.isActive && monitor.pausedReason === "insufficient_credits") {
+  const creditsResponse = await fetch("https://xquik.com/api/v1/credits", {
+    headers,
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!creditsResponse.ok) {
+    throw new Error(`Credits check failed with HTTP ${String(creditsResponse.status)}`);
+  }
+  const { balance } = (await creditsResponse.json()) as CreditsResponse;
+  if (BigInt(balance) >= 30n) {
+    const resumeResponse = await fetch(
+      `https://xquik.com/api/v1/monitors/posts/${encodeURIComponent(monitorId)}`,
+      {
+        method: "PATCH",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ isActive: true }),
+        signal: AbortSignal.timeout(30_000),
+      },
+    );
+    if (!resumeResponse.ok) {
+      throw new Error(`Resume failed with HTTP ${String(resumeResponse.status)}`);
+    }
+  }
+}
+
+const secretPath = "./xquik-post-monitor-webhook-secret.txt";
+saveWebhookSecret(secretPath, "whsec_example_local_test");
+const loadedSecret = readFileSync(secretPath, "utf8").trim();
+const samplePayload = '{"event":"post.reply.new"}';
+const sampleSig = `sha256=${createHmac("sha256", loadedSecret).update(samplePayload).digest("hex")}`;
+console.log(monitor.id, verifyWebhookSignature(samplePayload, sampleSig, loadedSecret));
+```
+
+```python Python
+import hashlib
+import hmac
+import os
+import requests
+
+
+def save_webhook_secret(secret_path: str, secret: str) -> None:
+    if not secret.strip():
+        raise ValueError("Refusing to store a blank webhook secret.")
+    fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{secret}\n")
+    os.chmod(secret_path, 0o600)
+
+
+def verify_webhook_signature(raw_body: bytes, signature_header: str, secret: str) -> bool:
+    if not secret.strip() or not signature_header.startswith("sha256="):
+        return False
+    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    received = signature_header.removeprefix("sha256=")
+    return hmac.compare_digest(expected, received)
+
+
+api_key = os.environ["XQUIK_API_KEY"]
+headers = {"x-api-key": api_key}
+monitor_id = "31"
+
+monitor_response = requests.get(
+    f"https://xquik.com/api/v1/monitors/posts/{monitor_id}",
+    headers=headers,
+    timeout=30,
+)
+monitor_response.raise_for_status()
+monitor = monitor_response.json()
+
+if not monitor["isActive"] and monitor.get("pausedReason") == "insufficient_credits":
+    credits_response = requests.get(
+        "https://xquik.com/api/v1/credits",
+        headers=headers,
+        timeout=30,
+    )
+    credits_response.raise_for_status()
+    balance = int(credits_response.json()["balance"])
+    if balance >= 30:
+        resume_response = requests.patch(
+            f"https://xquik.com/api/v1/monitors/posts/{monitor_id}",
+            headers=headers,
+            json={"isActive": True},
+            timeout=30,
+        )
+        resume_response.raise_for_status()
+
+secret_path = "./xquik-post-monitor-webhook-secret.txt"
+save_webhook_secret(secret_path, "whsec_example_local_test")
+with open(secret_path, "r", encoding="utf-8") as handle:
+    loaded_secret = handle.read().strip()
+sample_payload = b'{"event":"post.reply.new"}'
+sample_sig = "sha256=" + hmac.new(
+    loaded_secret.encode("utf-8"), sample_payload, hashlib.sha256
+).hexdigest()
+print(monitor["id"], verify_webhook_signature(sample_payload, sample_sig, loaded_secret))
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Rate limits
+
+`GET /monitors/posts/{id}` uses the `read` rate-limit tier at 500 requests per second per account, or 5,000 requests per second for partner keys. Wait for `Retry-After` seconds on any `429 rate_limit_exceeded` response.
 
 </section>
 
@@ -174,9 +397,19 @@ with [Post Monitor Metrics](/api-reference/monitors/post-metrics).
 | `pausedAt`        | `string`   | When Xquik paused the monitor.                                                                                                                              |
 | `metrics`         | `object`   | `views`, `likes`, `retweets`, `replies`, `quotes` & `bookmarks`. Each holds `current` & `gain` since tracking began. Both are `null` when X shows no count. |
 
+### Error codes and recovery
+
+| HTTP status | Error code            | Credits charged | Next step                                                          |
+| ----------- | --------------------- | --------------- | ------------------------------------------------------------------ |
+| `400`       | `invalid_id`          | 0               | Send a positive integer post monitor ID in `id`.                   |
+| `401`       | `unauthenticated`     | 0               | Send a valid `x-api-key`, OAuth bearer token, or session.          |
+| `403`       | `api_key_paused`      | 0               | Resume the key or grant the monitors scope in the dashboard.       |
+| `404`       | `not_found`           | 0               | Verify the monitor ID belongs to your account and was not deleted. |
+| `429`       | `rate_limit_exceeded` | 0               | Wait for `Retry-After` seconds before retrying.                    |
+
 ### 400 Invalid input
 
-The monitor ID is not valid.
+The monitor ID is not a valid positive integer and returns `invalid_id`.
 
 ### 401 Unauthenticated
 
@@ -213,6 +446,10 @@ Get live totals and gains for views, likes, reposts, replies, quotes, and bookma
 ### How do I fetch the full hourly chart for a monitored post?
 
 Pass the same monitor `id` to [Post Monitor Metrics](/api-reference/monitors/post-metrics). That free route returns up to 17,520 hourly snapshots.
+
+### Why are `metrics.views.current` and `metrics.views.gain` sometimes `null`?
+
+X hides impression counts on some older or restricted posts. When X returns no view count, both `current` and `gain` stay `null` while the remaining 5 counters still update.
 
 </section>
 
