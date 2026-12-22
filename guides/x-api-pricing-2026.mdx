@@ -319,19 +319,20 @@ Use these safeguards so automated jobs stay predictable and never pay for retrie
 - **Authenticate public reads with a key.** Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
 - **Set per-key monthly caps.** Configure `monthlyBudgetCredits` on each API key so runaway scripts stop at `403 api_key_budget_reached`.
 - **Save guest wallet idempotency keys.** Persist one UUID v4 `Idempotency-Key` before calling `POST /api/v1/guest-wallets`. Replaying that exact request recovers a lost one-time `api_key`.
-- **Keep quick top-ups idempotent.** Send a unique UUID v4 `Idempotency-Key` to `POST /api/v1/credits/quick-topup` so network retries never charge a saved card twice.
+- **Keep quick top-ups idempotent.** Send a dashboard session cookie and UUID v4 `Idempotency-Key` to `POST /api/v1/credits/quick-topup`. For API-key integrations, open hosted checkout with `POST /api/v1/credits/topup`.
 - **Replay recent search cursors free.** Repeating a search `cursor` within 10 minutes returns the same page at 0 credits. Keep query parameters identical and stop if `next_cursor` repeats.
 
 ### Run an idempotent quick top-up
 
+`POST /api/v1/credits/quick-topup` requires a signed-in dashboard session cookie and same-origin headers, while API-key callers use `POST /api/v1/credits/topup`.
 Persist a mode `0600` UUID v4 `Idempotency-Key` before calling `POST /api/v1/credits/quick-topup`.
-Delete the key file only after a confirmed `200` response, and verify the updated `BigInt` balance on `GET /api/v1/credits`.
+Delete the key file only when `outcome` is `charged`, never on `requires_action`, and read `credits` and `balance`.
 
 ```bash
 set -euo pipefail
 
-BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
-API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+BASE_URL="${XQUIK_BASE_URL:-https://dashboard.xquik.com}"
+SESSION_COOKIE="${XQUIK_SESSION_COOKIE:-YOUR_SESSION_COOKIE}"
 KEY_FILE="${XQUIK_TOPUP_KEY_FILE:-./quick-topup-25usd.idempotency-key}"
 
 umask 077
@@ -344,13 +345,22 @@ else
 fi
 
 RESULT=$(curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/credits/quick-topup" \
-  -H "x-api-key: ${API_KEY}" \
+  -H "Cookie: __Host-xquik_session=${SESSION_COOKIE}" \
+  -H "Origin: https://dashboard.xquik.com" \
+  -H "Sec-Fetch-Site: same-origin" \
   -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
   -H "Content-Type: application/json" \
   -d '{"dollars": 25}')
 
-rm -f "$KEY_FILE"
-jq '{balance, creditsAdded: (.creditsAdded // .credits_added // null)}' <<<"$RESULT"
+OUTCOME=$(jq -r '.outcome // empty' <<<"$RESULT")
+if [ "$OUTCOME" = "charged" ]; then
+  rm -f "$KEY_FILE"
+  jq '{outcome, credits: (.credits // null), balance: (.balance // null)}' <<<"$RESULT"
+  exit 0
+fi
+
+printf 'Quick top-up did not complete (outcome=%s)\n' "${OUTCOME:-unknown}" >&2
+exit 1
 ```
 
 </section>
@@ -365,14 +375,14 @@ Resolve credit, budget, and checkout errors cleanly before retrying paid calls.
 | ----------- | --------------------------------------------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------- |
 | `400`       | `invalid_input` or `invalid_payment_amount`                     | Out-of-range dollar amount or bad request field.    | Top up at least USD 10 (`1000` minor units for guest wallets).               |
 | `401`       | `unauthenticated`                                               | Missing or revoked `x-api-key`.                     | Supply a valid key or follow the guest wallet action in the response.        |
-| `402`       | `insufficient_credits`, `no_credits`, or `payment_failed`       | Balance is too low or card payment failed.          | Pause paid jobs, inspect `payment_options`, and top up credits first.        |
+| `402`       | `insufficient_credits` or `no_credits`                          | Balance is too low for the requested operation.     | Pause paid jobs, inspect `payment_options`, and top up credits first.        |
 | `403`       | `api_key_budget_reached` or `api_key_paused`                    | Key reached `monthlyBudgetCredits` or is paused.    | Raise the key budget, wait for next UTC month, or resume the key.            |
 | `403`       | `insufficient_scope` or `session_required`                      | Key lacks `billing` scope or route needs a session. | Add `billing` scope for `GET /api/v1/credits`, or sign in on dashboard.      |
 | `409`       | `topup_in_progress`, `price_changed`, or `idempotency_conflict` | Concurrent charge, shifted FX price, or reused key. | Wait for active top-up, fetch fresh quote, or use a new key for new amounts. |
-| `410`       | `expired`                                                       | Hosted checkout link expired before completion.     | Start a new checkout with a fresh `Idempotency-Key`.                         |
+| `410`       | `expired` or `checkout_unavailable`                             | Hosted checkout link expired before completion.     | Start a new checkout with a fresh `Idempotency-Key`.                         |
 | `423`       | `guest_wallet_unavailable`                                      | Guest wallet is frozen or not ready for reads.      | Check the wallet `status_url` before sending more reads.                     |
-| `429`       | `rate_limit_exceeded`                                           | Request rate exceeded per-second API allowance.     | Wait `Retry-After` seconds before sending the next call.                     |
-| `503`       | `checkout_unavailable` or `guest_wallets_unavailable`           | Checkout processor is temporarily unavailable.      | Retry with backoff using the same `Idempotency-Key`.                         |
+| `429`       | `rate_limit_exceeded` or `rate_limited`                         | Request rate exceeded the route allowance.          | Wait `Retry-After` seconds before sending the next call.                     |
+| `503`       | `guest_wallets_unavailable`                                     | Guest wallet checkout is temporarily unavailable.   | Retry with backoff using the same `Idempotency-Key`.                         |
 
 {"\n"}
 
