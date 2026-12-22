@@ -33,7 +33,8 @@ Build a B2B social CRM pipeline that discovers qualified X (Twitter) prospects, 
 Official X API bills USD 10.00 per 1,000 user reads with zero pre-billing bio filters, zero verified-follower filtering, and zero engagement insight summaries.
 Xquik is the cheapest X (Twitter) social CRM enrichment API per unique, delivered, filter-matching result.
 
-Public X (Twitter) user searches, profile refreshes, verified-follower checks, insights, and 1-second monitors run on Xquik's own infrastructure with zero connected X account.
+Public X (Twitter) user searches, profile refreshes, verified-follower checks, insights, and 1-second monitors run on Xquik's own infrastructure.
+You need no connected X account.
 Connected X accounts serve only posting and write actions.
 Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits that never expire, or USD 0.00015 per result (USD 0.15 per 1,000).
 Starter costs USD 20 a month for 140,000 credits (USD 0.143 per 1,000).
@@ -192,7 +193,7 @@ print(json.dumps({"balance": balance, "matched": len(data.get("users", [])), "ha
 
 {"\n"}
 
-`pageSize` on `GET /api/v1/x/users/search` accepts `1` to `200`.
+`pageSize` on `GET /api/v1/x/users/search` accepts `1` to `10,000`.
 Inspect [User filters reference](/api-reference/x/user-filters) for all 18 pre-billed parameters, including `emailDomains` and `locationContains`.
 
 </section>
@@ -203,7 +204,7 @@ Inspect [User filters reference](/api-reference/x/user-filters) for all 18 pre-b
 
 Raw follower counts reward bots and inactive accounts.
 Score each shortlisted prospect with `GET /api/v1/x/users/{id}/insights` (1 credit) and a filtered sample from `GET /api/v1/x/users/{id}/verified-followers` (1 credit per returned verified follower).
-Refresh up to 100 existing CRM records in one call using `GET /api/v1/x/users/batch` and log `suspended_ids` or `not_found_ids` as stale in your CRM.
+Refresh batches of existing CRM records in one call with `GET /api/v1/x/users/batch` and flag `suspended_ids` or `not_found_ids` as stale.
 
 ```ts TypeScript
 const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
@@ -246,7 +247,7 @@ async function scoreProspect(userId: string): Promise<ScoredLead> {
     Math.round(
       Math.log10(Math.max(followers, 10)) * 12 +
         Math.min(verifiedSample, 20) * 1.5 +
-        Math.min(engagementRate * 100, 10) * 3,
+        Math.min(engagementRate, 10) * 3,
     ),
   );
 
@@ -299,6 +300,7 @@ function verifyXquikSignature(
   signature: string,
   secret: string,
 ): boolean {
+  if (!secret || !timestamp || !nonce || !signature) return false;
   const ts = Number(timestamp);
   const now = Date.now();
   if (!Number.isFinite(ts) || Math.abs(now - ts) > 300_000) return false;
@@ -306,6 +308,9 @@ function verifyXquikSignature(
   const a = Buffer.from(expected, "utf8");
   const b = Buffer.from(signature, "utf8");
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  for (const [storedNonce, expiresAt] of seenNonces) {
+    if (expiresAt <= now) seenNonces.delete(storedNonce);
+  }
   if (seenNonces.has(nonce)) return false;
   seenNonces.set(nonce, now + 300_000);
   return true;
@@ -329,12 +334,15 @@ export async function handleWebhook(
   if (streamEventId === "" || seenStreamEvents.has(streamEventId)) {
     return { status: 200, synced: false };
   }
-  seenStreamEvents.add(streamEventId);
 
-  const authorId = String(event.data?.author?.id ?? event.xUserId ?? "");
-  if (authorId === "") return { status: 200, synced: false };
+  const eventType = String(event.eventType ?? event.type ?? "");
+  const isFollowEvent = eventType === "follower.added" || eventType === "following.added";
+  const leadUserId = isFollowEvent
+    ? String(event.data?.id ?? "")
+    : String(event.data?.author?.id ?? "");
+  if (leadUserId === "") return { status: 200, synced: false };
 
-  const profileRes = await fetch(`${XQUIK_BASE}/x/users/${authorId}`, {
+  const profileRes = await fetch(`${XQUIK_BASE}/x/users/${encodeURIComponent(leadUserId)}`, {
     headers: { "x-api-key": process.env.XQUIK_API_KEY ?? "" },
   });
   if (!profileRes.ok) throw new Error(`Profile lookup failed: ${String(profileRes.status)}`);
@@ -378,12 +386,13 @@ export async function handleWebhook(
         X_Handle__c: profile.username,
         X_Followers_Count__c: profile.followers ?? 0,
         Website: profile.url ?? null,
-        Description: event.data?.text ?? "",
+        Description: event.data?.text ?? profile.description ?? "",
       }),
     },
   );
   if (!sfRes.ok) throw new Error(`Salesforce upsert failed: ${String(sfRes.status)}`);
 
+  seenStreamEvents.add(streamEventId);
   return { status: 200, synced: true };
 }
 ```
@@ -405,6 +414,8 @@ SEEN_EVENTS: set[str] = set()
 
 
 def verify_signature(raw_body: bytes, timestamp: str, nonce: str, signature: str, secret: str) -> bool:
+    if not secret or not timestamp or not nonce or not signature:
+        return False
     try:
         ts_ms = int(timestamp)
     except ValueError:
@@ -416,6 +427,8 @@ def verify_signature(raw_body: bytes, timestamp: str, nonce: str, signature: str
     expected = "sha256=" + hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, signature):
         return False
+    for stored_nonce in [k for k, exp in SEEN_NONCES.items() if exp <= now_ms]:
+        SEEN_NONCES.pop(stored_nonce, None)
     if nonce in SEEN_NONCES:
         return False
     SEEN_NONCES[nonce] = now_ms + 300_000
@@ -436,11 +449,18 @@ def sync_webhook_event(raw_body: bytes, headers: dict[str, str]) -> dict:
     stream_event_id = str(event.get("streamEventId") or "")
     if not stream_event_id or stream_event_id in SEEN_EVENTS:
         return {"status": 200, "synced": False}
-    SEEN_EVENTS.add(stream_event_id)
 
-    author_id = str(((event.get("data") or {}).get("author") or {}).get("id") or event.get("xUserId") or "")
+    event_type = str(event.get("eventType") or event.get("type") or "")
+    data = event.get("data") or {}
+    if event_type in {"follower.added", "following.added"}:
+        lead_user_id = str(data.get("id") or "")
+    else:
+        lead_user_id = str((data.get("author") or {}).get("id") or "")
+    if not lead_user_id:
+        return {"status": 200, "synced": False}
+
     prof_req = urllib.request.Request(
-        f"{XQUIK_BASE}/x/users/{urllib.parse.quote(author_id)}",
+        f"{XQUIK_BASE}/x/users/{urllib.parse.quote(lead_user_id)}",
         headers={"x-api-key": os.environ["XQUIK_API_KEY"]},
     )
     with urllib.request.urlopen(prof_req, timeout=20) as resp:
@@ -494,6 +514,7 @@ def sync_webhook_event(raw_body: bytes, headers: dict[str, str]) -> dict:
     with urllib.request.urlopen(sf_req, timeout=20) as resp:
         sf_status = resp.status
 
+    SEEN_EVENTS.add(stream_event_id)
     return {"status": 200, "synced": True, "hubspot": hs_status, "salesforce": sf_status}
 ```
 
