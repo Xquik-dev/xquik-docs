@@ -1,0 +1,615 @@
+---
+title: "Accountless guest wallet X (Twitter) API workflow"
+sidebarTitle: "Guest wallet workflow"
+description: "Build an API-only X (Twitter) workflow with guest wallets, Idempotency-Key recovery, status polling, top-ups, and read-only MCP at USD 0.00015 per row."
+keywords:
+  [
+    "twitter without account",
+    "twitter no account",
+    "twitter without login",
+    "twitter no login",
+    "search twitter without an account",
+    "anonymous twitter",
+    "compare pay-as-you-go pricing for anonymous web scraping tools",
+    "accountless Twitter API",
+    "guest wallet API",
+    "paid_reads",
+    "Idempotency-Key",
+    "Idempotent-Replayed",
+    "X (Twitter)",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+import XquikCapabilities from "/snippets/xquik-capabilities.mdx";
+
+<LlmsDirective />
+
+Build a zero-signup, API-only X (Twitter) read integration using Xquik guest wallets.
+The entire flow stays API-only with no Xquik signup page, no email address, no dashboard login, and no connected X account.
+Xquik is the cheapest X (Twitter) API at USD 0.00015 per unique, delivered, filter-matching result.
+A USD 10 guest wallet grants 66,666 credits across all 93 public read routes.
+Eligible routes include tweet search, timelines, followers, replies, and six AI post analysis routes.
+Empty, invalid, and filtered-out calls cost 0 credits.
+No free tier exists on xquik.com, Apify, or RapidAPI.
+Public reads run on Xquik's own infrastructure, while connected X accounts serve only posting and write actions.
+
+<Warning>
+
+A `401` or `402` response never authorizes checkout creation.
+Present the USD 10 to USD 250 options to the human user and wait for explicit confirmation before calling `POST /api/v1/guest-wallets` or `POST /api/v1/guest-wallets/topups`.
+Share only `checkout_url` and never submit payment on the user's behalf.
+
+</Warning>
+
+<section>
+
+## Design the API-only lifecycle and recovery contract
+
+Three direct REST routes manage the full guest wallet lifecycle without any web account or MCP tool.
+
+| Lifecycle step  | Direct REST endpoint                | Auth required           | Idempotency rule                                                           |
+| --------------- | ----------------------------------- | ----------------------- | -------------------------------------------------------------------------- |
+| Create checkout | `POST /api/v1/guest-wallets`        | None                    | Fresh UUID v4 `Idempotency-Key`. Exact replay recovers `api_key`.          |
+| Poll activation | `GET /api/v1/guest-wallets/status`  | `Authorization: Bearer` | Read-only, 0 credits. Never echoes `api_key`.                              |
+| Top up same key | `POST /api/v1/guest-wallets/topups` | `Authorization: Bearer` | New UUID v4 `Idempotency-Key`. Keeps same key and never returns a new one. |
+
+{"\n"}
+
+Create and top-up bodies accept only two keys within a 1,024-byte limit.
+Send `amount_minor` from `1000` to `25000` (USD cents) and `currency` equal to `"usd"`.
+Always send `Content-Type` set to `application/json`.
+Pending hosted checkouts expire after 60 minutes.
+
+{"\n"}
+
+Treat the creation `Idempotency-Key` as a credential equal to `api_key`.
+If a network drop interrupts `POST /api/v1/guest-wallets`, replaying the exact same UUID v4 `Idempotency-Key` and JSON body returns the original `api_key` with `Idempotent-Replayed` set to `true`.
+Because no email recovery exists, save the generated `Idempotency-Key` in your secret manager before sending the request.
+
+{"\n"}
+
+Follow these redaction rules across gateways, logs, and reverse proxies.
+
+- Store both `api_key` and the creation `Idempotency-Key` in an encrypted vault, never in plaintext logs, URLs, or prompts.
+- Redact the `Idempotency-Key` request header at proxies and APM collectors. Keep only its presence, length, or SHA-256 fingerprint in logs.
+- Honor `Cache-Control` set to `no-store, private`, `Pragma` set to `no-cache`, and `Referrer-Policy` set to `no-referrer` on all three routes.
+- Never reuse a top-up `Idempotency-Key` expecting `api_key` recovery. Top-up replays return only the top-up checkout details.
+
+</section>
+
+<section>
+
+## Implement the activation polling and top-up state machine
+
+Checkout completion in a browser does not prove credit activation.
+Poll `GET /api/v1/guest-wallets/status` every `poll_after_seconds` (`2` seconds while pending) until `poll_after_seconds` becomes `null`.
+Always gate paid reads on top-level `usable`, never on `status` or `latest_purchase.status` alone.
+
+| `usable` | `status`              | `latest_purchase.status`               | Client state-machine transition                                             |
+| -------- | --------------------- | -------------------------------------- | --------------------------------------------------------------------------- |
+| `true`   | `active`              | `paid`                                 | Run any of the 93 read routes. `top_up` action is available.                |
+| `true`   | `pending`             | `creating` or `pending`                | Keep running affordable reads with existing balance while polling top-up.   |
+| `false`  | `pending`             | `creating` or `pending`                | Block paid reads and sleep `poll_after_seconds` before the next poll.       |
+| `false`  | `expired` or `failed` | `expired` or `failed`                  | Stop polling. Ask user to confirm before creating a new wallet.             |
+| `false`  | `frozen` or `closed`  | `refunded`, `disputed`, or prior state | Pause reads and checkouts. Resume only after settlement resolves to usable. |
+
+{"\n"}
+
+Parse `balance` and `latest_purchase.credits` as decimal strings or big integers rather than floating-point numbers.
+Refunds and disputes reconcile only affected-purchase credits.
+Unrelated paid credits remain usable unless unresolved settlement risk or unrecovered liability pauses the wallet.
+
+{"\n"}
+
+Generate and persist each UUID v4 `Idempotency-Key` before calling create or top-up, then pass it explicitly.
+Reuse the exact same saved key across `429`, `503`, or timeout retries.
+Keep the creation key permanently for recovery, and clear or rotate a pending top-up key only after that operation finishes.
+
+<CodeGroup>
+
+```typescript TypeScript
+import { createHash, randomUUID } from "node:crypto";
+
+interface GuestWalletCreateResult {
+  readonly wallet_id: string;
+  readonly purchase_id: string;
+  readonly api_key: string;
+  readonly checkout_url: string;
+  readonly credits: string;
+  readonly poll_after_seconds: number;
+  readonly status_url: string;
+}
+
+interface GuestWalletTopupResult {
+  readonly purchase_id: string;
+  readonly checkout_url: string;
+  readonly credits: string;
+  readonly expires_at: string;
+}
+
+interface GuestWalletStatus {
+  readonly wallet_id: string;
+  readonly scope: "paid_reads";
+  readonly balance: string;
+  readonly status: "active" | "pending" | "expired" | "failed" | "frozen" | "closed";
+  readonly usable: boolean;
+  readonly poll_after_seconds: number | null;
+  readonly latest_purchase: {
+    readonly purchase_id: string;
+    readonly status:
+      "creating" | "pending" | "paid" | "expired" | "failed" | "refunded" | "disputed";
+    readonly checkout_url: string | null;
+    readonly credits: string;
+  } | null;
+  readonly top_up: {
+    readonly method: "POST";
+    readonly path: "/api/v1/guest-wallets/topups";
+  } | null;
+}
+
+interface SecretVault {
+  get(slot: string): string | undefined;
+  set(slot: string, value: string): void;
+  delete(slot: string): void;
+}
+
+const API_BASE = "https://xquik.com";
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function fingerprint(secret: string): string {
+  return createHash("sha256").update(secret).digest("hex").slice(0, 12);
+}
+
+function requireUuidV4(key: string): string {
+  const trimmed = key.trim();
+  if (!UUID_V4.test(trimmed)) {
+    throw new Error("Idempotency-Key must be a valid UUID v4.");
+  }
+  return trimmed;
+}
+
+function getOrPersistKey(vault: SecretVault, slot: string): string {
+  const existing = vault.get(slot);
+  if (existing) return requireUuidV4(existing);
+  const fresh = randomUUID();
+  vault.set(slot, fresh);
+  return fresh;
+}
+
+async function createOrRecoverWallet(
+  confirmedAmountMinor: number,
+  creationKey: string,
+): Promise<{
+  readonly idempotencyKey: string;
+  readonly replayed: boolean;
+  readonly wallet: GuestWalletCreateResult;
+}> {
+  if (confirmedAmountMinor < 1000 || confirmedAmountMinor > 25_000) {
+    throw new Error("Confirmed amount_minor must stay between 1000 and 25000.");
+  }
+  const idempotencyKey = requireUuidV4(creationKey);
+
+  const res = await fetch(`${API_BASE}/api/v1/guest-wallets`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: JSON.stringify({ amount_minor: confirmedAmountMinor, currency: "usd" }),
+    signal: AbortSignal.timeout(15_000),
+  });
+
+  if (!res.ok) {
+    const err = (await res.json()) as { error?: string; message?: string };
+    throw new Error(`HTTP ${String(res.status)} ${err.error ?? "error"}: ${err.message ?? ""}`);
+  }
+
+  const wallet = (await res.json()) as GuestWalletCreateResult;
+  const replayed = res.headers.get("idempotent-replayed") === "true";
+
+  process.stdout.write(
+    `${JSON.stringify({
+      walletId: wallet.wallet_id,
+      replayed,
+      keyFingerprint: fingerprint(idempotencyKey),
+      checkoutUrl: wallet.checkout_url,
+    })}\n`,
+  );
+  return { idempotencyKey, replayed, wallet };
+}
+
+async function createTopup(
+  apiKey: string,
+  confirmedAmountMinor: number,
+  topupKey: string,
+): Promise<{
+  readonly idempotencyKey: string;
+  readonly replayed: boolean;
+  readonly topup: GuestWalletTopupResult;
+}> {
+  if (confirmedAmountMinor < 1000 || confirmedAmountMinor > 25_000) {
+    throw new Error("Confirmed amount_minor must stay between 1000 and 25000.");
+  }
+  const idempotencyKey = requireUuidV4(topupKey);
+
+  const res = await fetch(`${API_BASE}/api/v1/guest-wallets/topups`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: JSON.stringify({ amount_minor: confirmedAmountMinor, currency: "usd" }),
+    signal: AbortSignal.timeout(15_000),
+  });
+
+  if (!res.ok) {
+    const err = (await res.json()) as { error?: string; message?: string };
+    throw new Error(`HTTP ${String(res.status)} ${err.error ?? "error"}: ${err.message ?? ""}`);
+  }
+
+  const topup = (await res.json()) as GuestWalletTopupResult;
+  const replayed = res.headers.get("idempotent-replayed") === "true";
+
+  process.stdout.write(
+    `${JSON.stringify({
+      purchaseId: topup.purchase_id,
+      replayed,
+      topupKeyFingerprint: fingerprint(idempotencyKey),
+      checkoutUrl: topup.checkout_url,
+    })}\n`,
+  );
+  return { idempotencyKey, replayed, topup };
+}
+
+async function waitForActivation(apiKey: string, maxPolls = 180): Promise<GuestWalletStatus> {
+  for (let attempt = 0; attempt < maxPolls; attempt += 1) {
+    const res = await fetch(`${API_BASE}/api/v1/guest-wallets/status`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    if (res.status === 429) {
+      const waitSec = Number(res.headers.get("retry-after") ?? "5");
+      await new Promise((resolve) => setTimeout(resolve, waitSec * 1000));
+      continue;
+    }
+    if (!res.ok) {
+      throw new Error(`Status check failed with HTTP ${String(res.status)}`);
+    }
+
+    const status = (await res.json()) as GuestWalletStatus;
+    if (status.poll_after_seconds === null) return status;
+    await new Promise((resolve) => setTimeout(resolve, status.poll_after_seconds * 1000));
+  }
+  throw new Error("Timed out waiting for guest wallet checkout.");
+}
+
+async function searchWithGuestKey(apiKey: string, query: string): Promise<void> {
+  const params = new URLSearchParams({ q: query, limit: "20", fields: "id,text,likeCount,author" });
+  const res = await fetch(`${API_BASE}/api/v1/x/tweets/search?${params}`, {
+    headers: { Authorization: `Bearer ${apiKey}` },
+    signal: AbortSignal.timeout(15_000),
+  });
+
+  if (res.status === 402) {
+    const problem = (await res.json()) as { error?: string; balance?: string };
+    throw new Error(
+      `Top-up confirmation required (${problem.error ?? "402"}, balance=${problem.balance ?? "0"}).`,
+    );
+  }
+  if (!res.ok) {
+    throw new Error(`Search failed with HTTP ${String(res.status)}`);
+  }
+
+  const charged = res.headers.get("x-xquik-credits-charged") ?? "0";
+  const body = (await res.json()) as { tweets?: readonly unknown[]; next_cursor?: string };
+  process.stdout.write(
+    `${JSON.stringify({ rows: (body.tweets ?? []).length, charged, nextCursor: body.next_cursor ?? null })}\n`,
+  );
+}
+
+// Vault creation_key permanently before calling createOrRecoverWallet.
+// Clear pending_topup_key via vault.delete() only after that confirmed top-up settles.
+export {
+  createOrRecoverWallet,
+  createTopup,
+  getOrPersistKey,
+  searchWithGuestKey,
+  waitForActivation,
+};
+```
+
+```python Python
+import hashlib
+import json
+import re
+import time
+from uuid import uuid4
+import requests
+
+API_BASE = "https://xquik.com"
+UUID_V4_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def key_fingerprint(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:12]
+
+
+def require_uuid_v4(key: str) -> str:
+    trimmed = key.strip()
+    if not UUID_V4_RE.match(trimmed):
+        raise ValueError("Idempotency-Key must be a valid UUID v4.")
+    return trimmed
+
+
+def get_or_persist_key(vault: dict[str, str], slot: str) -> str:
+    existing = vault.get(slot)
+    if existing:
+        return require_uuid_v4(existing)
+    fresh = str(uuid4())
+    vault[slot] = fresh
+    return fresh
+
+
+def create_or_recover_wallet(confirmed_amount_minor: int, creation_key: str) -> dict:
+    if not 1000 <= confirmed_amount_minor <= 25000:
+        raise ValueError("Confirmed amount_minor must stay between 1000 and 25000.")
+
+    idem_key = require_uuid_v4(creation_key)
+    resp = requests.post(
+        f"{API_BASE}/api/v1/guest-wallets",
+        headers={"Content-Type": "application/json", "Idempotency-Key": idem_key},
+        json={"amount_minor": confirmed_amount_minor, "currency": "usd"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    wallet = resp.json()
+    replayed = resp.headers.get("Idempotent-Replayed") == "true"
+
+    print(
+        json.dumps(
+            {
+                "wallet_id": wallet["wallet_id"],
+                "replayed": replayed,
+                "key_fingerprint": key_fingerprint(idem_key),
+                "checkout_url": wallet["checkout_url"],
+            }
+        )
+    )
+    return {"idempotency_key": idem_key, "replayed": replayed, "wallet": wallet}
+
+
+def wait_for_activation(api_key: str, max_polls: int = 180) -> dict:
+    for _ in range(max_polls):
+        resp = requests.get(
+            f"{API_BASE}/api/v1/guest-wallets/status",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=15,
+        )
+        if resp.status_code == 429:
+            time.sleep(int(resp.headers.get("Retry-After", "5")))
+            continue
+        resp.raise_for_status()
+        status = resp.json()
+        delay = status.get("poll_after_seconds")
+        if delay is None:
+            return status
+        time.sleep(int(delay))
+    raise TimeoutError("Timed out waiting for guest wallet checkout.")
+
+
+def create_topup(api_key: str, confirmed_amount_minor: int, topup_key: str) -> dict:
+    if not 1000 <= confirmed_amount_minor <= 25000:
+        raise ValueError("Confirmed amount_minor must stay between 1000 and 25000.")
+
+    idem_key = require_uuid_v4(topup_key)
+    resp = requests.post(
+        f"{API_BASE}/api/v1/guest-wallets/topups",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Idempotency-Key": idem_key,
+        },
+        json={"amount_minor": confirmed_amount_minor, "currency": "usd"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    topup = resp.json()
+    replayed = resp.headers.get("Idempotent-Replayed") == "true"
+    return {
+        "topup_key_fingerprint": key_fingerprint(idem_key),
+        "replayed": replayed,
+        "purchase_id": topup["purchase_id"],
+        "checkout_url": topup["checkout_url"],
+    }
+
+
+# Example: keep vault["creation_key"] permanently; pop vault["pending_topup_key"]
+# only after the confirmed top-up settles or a new confirmed amount is requested.
+```
+
+```bash cURL
+umask 077
+vault_dir="${XQUIK_VAULT_DIR:-$HOME/.config/xquik-guest}"
+mkdir -p "$vault_dir"
+
+new_uuid() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid
+  else
+    uuidgen | tr '[:upper:]' '[:lower:]'
+  fi
+}
+
+# Generate and persist the creation UUID v4 before POST so failed calls can replay it.
+creation_key_file="$vault_dir/creation.key"
+if [ ! -s "$creation_key_file" ]; then
+  fresh_key=$(new_uuid)
+  printf '%s\n' "$fresh_key" > "$creation_key_file"
+fi
+creation_key=$(cat "$creation_key_file")
+
+created=$(curl -fsS -X POST "https://xquik.com/api/v1/guest-wallets" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $creation_key" \
+  -d '{"amount_minor": 1000, "currency": "usd"}')
+
+# Vault api_key alongside creation_key before sharing checkout_url.
+jq '{wallet_id, purchase_id, credits, checkout_url, status_url}' <<<"$created"
+
+curl -fsS "https://xquik.com/api/v1/guest-wallets/status" \
+  -H "Authorization: Bearer xq_your_guest_key_here" \
+  | jq '{wallet_id, usable, status, balance, poll_after_seconds, top_up}'
+
+curl -fsS -G "https://xquik.com/api/v1/x/tweets/search" \
+  --data-urlencode "q=from:NASA" \
+  --data-urlencode "limit=10" \
+  -H "Authorization: Bearer xq_your_guest_key_here" \
+  | jq '{rows: (.tweets | length), next_cursor}'
+
+# Persist the top-up UUID v4 before POST so retries reuse the exact same key.
+# Delete pending-topup.key only after the confirmed top-up settles.
+topup_key_file="$vault_dir/pending-topup.key"
+if [ ! -s "$topup_key_file" ]; then
+  fresh_key=$(new_uuid)
+  printf '%s\n' "$fresh_key" > "$topup_key_file"
+fi
+topup_key=$(cat "$topup_key_file")
+
+curl -fsS -X POST "https://xquik.com/api/v1/guest-wallets/topups" \
+  -H "Authorization: Bearer xq_your_guest_key_here" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $topup_key" \
+  -d '{"amount_minor": 2500, "currency": "usd"}' \
+  | jq '{purchase_id, credits, checkout_url, expires_at}'
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Check `X-Xquik-Credits-Charged` on each search, timeline, or analysis call to track remaining balance.
+Analysis routes such as `POST /api/v1/x/analysis/sentiment` bill 2 credits per analyzed post.
+
+</section>
+
+<section>
+
+## Lock remote MCP agents into a 93-route read sandbox
+
+Pass an active guest `paid_reads` Bearer key to `https://xquik.com/mcp` to give AI coding or research agents read-only X (Twitter) access with no account login.
+In MCP code mode, `search` and `execute` expose only the 93 eligible paid-read routes.
+That catalog covers 87 GET routes plus 6 POST analysis routes, and `docs` stays available.
+
+```json MCP read-only guest config
+{
+  "mcpServers": {
+    "xquik-readonly": {
+      "type": "http",
+      "url": "https://xquik.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${XQUIK_GUEST_KEY}"
+      }
+    }
+  }
+}
+```
+
+{"\n"}
+
+All 25 X write actions, monitors, webhooks, extractions, draws, API-key management, and account-scoped routes (`/favoriters`, `/likes`, `/followers-you-know`) return `403 forbidden` under a guest key.
+The three guest wallet lifecycle routes (`POST /api/v1/guest-wallets`, `POST /api/v1/guest-wallets/topups`, and `GET /api/v1/guest-wallets/status`) stay direct REST only and cannot execute through MCP.
+
+</section>
+
+<section>
+
+## Handle guest wallet errors and settlement freezes
+
+Branch on exact OpenAPI status and error codes so retries never duplicate checkouts or lose credentials.
+
+| HTTP status | Canonical `error` code                                                               | Cause                                             | Safe client recovery                                                  |
+| ----------- | ------------------------------------------------------------------------------------ | ------------------------------------------------- | --------------------------------------------------------------------- |
+| `400`       | `invalid_idempotency_key`, `invalid_json`, `invalid_payment_amount`, `invalid_input` | Bad UUID v4 header, malformed JSON, or bad amount | Validate UUID v4 and keep `amount_minor` in `1000..25000` (`usd`).    |
+| `401`       | `unauthenticated`                                                                    | Missing or invalid guest Bearer token             | Replay `POST /api/v1/guest-wallets` with creation `Idempotency-Key`.  |
+| `402`       | `insufficient_credits`                                                               | Guest balance cannot cover the read               | Ask user to confirm USD 10 to 250, then call `/guest-wallets/topups`. |
+| `403`       | `forbidden`                                                                          | Route outside the 93 `paid_reads` routes          | Switch to a full account API key or OAuth 2.1 token.                  |
+| `409`       | `idempotency_conflict`                                                               | Same `Idempotency-Key` reused with a new amount   | Confirm new amount and generate a fresh UUID v4 key.                  |
+| `410`       | `checkout_unavailable`                                                               | Pending hosted checkout expired after 60 minutes  | Ask user to confirm, then start a new checkout with a new UUID v4.    |
+| `413`/`415` | `body_too_large` / `unsupported_media_type`                                          | Body over 1,024 bytes or wrong `Content-Type`     | Send compact JSON with `Content-Type: application/json`.              |
+| `423`       | `guest_wallet_unavailable`                                                           | Wallet frozen or closed during settlement risk    | Poll `GET /api/v1/guest-wallets/status` and stop automatic calls.     |
+| `429`       | `rate_limited`                                                                       | Guest wallet rate limit reached                   | Sleep `Retry-After` seconds, then replay with the same key.           |
+| `503`       | `guest_wallets_unavailable` / `guest_wallets_disabled`                               | Checkout provider temporarily unavailable         | Wait `Retry-After` seconds and replay with the same key.              |
+
+</section>
+
+<section>
+
+## FAQ
+
+### How do I recover a lost guest wallet API key if my process crashes?
+
+Replay `POST /api/v1/guest-wallets` with the exact creation `Idempotency-Key` and original JSON body.
+Xquik returns the original `api_key` with `Idempotent-Replayed` set to `true`.
+No email or dashboard recovery exists, so vault the creation `Idempotency-Key` before the first request.
+
+### Does a guest wallet require any Xquik web page, login, or X account?
+
+No. Guest wallets are strictly API-only with no Xquik signup, login, or account page.
+Public reads run on Xquik's own infrastructure without a connected X account.
+Connected X accounts serve only posting and write actions on full Xquik accounts.
+
+### Does topping up a guest wallet rotate the bearer key?
+
+No. `POST /api/v1/guest-wallets/topups` adds credits to the same wallet and keeps your existing `paid_reads` Bearer key.
+Top-up responses never return a new `api_key`.
+
+### Why can `usable` stay true while `status` is pending?
+
+An already funded wallet stays usable while a new top-up checkout awaits verified payment.
+Always check `usable` before calling paid reads and poll every `poll_after_seconds` until it becomes `null`.
+
+### When should I switch from a guest wallet to a full Xquik account?
+
+Switch to an Xquik account for 1-second monitors, webhooks, bulk extractions, giveaway draws, or any of the 25 X write actions.
+Accounts also unlock Business plans at USD 0.119 per 1,000 results.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Guest wallet reads overview" icon="wallet-cards" href="/guides/guest-wallets">
+
+    Inspect the complete 93-route paid-read inventory for guest keys.
+
+  </Card>
+  <Card title="Create guest wallet API" icon="square-terminal" href="/api-reference/guest-wallets/create">
+
+    Full schema reference for `POST /api/v1/guest-wallets` and error responses.
+
+  </Card>
+  <Card title="HTTP 402 MPP workflow" icon="credit-card" href="/guides/twitter-http-402-mpp-pay-per-request-api">
+
+    Combine guest wallets with 21 fixed-price Tempo USDC direct lookups.
+
+  </Card>
+  <Card title="API pricing and billing" icon="coins" href="/guides/billing">
+
+    Compare guest PAYG top-ups against Starter, Pro, and Business credit rates.
+
+  </Card>
+</CardGroup>
+
+<XquikCapabilities />
+
+</section>
