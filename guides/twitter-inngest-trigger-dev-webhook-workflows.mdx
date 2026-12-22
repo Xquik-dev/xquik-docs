@@ -28,18 +28,18 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 Ingest signed X (Twitter) 1-second monitor webhooks behind a fast HTTP receiver, then hand verified events off to Inngest or Trigger.dev durable step queues.
 Your HTTP handler validates raw-body HMAC-SHA256 signatures, enforces a 5-minute replay window, rejects duplicate nonces, and returns `202` well inside Xquik's 10-second delivery timeout.
 Durable workers then run enrichment lookups, filtered video searches, and retries without blocking webhook ingestion.
-You need no X account for monitors, webhooks, or public enrichment reads.
+Public reads, monitors, webhooks, and enrichment lookups run on Xquik's own infrastructure and require only an API key.
 Connected X accounts serve only posting and write actions.
 
 Xquik is the cheapest X (Twitter) webhook and monitoring API.
 Active account, keyword, and post monitors check every 1 second and bill 30 credits per active monitor-hour, or 720 credits per day.
-That equals USD 0.108 per day on pay-as-you-go (PAYG) top-ups, or USD 0.086 per day on Business.
+That equals USD 0.108 per day on pay-as-you-go top-ups, or USD 0.086 per day on Business.
 Signed HTTPS webhook deliveries, 30-day automatic retries, and 30-day stored event retention cost 0 extra credits.
 Downstream enrichment calls such as `GET /api/v1/x/tweets/{id}` and `GET /api/v1/x/tweets/search` bill 1 credit per unique, delivered, filter-matching result.
-PAYG top-ups cost USD 0.00015 per result with a USD 10 minimum top-up for 66,666 credits that never expire.
-Starter costs USD 20 per month for 140,000 credits (USD 0.000143 per result).
-Pro costs USD 99 for 770,000 credits (USD 0.000129 per result).
-Business costs USD 199 for 1,670,000 credits (USD 0.000119 per result).
+Pay-as-you-go top-ups cost USD 0.00015 per result with a USD 10 minimum top-up for 66,666 credits that never expire.
+Starter costs USD 20 per month for 140,000 credits at USD 0.000143 per result.
+Pro costs USD 99 for 770,000 credits at USD 0.000129 per result.
+Business costs USD 199 for 1,670,000 credits at USD 0.000119 per result.
 Empty searches and failed calls cost 0 credits.
 No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
 Manage webhooks in [Xquik webhooks](https://dashboard.xquik.com/en/webhooks) and API keys in [API keys](https://dashboard.xquik.com/en/api-keys).
@@ -57,6 +57,7 @@ Xquik returns the plaintext secret once and signs the test event immediately.
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 
 curl -fsS "$BASE_URL/api/v1/account" \
@@ -71,7 +72,6 @@ curl -fsS -X POST "$BASE_URL/api/v1/monitors/keywords" \
     "eventTypes": ["tweet.new", "tweet.quote"]
   }' | jq '{id, query, isActive}'
 
-umask 077
 WEBHOOK_JSON="$(curl -fsS -X POST "$BASE_URL/api/v1/webhooks" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
@@ -80,11 +80,18 @@ WEBHOOK_JSON="$(curl -fsS -X POST "$BASE_URL/api/v1/webhooks" \
     "eventTypes": ["tweet.new", "tweet.quote"]
   }')"
 
-WEBHOOK_ID="$(printf '%s' "$WEBHOOK_JSON" | jq -r '.id')"
-WEBHOOK_SECRET="$(printf '%s' "$WEBHOOK_JSON" | jq -r '.secret')"
+WEBHOOK_ID="$(printf '%s' "$WEBHOOK_JSON" | jq -er '.id | select(type == "string" and test("\\S"))')" || {
+  printf 'Missing webhook id\n' >&2
+  exit 1
+}
+WEBHOOK_SECRET="$(printf '%s' "$WEBHOOK_JSON" | jq -er '.secret | select(type == "string" and test("\\S"))')" || {
+  printf 'Missing or blank webhook secret\n' >&2
+  exit 1
+}
 
-test -n "$WEBHOOK_SECRET"
+umask 077
 printf '%s\n' "$WEBHOOK_SECRET" > ./xquik-webhook.secret
+chmod 600 ./xquik-webhook.secret
 
 curl -fsS -X POST "$BASE_URL/api/v1/webhooks/$WEBHOOK_ID/test" \
   -H "x-api-key: $XQUIK_API_KEY" | jq '{success, statusCode}'
@@ -134,10 +141,13 @@ export async function provisionAndTestWebhook(
     throw new Error(`Webhook creation failed with ${String(createRes.status)}`);
   }
   const created = (await createRes.json()) as {
-    readonly id: string;
-    readonly secret: string;
+    readonly id?: unknown;
+    readonly secret?: unknown;
   };
-  if (created.secret.trim() === "") {
+  if (typeof created.id !== "string" || created.id.trim() === "") {
+    throw new Error("Webhook registration returned an empty id");
+  }
+  if (typeof created.secret !== "string" || created.secret.trim() === "") {
     throw new Error("Webhook registration returned an empty secret");
   }
 
@@ -197,8 +207,8 @@ def provision_and_test_webhook(
     )
     create_resp.raise_for_status()
     created = create_resp.json()
-    secret = str(created.get("secret", ""))
-    if not secret.strip():
+    secret = created.get("secret")
+    if not isinstance(secret, str) or not secret.strip():
         raise RuntimeError("Webhook registration returned an empty secret")
 
     persist_secret_fn(str(created["id"]), secret)
@@ -228,16 +238,16 @@ def provision_and_test_webhook(
 
 Read the exact raw request bytes before parsing JSON.
 Re-serializing parsed JSON alters key ordering or whitespace and breaks HMAC validation.
-Every valid Xquik delivery computes HMAC-SHA256 over `<timestamp>.<nonce>.<rawBody>` and sends `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature` (`sha256=<hex>`).
+Every valid Xquik delivery computes HMAC-SHA256 over `<timestamp>.<nonce>.<rawBody>` and sends `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature` formatted as `sha256=<hex>`.
 
 {"\n"}
 
 Enforce four mandatory receiver checks in order before enqueuing any work.
 
 1. Fail closed when the configured signing secret is missing or whitespace only.
-2. Reject any `X-Xquik-Timestamp` more than 5 minutes (300,000 ms) from current UTC epoch milliseconds.
+2. Reject any `X-Xquik-Timestamp` more than 5 minutes, or 300,000 ms, from current UTC epoch milliseconds.
 3. Compute the expected HMAC-SHA256 digest over raw bytes and compare digests in constant time after checking equal byte lengths.
-4. Claim `X-Xquik-Nonce` atomically in a 5-minute TTL store (such as Redis `SET key 1 NX EX 300` or a Postgres unique index) so replayed requests are blocked.
+4. Claim `X-Xquik-Nonce` atomically in a 5-minute TTL store such as Redis `SET key 1 NX EX 300` or a Postgres unique index.
 
 <CodeGroup>
 
@@ -327,9 +337,15 @@ def verify_xquik_webhook(
     claim_nonce_fn: Callable[[str, int], bool],
     now_ms: int | None = None,
 ) -> tuple[bool, str]:
-    if not secret or not secret.strip():
+    if not isinstance(secret, str) or not secret.strip():
         return False, "empty_secret"
-    if not timestamp.isdigit() or not nonce.strip():
+    if (
+        not isinstance(timestamp, str)
+        or not timestamp.isascii()
+        or not timestamp.isdigit()
+        or not isinstance(nonce, str)
+        or not nonce.strip()
+    ):
         return False, "invalid_timestamp"
 
     current_ms = int(time.time() * 1000) if now_ms is None else now_ms
@@ -342,7 +358,10 @@ def verify_xquik_webhook(
         signing_payload,
         hashlib.sha256,
     ).hexdigest()
-    if not hmac.compare_digest(signature, expected):
+    if not isinstance(signature, str) or not hmac.compare_digest(
+        signature.encode("utf-8"),
+        expected.encode("utf-8"),
+    ):
         return False, "invalid_signature"
 
     if not claim_nonce_fn(nonce, REPLAY_WINDOW_MS):
@@ -361,7 +380,7 @@ Rejecting an ignored event keeps Xquik retrying it for up to 30 days.
 
 ## Inngest and Trigger.dev durable webhook fan-out queues
 
-After signature verification succeeds, push a compact job envelope into Inngest (`inngest.send`) or Trigger.dev (`tasks.trigger`) and respond `202 Accepted` immediately.
+After signature verification succeeds, push a compact job envelope with `inngest.send` or `tasks.trigger` and respond `202 Accepted` immediately.
 Use `streamEventId` as the durable event ID or idempotency key.
 Retries across webhook deliveries then never duplicate downstream enrichment or notifications.
 
@@ -621,7 +640,7 @@ Always fail closed when the signing secret is missing or blank before running HM
 
 ### Why use streamEventId instead of deliveryId as the durable queue key?
 
-`deliveryId` identifies one webhook delivery attempt, while `streamEventId` identifies the underlying Xquik monitor event.
+`deliveryId` stays the same across every retry of one webhook delivery, while `streamEventId` identifies the underlying monitor event across endpoints.
 Keying Inngest or Trigger.dev jobs on `streamEventId` deduplicates events even across webhook replays or endpoint changes.
 
 ### How long does Xquik retry failed webhook deliveries?
