@@ -44,7 +44,7 @@ Active 1-second monitors cost 30 credits per active monitor-hour.
 Bad input, failed calls, empty filtered searches, cost estimates, private drafts, and MCP discovery calls cost 0 credits.
 Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
 Public reads run on Xquik's own infrastructure and need only an API key.
-Connected X accounts serve only posting and write actions.
+Write actions and account-scoped routes need a connected X account.
 
 <Info>
 
@@ -189,9 +189,10 @@ XQUIK_BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1").rs
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
 XQUIK_API_KEY = os.environ["XQUIK_API_KEY"]
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.1:8b")
+OLLAMA_TIMEOUT_SECONDS = int(os.environ.get("OLLAMA_TIMEOUT_SECONDS", "180"))
 
 
-def http_json(method, url, headers=None, payload=None, retries=2):
+def http_json(method, url, headers=None, payload=None, retries=2, timeout=30):
 	body = json.dumps(payload).encode("utf-8") if payload is not None else None
 	req_headers = {"Accept": "application/json"}
 	if body is not None:
@@ -201,7 +202,7 @@ def http_json(method, url, headers=None, payload=None, retries=2):
 	for attempt in range(retries + 1):
 		req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
 		try:
-			with urllib.request.urlopen(req, timeout=30) as resp:
+			with urllib.request.urlopen(req, timeout=timeout) as resp:
 				return json.loads(resp.read().decode("utf-8"))
 		except urllib.error.HTTPError as err:
 			if err.code == 429 and attempt < retries:
@@ -319,6 +320,7 @@ def run_local_agent(prompt):
 			"POST",
 			f"{OLLAMA_BASE_URL}/api/chat",
 			payload={"model": OLLAMA_MODEL, "messages": messages, "tools": TOOLS, "stream": False},
+			timeout=OLLAMA_TIMEOUT_SECONDS,
 		)
 		assistant_msg = reply["message"]
 		messages.append(assistant_msg)
@@ -351,79 +353,128 @@ Bounding `limit` prevents an overeager local model from requesting thousands of 
 LM Studio exposes an OpenAI-compatible chat endpoint at `http://localhost:1234/v1/chat/completions`.
 Use a `full`-access API key here because `GET /api/v1/account` and `POST /api/v1/drafts` require `full`.
 Keep local models read-only by default, save generated copy with `POST /api/v1/drafts` at 0 credits, and publish only after approval.
-When publishing via `POST /api/v1/x/tweets`, generate a fresh UUID v4 `Idempotency-Key` with `crypto.randomUUID()`.
-Reuse that exact `Idempotency-Key` on transient `502` or `503` retries, and poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`.
+Before calling `POST /api/v1/x/tweets`, save the post text alongside a fresh UUID v4 `Idempotency-Key`.
+Reruns resend both unchanged, delete both after success or an X refusal, and check `statusUrl` on `409`.
 
 ```typescript
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
-interface AccountResponse {
-  creditInfo: {
-    balance: string;
-  };
-}
-
-interface SearchResponse {
-  tweets: Array<{
-    id: string;
-    text: string;
-    author?: { username?: string };
-  }>;
-}
-
-interface DraftResponse {
-  id: string;
-  text: string;
-}
-
-interface WriteActionResponse {
-  id: string;
-  writeActionId: string;
-  status: "accepted" | "dispatching" | "pending_confirmation" | "success" | "failed" | "expired";
-  terminal: boolean;
-  safeToRetry: boolean;
+interface WriteAction {
+  id?: string;
+  writeActionId?: string;
+  status?: "accepted" | "dispatching" | "pending_confirmation" | "success" | "failed" | "expired";
+  terminal?: boolean;
+  safeToRetry?: boolean;
   pollAfterMs?: number;
   tweetId?: string | null;
+  statusUrl?: string;
+  nextAction?: { type?: string; requiresNewIdempotencyKey?: boolean } | null;
 }
 
-const xquikBaseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1").replace(/\/$/, "");
-const lmStudioBaseUrl = (process.env.LM_STUDIO_BASE_URL ?? "http://localhost:1234/v1").replace(
-  /\/$/,
-  "",
-);
+interface PendingWrite {
+  idempotencyKey: string;
+  account: string;
+  text: string;
+  draftId: string;
+}
+
+const xquikBase = (process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1").replace(/\/$/, "");
+const xquikOrigin = new URL(xquikBase).origin;
+const lmBase = (process.env.LM_STUDIO_BASE_URL ?? "http://localhost:1234/v1").replace(/\/$/, "");
 const apiKey = process.env.XQUIK_API_KEY ?? "";
 const localModel = process.env.LM_STUDIO_MODEL ?? "local-model";
+const stateFile = process.env.XQUIK_WRITE_KEY_FILE ?? "./ollama-tweet-pending.json";
 
-if (apiKey === "") {
-  throw new Error("Set XQUIK_API_KEY before running.");
-}
+if (apiKey === "") throw new Error("Set XQUIK_API_KEY before running.");
 
-async function xquikRequest<T>(
+const toUrl = (p: string): string =>
+  /^https?:\/\//u.test(p)
+    ? p
+    : p.startsWith("/api/v1/")
+      ? `${xquikOrigin}${p}`
+      : `${xquikBase}${p}`;
+
+async function xquikReq<T>(
   method: string,
-  path: string,
-  options: { body?: unknown; idempotencyKey?: string } = {},
+  pathOrUrl: string,
+  opts: { body?: unknown; idempotencyKey?: string } = {},
 ): Promise<{ status: number; data: T; retryAfterMs: number | null }> {
-  const headers: Record<string, string> = {
-    "x-api-key": apiKey,
-    Accept: "application/json",
-  };
-  if (options.body !== undefined) {
-    headers["Content-Type"] = "application/json";
-  }
-  if (options.idempotencyKey !== undefined) {
-    headers["Idempotency-Key"] = options.idempotencyKey;
-  }
-  const response = await fetch(`${xquikBaseUrl}${path}`, {
+  const headers: Record<string, string> = { "x-api-key": apiKey, Accept: "application/json" };
+  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+  if (opts.idempotencyKey !== undefined) headers["Idempotency-Key"] = opts.idempotencyKey;
+  const res = await fetch(toUrl(pathOrUrl), {
     method,
     headers,
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
   });
-  const retryHeader = response.headers.get("retry-after");
-  const retrySec = retryHeader === null ? Number.NaN : Number(retryHeader);
-  const retryAfterMs =
-    Number.isFinite(retrySec) && retrySec >= 0 ? Math.min(retrySec, 60) * 1000 : null;
-  const data = (await response.json().catch(() => ({}))) as T;
-  return { status: response.status, data, retryAfterMs };
+  const sec = Number(res.headers.get("retry-after") ?? Number.NaN);
+  const retryAfterMs = Number.isFinite(sec) && sec >= 0 ? Math.min(sec, 60) * 1000 : null;
+  return { status: res.status, data: (await res.json().catch(() => ({}))) as T, retryAfterMs };
+}
+
+function loadPending(): Partial<PendingWrite> | null {
+  if (!existsSync(stateFile)) return null;
+  chmodSync(stateFile, 0o600);
+  const raw = readFileSync(stateFile, "utf8").trim();
+  if (raw === "") return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PendingWrite>;
+    return typeof parsed.idempotencyKey === "string" && parsed.idempotencyKey.trim() !== ""
+      ? parsed
+      : null;
+  } catch {
+    return { idempotencyKey: raw };
+  }
+}
+
+function savePending(pending: PendingWrite): void {
+  const tmp = `${stateFile}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(pending)}\n`, { mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, stateFile);
+}
+
+const isRefused = (status: number, d: WriteAction): boolean =>
+  [400, 402, 403, 404, 422].includes(status) ||
+  (d.terminal === true && d.status === "failed" && d.nextAction?.type !== "verify_result") ||
+  (d.terminal === true && d.safeToRetry === true) ||
+  d.nextAction?.requiresNewIdempotencyKey === true;
+
+async function checkConflict(conflict: WriteAction): Promise<void> {
+  const target =
+    conflict.statusUrl ??
+    (conflict.writeActionId
+      ? `/x/write-actions/${encodeURIComponent(conflict.writeActionId)}`
+      : null);
+  if (target === null) {
+    throw new Error(`HTTP 409 without statusUrl; inspect X before deleting ${stateFile}.`);
+  }
+  const priorRes = await xquikReq<WriteAction>("GET", target);
+  if (priorRes.status !== 200 && priorRes.status !== 202) {
+    throw new Error(
+      `HTTP 409 status check ${target} failed (${priorRes.status}); post may be live.`,
+    );
+  }
+  const prior = priorRes.data;
+  const id = prior.writeActionId ?? prior.id ?? conflict.writeActionId ?? "unknown";
+  if (prior.terminal !== true) {
+    throw new Error(
+      `Conflict: prior write ${id} is still ${prior.status ?? "in_progress"} at ${target}.`,
+    );
+  }
+  if (prior.status === "success") {
+    rmSync(stateFile, { force: true });
+    throw new Error(
+      `Conflict: prior write ${id} already succeeded (tweetId=${prior.tweetId ?? "unknown"}).`,
+    );
+  }
+  if (prior.status === "failed" && prior.nextAction?.type !== "verify_result") {
+    rmSync(stateFile, { force: true });
+    return;
+  }
+  throw new Error(
+    `Conflict: prior write ${id} ended as ${prior.status ?? "unknown"}; verify on X.`,
+  );
 }
 
 async function draftAndPublishWithApproval(
@@ -431,132 +482,155 @@ async function draftAndPublishWithApproval(
   accountHandle: string,
   approved: boolean,
 ): Promise<{ draftId: string; writeStatus?: string; tweetId?: string | null }> {
-  const accountRes = await xquikRequest<AccountResponse>("GET", "/account");
-  if (accountRes.status !== 200) {
-    throw new Error(`Account check failed with HTTP ${accountRes.status}`);
-  }
-  const balance = BigInt(accountRes.data.creditInfo.balance);
-  if (balance < 40n) {
-    throw new Error(`Insufficient credit balance: ${balance}`);
+  const saved = approved ? loadPending() : null;
+  let pending: PendingWrite;
+
+  if (approved && saved?.idempotencyKey && saved.account && saved.text?.trim() && saved.draftId) {
+    pending = {
+      idempotencyKey: saved.idempotencyKey,
+      account: saved.account,
+      text: saved.text,
+      draftId: saved.draftId,
+    };
+  } else {
+    const acc = await xquikReq<{ creditInfo: { balance: string } }>("GET", "/account");
+    if (acc.status !== 200) throw new Error(`Account check failed (${acc.status})`);
+    if (BigInt(acc.data.creditInfo.balance) < 40n) throw new Error("Insufficient credits");
+
+    const qs = new URLSearchParams({
+      q: query,
+      queryType: "Latest",
+      limit: "5",
+      fields: "id,text,author.username",
+    });
+    const search = await xquikReq<{ tweets: Array<{ id: string; text: string }> }>(
+      "GET",
+      `/x/tweets/search?${qs}`,
+    );
+    if (search.status !== 200) throw new Error(`Search failed (${search.status})`);
+
+    const llmRes = await fetch(`${lmBase}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: localModel,
+        messages: [
+          { role: "system", content: "Write one factual 200-character X update from these posts." },
+          {
+            role: "user",
+            content: search.data.tweets.map((t) => `[${t.id}] ${t.text}`).join("\n"),
+          },
+        ],
+      }),
+    });
+    if (!llmRes.ok) throw new Error(`LM Studio chat failed (${llmRes.status})`);
+    const llm = (await llmRes.json()) as { choices: Array<{ message: { content: string } }> };
+    const draftText = llm.choices[0]?.message.content.trim() ?? "";
+    if (draftText === "") throw new Error("LM Studio returned empty draft text.");
+
+    const draft = await xquikReq<{ id: string }>("POST", "/drafts", {
+      body: { text: draftText, topic: query, goal: "authority" },
+    });
+    if (draft.status !== 201) throw new Error(`Draft save failed (${draft.status})`);
+    if (!approved) return { draftId: draft.data.id };
+
+    pending = {
+      idempotencyKey: saved?.idempotencyKey ?? crypto.randomUUID(),
+      account: accountHandle,
+      text: draftText,
+      draftId: draft.data.id,
+    };
+    savePending(pending);
   }
 
-  const params = new URLSearchParams({
-    q: query,
-    queryType: "Latest",
-    limit: "5",
-    fields: "id,text,author.username",
-  });
-  const searchRes = await xquikRequest<SearchResponse>("GET", `/x/tweets/search?${params}`);
-  if (searchRes.status !== 200) {
-    throw new Error(`Search failed with HTTP ${searchRes.status}`);
-  }
-
-  const summaryPrompt = searchRes.data.tweets
-    .map((tweet) => `[${tweet.id}] ${tweet.text}`)
-    .join("\n");
-  const llmRes = await fetch(`${lmStudioBaseUrl}/chat/completions`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: localModel,
-      messages: [
-        { role: "system", content: "Write one factual 200-character X update from these posts." },
-        { role: "user", content: summaryPrompt },
-      ],
-    }),
-  });
-  const llmJson = (await llmRes.json()) as {
-    choices: Array<{ message: { content: string } }>;
-  };
-  const draftText = llmJson.choices[0]?.message.content.trim() ?? "";
-
-  const draftRes = await xquikRequest<DraftResponse>("POST", "/drafts", {
-    body: { text: draftText, topic: query, goal: "authority" },
-  });
-  if (draftRes.status !== 201) {
-    throw new Error(`Draft save failed with HTTP ${draftRes.status}`);
-  }
-  if (!approved) {
-    return { draftId: draftRes.data.id };
-  }
-
-  const keyFile = process.env.XQUIK_WRITE_KEY_FILE ?? "./ollama-tweet-idempotency.key";
-  const loadOrCreateKey = (): string => {
-    const existing = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
-    if (existing !== "") {
-      chmodSync(keyFile, 0o600);
-      return existing;
-    }
-    const fresh = crypto.randomUUID();
-    writeFileSync(keyFile, `${fresh}\n`, { mode: 0o600 });
-    chmodSync(keyFile, 0o600);
-    return fresh;
-  };
-
-  let idempotencyKey = loadOrCreateKey();
-  let writeRes:
-    { status: number; data: WriteActionResponse; retryAfterMs: number | null } | undefined;
+  let writeRes: { status: number; data: WriteAction; retryAfterMs: number | null } | undefined;
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const res = await xquikRequest<WriteActionResponse>("POST", "/x/tweets", {
-      idempotencyKey,
-      body: { account: accountHandle, text: draftText },
+    const res = await xquikReq<WriteAction>("POST", "/x/tweets", {
+      idempotencyKey: pending.idempotencyKey,
+      body: { account: pending.account, text: pending.text },
     });
     if (res.status === 200 || res.status === 202) {
       writeRes = res;
       break;
     }
-    const clearKey = res.data.terminal === true && res.data.safeToRetry === true;
-    if (clearKey) {
-      rmSync(keyFile, { force: true });
-    }
-    if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < 2) {
-      await new Promise((resolve) => setTimeout(resolve, res.retryAfterMs ?? (attempt + 1) * 1000));
-      if (clearKey) {
-        idempotencyKey = loadOrCreateKey();
+    if (res.status === 409) {
+      await checkConflict(res.data);
+      if (attempt < 2) {
+        pending = { ...pending, idempotencyKey: crypto.randomUUID() };
+        savePending(pending);
+        continue;
       }
-      continue;
+      writeRes = res;
+      break;
     }
+    if (res.status === 429 || res.status === 502 || res.status === 503) {
+      const clear =
+        (res.data.terminal === true && res.data.safeToRetry === true) ||
+        res.data.nextAction?.requiresNewIdempotencyKey === true;
+      if (clear) rmSync(stateFile, { force: true });
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, res.retryAfterMs ?? (attempt + 1) * 1000));
+        if (clear) {
+          pending = { ...pending, idempotencyKey: crypto.randomUUID() };
+          savePending(pending);
+        }
+        continue;
+      }
+      writeRes = res;
+      break;
+    }
+    if (isRefused(res.status, res.data)) rmSync(stateFile, { force: true });
     writeRes = res;
     break;
   }
-  if (writeRes === undefined || (writeRes.status !== 200 && writeRes.status !== 202)) {
-    throw new Error(`Write submission failed with HTTP ${writeRes?.status ?? 0}`);
+  if (!writeRes || (writeRes.status !== 200 && writeRes.status !== 202)) {
+    const note = existsSync(stateFile) ? ` Kept ${stateFile}; post may already be live.` : "";
+    throw new Error(`Write failed (HTTP ${writeRes?.status ?? 0}).${note}`);
   }
 
   let action = writeRes.data;
+  let actionId = action.writeActionId ?? action.id ?? "";
   for (let poll = 0; poll < 30 && action.terminal !== true; poll += 1) {
-    const waitMs = Math.max(action.pollAfterMs ?? 2000, 1000);
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
-    const pollRes = await xquikRequest<WriteActionResponse>(
-      "GET",
-      `/x/write-actions/${encodeURIComponent(action.writeActionId)}`,
-    );
-    if (pollRes.status === 429) {
-      await new Promise((resolve) => setTimeout(resolve, pollRes.retryAfterMs ?? 2000));
+    if (actionId === "")
+      throw new Error(`Missing writeActionId; kept ${stateFile} (post may already be live).`);
+    await new Promise((r) => setTimeout(r, Math.max(action.pollAfterMs ?? 2000, 1000)));
+    const target = action.statusUrl ?? `/x/write-actions/${encodeURIComponent(actionId)}`;
+    let res: { status: number; data: WriteAction; retryAfterMs: number | null };
+    try {
+      res = await xquikReq<WriteAction>("GET", target);
+    } catch (err) {
+      throw new Error(
+        `Status check failed (${err instanceof Error ? err.message : String(err)}); post may already be live. Rerun with ${stateFile}.`,
+      );
+    }
+    if (res.status === 429) {
+      await new Promise((r) => setTimeout(r, res.retryAfterMs ?? 2000));
       continue;
     }
-    if (pollRes.status !== 200 && pollRes.status !== 202) {
-      throw new Error(`Write status poll failed with HTTP ${pollRes.status}`);
+    if (res.status !== 200 && res.status !== 202) {
+      throw new Error(
+        `Status check failed (HTTP ${res.status}); post may already be live. Rerun with ${stateFile}.`,
+      );
     }
-    action = pollRes.data;
+    action = res.data;
+    actionId = action.writeActionId ?? action.id ?? actionId;
   }
 
   if (action.terminal !== true) {
-    throw new Error(`Write action ${action.writeActionId} stayed non-terminal after 30 polls`);
+    throw new Error(
+      `Write ${actionId} stayed non-terminal; post may already be live. Rerun with ${stateFile}.`,
+    );
   }
   if (action.status !== "success") {
-    if (action.status === "failed" && action.safeToRetry === true) {
-      rmSync(keyFile, { force: true });
+    if (action.status === "failed" && action.nextAction?.type !== "verify_result") {
+      rmSync(stateFile, { force: true });
     }
-    throw new Error(`Write action ${action.writeActionId} ended with status ${action.status}`);
+    const note = existsSync(stateFile) ? ` Verify on X before deleting ${stateFile}.` : "";
+    throw new Error(`Write ${actionId} ended ${action.status ?? "unknown"}.${note}`);
   }
-  rmSync(keyFile, { force: true });
+  rmSync(stateFile, { force: true });
 
-  return {
-    draftId: draftRes.data.id,
-    writeStatus: action.status,
-    tweetId: action.tweetId ?? null,
-  };
+  return { draftId: pending.draftId, writeStatus: action.status, tweetId: action.tweetId ?? null };
 }
 
 const result = await draftAndPublishWithApproval(
@@ -567,8 +641,8 @@ const result = await draftAndPublishWithApproval(
 console.log(JSON.stringify(result));
 ```
 
-Start a new write attempt with a new `Idempotency-Key` only when the server returns `safeToRetry` set to `true`.
-Never mint a fresh key while a previous write is `accepted`, `dispatching`, or `pending_confirmation`.
+Saving the post text with the `Idempotency-Key` lets reruns check an accepted post without hitting `409`.
+Delete both once the post succeeds or X refuses it, and inspect `statusUrl` on `409` before posting again.
 
 </section>
 
@@ -584,13 +658,13 @@ Match each HTTP error code to one deterministic client action so local agent loo
 | `402`        | `insufficient_credits`    | 0       | Stop tool loops and top up credits or fund the guest wallet             |
 | `403`        | `api_key_budget_reached`  | 0       | Halt the local agent until the monthly key budget resets                |
 | `403`        | `insufficient_scope`      | 0       | Add `requiredScope` (`billing`, `exports`, `monitors`, `write`, `full`) |
-| `409`        | `idempotency_conflict`    | 0       | Reuse keys only for identical retries, never new tweet payloads         |
+| `409`        | `idempotency_conflict`    | 0       | Check `statusUrl` before minting a new key and posting again            |
 | `429`        | `rate_limit_exceeded`     | 0       | Sleep for the `Retry-After` header seconds before retrying              |
 | `502`, `503` | `x_api_unavailable`       | 0       | Retry reads after `Retry-After` and reuse the same write key            |
 
 {"\n"}
 
 If your local agent hits an unexpected API fault or missing field, file a bug programmatically with [Create Ticket](/api-reference/support/create) (`POST /api/v1/support/tickets`).
-Next, explore [guest wallets](/guides/guest-wallets), [error handling and idempotency](/guides/twitter-api-error-handling-idempotency), or [agentic RAG live retrieval](/guides/twitter-agentic-rag-live-retrieval-api).
+Next, explore [Ollama and LiteLLM local AI agents](/guides/twitter-ollama-litellm-local-ai-agents-mcp), [guest wallets](/guides/guest-wallets), [error handling](/guides/twitter-api-error-handling-idempotency), or [agentic RAG](/guides/twitter-agentic-rag-live-retrieval-api).
 
 </section>

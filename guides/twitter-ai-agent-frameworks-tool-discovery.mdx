@@ -44,7 +44,7 @@ Active 1-second monitors cost 30 credits per active monitor-hour.
 Discovery manifests, MCP `docs`, `search`, and `whoami` calls, empty searches, bad input, and failed reads cost 0 credits.
 Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
 Public reads run on Xquik's own infrastructure and need only an API key.
-Connected X accounts serve only posting and write actions.
+Write actions and account-scoped routes need a connected X account.
 
 <Info>
 
@@ -276,13 +276,9 @@ Use an account key with `billing` and `write` scopes (or `full`) for credit chec
 Reuse the same `Idempotency-Key` on `502` or `503` retries, then poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`.
 
 ```typescript
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
-interface CreditsResponse {
-  balance: string;
-}
-
-interface GuestWalletCreateResponse {
+interface GuestWalletCreate {
   wallet_id: string;
   api_key: string;
   checkout_url: string;
@@ -290,50 +286,54 @@ interface GuestWalletCreateResponse {
   credits: string;
 }
 
-interface GuestWalletStatusResponse {
+interface GuestWalletStatus {
   wallet_id: string;
   status: "active" | "pending" | "expired" | "failed" | "frozen" | "closed";
   balance: string;
   usable: boolean;
 }
 
-interface WriteActionResponse {
-  id: string;
-  writeActionId: string;
-  status: "accepted" | "dispatching" | "pending_confirmation" | "success" | "failed" | "expired";
-  terminal: boolean;
-  safeToRetry: boolean;
+interface WriteAction {
+  id?: string;
+  writeActionId?: string;
+  status?: "accepted" | "dispatching" | "pending_confirmation" | "success" | "failed" | "expired";
+  terminal?: boolean;
+  safeToRetry?: boolean;
   pollAfterMs?: number;
   tweetId?: string | null;
+  statusUrl?: string;
+  nextAction?: { type?: string; requiresNewIdempotencyKey?: boolean } | null;
+}
+
+interface PendingWrite {
+  idempotencyKey: string;
+  account: string;
+  text: string;
 }
 
 const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1").replace(/\/$/, "");
+const apiOrigin = new URL(baseUrl).origin;
 const accountKey = process.env.XQUIK_API_KEY ?? "";
+
+const toUrl = (p: string): string =>
+  /^https?:\/\//u.test(p) ? p : p.startsWith("/api/v1/") ? `${apiOrigin}${p}` : `${baseUrl}${p}`;
 
 async function requestJson<T>(
   method: string,
-  path: string,
-  options: { apiKey?: string; body?: unknown; idempotencyKey?: string } = {},
+  pathOrUrl: string,
+  opts: { apiKey?: string; body?: unknown; idempotencyKey?: string } = {},
 ): Promise<{ status: number; data: T; retryAfterMs: number | null }> {
   const headers: Record<string, string> = { Accept: "application/json" };
-  if (options.apiKey !== undefined && options.apiKey !== "") {
-    headers["x-api-key"] = options.apiKey;
-  }
-  if (options.body !== undefined) {
-    headers["Content-Type"] = "application/json";
-  }
-  if (options.idempotencyKey !== undefined) {
-    headers["Idempotency-Key"] = options.idempotencyKey;
-  }
-  const res = await fetch(`${baseUrl}${path}`, {
+  if (opts.apiKey) headers["x-api-key"] = opts.apiKey;
+  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+  if (opts.idempotencyKey !== undefined) headers["Idempotency-Key"] = opts.idempotencyKey;
+  const res = await fetch(toUrl(pathOrUrl), {
     method,
     headers,
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
   });
-  const retryHeader = res.headers.get("retry-after");
-  const retrySec = retryHeader === null ? Number.NaN : Number(retryHeader);
-  const retryAfterMs =
-    Number.isFinite(retrySec) && retrySec >= 0 ? Math.min(retrySec, 60) * 1000 : null;
+  const sec = Number(res.headers.get("retry-after") ?? Number.NaN);
+  const retryAfterMs = Number.isFinite(sec) && sec >= 0 ? Math.min(sec, 60) * 1000 : null;
   return { status: res.status, data: (await res.json().catch(() => ({}))) as T, retryAfterMs };
 }
 
@@ -349,102 +349,201 @@ function loadOrCreateSecretKey(filePath: string): string {
   return fresh;
 }
 
+function loadPending(filePath: string): Partial<PendingWrite> | null {
+  if (!existsSync(filePath)) return null;
+  chmodSync(filePath, 0o600);
+  const raw = readFileSync(filePath, "utf8").trim();
+  if (raw === "") return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PendingWrite>;
+    return typeof parsed.idempotencyKey === "string" && parsed.idempotencyKey.trim() !== ""
+      ? parsed
+      : null;
+  } catch {
+    return { idempotencyKey: raw };
+  }
+}
+
+function savePending(filePath: string, pending: PendingWrite): void {
+  const tmp = `${filePath}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(pending)}\n`, { mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, filePath);
+}
+
+const isRefused = (status: number, d: WriteAction): boolean =>
+  [400, 402, 403, 404, 422].includes(status) ||
+  (d.terminal === true && d.status === "failed" && d.nextAction?.type !== "verify_result") ||
+  (d.terminal === true && d.safeToRetry === true) ||
+  d.nextAction?.requiresNewIdempotencyKey === true;
+
+async function checkConflict(keyFile: string, conflict: WriteAction): Promise<void> {
+  const target =
+    conflict.statusUrl ??
+    (conflict.writeActionId
+      ? `/x/write-actions/${encodeURIComponent(conflict.writeActionId)}`
+      : null);
+  if (target === null) {
+    throw new Error(`HTTP 409 without statusUrl; inspect X before deleting ${keyFile}.`);
+  }
+  const priorRes = await requestJson<WriteAction>("GET", target, { apiKey: accountKey });
+  if (priorRes.status !== 200 && priorRes.status !== 202) {
+    throw new Error(
+      `HTTP 409 status check ${target} failed (${priorRes.status}); post may be live.`,
+    );
+  }
+  const prior = priorRes.data;
+  const id = prior.writeActionId ?? prior.id ?? conflict.writeActionId ?? "unknown";
+  if (prior.terminal !== true) {
+    throw new Error(
+      `Conflict: prior write ${id} is still ${prior.status ?? "in_progress"} at ${target}.`,
+    );
+  }
+  if (prior.status === "success") {
+    rmSync(keyFile, { force: true });
+    throw new Error(
+      `Conflict: prior write ${id} already succeeded (tweetId=${prior.tweetId ?? "unknown"}).`,
+    );
+  }
+  if (prior.status === "failed" && prior.nextAction?.type !== "verify_result") {
+    rmSync(keyFile, { force: true });
+    return;
+  }
+  throw new Error(
+    `Conflict: prior write ${id} ended as ${prior.status ?? "unknown"}; verify on X.`,
+  );
+}
+
 async function provisionGuestWallet(
   amountMinor = 1000,
-): Promise<{ wallet: GuestWalletCreateResponse; idempotencyKeyFile: string }> {
+): Promise<{ wallet: GuestWalletCreate; idempotencyKeyFile: string }> {
   const idempotencyKeyFile = process.env.XQUIK_WALLET_KEY_FILE ?? "./guest-wallet-idempotency.key";
   const idempotencyKey = loadOrCreateSecretKey(idempotencyKeyFile);
-  const created = await requestJson<GuestWalletCreateResponse>("POST", "/guest-wallets", {
+  const created = await requestJson<GuestWalletCreate>("POST", "/guest-wallets", {
     idempotencyKey,
     body: { amount_minor: amountMinor, currency: "usd" },
   });
-  if (created.status !== 201) {
-    throw new Error(`Guest wallet creation failed with HTTP ${created.status}`);
-  }
+  if (created.status !== 201) throw new Error(`Guest wallet creation failed (${created.status})`);
   return { wallet: created.data, idempotencyKeyFile };
 }
 
-async function checkGuestWallet(guestKey: string): Promise<GuestWalletStatusResponse> {
-  const status = await requestJson<GuestWalletStatusResponse>("GET", "/guest-wallets/status", {
+async function checkGuestWallet(guestKey: string): Promise<GuestWalletStatus> {
+  const status = await requestJson<GuestWalletStatus>("GET", "/guest-wallets/status", {
     apiKey: guestKey,
   });
-  if (status.status !== 200) {
-    throw new Error(`Guest wallet status failed with HTTP ${status.status}`);
-  }
+  if (status.status !== 200) throw new Error(`Guest wallet status failed (${status.status})`);
   return status.data;
 }
 
-async function publishApprovedTweet(
-  accountHandle: string,
-  text: string,
-): Promise<WriteActionResponse> {
-  if (accountKey === "") {
-    throw new Error("Set XQUIK_API_KEY for connected-account writes.");
-  }
-  const credits = await requestJson<CreditsResponse>("GET", "/credits", { apiKey: accountKey });
-  if (credits.status !== 200 || BigInt(credits.data.balance) < 30n) {
-    throw new Error("Insufficient credits for text tweet creation.");
+async function publishApprovedTweet(accountHandle: string, text: string): Promise<WriteAction> {
+  if (accountKey === "") throw new Error("Set XQUIK_API_KEY for connected-account writes.");
+
+  const keyFile = process.env.XQUIK_WRITE_KEY_FILE ?? "./framework-tweet-pending.json";
+  const saved = loadPending(keyFile);
+  let pending: PendingWrite;
+  if (saved?.idempotencyKey && saved.account === accountHandle && saved.text === text) {
+    pending = { idempotencyKey: saved.idempotencyKey, account: saved.account, text: saved.text };
+  } else {
+    const credits = await requestJson<{ balance: string }>("GET", "/credits", {
+      apiKey: accountKey,
+    });
+    if (credits.status !== 200 || BigInt(credits.data.balance) < 30n) {
+      throw new Error("Insufficient credits for text tweet creation.");
+    }
+    pending = {
+      idempotencyKey: saved?.idempotencyKey ?? crypto.randomUUID(),
+      account: accountHandle,
+      text,
+    };
+    savePending(keyFile, pending);
   }
 
-  const writeKeyFile = process.env.XQUIK_WRITE_KEY_FILE ?? "./framework-tweet-idempotency.key";
-  let idempotencyKey = loadOrCreateSecretKey(writeKeyFile);
-  let submission:
-    { status: number; data: WriteActionResponse; retryAfterMs: number | null } | undefined;
+  let submission: { status: number; data: WriteAction; retryAfterMs: number | null } | undefined;
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const res = await requestJson<WriteActionResponse>("POST", "/x/tweets", {
+    const res = await requestJson<WriteAction>("POST", "/x/tweets", {
       apiKey: accountKey,
-      idempotencyKey,
-      body: { account: accountHandle, text },
+      idempotencyKey: pending.idempotencyKey,
+      body: { account: pending.account, text: pending.text },
     });
     if (res.status === 200 || res.status === 202) {
       submission = res;
       break;
     }
-    const clearKey = res.data.terminal === true && res.data.safeToRetry === true;
-    if (clearKey) {
-      rmSync(writeKeyFile, { force: true });
-    }
-    if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < 2) {
-      await new Promise((resolve) => setTimeout(resolve, res.retryAfterMs ?? (attempt + 1) * 1000));
-      if (clearKey) {
-        idempotencyKey = loadOrCreateSecretKey(writeKeyFile);
+    if (res.status === 409) {
+      await checkConflict(keyFile, res.data);
+      if (attempt < 2) {
+        pending = { ...pending, idempotencyKey: crypto.randomUUID() };
+        savePending(keyFile, pending);
+        continue;
       }
-      continue;
+      submission = res;
+      break;
     }
+    if (res.status === 429 || res.status === 502 || res.status === 503) {
+      const clear =
+        (res.data.terminal === true && res.data.safeToRetry === true) ||
+        res.data.nextAction?.requiresNewIdempotencyKey === true;
+      if (clear) rmSync(keyFile, { force: true });
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, res.retryAfterMs ?? (attempt + 1) * 1000));
+        if (clear) {
+          pending = { ...pending, idempotencyKey: crypto.randomUUID() };
+          savePending(keyFile, pending);
+        }
+        continue;
+      }
+      submission = res;
+      break;
+    }
+    if (isRefused(res.status, res.data)) rmSync(keyFile, { force: true });
     submission = res;
     break;
   }
-  if (submission === undefined || (submission.status !== 200 && submission.status !== 202)) {
-    throw new Error(`Tweet creation failed with HTTP ${submission?.status ?? 0}`);
+  if (!submission || (submission.status !== 200 && submission.status !== 202)) {
+    const note = existsSync(keyFile) ? ` Kept ${keyFile}; post may already be live.` : "";
+    throw new Error(`Tweet creation failed (HTTP ${submission?.status ?? 0}).${note}`);
   }
 
   let action = submission.data;
+  let actionId = action.writeActionId ?? action.id ?? "";
   for (let step = 0; step < 30 && action.terminal !== true; step += 1) {
-    await new Promise((resolve) => setTimeout(resolve, Math.max(action.pollAfterMs ?? 2000, 1000)));
-    const polled = await requestJson<WriteActionResponse>(
-      "GET",
-      `/x/write-actions/${encodeURIComponent(action.writeActionId)}`,
-      { apiKey: accountKey },
-    );
+    if (actionId === "")
+      throw new Error(`Missing writeActionId; kept ${keyFile} (post may already be live).`);
+    await new Promise((r) => setTimeout(r, Math.max(action.pollAfterMs ?? 2000, 1000)));
+    const target = action.statusUrl ?? `/x/write-actions/${encodeURIComponent(actionId)}`;
+    let polled: { status: number; data: WriteAction; retryAfterMs: number | null };
+    try {
+      polled = await requestJson<WriteAction>("GET", target, { apiKey: accountKey });
+    } catch (err) {
+      throw new Error(
+        `Status check failed (${err instanceof Error ? err.message : String(err)}); post may already be live. Rerun with ${keyFile}.`,
+      );
+    }
     if (polled.status === 429) {
-      await new Promise((resolve) => setTimeout(resolve, polled.retryAfterMs ?? 2000));
+      await new Promise((r) => setTimeout(r, polled.retryAfterMs ?? 2000));
       continue;
     }
     if (polled.status !== 200 && polled.status !== 202) {
-      throw new Error(`Write status poll failed with HTTP ${polled.status}`);
+      throw new Error(
+        `Status check failed (HTTP ${polled.status}); post may already be live. Rerun with ${keyFile}.`,
+      );
     }
     action = polled.data;
+    actionId = action.writeActionId ?? action.id ?? actionId;
   }
   if (action.terminal !== true) {
-    throw new Error(`Write action ${action.writeActionId} stayed non-terminal after 30 polls.`);
+    throw new Error(
+      `Write ${actionId} stayed non-terminal; post may already be live. Rerun with ${keyFile}.`,
+    );
   }
   if (action.status !== "success") {
-    if (action.status === "failed" && action.safeToRetry === true) {
-      rmSync(writeKeyFile, { force: true });
+    if (action.status === "failed" && action.nextAction?.type !== "verify_result") {
+      rmSync(keyFile, { force: true });
     }
-    throw new Error(`Write action ${action.writeActionId} ended with status ${action.status}.`);
+    const note = existsSync(keyFile) ? ` Verify on X before deleting ${keyFile}.` : "";
+    throw new Error(`Write ${actionId} ended ${action.status ?? "unknown"}.${note}`);
   }
-  rmSync(writeKeyFile, { force: true });
+  rmSync(keyFile, { force: true });
   return action;
 }
 
