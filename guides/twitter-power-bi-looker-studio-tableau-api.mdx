@@ -78,14 +78,14 @@ For SQL data warehouses instead of BI workbooks, read [ClickHouse and BigQuery p
 
 Model X (Twitter) reporting as one dimension table and three fact tables so Power BI, Looker Studio, and Tableau join on `user_id` and `tweet_id` cleanly.
 
-| BI table                   | Xquik endpoint                            | Credit cost                    | Join keys and core metrics                                |
-| -------------------------- | ----------------------------------------- | ------------------------------ | --------------------------------------------------------- |
-| `dim_accounts`             | `GET /api/v1/x/users/batch`               | 1 credit per returned profile  | `id`, `username`, `followers`, `following`, `verified`    |
-| `dim_account_benchmarks`   | `GET /api/v1/x/users/{id}/insights`       | 1 credit per report            | `userId`, `engagementRate`, `medianViews`, `postsPerDay`  |
-| `fact_tweets`              | `POST /api/v1/extractions` plus `/export` | 1 credit per row, free export  | `tweetId`, `xUserId`, `likeCount`, `viewCount`, `created` |
-| `fact_post_metrics_hourly` | `GET /api/v1/monitors/posts/{id}/metrics` | 0 credits per stored read      | `postId`, `at`, `views.value`, `views.gain`, `likes.gain` |
-| `fact_watchlist_tweets`    | `GET /api/v1/x/users/batch/tweets`        | 1 credit per returned tweet    | `id`, `author.id`, `likeCount`, `retweetCount`, `quote`   |
-| `fact_trends_hourly`       | `GET /api/v1/x/trends/history`            | 1 credit per returned snapshot | `woeid`, `capturedAt`, `trends[].name`, `trends[].rank`   |
+| BI table                   | Xquik endpoint                            | Credit cost                    | Join keys and core metrics                                       |
+| -------------------------- | ----------------------------------------- | ------------------------------ | ---------------------------------------------------------------- |
+| `dim_accounts`             | `GET /api/v1/x/users/batch`               | 1 credit per returned profile  | `id`, `username`, `followers`, `following`, `verified`           |
+| `dim_account_benchmarks`   | `GET /api/v1/x/users/{id}/insights`       | 1 credit per report            | `userId`, `engagementRate`, `medianViews`, `postsPerDay`         |
+| `fact_tweets`              | `POST /api/v1/extractions` plus `/export` | 1 credit per row, free export  | `tweetId`, `xUserId`, `likeCount`, `viewCount`, `tweetCreatedAt` |
+| `fact_post_metrics_hourly` | `GET /api/v1/monitors/posts/{id}/metrics` | 0 credits per stored read      | `postId`, `at`, `views.value`, `views.gain`, `likes.gain`        |
+| `fact_watchlist_tweets`    | `GET /api/v1/x/users/batch/tweets`        | 1 credit per returned tweet    | `id`, `author.id`, `likeCount`, `retweetCount`, `quoteCount`     |
+| `fact_trends_hourly`       | `GET /api/v1/x/trends/history`            | 1 credit per returned snapshot | `woeid`, `capturedAt`, `trends[].name`, `trends[].rank`          |
 
 {"\n"}
 
@@ -110,9 +110,9 @@ Handle terminal `canceled` and `failed` states explicitly before calling `/expor
 <CodeGroup>
 
 ```bash cURL
-IDEMPOTENCY_KEY=$(uuidgen)
+IDEMPOTENCY_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
 
-JOB=$(curl -sS -X POST "https://xquik.com/api/v1/extractions" \
+JOB=$(curl -fsS -X POST "https://xquik.com/api/v1/extractions" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
   -H "Content-Type: application/json" \
@@ -123,16 +123,28 @@ JOB=$(curl -sS -X POST "https://xquik.com/api/v1/extractions" \
   }')
 
 JOB_ID=$(printf '%s' "$JOB" | jq -r '.id')
+STATUS=$(printf '%s' "$JOB" | jq -r '.status')
 
-curl -sS "https://xquik.com/api/v1/extractions/${JOB_ID}?wait=10" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  | jq '{id: .job.id, status: .job.status, totalResults: .job.totalResults}'
+for _ in $(seq 1 15); do
+  if [ "$STATUS" != "pending" ] && [ "$STATUS" != "running" ]; then
+    break
+  fi
+  POLL=$(curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}?wait=10" \
+    -H "x-api-key: ${XQUIK_API_KEY}")
+  STATUS=$(printf '%s' "$POLL" | jq -r '.job.status')
+  printf '%s\n' "$POLL" | jq '{id: .job.id, status: .job.status, totalResults: .job.totalResults}'
+done
 
-curl -sS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
+if [ "$STATUS" != "completed" ]; then
+  printf 'Extraction %s ended with status %s\n' "$JOB_ID" "$STATUS" >&2
+  exit 1
+fi
+
+curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -o fact_tweets.csv
 
-curl -sS "https://xquik.com/api/v1/monitors/posts/${POST_MONITOR_ID}/metrics?hours=168" \
+curl -fsS "https://xquik.com/api/v1/monitors/posts/${POST_MONITOR_ID}/metrics?hours=168" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   | jq '{hours, bucketCount: (.buckets | length), latest: .buckets[-1]}'
 ```
@@ -367,7 +379,13 @@ in
     Table.SelectColumns(WithLikes, {"HourUtc", "ViewsTotal", "ViewsHourlyGain", "LikesTotal"})
 ```
 
-```sql Looker Studio / Tableau SQL View
+```sql BigQuery Standard SQL View
+WITH fact_tweets AS (
+  SELECT
+    `Tweet ID` AS tweet_id,
+    `User ID` AS x_user_id
+  FROM fact_tweets_raw
+)
 SELECT
   m.post_id,
   m.hour_utc,
@@ -376,11 +394,11 @@ SELECT
   m.likes_total,
   a.username,
   a.followers,
-  ROUND(CAST(m.likes_total AS DOUBLE) / NULLIF(m.views_total, 0) * 100.0, 4) AS like_rate_pct
+  ROUND(CAST(m.likes_total AS FLOAT64) / NULLIF(m.views_total, 0) * 100.0, 4) AS like_rate_pct
 FROM fact_post_metrics_hourly AS m
 JOIN fact_tweets AS t ON t.tweet_id = m.post_id
 JOIN dim_accounts AS a ON a.user_id = t.x_user_id
-WHERE m.hour_utc >= CURRENT_TIMESTAMP - INTERVAL '30' DAY
+WHERE m.hour_utc >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
 ORDER BY m.hour_utc ASC;
 ```
 
@@ -388,6 +406,9 @@ ORDER BY m.hour_utc ASC;
 
 {"\n"}
 
+The CSV export uses `Tweet ID` and `User ID` column headers.
+The staging CTE renames them to `tweet_id` and `x_user_id` before joining.
+If BigQuery replaces header spaces with underscores on load, select `Tweet_ID` and `User_ID` instead.
 For Power BI Service scheduled refresh, bind `XquikApiKeyParameter` inside an organizational gateway credential or read from Azure Blob Storage written by your cron job.
 For Looker Studio, load `fact_tweets.csv` into BigQuery or Google Sheets, then join `fact_post_metrics_hourly` on `tweet_id`.
 For Tableau, connect directly to the generated `.xlsx` workbook from `GET /api/v1/extractions/{id}/export?format=xlsx` or publish a Hyper extract from your nightly Python job.
