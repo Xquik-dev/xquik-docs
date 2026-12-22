@@ -149,10 +149,14 @@ function parseXDate(raw: string): string {
   return new Date(ms).toISOString();
 }
 
-async function reqRetry(url: string, init: RequestInit, allow404 = false): Promise<Response> {
+async function reqRetry(
+  url: string,
+  init: RequestInit,
+  allowed: readonly number[] = [],
+): Promise<Response> {
   for (let i = 0; i < 4; i += 1) {
     const res = await fetch(url, init);
-    if (res.ok || (allow404 && res.status === 404)) return res;
+    if (res.ok || allowed.includes(res.status)) return res;
     if (res.status === 429 || res.status >= 500) {
       const waitMs = Math.max(Number(res.headers.get("retry-after") ?? "0") * 1000, 50);
       await new Promise((r) => setTimeout(r, waitMs));
@@ -176,36 +180,57 @@ const balance = BigInt(
 );
 if (balance < 60n) throw new Error(`Low credit balance: ${balance.toString()}`);
 
-const userRes = await reqRetry(`${base}/x/users/nasa`, { headers }, true);
+const userRes = await reqRetry(`${base}/x/users/nasa`, { headers }, [404]);
 const user = userRes.status === 404 ? null : ((await userRes.json()) as UserProfileResp);
 const joinedDate = user?.createdAt ? parseXDate(user.createdAt) : null;
 
-const sbRes = await reqRetry(`${base}/x/users/nasa/shadowban?limit=20`, { headers }, true);
+const sbRes = await reqRetry(`${base}/x/users/nasa/shadowban?limit=20`, { headers }, [404]);
 const report = sbRes.status === 404 ? null : ((await sbRes.json()) as ShadowbanResp);
 
 const eventTypes = ["profile.unavailable.changed", "profile.protected.changed", "tweet.deleted"];
-const webhook = (await (
-  await reqRetry(`${base}/webhooks`, {
-    method: "POST",
-    headers: jsonHeaders,
-    body: JSON.stringify({ url: webhookUrl, eventTypes }),
-  })
-).json()) as { readonly id: string; readonly secret: string };
-if (webhook.secret.trim() === "") throw new Error("Blank webhook signing secret");
-writeFileSync(join(tmpdir(), `xquik-wh-${webhook.id}.secret`), webhook.secret, { mode: 0o600 });
+const existingWebhooks = (await (await reqRetry(`${base}/webhooks`, { headers })).json()) as {
+  readonly webhooks: readonly { readonly id: string; readonly url: string }[];
+};
+let webhookId = existingWebhooks.webhooks.find((w) => w.url === webhookUrl)?.id ?? "";
+if (webhookId === "") {
+  const webhook = (await (
+    await reqRetry(`${base}/webhooks`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ url: webhookUrl, eventTypes }),
+    })
+  ).json()) as { readonly id: string; readonly secret: string };
+  if (webhook.secret.trim() === "") throw new Error("Blank webhook signing secret");
+  writeFileSync(join(tmpdir(), `xquik-wh-${webhook.id}.secret`), webhook.secret, { mode: 0o600 });
+  webhookId = webhook.id;
+}
 
 const testResult = (await (
-  await reqRetry(`${base}/webhooks/${webhook.id}/test`, { method: "POST", headers })
+  await reqRetry(`${base}/webhooks/${webhookId}/test`, { method: "POST", headers })
 ).json()) as { readonly success: boolean; readonly statusCode: number };
 if (!testResult.success) throw new Error(`Webhook test failed: HTTP ${testResult.statusCode}`);
 
-const monitor = (await (
-  await reqRetry(`${base}/monitors`, {
+const monRes = await reqRetry(
+  `${base}/monitors`,
+  {
     method: "POST",
     headers: jsonHeaders,
     body: JSON.stringify({ username: "nasa", name: "Visibility watch", eventTypes }),
-  })
-).json()) as { readonly id: string };
+  },
+  [409],
+);
+let monitorId = "";
+if (monRes.status === 409) {
+  const errBody = (await monRes.json()) as { readonly error?: string };
+  if (errBody.error !== "monitor_already_exists")
+    throw new Error(`HTTP 409: ${JSON.stringify(errBody)}`);
+  const monList = (await (await reqRetry(`${base}/monitors`, { headers })).json()) as {
+    readonly monitors: readonly { readonly id: string; readonly username: string }[];
+  };
+  monitorId = monList.monitors.find((m) => m.username.toLowerCase() === "nasa")?.id ?? "existing";
+} else {
+  monitorId = ((await monRes.json()) as { readonly id: string }).id;
+}
 
 const keyFile = join(tmpdir(), "xquik-yuzurisa-extract.key");
 const idemKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : randomUUID();
@@ -247,7 +272,7 @@ console.log(
     joinedDate,
     overall: report?.overall ?? "not_found",
     checkCount: report ? Object.keys(report.checks).length : 0,
-    monitorId: monitor.id,
+    monitorId,
     extractionJobId: jobId,
   }),
 );
@@ -264,7 +289,7 @@ def parse_x_date(raw: str) -> str:
     except ValueError:
         return datetime.fromisoformat(raw.replace("Z", "+00:00")).isoformat()
 
-def req_retry(url: str, headers: dict[str, str], method: str = "GET", payload: dict[str, object] | None = None, allow_404: bool = False) -> tuple[int, bytes]:
+def req_retry(url: str, headers: dict[str, str], method: str = "GET", payload: dict[str, object] | None = None, allow_codes: tuple[int, ...] = ()) -> tuple[int, bytes]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     hdrs = {**headers, "Content-Type": "application/json"} if data is not None else dict(headers)
     for _ in range(4):
@@ -274,8 +299,8 @@ def req_retry(url: str, headers: dict[str, str], method: str = "GET", payload: d
                 return resp.status, resp.read()
         except urllib.error.HTTPError as exc:
             body = exc.read()
-            if allow_404 and exc.code == 404:
-                return 404, body
+            if exc.code in allow_codes:
+                return exc.code, body
             if exc.code == 429 or exc.code >= 500:
                 time.sleep(max(float(exc.headers.get("Retry-After") or 0), 0.05))
                 continue
@@ -294,29 +319,40 @@ balance = int(json.loads(acc_raw)["creditInfo"]["balance"])
 if balance < 60:
     raise RuntimeError(f"Low credit balance: {balance}")
 
-u_code, u_raw = req_retry(f"{base}/x/users/nasa", headers, allow_404=True)
+u_code, u_raw = req_retry(f"{base}/x/users/nasa", headers, allow_codes=(404,))
 u_body = None if u_code == 404 else json.loads(u_raw)
 joined_date = parse_x_date(u_body["createdAt"]) if u_body and isinstance(u_body.get("createdAt"), str) else None
 
-sb_code, sb_raw = req_retry(f"{base}/x/users/nasa/shadowban?limit=20", headers, allow_404=True)
+sb_code, sb_raw = req_retry(f"{base}/x/users/nasa/shadowban?limit=20", headers, allow_codes=(404,))
 report = None if sb_code == 404 else json.loads(sb_raw)
 
 event_types = ["profile.unavailable.changed", "profile.protected.changed", "tweet.deleted"]
-_, wh_raw = req_retry(f"{base}/webhooks", headers, "POST", {"url": webhook_url, "eventTypes": event_types})
-webhook = json.loads(wh_raw)
-secret = str(webhook.get("secret", "")).strip()
-if not secret:
-    raise RuntimeError("Blank webhook signing secret")
-secret_file = Path(tempfile.gettempdir()) / f"xquik-wh-{webhook['id']}-py.secret"
-with os.fdopen(os.open(str(secret_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
-    fh.write(secret)
+_, wh_list_raw = req_retry(f"{base}/webhooks", headers)
+webhook_id = next((w["id"] for w in json.loads(wh_list_raw).get("webhooks", []) if w.get("url") == webhook_url), "")
+if not webhook_id:
+    _, wh_raw = req_retry(f"{base}/webhooks", headers, "POST", {"url": webhook_url, "eventTypes": event_types})
+    webhook = json.loads(wh_raw)
+    secret = str(webhook.get("secret", "")).strip()
+    if not secret:
+        raise RuntimeError("Blank webhook signing secret")
+    secret_file = Path(tempfile.gettempdir()) / f"xquik-wh-{webhook['id']}-py.secret"
+    with os.fdopen(os.open(str(secret_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+        fh.write(secret)
+    webhook_id = webhook["id"]
 
-_, test_raw = req_retry(f"{base}/webhooks/{webhook['id']}/test", headers, "POST")
+_, test_raw = req_retry(f"{base}/webhooks/{webhook_id}/test", headers, "POST")
 if not json.loads(test_raw).get("success"):
     raise RuntimeError("Webhook test failed")
 
-_, mon_raw = req_retry(f"{base}/monitors", headers, "POST", {"username": "nasa", "name": "Visibility watch", "eventTypes": event_types})
-monitor = json.loads(mon_raw)
+mon_code, mon_raw = req_retry(f"{base}/monitors", headers, "POST", {"username": "nasa", "name": "Visibility watch", "eventTypes": event_types}, allow_codes=(409,))
+mon_body = json.loads(mon_raw)
+if mon_code == 409:
+    if mon_body.get("error") != "monitor_already_exists":
+        raise RuntimeError(f"HTTP 409: {mon_body}")
+    _, mon_list_raw = req_retry(f"{base}/monitors", headers)
+    monitor_id = next((m["id"] for m in json.loads(mon_list_raw).get("monitors", []) if str(m.get("username", "")).lower() == "nasa"), "existing")
+else:
+    monitor_id = mon_body["id"]
 
 key_file = Path(tempfile.gettempdir()) / "xquik-yuzurisa-extract-py.key"
 idem_key = key_file.read_text(encoding="utf-8").strip() if key_file.exists() else str(uuid.uuid4())
@@ -346,7 +382,7 @@ if job_status != "completed":
     raise RuntimeError(f"Extraction timed out with status {job_status}")
 key_file.unlink(missing_ok=True)
 
-print(json.dumps({"balance": str(balance), "joinedDate": joined_date, "overall": report["overall"] if report else "not_found", "checkCount": len(report["checks"]) if report else 0, "monitorId": monitor["id"], "extractionJobId": job_id}))
+print(json.dumps({"balance": str(balance), "joinedDate": joined_date, "overall": report["overall"] if report else "not_found", "checkCount": len(report["checks"]) if report else 0, "monitorId": monitor_id, "extractionJobId": job_id}))
 ```
 
 ```bash Bash (cURL)
@@ -366,11 +402,14 @@ uint_lt() {
 }
 
 req_retry() {
-  local out="$1"; shift; local code="000"
+  local allow=""
+  if [ "${1:-}" = "-a" ]; then allow="$2"; shift 2; fi
+  local out="$1"; shift; local code="000" rc=0
   for _ in 1 2 3 4; do
-    code="$(curl -sS -o "$out" -w '%{http_code}' "$@")"
-    if { [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; } || [ "$code" -eq 404 ]; then printf '%s\n' "$code"; return 0; fi
-    if [ "$code" -eq 429 ] || [ "$code" -ge 500 ]; then sleep 0.1; continue; fi
+    rc=0
+    code="$(curl -sS -o "$out" -w '%{http_code}' "$@")" || rc=$?
+    if [ "$rc" -eq 0 ] && { { [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; } || { [ -n "$allow" ] && [ "$code" = "$allow" ]; }; }; then printf '%s\n' "$code"; return 0; fi
+    if [ "$rc" -ne 0 ] || [ "$code" = "000" ] || [ "$code" -eq 429 ] || [ "$code" -ge 500 ]; then sleep 0.1; continue; fi
     printf 'HTTP %s\n' "$code" >&2; return 2
   done
   return 1
@@ -381,19 +420,30 @@ req_retry "$wd/acc.json" -H "x-api-key: ${XQUIK_API_KEY}" "${BASE}/account" >/de
 bal="$(jq -r '.creditInfo.balance' "$wd/acc.json")"
 uint_lt "$bal" "60" && { printf 'Low credit balance: %s\n' "$bal" >&2; exit 1; }
 
-u_code="$(req_retry "$wd/user.json" -H "x-api-key: ${XQUIK_API_KEY}" "${BASE}/x/users/nasa")"
-sb_code="$(req_retry "$wd/sb.json" -H "x-api-key: ${XQUIK_API_KEY}" "${BASE}/x/users/nasa/shadowban?limit=20")"
+u_code="$(req_retry -a 404 "$wd/user.json" -H "x-api-key: ${XQUIK_API_KEY}" "${BASE}/x/users/nasa")"
+sb_code="$(req_retry -a 404 "$wd/sb.json" -H "x-api-key: ${XQUIK_API_KEY}" "${BASE}/x/users/nasa/shadowban?limit=20")"
 
-wh_body="$(jq -n --arg url "$WEBHOOK_URL" '{url:$url,eventTypes:["profile.unavailable.changed","profile.protected.changed","tweet.deleted"]}')"
-req_retry "$wd/wh.json" -X POST -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" -d "$wh_body" "${BASE}/webhooks" >/dev/null
-wh_id="$(jq -r '.id' "$wd/wh.json")"; wh_sec="$(jq -r '.secret // empty' "$wd/wh.json")"
-[ -z "${wh_sec//[[:space:]]/}" ] && { printf 'Blank webhook signing secret\n' >&2; exit 1; }
-(umask 077 && printf '%s' "$wh_sec" > "${TMPDIR:-/tmp}/xquik-wh-${wh_id}-sh.secret")
+req_retry "$wd/wh_list.json" -H "x-api-key: ${XQUIK_API_KEY}" "${BASE}/webhooks" >/dev/null
+wh_id="$(jq -r --arg url "$WEBHOOK_URL" '(.webhooks // []) | map(select(.url == $url)) | .[0].id // empty' "$wd/wh_list.json")"
+if [ -z "$wh_id" ]; then
+  wh_body="$(jq -n --arg url "$WEBHOOK_URL" '{url:$url,eventTypes:["profile.unavailable.changed","profile.protected.changed","tweet.deleted"]}')"
+  req_retry "$wd/wh.json" -X POST -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" -d "$wh_body" "${BASE}/webhooks" >/dev/null
+  wh_id="$(jq -r '.id' "$wd/wh.json")"; wh_sec="$(jq -r '.secret // empty' "$wd/wh.json")"
+  [ -z "${wh_sec//[[:space:]]/}" ] && { printf 'Blank webhook signing secret\n' >&2; exit 1; }
+  (umask 077 && printf '%s' "$wh_sec" > "${TMPDIR:-/tmp}/xquik-wh-${wh_id}-sh.secret")
+fi
 
 req_retry "$wd/test.json" -X POST -H "x-api-key: ${XQUIK_API_KEY}" "${BASE}/webhooks/${wh_id}/test" >/dev/null
 [ "$(jq -r '.success' "$wd/test.json")" = "true" ] || { printf 'Webhook test failed\n' >&2; exit 1; }
 
-req_retry "$wd/mon.json" -X POST -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" -d '{"username":"nasa","name":"Visibility watch","eventTypes":["profile.unavailable.changed","profile.protected.changed","tweet.deleted"]}' "${BASE}/monitors" >/dev/null
+mon_code="$(req_retry -a 409 "$wd/mon.json" -X POST -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" -d '{"username":"nasa","name":"Visibility watch","eventTypes":["profile.unavailable.changed","profile.protected.changed","tweet.deleted"]}' "${BASE}/monitors")"
+if [ "$mon_code" -eq 409 ]; then
+  [ "$(jq -r '.error // empty' "$wd/mon.json")" = "monitor_already_exists" ] || { printf 'HTTP 409\n' >&2; exit 1; }
+  req_retry "$wd/mon_list.json" -H "x-api-key: ${XQUIK_API_KEY}" "${BASE}/monitors" >/dev/null
+  mon_id="$(jq -r '(.monitors // []) | map(select((.username // "" | ascii_downcase) == "nasa")) | .[0].id // "existing"' "$wd/mon_list.json")"
+else
+  mon_id="$(jq -r '.id' "$wd/mon.json")"
+fi
 
 kf="${TMPDIR:-/tmp}/xquik-yuzurisa-extract-sh.key"
 if [ -s "$kf" ]; then ik="$(cat "$kf")"; else ik="$(gen_uuid4)"; (umask 077 && printf '%s' "$ik" > "$kf"); fi
@@ -414,12 +464,13 @@ if [ "$jst" = "failed" ] || [ "$jst" = "canceled" ]; then rm -f "$kf"; exit 1; f
 rm -f "$kf"
 
 overall="not_found"; [ "$sb_code" -eq 200 ] && overall="$(jq -r '.overall' "$wd/sb.json")"
-printf '{"balance":"%s","userCode":%s,"overall":"%s","monitorId":"%s","jobId":"%s"}\n' "$bal" "$u_code" "$overall" "$(jq -r '.id' "$wd/mon.json")" "$jid"
+printf '{"balance":"%s","userCode":%s,"overall":"%s","monitorId":"%s","jobId":"%s"}\n' "$bal" "$u_code" "$overall" "$mon_id" "$jid"
 ```
 
 </CodeGroup>
 
-Reuse or delete the created webhook before running the sample again.
+Each sample reuses an existing webhook for `XQUIK_WEBHOOK_URL` and reuses the `@nasa` monitor on `409` `monitor_already_exists`.
+Retries after a polling timeout still collect the saved extraction job.
 Review [Check user shadowban](/api-reference/x/user-shadowban), [Twitter shadowban API guide](/guides/twitter-shadowban-api), [Create webhook](/api-reference/webhooks/create), and [Create monitor](/api-reference/monitors/create) for full response schemas.
 
 </section>
