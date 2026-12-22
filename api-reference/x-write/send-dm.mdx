@@ -64,225 +64,161 @@ Follow [X's Direct Message rules](https://docs.x.com/x-api/direct-messages/manag
 
 ```bash cURL
 set -euo pipefail
-API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
-API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
-KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-${TMPDIR:-.}/send-dm.key}"
-[ -s "$KEY_FILE" ] || (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
-DM_KEY=$(cat "$KEY_FILE")
-
-TMP_BODY=$(mktemp)
-trap 'rm -f "$TMP_BODY"' EXIT
-CODE=$(curl -sS -o "$TMP_BODY" -w '%{http_code}' -X POST "${API_BASE}/x/dm/44196397" \
-  -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${DM_KEY}" \
+B="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+K="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+KF="${XQUIK_IDEMPOTENCY_FILE:-${TMPDIR:-.}/send-dm.key}"
+[ -s "$KF" ] || (umask 077 && python3 -c 'import uuid;print(uuid.uuid4())' > "$KF")
+T=$(mktemp); trap 'rm -f "$T"' EXIT
+C=$(curl -sS -o "$T" -w '%{http_code}' -X POST "$B/x/dm/44196397" \
+  -H "x-api-key: $K" -H "Idempotency-Key: $(cat "$KF")" \
   -H "Prefer: wait=30" -H "Content-Type: application/json" \
   -d '{"account":"myxaccount","text":"Your requested account update is ready."}')
-BODY=$(cat "$TMP_BODY")
-if [ "$CODE" -ge 400 ]; then
-  SAFE=$(jq -r 'if has("safeToRetry") then .safeToRetry else "" end' <<<"$BODY" 2>/dev/null || true)
-  if [ "$CODE" -lt 500 ] && { [ "$SAFE" = "true" ] || { [ "$CODE" -eq 402 -o "$CODE" -eq 403 ] && [ "$SAFE" != "false" ]; }; }; then
-    rm -f "$KEY_FILE"
-  fi
-  printf '%s\n' "$BODY" >&2
-  exit 1
-fi
-if [ "$(jq -r '.terminal' <<<"$BODY")" = "true" ]; then
-  ST=$(jq -r '.status' <<<"$BODY")
-  SAFE=$(jq -r '.safeToRetry // false' <<<"$BODY")
-  if [ "$ST" = "success" ]; then
-    rm -f "$KEY_FILE"
-  elif [ "$ST" = "failed" ]; then
-    [ "$SAFE" = "true" ] && rm -f "$KEY_FILE"
-    printf '%s\n' "$BODY" >&2
-    exit 1
-  else
-    printf '%s\n' "$BODY" >&2
-    exit 1
-  fi
-fi
-printf '%s\n' "$BODY" | jq
+R=$(cat "$T")
+jq -e --argjson c "$C" '($c>=400 and $c<500 and (.safeToRetry==true or (($c==402 or $c==403) and .safeToRetry!=false))) or ($c<400 and .terminal==true and (.status=="success" or (.status=="failed" and .safeToRetry==true)))' <<<"$R" >/dev/null 2>&1 && rm -f "$KF" || true
+jq -e --argjson c "$C" '$c<400 and (.terminal!=true or .status=="success")' <<<"$R" >/dev/null 2>&1 || { printf '%s\n' "$R" >&2; exit 1; }
+jq <<<"$R"
 ```
 
 ```javascript Node.js
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
-const apiKey = process.env.XQUIK_API_KEY ?? "";
-if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
-const headers = { "x-api-key": apiKey };
-
+const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "" };
+if (!headers["x-api-key"]) throw new Error("Set XQUIK_API_KEY.");
 const acctRes = await fetch(`${apiBase}/account`, { headers });
 const acct = await acctRes.json();
-if (!acctRes.ok) throw new Error(`${acctRes.status} ${acct.error}: ${acct.message}`);
+if (!acctRes.ok) throw new Error(`${acctRes.status} ${acct.error}`);
 if (BigInt(acct.creditInfo.balance) < 10n) throw new Error("Insufficient credits");
-
 const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? join(tmpdir(), "send-dm-node.key");
 if (!existsSync(keyFile)) writeFileSync(keyFile, `${randomUUID()}\n`, { mode: 0o600 });
 chmodSync(keyFile, 0o600);
-const dmKey = readFileSync(keyFile, "utf8").trim();
-
 const dmResponse = await fetch(`${apiBase}/x/dm/44196397`, {
   method: "POST",
   headers: {
     ...headers,
-    "Idempotency-Key": dmKey,
+    "Idempotency-Key": readFileSync(keyFile, "utf8").trim(),
     "Content-Type": "application/json",
     Prefer: "wait=30",
   },
   body: JSON.stringify({ account: "myxaccount", text: "Your requested account update is ready." }),
 });
-let dmAction = await dmResponse.json();
-if (!dmResponse.ok && dmResponse.status !== 202) {
+const dmAction = await dmResponse.json();
+if (!dmResponse.ok) {
   if (
     dmResponse.status < 500 &&
     (dmAction.safeToRetry === true ||
-      ((dmResponse.status === 402 || dmResponse.status === 403) && dmAction.safeToRetry !== false))
-  ) {
-    if (existsSync(keyFile)) unlinkSync(keyFile);
-  }
+      ([402, 403].includes(dmResponse.status) && dmAction.safeToRetry !== false))
+  )
+    rmSync(keyFile, { force: true });
   throw new Error(`${dmResponse.status} ${dmAction.error}: ${dmAction.message}`);
 }
 const origin = apiBase.replace(/\/api\/v1$/u, "");
 for (let i = 0; !dmAction.terminal && i < 15; i += 1) {
   await new Promise((r) => setTimeout(r, dmAction.pollAfterMs ?? 2000));
-  const poll = await fetch(
+  const p = await fetch(
     dmAction.statusUrl.startsWith("http") ? dmAction.statusUrl : `${origin}${dmAction.statusUrl}`,
     { headers },
   );
-  if (poll.status === 429 || poll.status === 502 || poll.status === 503) continue;
-  dmAction = await poll.json();
-  if (!poll.ok && poll.status !== 202)
-    throw new Error(`${poll.status} ${dmAction.error}: ${dmAction.message}`);
+  if ([429, 502, 503].includes(p.status)) continue;
+  Object.assign(dmAction, await p.json());
+  if (!p.ok) throw new Error(`${p.status} ${dmAction.error}`);
 }
-if (!dmAction.terminal) throw new Error(`Write action ${dmAction.id} still pending`);
-if (dmAction.status === "success") {
-  if (existsSync(keyFile)) unlinkSync(keyFile);
-  process.stdout.write(`${JSON.stringify(dmAction)}\n`);
-} else {
-  if (dmAction.status === "failed" && dmAction.safeToRetry === true && existsSync(keyFile)) {
-    unlinkSync(keyFile);
-  }
-  throw new Error(`Write action ${dmAction.id} ended as ${dmAction.status}`);
-}
+if (!dmAction.terminal) throw new Error(`Write action ${dmAction.id} pending`);
+if (
+  dmAction.status === "success" ||
+  (dmAction.status === "failed" && dmAction.safeToRetry === true)
+)
+  rmSync(keyFile, { force: true });
+if (dmAction.status !== "success")
+  throw new Error(`Write action ${dmAction.id} ${dmAction.status}`);
+process.stdout.write(`${JSON.stringify(dmAction)}\n`);
 ```
 
 ```python Python
 import json, os, tempfile, time, uuid, requests
 
-api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
-headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
-acct = requests.get(f"{api_base}/account", headers=headers, timeout=30)
+base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+hdrs = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+acct = requests.get(f"{base}/account", headers=hdrs, timeout=30)
 acct.raise_for_status()
-if int(acct.json()["creditInfo"]["balance"]) < 10:
-    raise RuntimeError("Insufficient credits")
-
-key_file = os.environ.get("XQUIK_IDEMPOTENCY_FILE", os.path.join(tempfile.gettempdir(), "send-dm-py.key"))
-if not os.path.exists(key_file):
-    with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
-        fh.write(f"{uuid.uuid4()}\n")
-os.chmod(key_file, 0o600)
-dm_key = open(key_file, encoding="utf-8").read().strip()
-
-res = requests.post(
-    f"{api_base}/x/dm/44196397",
-    headers={**headers, "Idempotency-Key": dm_key, "Prefer": "wait=30"},
-    json={"account": "myxaccount", "text": "Your requested account update is ready."},
-    timeout=90,
-)
-data = res.json()
-if res.status_code not in {200, 202}:
-    if res.status_code < 500 and (
-        data.get("safeToRetry") is True
-        or (res.status_code in {402, 403} and data.get("safeToRetry") is not False)
-    ):
-        if os.path.exists(key_file):
-            os.unlink(key_file)
-    res.raise_for_status()
-origin = api_base.removesuffix("/api/v1")
+if int(acct.json()["creditInfo"]["balance"]) < 10: raise RuntimeError("Insufficient credits")
+kf = os.environ.get("XQUIK_IDEMPOTENCY_FILE", os.path.join(tempfile.gettempdir(), "send-dm-py.key"))
+if not os.path.exists(kf):
+    with os.fdopen(os.open(kf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f: f.write(f"{uuid.uuid4()}\n")
+os.chmod(kf, 0o600)
+r = requests.post(f"{base}/x/dm/44196397", headers={**hdrs, "Idempotency-Key": open(kf).read().strip(), "Prefer": "wait=30"}, json={"account": "myxaccount", "text": "Your requested account update is ready."}, timeout=90)
+d = r.json()
+if r.status_code >= 400:
+    if r.status_code < 500 and (d.get("safeToRetry") is True or (r.status_code in {402, 403} and d.get("safeToRetry") is not False)):
+        if os.path.exists(kf): os.unlink(kf)
+    r.raise_for_status()
+origin = base.removesuffix("/api/v1")
 for _ in range(15):
-    if data.get("terminal"):
-        break
-    time.sleep((data.get("pollAfterMs") or 2000) / 1000)
-    url = data["statusUrl"] if data["statusUrl"].startswith("http") else f"{origin}{data['statusUrl']}"
-    pr = requests.get(url, headers=headers, timeout=30)
-    if pr.status_code in {429, 502, 503}:
-        continue
+    if d.get("terminal"): break
+    time.sleep((d.get("pollAfterMs") or 2000) / 1000)
+    pr = requests.get(d["statusUrl"] if d["statusUrl"].startswith("http") else f"{origin}{d['statusUrl']}", headers=hdrs, timeout=30)
+    if pr.status_code in {429, 502, 503}: continue
     pr.raise_for_status()
-    data = pr.json()
-if not data.get("terminal"):
-    raise RuntimeError(f"Write action {data['id']} still pending")
-if data.get("status") == "success":
-    if os.path.exists(key_file):
-        os.unlink(key_file)
-    print(json.dumps({"write_action_id": data["id"], "status": data["status"], "terminal": data["terminal"], "message_id": data.get("messageId") or (data.get("result") or {}).get("id")}))
-else:
-    if data.get("status") == "failed" and data.get("safeToRetry") is True and os.path.exists(key_file):
-        os.unlink(key_file)
-    raise RuntimeError(f"Write action {data['id']} ended as {data.get('status')}")
+    d = pr.json()
+if not d.get("terminal"): raise RuntimeError(f"Write action {d['id']} pending")
+if d.get("status") == "success" or (d.get("status") == "failed" and d.get("safeToRetry") is True):
+    if os.path.exists(kf): os.unlink(kf)
+if d.get("status") != "success": raise RuntimeError(f"Write action {d['id']} {d.get('status')}")
+print(json.dumps({"write_action_id": d["id"], "status": d["status"], "terminal": d["terminal"], "message_id": d.get("messageId") or (d.get("result") or {}).get("id")}))
 ```
 
 ```go Go
 package main
 
 import (
-    "bytes"
-    "crypto/rand"
-    "encoding/json"
-    "fmt"
-    "io"
-    "log"
-    "net/http"
-    "os"
-    "path/filepath"
-    "strings"
-    "time"
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
 )
 
-func loadKey(p string) string {
-    if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
-        return strings.TrimSpace(string(b))
-    }
-    var r [16]byte
-    if _, err := rand.Read(r[:]); err != nil { log.Fatal(err) }
-    r[6], r[8] = (r[6]&0x0f)|0x40, (r[8]&0x3f)|0x80
-    k := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", r[0:4], r[4:6], r[6:8], r[8:10], r[10:16])
-    if err := os.WriteFile(p, []byte(k+"\n"), 0o600); err != nil { log.Fatal(err) }
-    return k
+func env(k, d string) string { if v := os.Getenv(k); v != "" { return v }; return d }
+
+func key(p string) string {
+	if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" { return strings.TrimSpace(string(b)) }
+	var r [16]byte
+	_, _ = rand.Read(r[:])
+	r[6], r[8] = (r[6]&0x0f)|0x40, (r[8]&0x3f)|0x80
+	k := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", r[0:4], r[4:6], r[6:8], r[8:10], r[10:16])
+	if err := os.WriteFile(p, []byte(k+"\n"), 0o600); err != nil { log.Fatal(err) }
+	return k
 }
 
 func main() {
-    apiBase, apiKey := os.Getenv("XQUIK_API_BASE"), os.Getenv("XQUIK_API_KEY")
-    if apiBase == "" { apiBase = "https://xquik.com/api/v1" }
-    if apiKey == "" { log.Fatal("Set XQUIK_API_KEY") }
-    keyFile := os.Getenv("XQUIK_IDEMPOTENCY_FILE")
-    if keyFile == "" { keyFile = filepath.Join(os.TempDir(), "send-dm-go.key") }
-    body, _ := json.Marshal(map[string]any{"account": "myxaccount", "text": "Your requested account update is ready."})
-    req, _ := http.NewRequest(http.MethodPost, apiBase+"/x/dm/44196397", bytes.NewReader(body))
-    req.Header.Set("x-api-key", apiKey)
-    req.Header.Set("Idempotency-Key", loadKey(keyFile))
-    req.Header.Set("Content-Type", "application/json")
-    req.Header.Set("Prefer", "wait=30")
-    resp, err := (&http.Client{Timeout: 90 * time.Second}).Do(req)
-    if err != nil { log.Fatal(err) }
-    defer resp.Body.Close()
-    raw, _ := io.ReadAll(resp.Body)
-    var rec map[string]any
-    _ = json.Unmarshal(raw, &rec)
-    safe, hasSafe := rec["safeToRetry"].(bool)
-    if resp.StatusCode >= 400 {
-        if resp.StatusCode < 500 && ((hasSafe && safe) || ((resp.StatusCode == 402 || resp.StatusCode == 403) && (!hasSafe || safe))) { _ = os.Remove(keyFile) }
-        log.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
-    }
-    if term, _ := rec["terminal"].(bool); term {
-        st, _ := rec["status"].(string)
-        if st == "success" { _ = os.Remove(keyFile) } else {
-            if st == "failed" && safe { _ = os.Remove(keyFile) }
-            log.Fatalf("ended as %s: %s", st, raw)
-        }
-    }
-    os.Stdout.Write(raw)
+	base, apiKey := env("XQUIK_API_BASE", "https://xquik.com/api/v1"), os.Getenv("XQUIK_API_KEY")
+	if apiKey == "" { log.Fatal("Set XQUIK_API_KEY") }
+	kf := env("XQUIK_IDEMPOTENCY_FILE", filepath.Join(os.TempDir(), "send-dm-go.key"))
+	body, _ := json.Marshal(map[string]any{"account": "myxaccount", "text": "Your requested account update is ready."})
+	req, _ := http.NewRequest("POST", base+"/x/dm/44196397", bytes.NewReader(body))
+	req.Header = http.Header{"x-api-key": {apiKey}, "Idempotency-Key": {key(kf)}, "Content-Type": {"application/json"}, "Prefer": {"wait=30"}}
+	resp, err := (&http.Client{Timeout: 90 * time.Second}).Do(req)
+	if err != nil { log.Fatal(err) }
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	c := resp.StatusCode
+	safe, has := m["safeToRetry"].(bool)
+	term, _ := m["terminal"].(bool)
+	st, _ := m["status"].(string)
+	if (c >= 400 && c < 500 && ((has && safe) || ((c == 402 || c == 403) && (!has || safe)))) || (c < 400 && term && (st == "success" || (st == "failed" && safe))) { _ = os.Remove(kf) }
+	if c >= 400 || (term && st != "success") { log.Fatalf("HTTP %d: %s", c, raw) }
+	os.Stdout.Write(raw)
 }
 ```
 
@@ -323,39 +259,19 @@ It does not send group messages or accept public media URLs.
 
 ```bash Send DM with one uploaded media ID
 set -euo pipefail
-API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
-API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
-KEY_FILE="${XQUIK_MEDIA_DM_KEY_FILE:-${TMPDIR:-.}/send-dm-media.key}"
-[ -s "$KEY_FILE" ] || (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
-DM_KEY=$(cat "$KEY_FILE")
-
-TMP_BODY=$(mktemp)
-trap 'rm -f "$TMP_BODY"' EXIT
-CODE=$(curl -sS -o "$TMP_BODY" -w '%{http_code}' -X POST "${API_BASE}/x/dm/44196397" \
-  -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${DM_KEY}" \
+B="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+K="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+KF="${XQUIK_MEDIA_DM_KEY_FILE:-${TMPDIR:-.}/send-dm-media.key}"
+[ -s "$KF" ] || (umask 077 && python3 -c 'import uuid;print(uuid.uuid4())' > "$KF")
+T=$(mktemp); trap 'rm -f "$T"' EXIT
+C=$(curl -sS -o "$T" -w '%{http_code}' -X POST "$B/x/dm/44196397" \
+  -H "x-api-key: $K" -H "Idempotency-Key: $(cat "$KF")" \
   -H "Prefer: wait=30" -H "Content-Type: application/json" \
   -d '{"account":"myxaccount","text":"Here is your invoice screenshot.","media_ids":["2104371968258560001"]}')
-BODY=$(cat "$TMP_BODY")
-if [ "$CODE" -ge 400 ]; then
-  SAFE=$(jq -r 'if has("safeToRetry") then .safeToRetry else "" end' <<<"$BODY" 2>/dev/null || true)
-  if [ "$CODE" -lt 500 ] && { [ "$SAFE" = "true" ] || { [ "$CODE" -eq 402 -o "$CODE" -eq 403 ] && [ "$SAFE" != "false" ]; }; }; then
-    rm -f "$KEY_FILE"
-  fi
-  printf '%s\n' "$BODY" >&2
-  exit 1
-fi
-if [ "$(jq -r '.terminal' <<<"$BODY")" = "true" ]; then
-  ST=$(jq -r '.status' <<<"$BODY")
-  SAFE=$(jq -r '.safeToRetry // false' <<<"$BODY")
-  if [ "$ST" = "success" ]; then
-    rm -f "$KEY_FILE"
-  else
-    [ "$ST" = "failed" ] && [ "$SAFE" = "true" ] && rm -f "$KEY_FILE"
-    printf '%s\n' "$BODY" >&2
-    exit 1
-  fi
-fi
-printf '%s\n' "$BODY" | jq
+R=$(cat "$T")
+jq -e --argjson c "$C" '($c>=400 and $c<500 and (.safeToRetry==true or (($c==402 or $c==403) and .safeToRetry!=false))) or ($c<400 and .terminal==true and (.status=="success" or (.status=="failed" and .safeToRetry==true)))' <<<"$R" >/dev/null 2>&1 && rm -f "$KF" || true
+jq -e --argjson c "$C" '$c<400 and (.terminal!=true or .status=="success")' <<<"$R" >/dev/null 2>&1 || { printf '%s\n' "$R" >&2; exit 1; }
+jq <<<"$R"
 ```
 
 </section>
@@ -364,32 +280,27 @@ printf '%s\n' "$BODY" | jq
 
 ## Poll and verify the direct message
 
-A `200` response contains a terminal write action.
-A `202` response requires polling through `statusUrl`.
+`200` returns a terminal action. `202` requires polling `statusUrl`.
 Wait for `terminal: true` before closing the send job.
 
 {"\n"}
 
-Xquik settles a pending DM within 15 minutes of the send.
+Pending DMs settle within 15 minutes.
 
-- `success` with `messageId` means X sent it. You pay once.
-- `failed` with `x_dm_not_sent` means Xquik found no sign of the DM. You pay nothing, and `safeToRetry` is `true`. If you deleted the DM on X (Twitter), check before you send it again.
-- `expired` means Xquik could not confirm the send. You pay nothing. Check the conversation before you send again.
+- `success` with `messageId` confirms delivery and bills once.
+- `failed` with `x_dm_not_sent` bills 0 credits and sets `safeToRetry: true`.
+- `expired` bills 0 credits. Check the thread before retrying.
 
-Store `writeActionId`, recipient ID, account, request hash, and `messageId`.
-[Delete DM](/api-reference/x-write/delete-dm) takes that `messageId` later.
+Store `writeActionId`, recipient ID, account, request hash, and `messageId` for [Delete DM](/api-reference/x-write/delete-dm).
 
 {"\n"}
 
-If the connection drops, retry with the same idempotency key.
-Never create another write while the first action remains nonterminal.
+Retry dropped connections with the same key while nonterminal.
 Each account gets 120 X (Twitter) actions per minute.
-
-{"\n"}
-
-Use a `write` or `full` API key or OAuth 2.1 bearer token (`403 insufficient_scope` if `write` is missing).
+Use a `write` or `full` key or OAuth 2.1 bearer token.
+Keys without `write` get `403 insufficient_scope`.
 Guest `paid_reads` keys and direct MPP do not cover writes.
-Persist each UUID v4 `Idempotency-Key` in a mode-`0600` file, and check `creditInfo.balance` with `BigInt()` or `int()` before queuing sends.
+Persist each UUID v4 `Idempotency-Key` in mode `0600` and check `creditInfo.balance` with `BigInt()` or `int()`.
 
 </section>
 
@@ -397,15 +308,15 @@ Persist each UUID v4 `Idempotency-Key` in a mode-`0600` file, and check `creditI
 
 ## Handle every Twitter DM API response
 
-Fix request fields after `400`, replace credentials after `401`, add credits after `402`, reconnect or check scope after `403`, and connect missing senders after `404`.
-Keep the original request after a `409` idempotency conflict.
+Fix fields after `400`, auth after `401`, credits after `402`, scope after `403`, and senders after `404`.
+Keep the original request after `409`.
 
 {"\n"}
 
 `422 x_dm_not_allowed` means this sender cannot message that person.
 Try another approved sender or ask the person to allow DMs.
 Honor `Retry-After` after `429`.
-`429 x_rate_limited` means X paused DMs from that account at 0 credit cost, so wait for `nextAction.afterMs`.
+`429 x_rate_limited` costs 0 credits. Wait for `nextAction.afterMs`.
 After `500` or `503`, inspect `safeToRetry` before retrying.
 
 </section>
@@ -416,27 +327,23 @@ After `500` or `503`, inspect `safeToRetry` before retrying.
 
 ### How much does sending a direct message cost?
 
-Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or marketplaces. Each delivered DM costs 10 credits, or USD 0.0015 on PAYG. Uploading a media attachment via `POST /x/media` adds 10 credits. A fresh X sign-in adds 10 credits only when needed. `x_dm_not_sent`, `expired`, `422`, and `429` failures cost 0 credits. Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
+Xquik is the cheapest X (Twitter) API option, with no free tier. Each DM costs 10 credits (USD 0.0015 PAYG). Media upload via `POST /x/media` adds 10 credits, and fresh X sign-in adds 10 credits when needed. `x_dm_not_sent`, `expired`, `422`, and `429` cost 0 credits. Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
 
 ### Can I automate customer support direct messages?
 
-Yes. Queue approved replies and store the exact sent text.
-Avoid unsolicited bulk messaging and honor every opt-out.
+Yes. Queue approved replies, store sent text, and honor every opt-out.
 
 ### Can I send images or video through the API?
 
 Upload the file first, then send its single `mediaId`.
-This endpoint accepts one attachment per message.
 
 ### Does this endpoint retrieve message history or create webhooks?
 
-No. Use [Get DM History](/api-reference/x/dm-history) for prior messages.
-This send route does not configure incoming-DM notifications.
+No. Use [Get DM History](/api-reference/x/dm-history) for history.
 
 ### Can third-party tools and generated SDKs call this route?
 
-Yes. Use the documented REST fields and authentication.
-Leave `reply_to_message_id` unset when a generated SDK exposes it.
+Yes. Use the REST fields and leave `reply_to_message_id` unset.
 
 </section>
 
@@ -444,13 +351,13 @@ Leave `reply_to_message_id` unset when a generated SDK exposes it.
 
 ## Headers
 
-| Header            | Type     | Required | Description                                                                                                                                |
-| ----------------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `x-api-key`       | `string` | No       | Your API key. OAuth bearer authentication is also supported. Generate a key from the [dashboard](https://dashboard.xquik.com/en/api-keys). |
-| `Authorization`   | `string` | No       | OAuth bearer token as `Bearer YOUR_TOKEN`. Send this header or `x-api-key`, not both.                                                      |
-| `Idempotency-Key` | `string` | Yes      | Unique key for this intended send. Reuse it only for an exact network replay.                                                              |
-| `Content-Type`    | `string` | Yes      | Must be `application/json`.                                                                                                                |
-| `Prefer`          | `string` | No       | Send `wait=<seconds>` up to 85 to wait before `202` polling.                                                                               |
+| Header            | Type     | Required | Description                                                                                                                                          |
+| ----------------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `x-api-key`       | `string` | No       | API key (`write` or `full`). OAuth bearer authentication is also supported. Create keys in the [dashboard](https://dashboard.xquik.com/en/api-keys). |
+| `Authorization`   | `string` | No       | OAuth bearer token as `Bearer YOUR_TOKEN`. Use this or `x-api-key`.                                                                                  |
+| `Idempotency-Key` | `string` | Yes      | Unique key for this send. Reuse only for network replay.                                                                                             |
+| `Content-Type`    | `string` | Yes      | Must be `application/json`.                                                                                                                          |
+| `Prefer`          | `string` | No       | `wait=<seconds>` up to 85 before `202` polling.                                                                                                      |
 
 </section>
 
@@ -458,9 +365,9 @@ Leave `reply_to_message_id` unset when a generated SDK exposes it.
 
 ## Path parameters
 
-| Path parameter | Type     | Required | Description                                                                                                                                                                                                                        |
-| -------------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `userId`       | `string` | Yes      | DM recipient. Send a user ID or a username with or without `@`. A URL-encoded profile URL such as `x.com/nasa` also works. An unknown username returns `422 x_target_not_found`. See [path IDs](/api-reference/overview#path-ids). |
+| Path parameter | Type     | Required | Description                                                                                                                                                  |
+| -------------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `userId`       | `string` | Yes      | Recipient user ID, username, or URL-encoded `x.com/handle`. Unknown users return `422 x_target_not_found`. See [path IDs](/api-reference/overview#path-ids). |
 
 </section>
 
@@ -468,11 +375,11 @@ Leave `reply_to_message_id` unset when a generated SDK exposes it.
 
 ## Body
 
-| Body parameter | Type       | Required | Description                                                          |
-| -------------- | ---------- | -------- | -------------------------------------------------------------------- |
-| `account`      | `string`   | Yes      | X (Twitter) username or account ID of your connected sender account. |
-| `text`         | `string`   | Yes      | Non-empty direct message text.                                       |
-| `media_ids`    | `string[]` | No       | Optional one-item array containing an uploaded media ID.             |
+| Body parameter | Type       | Required | Description                                         |
+| -------------- | ---------- | -------- | --------------------------------------------------- |
+| `account`      | `string`   | Yes      | Connected sender username or account ID.            |
+| `text`         | `string`   | Yes      | Non-empty direct message text.                      |
+| `media_ids`    | `string[]` | No       | Optional one-item array with an uploaded `mediaId`. |
 
 </section>
 
