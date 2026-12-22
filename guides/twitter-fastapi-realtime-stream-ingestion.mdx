@@ -1,0 +1,661 @@
+---
+title: "FastAPI real-time X (Twitter) stream ingestion"
+sidebarTitle: "FastAPI stream ingestion"
+description: "Build a FastAPI real-time X (Twitter) stream ingestion service with Xquik 1-second monitors, signed webhooks, and async SSE replay from USD 0.108 a day."
+keywords:
+  [
+    "FastAPI Twitter API",
+    "FastAPI real-time X stream",
+    "FastAPI Twitter webhook",
+    "FastAPI pagination",
+    "Twitter webhook",
+    "X webhook",
+    "X webhooks",
+    "Twitter alerts for keywords",
+    "Twitter keyword alerts",
+    "Twitter monitor",
+    "Twitter monitoring",
+    "streaming tweets",
+    "stream of tweets",
+    "Twitter API Python",
+    "Twitter API for Python",
+    "Python Twitter API",
+    "FastAPI SSE client",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build an async FastAPI ingestion service for real-time X (Twitter) events using Xquik 1-second monitors.
+Accept signed HTTPS webhooks or open one outbound Server-Sent Events (SSE) stream from a FastAPI lifespan worker.
+Persist raw events in SQLite, deduplicate deliveries, and serve cursor-paginated queries from your own FastAPI routes.
+
+Public reads and 1-second monitors run on Xquik's own infrastructure with only an API key.
+Connected X accounts serve only posting and write actions.
+Xquik is the cheapest X (Twitter) API and streaming monitor option per unique, delivered, filter-matching result.
+Each active 1-second monitor bills 30 credits per active monitor-hour, or 720 credits per day.
+That equals USD 0.108 per day on pay-as-you-go (PAYG) top-ups (USD 0.00015 per credit), or USD 0.086 per day on Business.
+Active monitor billing includes stored events, signed webhooks, Discord, Slack, Telegram, and SSE streaming at 0 extra credits.
+Standard search, profile, reply, and follower reads cost 1 credit per returned result (USD 0.15 per 1,000 PAYG, USD 0.119 Business).
+Failed calls, invalid inputs, and empty filtered searches cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Create keys on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and compare speed on [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+<Info>
+
+We verified official X API v2 pay-per-usage pricing on 2026-12-21 at [docs.x.com/x-api/getting-started/pricing](https://docs.x.com/x-api/getting-started/pricing).
+Official X API v2 Filtered Stream bills USD 0.005 per delivered post (USD 5.00 per 1,000) and caps self-serve accounts at 3M monthly posts.
+Xquik rates reflect live December 2026 credit billing.
+
+</Info>
+
+<section>
+
+## FastAPI architecture and live stream delivery choices
+
+Choose signed HTTPS webhooks when your FastAPI app runs behind a public TLS endpoint.
+Choose the outbound `GET /api/v1/events/stream` SSE feed when your service runs inside a private network or container without public ingress.
+Both modes carry the same monitor events and include a 30-day recovery window at 0 extra credits.
+
+| FastAPI ingestion task       | Xquik endpoint                         | Credit cost                 | Key durability control                           |
+| ---------------------------- | -------------------------------------- | --------------------------- | ------------------------------------------------ |
+| Check balance and burn rate  | `GET /api/v1/account`                  | 0 credits                   | Read `creditInfo.balance` and `monitorBilling`   |
+| Register signed webhook      | `POST /api/v1/webhooks`                | 0 credits                   | Save the one-time `secret` in a vault            |
+| Verify receiver before bill  | `POST /api/v1/webhooks/{id}/test`      | 0 credits                   | Confirm `success` is `true` on HTTP `200`        |
+| Start 1-second keyword watch | `POST /api/v1/monitors/keywords`       | 30 credits per monitor-hour | Store `id`, `query`, and `eventTypes`            |
+| Start 1-second account watch | `POST /api/v1/monitors`                | 30 credits per monitor-hour | Store `id`, `xUserId`, and `eventTypes`          |
+| Stream events over SSE       | `GET /api/v1/events/stream`            | 0 extra credits             | Persist frame `id` for `Last-Event-ID` replay    |
+| Replay missed stored events  | `GET /api/v1/events`                   | 0 credits                   | Page with `cursor` and `hasMore` up to 30 days   |
+| Flush waiting deliveries     | `POST /api/v1/webhooks/{id}/resume`    | 0 credits                   | Run after fixing receiver downtime               |
+| Pause an idle monitor        | `PATCH /api/v1/monitors/keywords/{id}` | 0 credits                   | Set `isActive` to `false` to stop hourly billing |
+
+{"\n"}
+
+Compare December 2026 streaming costs before sizing your FastAPI ingestion service.
+
+| Daily matched tweets | Official X API Filtered Stream       | Xquik 1-second monitor (PAYG)       | Xquik 1-second monitor (Business)   |
+| -------------------- | ------------------------------------ | ----------------------------------- | ----------------------------------- |
+| 1,000 tweets a day   | USD 5.00 a day (USD 150 a month)     | USD 0.108 a day (USD 3.24 for 30 d) | USD 0.086 a day (USD 2.57 for 30 d) |
+| 10,000 tweets a day  | USD 50.00 a day (USD 1,500 a month)  | USD 0.108 a day (USD 3.24 for 30 d) | USD 0.086 a day (USD 2.57 for 30 d) |
+| 50,000 tweets a day  | USD 250.00 a day (USD 7,500 a month) | USD 0.108 a day (USD 3.24 for 30 d) | USD 0.086 a day (USD 2.57 for 30 d) |
+
+{"\n"}
+
+A 1-second monitor wins on cost whenever your query matches more than 30 tweets per hour or needs 1-second latency.
+For quieter queries below 30 tweets per hour, run scheduled `GET /api/v1/x/tweets/search` polls at 1 credit per matching tweet.
+Monitors, webhooks, and `GET /api/v1/events/stream` require an account API key with `monitors` or `full` scope, or an OAuth 2.1 bearer token.
+Guest wallets cover the 93 public paid-read routes, and direct [MPP](/mpp/machine-payments-protocol) covers 21 fixed-price GET lookup routes.
+
+</section>
+
+<section>
+
+## Install dependencies and verify account credits
+
+Require Python 3.10 or later.
+Install FastAPI, Uvicorn, and `httpx` inside a clean virtual environment.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install "fastapi>=0.115,<1.0" "uvicorn[standard]>=0.34,<1.0" "httpx>=0.28,<1.0"
+export XQUIK_API_KEY="xq_your_api_key_here"
+```
+
+Run a 0-credit balance check before creating monitors.
+Creating or reactivating an account, keyword, or post monitor requires at least 30 available credits.
+
+```bash
+curl -fsS "https://xquik.com/api/v1/account" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{plan, balance: .creditInfo.balance, monitorBilling}'
+```
+
+</section>
+
+<section>
+
+## Verify signed webhooks and enqueue async work
+
+Read exact raw request bytes with `await request.body()` before calling `json.loads`.
+Never verify signatures against a re-serialized Pydantic model.
+Xquik signs `<timestamp>.<nonce>.<rawBody>` with HMAC-SHA256 in `X-Xquik-Signature` (`sha256=<hex>`), sending `X-Xquik-Timestamp` in Unix milliseconds and `X-Xquik-Nonce`.
+Reject empty secrets, reject timestamps older than 5 minutes, and claim each nonce only after `hmac.compare_digest` passes.
+
+{"\n"}
+
+Return `200` or `202` within 10 seconds and offload enrichment to an async worker queue.
+Deduplicate webhook retries by `deliveryId` and monitor events by `streamEventId`.
+Xquik retries failed deliveries for up to 30 days, and stored monitor events expire 30 days after Xquik creates them.
+
+```python app.py
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+
+FIVE_MINUTES_MS = 5 * 60 * 1000
+DB_PATH = Path(os.environ.get("XQUIK_EVENTS_DB", "xquik_stream.db"))
+
+
+class EventStore:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS webhook_nonces (
+                    nonce_hash TEXT PRIMARY KEY,
+                    expires_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ingested_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    stream_event_id TEXT UNIQUE NOT NULL,
+                    delivery_id TEXT UNIQUE,
+                    event_type TEXT NOT NULL,
+                    monitor_id TEXT,
+                    occurred_at TEXT,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS stream_cursor (
+                    stream_name TEXT PRIMARY KEY,
+                    last_event_id TEXT NOT NULL
+                );
+                """
+            )
+
+    def claim_nonce(self, nonce: str, now_ms: int) -> bool:
+        nonce_hash = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+        expires_at = now_ms + FIVE_MINUTES_MS
+        with self._connect() as conn:
+            conn.execute("DELETE FROM webhook_nonces WHERE expires_at_ms <= ?", (now_ms,))
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO webhook_nonces (nonce_hash, expires_at_ms) VALUES (?, ?)",
+                (nonce_hash, expires_at),
+            )
+            return cur.rowcount == 1
+
+    def save_event(
+        self,
+        stream_event_id: str,
+        delivery_id: str | None,
+        event_type: str,
+        monitor_id: str | None,
+        occurred_at: str | None,
+        payload: dict[str, Any],
+    ) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO ingested_events (
+                    stream_event_id, delivery_id, event_type, monitor_id, occurred_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    stream_event_id,
+                    delivery_id,
+                    event_type,
+                    monitor_id,
+                    occurred_at,
+                    json.dumps(payload, separators=(",", ":")),
+                ),
+            )
+            return cur.rowcount == 1
+
+    def list_events(
+        self,
+        after_seq: int = 0,
+        limit: int = 50,
+        event_type: str | None = None,
+    ) -> dict[str, Any]:
+        bounded = min(max(limit, 1), 200)
+        with self._connect() as conn:
+            if event_type:
+                rows = conn.execute(
+                    """
+                    SELECT seq, stream_event_id, event_type, monitor_id, occurred_at, payload_json
+                    FROM ingested_events
+                    WHERE seq > ? AND event_type = ?
+                    ORDER BY seq ASC
+                    LIMIT ?
+                    """,
+                    (after_seq, event_type, bounded + 1),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT seq, stream_event_id, event_type, monitor_id, occurred_at, payload_json
+                    FROM ingested_events
+                    WHERE seq > ?
+                    ORDER BY seq ASC
+                    LIMIT ?
+                    """,
+                    (after_seq, bounded + 1),
+                ).fetchall()
+
+        has_more = len(rows) > bounded
+        page_rows = rows[:bounded]
+        items = [
+            {
+                "seq": row["seq"],
+                "streamEventId": row["stream_event_id"],
+                "eventType": row["event_type"],
+                "monitorId": row["monitor_id"],
+                "occurredAt": row["occurred_at"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            for row in page_rows
+        ]
+        next_cursor = str(page_rows[-1]["seq"]) if has_more and page_rows else ""
+        return {"events": items, "hasMore": has_more, "nextCursor": next_cursor}
+
+    def get_last_event_id(self, stream_name: str = "default") -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT last_event_id FROM stream_cursor WHERE stream_name = ?",
+                (stream_name,),
+            ).fetchone()
+            return str(row["last_event_id"]) if row else None
+
+    def set_last_event_id(self, event_id: str, stream_name: str = "default") -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO stream_cursor (stream_name, last_event_id)
+                VALUES (?, ?)
+                ON CONFLICT(stream_name) DO UPDATE SET last_event_id = excluded.last_event_id
+                """,
+                (stream_name, event_id),
+            )
+
+
+def verify_xquik_signature(
+    raw_body: bytes,
+    timestamp: str,
+    nonce: str,
+    signature: str,
+    secret: str,
+    store: EventStore,
+    now_ms: int | None = None,
+) -> bool:
+    if not secret.strip() or not (timestamp and nonce and signature):
+        return False
+    try:
+        ts_ms = int(timestamp)
+    except ValueError:
+        return False
+    current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if abs(current_ms - ts_ms) > FIVE_MINUTES_MS:
+        return False
+
+    signing_bytes = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), signing_bytes, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        return False
+    return store.claim_nonce(nonce, current_ms)
+
+
+async def drain_event_queue(queue: asyncio.Queue[dict[str, Any]], processed: list[str]) -> None:
+    while True:
+        event = await queue.get()
+        try:
+            event_id = str(event.get("streamEventId") or event.get("id") or "")
+            if event_id:
+                processed.append(event_id)
+        finally:
+            queue.task_done()
+
+
+def create_app(db_path: Path = DB_PATH) -> FastAPI:
+    store = EventStore(db_path)
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1000)
+    processed: list[str] = []
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        worker = asyncio.create_task(drain_event_queue(queue, processed))
+        application.state.store = store
+        application.state.queue = queue
+        application.state.processed = processed
+        try:
+            yield
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    application = FastAPI(title="Xquik Stream Ingestion", lifespan=lifespan)
+
+    @application.post("/hooks/xquik", status_code=202)
+    async def receive_webhook(request: Request) -> dict[str, Any]:
+        secret = os.environ.get("XQUIK_WEBHOOK_SECRET", "")
+        raw_body = await request.body()
+        valid = verify_xquik_signature(
+            raw_body=raw_body,
+            timestamp=request.headers.get("x-xquik-timestamp", ""),
+            nonce=request.headers.get("x-xquik-nonce", ""),
+            signature=request.headers.get("x-xquik-signature", ""),
+            secret=secret,
+            store=store,
+        )
+        if not valid:
+            raise HTTPException(status_code=401, detail="invalid_signature")
+
+        payload = json.loads(raw_body.decode("utf-8"))
+        event_type = str(payload.get("eventType") or "")
+        if event_type == "webhook.test":
+            return {"status": "test_accepted"}
+
+        stream_event_id = str(payload.get("streamEventId") or "")
+        delivery_id = payload.get("deliveryId")
+        if not stream_event_id:
+            raise HTTPException(status_code=400, detail="missing_stream_event_id")
+
+        inserted = store.save_event(
+            stream_event_id=stream_event_id,
+            delivery_id=str(delivery_id) if delivery_id else None,
+            event_type=event_type,
+            monitor_id=str(payload["monitorId"]) if payload.get("monitorId") is not None else None,
+            occurred_at=str(payload["occurredAt"]) if payload.get("occurredAt") else None,
+            payload=payload,
+        )
+        if not inserted:
+            return {"status": "duplicate", "streamEventId": stream_event_id}
+
+        try:
+            queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            return {"status": "persisted_backpressure", "streamEventId": stream_event_id}
+        return {"status": "accepted", "streamEventId": stream_event_id}
+
+    @application.get("/v1/stream-events")
+    async def list_ingested_events(
+        cursor: int = Query(default=0, ge=0),
+        limit: int = Query(default=50, ge=1, le=200),
+        event_type: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return store.list_events(after_seq=cursor, limit=limit, event_type=event_type)
+
+    return application
+
+
+app = create_app()
+```
+
+Run the server locally with `uvicorn app:app --host 0.0.0.0 --port 8000`.
+When deploying multiple Uvicorn workers, move `webhook_nonces` and `ingested_events` from SQLite into Redis (`SET key 1 NX EX 300`) and PostgreSQL.
+Downstream services read `GET /v1/stream-events?cursor=<nextCursor>&limit=50` for deterministic FastAPI pagination over ingested tweets.
+
+</section>
+
+<section>
+
+## Register the webhook, test delivery, and start monitors
+
+Register the public HTTPS endpoint first and save the one-time `secret` in your secret manager.
+Deploy `XQUIK_WEBHOOK_SECRET` to your FastAPI host, then run `POST /api/v1/webhooks/{id}/test`.
+Create billing monitors only after the test returns HTTP `200` with `success` set to `true`.
+
+```bash
+WEBHOOK=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://stream.example.com/hooks/xquik",
+    "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]
+  }') || exit 1
+export WEBHOOK_ID=$(printf '%s' "$WEBHOOK" | jq -r '.id')
+printf '%s\n' "$WEBHOOK" | jq '{id, url, eventTypes}'
+```
+
+Store `jq -r '.secret'` from `$WEBHOOK` into your FastAPI environment before running the probe.
+
+```bash
+PROBE=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $XQUIK_API_KEY") || exit 1
+printf '%s\n' "$PROBE" | jq '{success, statusCode, error}'
+printf '%s' "$PROBE" | jq -e '.success == true' > /dev/null || exit 1
+
+curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "(\"FastAPI\" OR \"uvicorn\") lang:en -is:retweet",
+    "name": "fastapi-mentions",
+    "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]
+  }' | jq '{id, query, isActive, nextBillingAt}'
+```
+
+Check [Create keyword monitor](/api-reference/monitors/create-keyword) for all 10 keyword event types and [Create webhook](/api-reference/webhooks/create) for Discord and Slack channel URLs.
+
+</section>
+
+<section>
+
+## Stream events with an outbound async client
+
+Use `GET /api/v1/events/stream` when your FastAPI container runs inside a private VPC without a public HTTPS endpoint.
+Streaming stored monitor events costs 0 extra credits on top of active monitors and requires no signature verification.
+The stream sends `retry: 3000`, emits `: keep-alive` every 15 seconds, and rotates connections every 30 minutes.
+Pass `lookBack=true` and send the persisted `Last-Event-ID` header on every reconnect so late writes never drop.
+
+{"\n"}
+
+Keep up to 200 open SSE streams per Xquik account.
+Stop reconnecting immediately on `400`, `401`, `403`, or `429 too_many_streams` so workers never spin in a tight loop.
+
+```python sse_ingestor.py
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from typing import Any
+
+import httpx
+
+from app import EventStore
+
+STREAM_URL = "https://xquik.com/api/v1/events/stream"
+TERMINAL_STATUSES = {400, 401, 403}
+
+
+def parse_sse_frame(lines: list[str]) -> tuple[str | None, str | None, str | None]:
+    frame_id: str | None = None
+    event_name: str | None = None
+    data_parts: list[str] = []
+    for line in lines:
+        if not line or line.startswith(":"):
+            continue
+        field, _, value = line.partition(":")
+        clean = value[1:] if value.startswith(" ") else value
+        if field == "id":
+            frame_id = clean
+        elif field == "event":
+            event_name = clean
+        elif field == "data":
+            data_parts.append(clean)
+    data = "\n".join(data_parts) if data_parts else None
+    return frame_id, event_name, data
+
+
+async def consume_sse_once(
+    client: httpx.AsyncClient,
+    api_key: str,
+    store: EventStore,
+    queue: asyncio.Queue[dict[str, Any]],
+    include_post_metrics: bool = False,
+) -> None:
+    headers = {"x-api-key": api_key, "Accept": "text/event-stream"}
+    last_id = store.get_last_event_id()
+    if last_id:
+        headers["Last-Event-ID"] = last_id
+
+    params: dict[str, str] = {"lookBack": "true"}
+    if include_post_metrics:
+        params["include"] = "post_metrics"
+
+    async with client.stream("GET", STREAM_URL, headers=headers, params=params) as response:
+        if response.status_code in TERMINAL_STATUSES:
+            body = (await response.aread()).decode("utf-8", errors="replace")
+            raise RuntimeError(f"Terminal SSE status {response.status_code}: {body}")
+        if response.status_code == 429:
+            body = (await response.aread()).decode("utf-8", errors="replace")
+            if "too_many_streams" in body:
+                raise RuntimeError("Closed due to 429 too_many_streams (200 stream cap).")
+            retry_after = float(response.headers.get("Retry-After", "5"))
+            await asyncio.sleep(retry_after)
+            return
+        response.raise_for_status()
+
+        frame_lines: list[str] = []
+        async for line in response.aiter_lines():
+            if line != "":
+                frame_lines.append(line)
+                continue
+            frame_id, event_name, frame_data = parse_sse_frame(frame_lines)
+            frame_lines.clear()
+            if not frame_data:
+                continue
+
+            event = json.loads(frame_data)
+            stream_event_id = str(event.get("id") or frame_id or "")
+            if not stream_event_id:
+                continue
+            inserted = store.save_event(
+                stream_event_id=stream_event_id,
+                delivery_id=None,
+                event_type=str(event.get("type") or event_name or "unknown"),
+                monitor_id=str(event["monitorId"]) if event.get("monitorId") is not None else None,
+                occurred_at=str(event["occurredAt"]) if event.get("occurredAt") else None,
+                payload=event,
+            )
+            if frame_id:
+                store.set_last_event_id(frame_id)
+            if inserted:
+                await queue.put(event)
+
+
+async def run_sse_loop(
+    store: EventStore,
+    queue: asyncio.Queue[dict[str, Any]],
+    stop_event: asyncio.Event,
+) -> None:
+    api_key = os.environ["XQUIK_API_KEY"]
+    timeout = httpx.Timeout(connect=10.0, read=45.0, write=10.0, pool=10.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        while not stop_event.is_set():
+            try:
+                await consume_sse_once(client, api_key, store, queue)
+            except httpx.HTTPError:
+                await asyncio.sleep(3.0)
+            else:
+                await asyncio.sleep(3.0)
+```
+
+Start `run_sse_loop` inside the FastAPI `lifespan` context manager alongside `drain_event_queue`.
+When shutting down, set `stop_event`, await task cancellation, and leave the saved `Last-Event-ID` intact for zero-gap restarts.
+
+</section>
+
+<section>
+
+## Recover from outages and handle every HTTP status
+
+Inspect delivery logs and flush pending webhook deliveries immediately after an outage.
+Never start a tight retry loop on authentication, scope, or stream-limit errors.
+
+| HTTP status  | Error code             | FastAPI recovery rule                                                   |
+| ------------ | ---------------------- | ----------------------------------------------------------------------- |
+| `400`        | `invalid_input`        | Fix invalid `include`, `lookBack`, or webhook URL before retrying       |
+| `401`        | `unauthenticated`      | Replace missing or revoked `x-api-key` or OAuth bearer token            |
+| `402`        | `insufficient_credits` | Top up at least 30 credits before starting or reactivating a monitor    |
+| `403`        | `insufficient_scope`   | Grant `monitors` or `full` scope on the API key in the dashboard        |
+| `429`        | `too_many_streams`     | Close idle SSE workers to stay at 200 open streams or fewer per account |
+| `429`        | `rate_limit_exceeded`  | Wait `Retry-After` seconds with jitter before reconnecting              |
+| `502`, `503` | `x_api_unavailable`    | Reconnect after 3 seconds with persisted `Last-Event-ID`                |
+
+{"\n"}
+
+If your FastAPI receiver missed deliveries during deployment downtime, list failed attempts with `GET /api/v1/webhooks/{id}/deliveries`.
+Call `POST /api/v1/webhooks/{id}/resume` to flush waiting deliveries, or `POST /api/v1/webhooks/{id}/replay` to resend events from the last 30 days.
+See [Stream events reference](/api-reference/events/stream) and [Webhook idempotency](/webhooks/idempotency) for full recovery details.
+
+</section>
+
+<section>
+
+## FastAPI X (Twitter) stream FAQ
+
+### Should my FastAPI app use webhooks or the SSE event stream?
+
+Use signed webhooks when your FastAPI app already exposes public HTTPS ingress and scales horizontally behind a load balancer.
+Use `GET /api/v1/events/stream` when your workers run behind a firewall without public URLs.
+
+### How much does real-time stream ingestion cost on Xquik?
+
+Each active 1-second account, keyword, or post monitor costs 30 credits per active monitor-hour (720 credits per day).
+That equals USD 0.108 per day on PAYG (USD 0.15 per 1,000 credits) or USD 0.086 per day on Business.
+Webhook deliveries, SSE streaming, and stored event lookups cost 0 extra credits.
+
+### Do FastAPI stream monitors require a connected X account?
+
+No.
+Public reads and 1-second monitors run on Xquik's own infrastructure with only an API key.
+Connected X accounts serve only posting and write actions.
+
+### How do I avoid duplicate tweets when reconnecting with lookBack?
+
+Save a unique index on `stream_event_id` in SQLite or PostgreSQL and insert with `ON CONFLICT DO NOTHING`.
+Update `Last-Event-ID` only after persisting each frame.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Stream events API" icon="radio" href="/api-reference/events/stream">
+
+    Review `Last-Event-ID`, `lookBack`, `include=post_metrics`, and the 200-stream cap.
+
+  </Card>
+  <Card title="Python webhook verification" icon="shield-check" href="/webhooks/verification-python">
+
+    Copy Flask, FastAPI, Redis nonce store, and pytest signature verification patterns.
+
+  </Card>
+  <Card title="Celery scheduled collection" icon="clock" href="/guides/twitter-celery-scheduled-mentions-keywords">
+
+    Schedule Celery Beat mention and keyword search collectors for quiet queries.
+
+  </Card>
+  <Card title="Pricing and billing" icon="coins" href="/guides/billing">
+
+    Compare PAYG top-ups, monthly plans, and per-operation credit rates.
+
+  </Card>
+</CardGroup>
+
+</section>

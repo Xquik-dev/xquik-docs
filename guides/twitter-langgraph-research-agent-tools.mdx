@@ -1,0 +1,553 @@
+---
+title: "LangGraph X (Twitter) research agent tool calling"
+sidebarTitle: "LangGraph research agent"
+description: "Build a stateful LangGraph X (Twitter) research agent in Python with tool calling, Xquik REST and Remote MCP, checkpoints, and budgets from USD 0.15/1k."
+keywords:
+  [
+    "LangGraph Twitter API",
+    "LangGraph X research agent",
+    "LangGraph tool calling Python",
+    "LangGraph vs LangChain",
+    "CrewAI vs LangGraph",
+    "Pydantic AI vs LangGraph",
+    "is LangGraph free",
+    "langchain-mcp-adapters",
+    "LangChain MCP server",
+    "Twitter MCP",
+    "X MCP",
+    "MCP Twitter",
+    "X MCP server",
+    "Twitter API for Python",
+    "Twitter API Python",
+    "Python Twitter API",
+    "LangChain web scraping",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a stateful LangGraph X (Twitter) research agent in Python using explicit tool calling, typed graph state, and durable checkpoints.
+Bind narrow read-only Xquik REST tools for deterministic research loops, or connect `langchain-mcp-adapters` to Xquik Remote MCP at `https://xquik.com/mcp`.
+Cap tool steps in graph routing, enforce API key budgets, and isolate optional write actions behind a LangGraph `interrupt()` approval node.
+
+Public reads run on Xquik's own infrastructure with only an API key.
+Connected X accounts serve only posting and write actions.
+Xquik is the cheapest X (Twitter) API for Python AI agents per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) credits cost USD 0.00015 each, starting at USD 10 for 66,666 credits that never expire (USD 0.15 per 1,000 standard reads).
+Starter costs USD 20 per month for 140,000 credits (USD 0.143 per 1,000), and Pro costs USD 99 for 770,000 credits (USD 0.129 per 1,000).
+Business costs USD 199 per month for 1,670,000 credits (USD 0.119 per 1,000).
+AI sentiment analysis costs 2 credits per analyzed post, X Articles cost 5 credits, standard writes cost 10 credits, and text posts cost 30 credits.
+Failed calls, invalid inputs, empty searches, and MCP discovery (`docs`, `search`, `whoami`) cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Create keys on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and compare speed on [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+<section>
+
+## LangGraph vs LangChain, CrewAI, and Pydantic AI
+
+LangGraph is an open-source MIT-licensed Python library, so using the framework itself is free while you pay only for LLM tokens and Xquik API credits.
+Pick LangGraph over a single-loop agent when research requires multi-step tool calling, resumable checkpoints, and explicit step limits.
+
+| Dimension                | LangGraph `StateGraph`                    | LangChain `create_agent`             | CrewAI                              | Pydantic AI                              |
+| ------------------------ | ----------------------------------------- | ------------------------------------ | ----------------------------------- | ---------------------------------------- |
+| Graph control flow       | Explicit nodes and conditional edges      | Linear tool loop                     | Role-based sequential crews         | Typed dependency-injected runs           |
+| Crash and restart resume | Durable `SqliteSaver` and `PostgresSaver` | Replays from turn 1 without hook     | Task replay                         | External persistence required            |
+| Hard tool-call ceiling   | Conditional edge checks `tool_calls_used` | Iteration cap middleware             | Task step limits                    | Usage limits on `RunContext`             |
+| Human write approval     | Native `interrupt()` and `Command` resume | Middleware interrupt                 | Tool-free planner + `human_input`   | Custom approval wrapper                  |
+| Xquik Remote MCP support | `langchain-mcp-adapters` Streamable HTTP  | `langchain-mcp-adapters`             | `MCPServerHTTP` (`streamable=True`) | `MCPServerStreamableHTTP`                |
+| Related Xquik guide      | Covered on this page                      | [LangChain guide](/guides/langchain) | [CrewAI guide](/guides/crewai)      | [Pydantic AI guide](/guides/pydantic-ai) |
+
+{"\n"}
+
+Map each research agent capability to a single Xquik route with tight field projection so tool responses stay small inside LLM context windows.
+
+| Research tool name    | Xquik endpoint                      | Credit cost                 | Output kept in graph state                |
+| --------------------- | ----------------------------------- | --------------------------- | ----------------------------------------- |
+| `search_x_tweets`     | `GET /api/v1/x/tweets/search`       | 1 credit per returned tweet | `id`, `text`, `author`, metrics, `cursor` |
+| `lookup_x_profile`    | `GET /api/v1/x/users/{id}`          | 1 credit per profile        | `id`, `username`, `followers`, `verified` |
+| `read_x_thread`       | `GET /api/v1/x/tweets/{id}/thread`  | 1 credit per returned tweet | Thread posts, `has_next_page`, `cursor`   |
+| `analyze_x_sentiment` | `POST /api/v1/x/analysis/sentiment` | 2 credits per analyzed post | Sentiment shares, intensity, sarcasm      |
+| `whoami` (Remote MCP) | `https://xquik.com/mcp`             | 0 credits                   | Stable account ID for tenant binding      |
+
+</section>
+
+<section>
+
+## Install LangGraph and Xquik client packages
+
+Require Python 3.10 or later.
+Pin minor ranges for LangGraph, LangChain tool decorators, `langchain-mcp-adapters`, and `httpx`.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install \
+  "langgraph>=0.4,<1.5" \
+  "langchain-core>=0.3,<1.5" \
+  "langchain-openai>=0.3,<1.5" \
+  "langchain-mcp-adapters>=0.3,<0.4" \
+  "httpx>=0.28,<1.0" \
+  "pydantic>=2.10,<3.0"
+export XQUIK_API_KEY="xq_your_api_key_here"
+export OPENAI_API_KEY="sk-your-model-key"
+```
+
+Keep model provider keys separate from `XQUIK_API_KEY`.
+Never inject either key into system prompts, tool arguments, or serialized graph state.
+
+</section>
+
+<section>
+
+## Define read-only Xquik research tools for Python
+
+Wrap Xquik REST routes as typed `@tool` functions with strict input bounds and explicit `fields` projection.
+Keep every tool read-only so research nodes can never mutate an X account.
+Return structured error dictionaries on `402` or `403` so the graph halts cleanly instead of retrying forever.
+
+```python xquik_tools.py
+from __future__ import annotations
+
+import os
+from typing import Any
+
+import httpx
+from langchain_core.tools import tool
+
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1").rstrip("/")
+SEARCH_FIELDS = (
+    "id,text,createdAt,likeCount,retweetCount,replyCount,url,author.id,author.username,author.followers"
+)
+PROFILE_FIELDS = "id,username,name,description,followers,following,verified,createdAt"
+
+
+def _xquik_request(
+    method: str,
+    path: str,
+    *,
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    api_key = os.environ["XQUIK_API_KEY"]
+    headers = {"x-api-key": api_key, "Accept": "application/json"}
+    owns_client = client is None
+    http = client or httpx.Client(timeout=45.0)
+    try:
+        response = http.request(
+            method,
+            f"{BASE_URL}{path}",
+            params=params,
+            json=json_body,
+            headers=headers,
+        )
+    finally:
+        if owns_client:
+            http.close()
+
+    if response.status_code in (400, 401, 402, 403, 404):
+        return {
+            "ok": False,
+            "terminal": True,
+            "status": response.status_code,
+            "error": response.text[:300],
+        }
+    if response.status_code >= 400:
+        return {
+            "ok": False,
+            "terminal": False,
+            "status": response.status_code,
+            "retry_after": response.headers.get("Retry-After"),
+            "error": response.text[:300],
+        }
+    return {"ok": True, "status": response.status_code, "data": response.json()}
+
+
+@tool
+def search_x_tweets(
+    query: str,
+    limit: int = 20,
+    cursor: str = "",
+) -> dict[str, Any]:
+    """Search public X (Twitter) tweets through Xquik with bounded page size and field projection."""
+    params: dict[str, Any] = {
+        "q": query,
+        "queryType": "Latest",
+        "limit": min(max(limit, 1), 50),
+        "fields": SEARCH_FIELDS,
+    }
+    if cursor:
+        params["cursor"] = cursor
+    res = _xquik_request("GET", "/x/tweets/search", params=params)
+    if not res["ok"]:
+        return res
+    page = res["data"]
+    return {
+        "ok": True,
+        "tweets": page.get("tweets", []),
+        "has_next_page": bool(page.get("has_next_page")),
+        "next_cursor": str(page.get("next_cursor") or ""),
+    }
+
+
+@tool
+def lookup_x_profile(username_or_id: str) -> dict[str, Any]:
+    """Look up a public X (Twitter) user profile by handle or numeric ID."""
+    clean = username_or_id.lstrip("@").strip()
+    res = _xquik_request("GET", f"/x/users/{clean}", params={"fields": PROFILE_FIELDS})
+    if not res["ok"]:
+        return res
+    return {"ok": True, "profile": res["data"]}
+
+
+@tool
+def read_x_thread(tweet_id: str, page_size: int = 20, cursor: str = "") -> dict[str, Any]:
+    """Read replies and continuations in a public X (Twitter) thread."""
+    params: dict[str, Any] = {
+        "pageSize": min(max(page_size, 1), 50),
+        "fields": SEARCH_FIELDS,
+    }
+    if cursor:
+        params["cursor"] = cursor
+    res = _xquik_request("GET", f"/x/tweets/{tweet_id}/thread", params=params)
+    if not res["ok"]:
+        return res
+    page = res["data"]
+    return {
+        "ok": True,
+        "tweets": page.get("tweets", []),
+        "has_next_page": bool(page.get("has_next_page")),
+        "next_cursor": str(page.get("next_cursor") or ""),
+    }
+
+
+@tool
+def analyze_x_sentiment(tweet_ids: list[str], target_brand: str = "") -> dict[str, Any]:
+    """Run AI sentiment analysis on up to 25 tweet IDs at 2 credits per analyzed post."""
+    bounded_ids = [tid.strip() for tid in tweet_ids if tid.strip()][:25]
+    body: dict[str, Any] = {"tweetIds": bounded_ids}
+    if target_brand.strip():
+        body["analysis"] = {"targets": [{"name": target_brand.strip()}]}
+    res = _xquik_request("POST", "/x/analysis/sentiment", json_body=body)
+    if not res["ok"]:
+        return res
+    payload = res["data"]
+    return {
+        "ok": True,
+        "summary": payload.get("analysisSummary", {}),
+        "unanalyzed": payload.get("unanalyzed", []),
+    }
+
+
+RESEARCH_TOOLS = [search_x_tweets, lookup_x_profile, read_x_thread, analyze_x_sentiment]
+```
+
+</section>
+
+<section>
+
+## Wire the stateful LangGraph research loop
+
+Separate tool execution, deduplication, and final synthesis into distinct LangGraph nodes.
+Track `tweets_by_id`, `profiles_by_id`, `tool_calls_used`, and `terminal_error` directly inside `ResearchState`.
+Route from `planner` to `execute_tools` only while tool calls remain inside `max_tool_calls` and no terminal `402` or `403` occurred.
+
+```mermaid
+flowchart LR
+  A["planner node"] --> B{"Tool calls within budget?"}
+  B -->|"Yes"| C["execute_tools node"]
+  C -->|"Deduplicate rows and update budget"| A
+  B -->|"No or terminal error"| D["synthesize node"]
+  D --> E["Validated ResearchReport JSON"]
+```
+
+```python research_graph.py
+from __future__ import annotations
+
+import json
+from typing import Annotated, Any, Literal, TypedDict
+
+from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from pydantic import BaseModel
+
+from xquik_tools import RESEARCH_TOOLS
+
+
+class ResearchReport(BaseModel):
+    topic: str
+    tweet_count: int
+    profile_count: int
+    top_tweet_ids: list[str]
+    sentiment_shares: dict[str, float]
+    stop_reason: Literal["complete", "budget_reached", "terminal_api_error"]
+    summary: str
+
+
+class ResearchState(TypedDict):
+    topic: str
+    messages: Annotated[list[BaseMessage], add_messages]
+    tweets_by_id: dict[str, dict[str, Any]]
+    profiles_by_id: dict[str, dict[str, Any]]
+    sentiment_shares: dict[str, float]
+    tool_calls_used: int
+    max_tool_calls: int
+    terminal_error: str | None
+    report: dict[str, Any] | None
+
+
+def build_research_graph(model: Any, checkpointer: Any | None = None) -> Any:
+    tools_by_name = {tool_fn.name: tool_fn for tool_fn in RESEARCH_TOOLS}
+    model_with_tools = model.bind_tools(RESEARCH_TOOLS)
+
+    def planner(state: ResearchState) -> dict[str, Any]:
+        system = SystemMessage(
+            content=(
+                "You are an X (Twitter) research analyst. Use only the bound Xquik tools. "
+                "Preserve exact tweet IDs and cursors. Stop calling tools once you have evidence."
+            )
+        )
+        response = model_with_tools.invoke([system, *state["messages"]])
+        return {"messages": [response]}
+
+    def execute_tools(state: ResearchState) -> dict[str, Any]:
+        last_message = state["messages"][-1]
+        tweets_by_id = dict(state["tweets_by_id"])
+        profiles_by_id = dict(state["profiles_by_id"])
+        sentiment_shares = dict(state["sentiment_shares"])
+        tool_calls_used = state["tool_calls_used"]
+        terminal_error = state["terminal_error"]
+        new_messages: list[BaseMessage] = []
+
+        for call in getattr(last_message, "tool_calls", []):
+            if tool_calls_used >= state["max_tool_calls"]:
+                break
+            tool_fn = tools_by_name.get(call["name"])
+            if tool_fn is None:
+                output: dict[str, Any] = {"ok": False, "error": f"Unknown tool {call['name']}"}
+            else:
+                output = tool_fn.invoke(call["args"])
+                tool_calls_used += 1
+
+            if output.get("terminal"):
+                terminal_error = f"HTTP {output.get('status')} {output.get('error')}"
+            elif output.get("ok"):
+                for tweet in output.get("tweets", []):
+                    tid = str(tweet.get("id") or "")
+                    if tid:
+                        tweets_by_id[tid] = tweet
+                profile = output.get("profile")
+                if isinstance(profile, dict) and profile.get("id"):
+                    profiles_by_id[str(profile["id"])] = profile
+                shares = (
+                    ((output.get("summary") or {}).get("questions") or {})
+                    .get("sentiment", {})
+                    .get("shares")
+                )
+                if isinstance(shares, dict):
+                    sentiment_shares = {str(k): float(v) for k, v in shares.items()}
+
+            new_messages.append(
+                ToolMessage(
+                    content=json.dumps(output, separators=(",", ":")),
+                    tool_call_id=str(call["id"]),
+                    name=str(call["name"]),
+                )
+            )
+            if terminal_error:
+                break
+
+        return {
+            "messages": new_messages,
+            "tweets_by_id": tweets_by_id,
+            "profiles_by_id": profiles_by_id,
+            "sentiment_shares": sentiment_shares,
+            "tool_calls_used": tool_calls_used,
+            "terminal_error": terminal_error,
+        }
+
+    def route_after_planner(state: ResearchState) -> Literal["execute_tools", "synthesize"]:
+        if state["terminal_error"] or state["tool_calls_used"] >= state["max_tool_calls"]:
+            return "synthesize"
+        last_message = state["messages"][-1]
+        if getattr(last_message, "tool_calls", None):
+            return "execute_tools"
+        return "synthesize"
+
+    def synthesize(state: ResearchState) -> dict[str, Any]:
+        ranked = sorted(
+            state["tweets_by_id"].values(),
+            key=lambda item: int(item.get("likeCount") or 0),
+            reverse=True,
+        )
+        if state["terminal_error"]:
+            stop_reason: Literal["complete", "budget_reached", "terminal_api_error"] = (
+                "terminal_api_error"
+            )
+        elif state["tool_calls_used"] >= state["max_tool_calls"]:
+            stop_reason = "budget_reached"
+        else:
+            stop_reason = "complete"
+
+        last_text = str(getattr(state["messages"][-1], "content", "") or "")
+        report = ResearchReport(
+            topic=state["topic"],
+            tweet_count=len(state["tweets_by_id"]),
+            profile_count=len(state["profiles_by_id"]),
+            top_tweet_ids=[str(item["id"]) for item in ranked[:10]],
+            sentiment_shares=state["sentiment_shares"],
+            stop_reason=stop_reason,
+            summary=last_text[:1000] or f"Collected {len(ranked)} unique tweets.",
+        )
+        return {"report": report.model_dump()}
+
+    graph = StateGraph(ResearchState)
+    graph.add_node("planner", planner)
+    graph.add_node("execute_tools", execute_tools)
+    graph.add_node("synthesize", synthesize)
+    graph.add_edge(START, "planner")
+    graph.add_conditional_edges("planner", route_after_planner)
+    graph.add_edge("execute_tools", "planner")
+    graph.add_edge("synthesize", END)
+    return graph.compile(checkpointer=checkpointer or MemorySaver())
+```
+
+Replace `MemorySaver()` with `SqliteSaver` or `PostgresSaver` in production and pass a stable `thread_id` in `config={"configurable": {"thread_id": "research-001"}}`.
+If a worker restarts mid-research, invoking the graph with the same `thread_id` resumes from the last completed node without re-charging earlier Xquik reads.
+
+</section>
+
+<section>
+
+## Connect remote MCP and gate optional writes
+
+Switch from fixed Python tools to Xquik Remote MCP (`https://xquik.com/mcp`) when your LangGraph agent needs dynamic discovery across all Xquik routes.
+Code Mode exposes 4 tools (`docs`, `search`, `execute`, and `whoami`) in about 2,000 tokens versus about 160,000 tokens in native mode.
+Call `whoami` at 0 credits before creating a checkpointed `thread_id` so each tenant maps to the expected Xquik account.
+
+```python mcp_loader.py
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from langchain_mcp_adapters.client import MultiServerMCPClient
+
+
+async def load_xquik_mcp_tools() -> list[Any]:
+    client = MultiServerMCPClient(
+        {
+            "xquik": {
+                "transport": "http",
+                "url": "https://xquik.com/mcp",
+                "headers": {"x-api-key": os.environ["XQUIK_API_KEY"]},
+            }
+        }
+    )
+    return await client.get_tools()
+```
+
+### Gate optional X writes behind human approval
+
+Keep research graphs read-only by default.
+When a workflow drafts a follow-up post, pause execution with LangGraph `interrupt(...)` for human approval before calling `POST /api/v1/x/tweets`.
+Write actions require a connected X account and a persisted lowercase UUID v4 `Idempotency-Key`.
+Poll `GET /api/v1/x/write-actions/{id}` at 0 credits while `terminal` is `false`.
+Clear the saved key only when `terminal` is `true` with `success` or `safeToRetry` set to `true`.
+
+### Accountless guest wallets and direct MPP
+
+Read-only LangGraph agents can run without an Xquik account through prepaid [guest wallets](/guides/guest-wallets), covering all 93 public paid-read routes including search, threads, and sentiment analysis.
+Ask the user to confirm USD 10 to USD 250 first, persist one lowercase UUID v4 `Idempotency-Key`, and call `POST /api/v1/guest-wallets`.
+Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` Tempo payments cover only the 21 fixed-price GET lookup routes carrying `x-payment-info` in `openapi.yaml` and never cover `GET /api/v1/x/tweets/search` or timelines.
+
+</section>
+
+<section>
+
+## Budget agent spend and handle HTTP errors
+
+Set `monthlyBudgetCredits` in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) to stop runaway loops at `403 api_key_budget_reached` with 0 credits charged.
+Compare December 2026 Xquik rates against Official X API v2 pay-per-usage.
+Official X API bills USD 5.00 per 1,000 posts and USD 10.00 per 1,000 users, verified 2026-12-21 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
+
+| Research run workload                  | Official X API v2 | Xquik PAYG (USD 0.15/1k) | Xquik Business (USD 0.119/1k) |
+| -------------------------------------- | ----------------- | ------------------------ | ----------------------------- |
+| 100 tweets + 10 profiles + 1 thread    | USD 0.70          | USD 0.02                 | USD 0.016                     |
+| 1,000 tweets + 50 profiles             | USD 5.50          | USD 0.158                | USD 0.125                     |
+| 1,000 tweets + 100 AI sentiment scores | USD 5.00 + LLM    | USD 0.18                 | USD 0.143                     |
+
+| HTTP status  | Error code                    | LangGraph routing rule                                          |
+| ------------ | ----------------------------- | --------------------------------------------------------------- |
+| `400`        | `invalid_input`               | Return validation error to `planner` so it fixes arguments      |
+| `401`        | `unauthenticated`             | Set `terminal_error` and route straight to `synthesize`         |
+| `402`        | `insufficient_credits`        | Set `terminal_error`, report balance gap, never auto-checkout   |
+| `403`        | `api_key_budget_reached`      | Set `terminal_error` and stop calling paid tools                |
+| `409`        | `coverage_cursor_unavailable` | Wait `Retry-After` seconds before retrying the same cursor      |
+| `410`        | `coverage_cursor_gone`        | Clear cursor, restart cursorless, and deduplicate on tweet `id` |
+| `429`, `503` | `rate_limit_exceeded`         | Sleep `Retry-After` seconds, then retry bounded read once       |
+
+</section>
+
+<section>
+
+## LangGraph X (Twitter) agent FAQ
+
+### Is LangGraph free to use with Xquik?
+
+Yes.
+LangGraph is an open-source MIT-licensed Python library.
+You pay only for your LLM provider tokens and Xquik API credits starting at USD 10 PAYG (USD 0.15 per 1,000 standard reads).
+
+### When should I wrap Xquik REST tools instead of using remote MCP?
+
+Wrap fixed `@tool` functions when your LangGraph agent needs strict read-only routes, tight `fields` projection, and deterministic state updates.
+Use `langchain-mcp-adapters` with `https://xquik.com/mcp` when agents explore many X endpoints dynamically.
+
+### How do I stop a LangGraph research agent from overspending credits?
+
+Combine two limits.
+Enforce `max_tool_calls` in `route_after_planner`, and configure `monthlyBudgetCredits` on the agent's key in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+### Does a LangGraph research agent need a connected X account?
+
+No.
+Public tweet searches, profile lookups, threads, and sentiment analysis run on Xquik's own infrastructure with only an API key.
+Connected X accounts serve only posting and write actions.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="LangChain and MCP guide" icon="link" href="/guides/langchain">
+
+    Review `langchain-mcp-adapters`, multi-server prefixes, and MCP sandbox pagination.
+
+  </Card>
+  <Card title="Sentiment analysis API" icon="activity" href="/api-reference/x/sentiment-analysis">
+
+    Inspect brand target scoring, sarcasm probabilities, and `unanalyzed` retry IDs.
+
+  </Card>
+  <Card title="Guest wallets guide" icon="wallet" href="/guides/guest-wallets">
+
+    Run accountless read-only research agents across all 93 eligible paid-read routes.
+
+  </Card>
+  <Card title="AI agent frameworks compared" icon="cpu" href="/guides/twitter-langchain-crewai-agents">
+
+    Compare OpenAI Agents SDK, LangChain, and CrewAI integrations side by side.
+
+  </Card>
+</CardGroup>
+
+</section>
