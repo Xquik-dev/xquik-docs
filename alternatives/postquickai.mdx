@@ -151,6 +151,13 @@ get_with_retry() {
   done
 }
 
+credits_json=$(get_with_retry "${BASE_URL}/credits")
+balance=$(printf '%s' "$credits_json" | jq -er '.balance')
+if [ "$(printf '%s\n' "$balance" | awk '{print ($1 + 0 >= 100) ? 1 : 0}')" -ne 1 ]; then
+  echo "Insufficient credits: balance=${balance}" >&2
+  exit 1
+fi
+
 if [ ! -f "$KEY_FILE" ]; then
   if [ -r /proc/sys/kernel/random/uuid ]; then
     new_key=$(cat /proc/sys/kernel/random/uuid)
@@ -167,11 +174,18 @@ idempotency_key=$(tr -d '\r\n' < "$KEY_FILE")
 payload=$(jq -n --arg q "$SEARCH_QUERY" \
   '{toolType: "tweet_search_extractor", searchQuery: $q, queryType: "Latest", resultsLimit: 100}')
 
-if ! create_json=$(curl -sS --fail-with-body -X POST "${BASE_URL}/extractions" \
+create_body=$(mktemp)
+create_status=$(curl -sS -o "$create_body" -w '%{http_code}' -X POST "${BASE_URL}/extractions" \
   -H "x-api-key: ${API_KEY}" \
   -H "Idempotency-Key: ${idempotency_key}" \
   -H "Content-Type: application/json" \
-  -d "$payload"); then
+  -d "$payload")
+create_json=$(cat "$create_body")
+rm -f "$create_body"
+if [ "$create_status" -ge 400 ]; then
+  if [ "$create_status" -lt 500 ]; then
+    rm -f "$KEY_FILE"
+  fi
   printf '%s\n' "$create_json" >&2
   exit 1
 fi
@@ -194,16 +208,18 @@ while [ "$job_status" != "completed" ] && [ "$job_status" != "failed" ] && [ "$j
 done
 
 if [ "$job_status" != "completed" ]; then
-  safe_to_retry=$(printf '%s' "$status_json" | jq -r '.safeToRetry // false')
-  if [ "$job_status" = "failed" ] && [ "$safe_to_retry" = "true" ]; then
+  if [ "$job_status" = "failed" ] || [ "$job_status" = "canceled" ]; then
     rm -f "$KEY_FILE"
   fi
   echo "Extraction ${job_id} ended with status=${job_status}; skipping export" >&2
   exit 1
 fi
 
-rm -f "$KEY_FILE"
+if ! printf '%s' "$status_json" | jq -e '.job' >/dev/null 2>&1; then
+  status_json=$(get_with_retry "${BASE_URL}/extractions/${job_id}")
+fi
 csv_body=$(get_with_retry "${BASE_URL}/extractions/${job_id}/export?format=csv")
+rm -f "$KEY_FILE"
 printf '%s\n' "$status_json" | jq --argjson bytes "${#csv_body}" \
   '{id: .job.id, status: .job.status, totalResults: .job.totalResults, csvBytes: $bytes}'
 ```
@@ -285,7 +301,10 @@ except HTTPError as err:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
         parsed = {}
-    if parsed.get("terminal") is True and parsed.get("status") == "failed" and parsed.get("safeToRetry") is True:
+    if err.code < 500 and (
+        parsed.get("safeToRetry") is True
+        or (err.code in (402, 403) and parsed.get("safeToRetry") is not False)
+    ):
         if os.path.exists(KEY_FILE):
             os.unlink(KEY_FILE)
     print(f"POST /x/tweets failed ({err.code}): {raw}", file=sys.stderr)
@@ -313,10 +332,13 @@ sys.exit(1)
 ```
 
 ```javascript 1-second keyword monitor and webhook (Node.js)
+import fs from "node:fs";
+
 const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 const API_KEY = process.env.XQUIK_API_KEY;
 if (!API_KEY) throw new Error("Set XQUIK_API_KEY");
 const WEBHOOK_URL = process.env.XQUIK_WEBHOOK_URL ?? "https://app.example.com/webhooks/xquik";
+const SECRET_FILE = process.env.XQUIK_WEBHOOK_SECRET_FILE ?? "./xquik-webhook-secret.txt";
 
 async function getJsonWithRetry(path, maxAttempts = 4) {
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -342,6 +364,31 @@ if (BigInt(credits.balance) < 30n) {
   throw new Error(`Insufficient credits for monitor activation: ${credits.balance}`);
 }
 
+const webhookRes = await fetch(`${BASE_URL}/webhooks`, {
+  method: "POST",
+  headers: {
+    "x-api-key": API_KEY,
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    url: WEBHOOK_URL,
+    eventTypes: ["tweet.new", "tweet.reply", "tweet.quote"],
+  }),
+  signal: AbortSignal.timeout(30_000),
+});
+const webhook = await webhookRes.json();
+if (!webhookRes.ok) {
+  throw new Error(`POST /webhooks failed (${webhookRes.status}): ${JSON.stringify(webhook)}`);
+}
+if (typeof webhook.secret !== "string" || !webhook.secret.trim()) {
+  throw new Error("POST /webhooks returned no signing secret.");
+}
+
+const tmpSecret = `${SECRET_FILE}.${process.pid}.tmp`;
+fs.writeFileSync(tmpSecret, `${webhook.secret.trim()}\n`, { mode: 0o600 });
+fs.chmodSync(tmpSecret, 0o600);
+fs.renameSync(tmpSecret, SECRET_FILE);
+
 const monitorRes = await fetch(`${BASE_URL}/monitors/keywords`, {
   method: "POST",
   headers: {
@@ -362,29 +409,12 @@ if (!monitorRes.ok) {
   );
 }
 
-const webhookRes = await fetch(`${BASE_URL}/webhooks`, {
-  method: "POST",
-  headers: {
-    "x-api-key": API_KEY,
-    "Content-Type": "application/json",
-  },
-  body: JSON.stringify({
-    url: WEBHOOK_URL,
-    eventTypes: ["tweet.new", "tweet.reply", "tweet.quote"],
-  }),
-  signal: AbortSignal.timeout(30_000),
-});
-const webhook = await webhookRes.json();
-if (!webhookRes.ok) {
-  throw new Error(`POST /webhooks failed (${webhookRes.status}): ${JSON.stringify(webhook)}`);
-}
-
 process.stdout.write(
   `${JSON.stringify({
     balance: credits.balance,
-    monitorId: monitor.id,
     webhookId: webhook.id,
-    hasSigningSecret: Boolean(webhook.secret),
+    secretFile: SECRET_FILE,
+    monitorId: monitor.id,
   })}\n`,
 );
 ```
