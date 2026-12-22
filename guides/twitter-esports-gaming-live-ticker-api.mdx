@@ -35,8 +35,8 @@ Business plans lower standard reads to USD 0.119 per 1,000 results, and unused s
 Active 1-second keyword, account, and post monitors cost 30 credits per active monitor-hour, or USD 0.108 a day on PAYG.
 Streaming live monitor events over `GET /api/v1/events/stream` and reading hourly metrics at `GET /api/v1/monitors/posts/{id}/metrics` cost 0 credits.
 AI viral-wording analysis at `POST /api/v1/x/analysis/viral-score` costs 2 credits per analyzed post, or USD 0.00030 PAYG.
-Public reads need only an API key.
-Write actions and account-scoped routes need a connected X account.
+Public reads run on Xquik's own infrastructure and need only an API key.
+Only write actions need a connected X account.
 Xquik offers no free tier on xquik.com, Apify, RapidAPI, or other marketplaces.
 Bad input, empty searches, and failed reads cost 0 credits.
 
@@ -276,103 +276,278 @@ curl -fsS -N "https://xquik.com/api/v1/events/stream?include=post_metrics&lookBa
 ```
 
 ```ts TypeScript
-const headers: Record<string, string> = {
-  "x-api-key": process.env.XQUIK_API_KEY ?? "",
-};
-const initialLastId = process.env.LAST_EVENT_ID;
-if (initialLastId) {
-  headers["Last-Event-ID"] = initialLastId;
+import fs from "node:fs";
+
+const stateFile = process.env.LAST_EVENT_ID_FILE ?? "esports-last-event-id.txt";
+const reconnectDelayMs = Number(process.env.RECONNECT_DELAY_MS ?? "1000");
+
+let lastEventId = process.env.LAST_EVENT_ID ?? "";
+if (!lastEventId && fs.existsSync(stateFile)) {
+  lastEventId = fs.readFileSync(stateFile, "utf8").trim();
 }
 
-const response = await fetch(
-  "https://xquik.com/api/v1/events/stream?include=post_metrics&lookBack=true",
-  { headers },
-);
-if (!response.ok || !response.body) {
-  throw new Error(`Stream refused with HTTP ${response.status}`);
+function saveLastEventId(id: string): void {
+  const tmp = `${stateFile}.tmp`;
+  fs.writeFileSync(tmp, `${id}\n`, "utf8");
+  fs.renameSync(tmp, stateFile);
 }
 
 const seenEventIds = new Set<string>();
 const seenTweetIds = new Set<string>();
-const accepted: Array<{ id: string; type: string; tweetId: string | null }> = [];
-let lastEventId = initialLastId ?? "";
 
-const decoder = new TextDecoder();
-let buffer = "";
-for await (const chunk of response.body) {
-  buffer += decoder.decode(chunk, { stream: true });
-  const frames = buffer.split("\n\n");
-  buffer = frames.pop() ?? "";
-  for (const frame of frames) {
-    const fields: Record<string, string> = {};
-    for (const line of frame.split("\n")) {
-      if (line === "" || line.startsWith(":")) continue;
-      const sep = line.indexOf(":");
-      if (sep === -1) continue;
-      fields[line.slice(0, sep)] = line.slice(sep + 1).replace(/^ /, "");
-    }
-    if (!fields.data) continue;
-    if (fields.id) lastEventId = fields.id;
-    const event = JSON.parse(fields.data) as {
-      id: string;
-      type: string;
-      xEventId?: string;
-    };
-    if (seenEventIds.has(event.id)) continue;
-    seenEventIds.add(event.id);
-    if (event.xEventId && seenTweetIds.has(event.xEventId)) continue;
-    if (event.xEventId) seenTweetIds.add(event.xEventId);
-    accepted.push({ id: event.id, type: event.type, tweetId: event.xEventId ?? null });
+while (true) {
+  const headers: Record<string, string> = {
+    "x-api-key": process.env.XQUIK_API_KEY ?? "",
+  };
+  if (lastEventId) {
+    headers["Last-Event-ID"] = lastEventId;
   }
-}
 
-process.stdout.write(
-  `${JSON.stringify({ lastEventId, acceptedCount: accepted.length, accepted })}\n`,
-);
+  let delayMs = reconnectDelayMs;
+  try {
+    const response = await fetch(
+      "https://xquik.com/api/v1/events/stream?include=post_metrics&lookBack=true",
+      { headers },
+    );
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
+      throw new Error(`Stream refused with HTTP ${response.status}`);
+    }
+    if (response.status === 429) {
+      const retryAfter = Number(response.headers.get("retry-after") ?? "1");
+      delayMs = Math.max(1000, Number.isFinite(retryAfter) ? retryAfter * 1000 : 1000);
+    } else if (response.ok && response.body) {
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let eventName = "";
+      let frameId = "";
+      let dataLines: string[] = [];
+
+      const flushFrame = () => {
+        if (dataLines.length === 0) {
+          eventName = "";
+          frameId = "";
+          return;
+        }
+        const payload = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+        if (eventName === "post.metrics") {
+          const metrics = (payload.metrics ?? {}) as Record<
+            string,
+            { current?: number; gain?: number } | null | undefined
+          >;
+          process.stdout.write(
+            `${JSON.stringify({
+              kind: "post.metrics",
+              monitorId: String(payload.monitorId ?? ""),
+              checkedAt: payload.checkedAt ?? null,
+              isActive: Boolean(payload.isActive),
+              likes: metrics.likes?.current ?? null,
+              views: metrics.views?.current ?? null,
+            })}\n`,
+          );
+        } else {
+          const eventId = String(frameId || payload.id || "");
+          const tweetId = typeof payload.xEventId === "string" ? payload.xEventId : null;
+          if (eventId) {
+            lastEventId = eventId;
+            saveLastEventId(eventId);
+          }
+          const isDuplicateEvent = eventId !== "" && seenEventIds.has(eventId);
+          const isDuplicateTweet = tweetId !== null && seenTweetIds.has(tweetId);
+          if (eventId && !isDuplicateEvent && !isDuplicateTweet) {
+            seenEventIds.add(eventId);
+            if (tweetId) seenTweetIds.add(tweetId);
+            process.stdout.write(
+              `${JSON.stringify({
+                kind: "event",
+                id: eventId,
+                type: String(payload.type ?? eventName),
+                tweetId,
+              })}\n`,
+            );
+          }
+        }
+        eventName = "";
+        frameId = "";
+        dataLines = [];
+      };
+
+      for await (const chunk of response.body) {
+        buffer += decoder.decode(chunk, { stream: true }).replaceAll("\r\n", "\n");
+        let nl = buffer.indexOf("\n");
+        while (nl !== -1) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          if (line === "") {
+            flushFrame();
+          } else if (!line.startsWith(":")) {
+            const sep = line.indexOf(":");
+            const field = sep === -1 ? line : line.slice(0, sep);
+            const value = sep === -1 ? "" : line.slice(sep + 1).replace(/^ /, "");
+            if (field === "event") eventName = value;
+            else if (field === "id") frameId = value;
+            else if (field === "data") dataLines.push(value);
+          }
+          nl = buffer.indexOf("\n");
+        }
+      }
+      flushFrame();
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("Stream refused with HTTP")) {
+      throw err;
+    }
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
+}
 ```
 
 ```python Python
 import json
 import os
+import time
 import requests
 
-headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
-last_event_id = os.environ.get("LAST_EVENT_ID", "")
-if last_event_id:
-    headers["Last-Event-ID"] = last_event_id
+STATE_FILE = os.environ.get("LAST_EVENT_ID_FILE", "esports-last-event-id.txt")
+RECONNECT_DELAY_S = float(os.environ.get("RECONNECT_DELAY_S", "1.0"))
 
-seen_event_ids = set()
-seen_tweet_ids = set()
-accepted = []
 
-with requests.get(
-    "https://xquik.com/api/v1/events/stream",
-    params={"include": "post_metrics", "lookBack": "true"},
-    headers=headers,
-    stream=True,
-    timeout=(10, 60),
-) as response:
-    response.raise_for_status()
-    fields = {}
-    for line in response.iter_lines(decode_unicode=True):
-        if line == "":
-            if "data" in fields:
-                if fields.get("id"):
-                    last_event_id = fields["id"]
-                event = json.loads(fields["data"])
-                event_id = event["id"]
-                tweet_id = event.get("xEventId")
-                if event_id not in seen_event_ids and (not tweet_id or tweet_id not in seen_tweet_ids):
-                    seen_event_ids.add(event_id)
-                    if tweet_id:
-                        seen_tweet_ids.add(tweet_id)
-                    accepted.append({"id": event_id, "type": event["type"], "tweet_id": tweet_id})
-            fields = {}
-        elif line and not line.startswith(":"):
-            name, _, value = line.partition(":")
-            fields[name] = value.lstrip(" ")
+def load_last_event_id() -> str:
+    env_id = os.environ.get("LAST_EVENT_ID", "").strip()
+    if env_id:
+        return env_id
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, encoding="utf-8") as handle:
+            return handle.read().strip()
+    return ""
 
-print(json.dumps({"last_event_id": last_event_id, "accepted_count": len(accepted), "accepted": accepted}))
+
+def save_last_event_id(event_id: str) -> None:
+    tmp_path = f"{STATE_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        handle.write(f"{event_id}\n")
+    os.replace(tmp_path, STATE_FILE)
+
+
+def handle_frame(
+    event_name: str,
+    frame_id: str,
+    data_lines: list[str],
+    last_event_id: str,
+    seen_event_ids: set[str],
+    seen_tweet_ids: set[str],
+) -> str:
+    if not data_lines:
+        return last_event_id
+    payload = json.loads("\n".join(data_lines))
+    if event_name == "post.metrics":
+        metrics = payload.get("metrics") or {}
+        likes = (metrics.get("likes") or {}).get("current")
+        views = (metrics.get("views") or {}).get("current")
+        print(
+            json.dumps(
+                {
+                    "kind": "post.metrics",
+                    "monitor_id": str(payload.get("monitorId") or ""),
+                    "checked_at": payload.get("checkedAt"),
+                    "is_active": bool(payload.get("isActive")),
+                    "likes": likes,
+                    "views": views,
+                }
+            ),
+            flush=True,
+        )
+        return last_event_id
+    event_id = str(frame_id or payload.get("id") or "")
+    tweet_id = payload.get("xEventId")
+    if event_id:
+        last_event_id = event_id
+        save_last_event_id(event_id)
+    if (
+        event_id
+        and event_id not in seen_event_ids
+        and (not tweet_id or tweet_id not in seen_tweet_ids)
+    ):
+        seen_event_ids.add(event_id)
+        if tweet_id:
+            seen_tweet_ids.add(tweet_id)
+        print(
+            json.dumps(
+                {
+                    "kind": "event",
+                    "id": event_id,
+                    "type": payload.get("type") or event_name,
+                    "tweet_id": tweet_id,
+                }
+            ),
+            flush=True,
+        )
+    return last_event_id
+
+
+last_event_id = load_last_event_id()
+seen_event_ids: set[str] = set()
+seen_tweet_ids: set[str] = set()
+
+while True:
+    headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+    if last_event_id:
+        headers["Last-Event-ID"] = last_event_id
+
+    delay_s = RECONNECT_DELAY_S
+    try:
+        with requests.get(
+            "https://xquik.com/api/v1/events/stream",
+            params={"include": "post_metrics", "lookBack": "true"},
+            headers=headers,
+            stream=True,
+            timeout=(10, 60),
+        ) as response:
+            if response.status_code in {400, 401, 403}:
+                response.raise_for_status()
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After", "1")
+                delay_s = max(1.0, float(retry_after))
+            elif response.ok:
+                event_name = ""
+                frame_id = ""
+                data_lines: list[str] = []
+                for line in response.iter_lines(chunk_size=1, decode_unicode=True):
+                    if line == "":
+                        last_event_id = handle_frame(
+                            event_name,
+                            frame_id,
+                            data_lines,
+                            last_event_id,
+                            seen_event_ids,
+                            seen_tweet_ids,
+                        )
+                        event_name = ""
+                        frame_id = ""
+                        data_lines = []
+                    elif line and not line.startswith(":"):
+                        name, _, value = line.partition(":")
+                        value = value.lstrip(" ")
+                        if name == "event":
+                            event_name = value
+                        elif name == "id":
+                            frame_id = value
+                        elif name == "data":
+                            data_lines.append(value)
+                last_event_id = handle_frame(
+                    event_name,
+                    frame_id,
+                    data_lines,
+                    last_event_id,
+                    seen_event_ids,
+                    seen_tweet_ids,
+                )
+    except requests.HTTPError:
+        raise
+    except requests.RequestException:
+        pass
+
+    time.sleep(delay_s)
 ```
 
 </CodeGroup>
@@ -391,7 +566,8 @@ Review [Stream Events](/api-reference/events/stream) for frame parsing and error
 
 When a tournament clip crosses your engagement threshold, promote that post into a post monitor with `POST /api/v1/monitors/posts`.
 Poll free hourly velocity buckets from `GET /api/v1/monitors/posts/{id}/metrics?hours=6` to rank rising plays on broadcast overlays.
-Use `GET /api/v1/x/tweets` to batch-hydrate engagement counts across up to 100 candidate clip IDs in one request.
+Batch-hydrate engagement counts across candidate clip IDs with `GET /api/v1/x/tweets`.
+The `ids` query parameter accepts up to 13,086 characters in one request.
 
 {"\n"}
 
@@ -439,6 +615,21 @@ curl -fsS -X POST "https://xquik.com/api/v1/extractions" \
 ```
 
 ```ts TypeScript
+import fs from "node:fs";
+
+function loadOrCreateKey(path: string): string {
+  if (fs.existsSync(path)) {
+    const existing = fs.readFileSync(path, "utf8").trim();
+    if (existing) return existing;
+  }
+  const key = crypto.randomUUID();
+  const tmp = `${path}.tmp`;
+  fs.writeFileSync(tmp, `${key}\n`, { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, path);
+  return key;
+}
+
 const headers = {
   "x-api-key": process.env.XQUIK_API_KEY ?? "",
   "Content-Type": "application/json",
@@ -494,7 +685,7 @@ const estimateRes = await fetch("https://xquik.com/api/v1/extractions?dry_run=tr
 const estimate = await estimateRes.json();
 if (!estimateRes.ok) throw new Error(JSON.stringify(estimate));
 
-const idempotencyKey = crypto.randomUUID();
+const idempotencyKey = loadOrCreateKey("esports-archive.idempotency-key");
 const createExtraction = async () =>
   fetch("https://xquik.com/api/v1/extractions", {
     method: "POST",
@@ -513,21 +704,26 @@ if (jobRes.status >= 500) {
 const job = await jobRes.json();
 if (!jobRes.ok) throw new Error(JSON.stringify(job));
 
-const statusRes = await fetch(
-  `https://xquik.com/api/v1/extractions/${encodeURIComponent(job.id)}`,
-  { headers },
-);
-const statusPayload = await statusRes.json();
-if (!statusRes.ok) throw new Error(JSON.stringify(statusPayload));
-
 const terminal = new Set(["completed", "failed", "canceled"]);
+let jobStatus = "";
+while (!terminal.has(jobStatus)) {
+  const statusRes = await fetch(
+    `https://xquik.com/api/v1/extractions/${encodeURIComponent(job.id)}?wait=10&limit=1&outputMode=compact`,
+    { headers },
+  );
+  const statusPayload = await statusRes.json();
+  if (!statusRes.ok) throw new Error(JSON.stringify(statusPayload));
+  jobStatus = String(statusPayload.job?.status ?? "");
+}
+
 process.stdout.write(
   `${JSON.stringify({
     topPostId: topPost.id,
     buckets: (metrics.buckets ?? []).length,
     estimatedCredits: estimate.creditsRequired,
     extractionId: job.id,
-    isTerminal: terminal.has(statusPayload.job.status),
+    status: jobStatus,
+    isTerminal: terminal.has(jobStatus),
   })}\n`,
 );
 ```
@@ -537,6 +733,23 @@ import json
 import os
 import uuid
 import requests
+
+
+def load_or_create_key(path: str) -> str:
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as handle:
+            existing = handle.read().strip()
+            if existing:
+                return existing
+    key = str(uuid.uuid4())
+    tmp_path = f"{path}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{key}\n")
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, path)
+    return key
+
 
 headers = {
     "x-api-key": os.environ["XQUIK_API_KEY"],
@@ -580,7 +793,7 @@ metrics_res = requests.get(
 metrics_res.raise_for_status()
 metrics = metrics_res.json()
 
-idempotency_key = str(uuid.uuid4())
+idempotency_key = load_or_create_key("esports-archive.idempotency-key")
 extraction_headers = {**headers, "Idempotency-Key": idempotency_key}
 extraction_body = {
     "toolType": "tweet_search_extractor",
@@ -603,13 +816,17 @@ if job_res.status_code >= 500:
 job_res.raise_for_status()
 job = job_res.json()
 
-status_res = requests.get(
-    f"https://xquik.com/api/v1/extractions/{job['id']}",
-    headers=headers,
-    timeout=30,
-)
-status_res.raise_for_status()
-job_status = status_res.json()["job"]["status"]
+terminal_statuses = {"completed", "failed", "canceled"}
+job_status = ""
+while job_status not in terminal_statuses:
+    status_res = requests.get(
+        f"https://xquik.com/api/v1/extractions/{job['id']}",
+        params={"wait": 10, "limit": 1, "outputMode": "compact"},
+        headers=headers,
+        timeout=30,
+    )
+    status_res.raise_for_status()
+    job_status = status_res.json()["job"]["status"]
 
 print(
     json.dumps(
@@ -617,7 +834,8 @@ print(
             "top_post_id": top_post["id"],
             "buckets": len(metrics.get("buckets", [])),
             "extraction_id": job["id"],
-            "is_terminal": job_status in {"completed", "failed", "canceled"},
+            "status": job_status,
+            "is_terminal": job_status in terminal_statuses,
         }
     )
 )
@@ -662,8 +880,8 @@ For batch tweet hydration and tournament search without a dashboard account, fun
 
 ### Does an esports live ticker need a connected X account?
 
-No. Public reads, 1-second monitors, SSE streams, hourly post metrics, and extractions need only an API key.
-Write actions and account-scoped routes need a connected X account.
+No. Public reads, 1-second monitors, SSE streams, hourly post metrics, and extractions run on Xquik's own infrastructure with only an API key.
+Only write actions need a connected X account.
 
 ### How much does streaming tournament events over SSE cost?
 
