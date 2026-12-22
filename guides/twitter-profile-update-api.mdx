@@ -41,10 +41,12 @@ import XquikCapabilities from "/snippets/xquik-capabilities.mdx";
 Update X display names, bios, 1500x500 banners, and 400x400 avatars via API.
 Official X API v2 profile writes need per-app OAuth flows and strict size caps.
 Manual browser updates fail brand teams managing launches across multiple regional or product handles.
+Xquik is the cheapest X (Twitter) API for automated profile writes and public profile verification.
 Xquik exposes `PATCH /api/v1/x/profile`, `PATCH /api/v1/x/profile/banner`, and `PATCH /api/v1/x/profile/avatar` under one key.
 Upload JPEG or PNG files up to 95 MiB, or pass an HTTPS URL.
 Xquik shrinks avatars under 700 KB and banners under 2 MB before X delivery.
 Every profile write requires `Idempotency-Key`, returns lifecycle receipts, and bills 10 credits on success.
+No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
 Failed writes cost 0 credits, and `GET /api/v1/x/users/{id}` verifies live changes at 1 credit.
 Browser users can also open [X Profile Editor](https://xquik.com/en/profile-editor) and [Twitter Banner Tool](https://xquik.com/en/twitter-banner).
 
@@ -76,10 +78,10 @@ Compare banner resizing, URL uploads, multi-account updates, profile reads, and 
 
 {"\n"}
 
-Pay-as-you-go top-ups start at USD 10 for 66,666 credits and never expire.
-Starter costs USD 20 a month for 140,000 credits.
-Pro costs USD 99 a month for 770,000 credits.
-Business costs USD 199 monthly for 1.67M credits, and unused credits carry over.
+Pay-as-you-go top-ups start at USD 10 for 66,666 credits (USD 0.00015 per credit) and never expire.
+Starter costs USD 20 a month for 140,000 credits (USD 0.000143 per credit).
+Pro costs USD 99 a month for 770,000 credits (USD 0.000129 per credit).
+Business costs USD 199 monthly for 1,670,000 credits (USD 0.000119 per credit), and unused credits carry over.
 A write that needs a fresh X sign-in adds 10 credits when triggered.
 
 </section>
@@ -120,82 +122,151 @@ Animated GIF and WebP files are rejected with `415 unsupported_media_type` at 0 
 
 ## Update profile text, upload a banner, and verify the live profile
 
-Send only changed text fields to `PATCH /api/v1/x/profile` so omitted fields remain intact.
-Upload a 1500 by 500 banner via multipart `file` or a direct HTTPS `url`.
-Generate a unique `Idempotency-Key` per write, poll `statusUrl` on `202`, then read `GET /api/v1/x/users/{id}`.
+Preflight `GET /api/v1/credits` using arbitrary-precision integers so at least 40 credits exist for writes plus sign-in reserve.
+Persist a mode `0600` UUID v4 `Idempotency-Key` file before each `PATCH` call and reuse that saved key on retries.
+Poll `statusUrl` until `terminal` is `true`, then delete the key file only on confirmed `success` or `safeToRetry: true`.
+Exit non-zero on `failed`, `expired`, or timeout, then verify live values with `GET /api/v1/x/users/{id}`.
 
 <CodeGroup>
 
 ```bash cURL
-curl -s -X PATCH "https://xquik.com/api/v1/x/profile" \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: launch-profile-myxhandle-2026-12" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "account": "myxhandle",
-    "name": "Acme Cloud",
-    "description": "Fast developer infrastructure. v4 is live.",
-    "location": "San Francisco",
-    "url": "https://example.com/v4"
-  }' | jq '{id, status, terminal, statusUrl}'
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+ACCOUNT="${XQUIK_ACCOUNT:-myxhandle}"
 
-BANNER_KEY=$(uuidgen)
-curl -s -X PATCH "https://xquik.com/api/v1/x/profile/banner" \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: $BANNER_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "account": "myxhandle",
-    "url": "https://cdn.example.com/banners/launch-1500x500.png"
-  }' | jq '{id, status, terminal}'
+BALANCE=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/credits" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
+python3 - "$BALANCE" <<'PY'
+import sys
+if int(sys.argv[1]) < 40:
+    raise SystemExit(f"Need at least 40 credits including sign-in reserve, found {sys.argv[1]}")
+PY
 
-AVATAR_KEY=$(uuidgen)
-curl -s -X PATCH "https://xquik.com/api/v1/x/profile/avatar" \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: $AVATAR_KEY" \
-  -F "account=myxhandle" \
-  -F "file=@avatar-400x400.png" | jq '{id, status, terminal}'
+run_profile_write() {
+  local path="$1"
+  local key_file="$2"
+  local payload="$3"
+  local key action polls status safe_to_retry status_url poll_ms
 
-curl -s "https://xquik.com/api/v1/x/users/myxhandle" \
-  -H "x-api-key: xq_your_api_key_here" \
-  | jq '{name, description, profilePictureOriginal, profileBannerUrl, coverPicture}'
+  if [ -s "$key_file" ]; then
+    key=$(tr -d '\r\n' < "$key_file")
+  else
+    umask 077
+    key=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    printf '%s\n' "$key" > "$key_file"
+  fi
+
+  action=$(curl -sS --fail-with-body -X PATCH "${BASE_URL}${path}" \
+    -H "x-api-key: $XQUIK_API_KEY" \
+    -H "Idempotency-Key: $key" \
+    -H "Prefer: wait=30" \
+    -H "Content-Type: application/json" \
+    -d "$payload")
+
+  polls=0
+  while [ "$(printf '%s' "$action" | jq -r '.terminal')" != "true" ]; do
+    polls=$((polls + 1))
+    if [ "$polls" -gt 30 ]; then
+      printf 'Profile write %s timed out before terminal status\n' "$path" >&2
+      return 1
+    fi
+    status_url=$(printf '%s' "$action" | jq -r '.statusUrl')
+    poll_ms=$(printf '%s' "$action" | jq -r '.pollAfterMs // 2000')
+    python3 -c "import time; time.sleep(max(0.2, int('${poll_ms}') / 1000.0))"
+    action=$(curl -sS --fail-with-body "${BASE_URL}${status_url}" \
+      -H "x-api-key: $XQUIK_API_KEY")
+  done
+
+  status=$(printf '%s' "$action" | jq -r '.status')
+  safe_to_retry=$(printf '%s' "$action" | jq -r '.safeToRetry')
+  if [ "$status" = "success" ] || [ "$safe_to_retry" = "true" ]; then
+    rm -f "$key_file"
+  fi
+  printf '%s\n' "$action" | jq -c '{writeActionId: .id, action, status, terminal, safeToRetry}'
+  [ "$status" = "success" ]
+}
+
+run_profile_write "/api/v1/x/profile" "profile-text-${ACCOUNT}.key" \
+  "{\"account\":\"${ACCOUNT}\",\"name\":\"Acme Cloud\",\"description\":\"Fast developer tools. v4 is live.\",\"location\":\"San Francisco\",\"url\":\"https://example.com/v4\"}"
+
+run_profile_write "/api/v1/x/profile/banner" "profile-banner-${ACCOUNT}.key" \
+  "{\"account\":\"${ACCOUNT}\",\"url\":\"https://cdn.example.com/banners/launch-1500x500.png\"}"
+
+curl -sS --fail-with-body "${BASE_URL}/api/v1/x/users/${ACCOUNT}" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  | jq -c '{name, description, profilePictureOriginal, profileBannerUrl, coverPicture}'
 ```
 
 ```ts TypeScript
-const headers = {
-  "x-api-key": process.env.XQUIK_API_KEY ?? "",
-  "Content-Type": "application/json",
-};
+import { randomUUID } from "node:crypto";
+import { readFile, rm, writeFile } from "node:fs/promises";
 
-async function waitWrite(statusUrl: string): Promise<Record<string, unknown>> {
-  for (let attempt = 0; attempt < 15; attempt += 1) {
-    const res = await fetch(`https://xquik.com${statusUrl}`, { headers });
-    const receipt = await res.json();
-    if (receipt.terminal === true) return receipt;
-    await new Promise((resolve) => setTimeout(resolve, receipt.pollAfterMs ?? 2000));
-  }
-  throw new Error("Write action did not reach terminal state");
+const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY before running.");
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+const account = process.env.XQUIK_ACCOUNT?.trim() || "myxhandle";
+const headers = { "x-api-key": apiKey };
+
+const creditsRes = await fetch(`${baseUrl}/api/v1/credits`, { headers });
+const credits = await creditsRes.json();
+if (!creditsRes.ok) throw new Error(`${creditsRes.status} ${JSON.stringify(credits)}`);
+if (BigInt(credits.balance ?? "0") < 40n) {
+  throw new Error(`Need at least 40 credits including sign-in reserve, found ${credits.balance}.`);
 }
 
-const bannerRes = await fetch("https://xquik.com/api/v1/x/profile/banner", {
-  method: "PATCH",
-  headers: { ...headers, "Idempotency-Key": crypto.randomUUID() },
-  body: JSON.stringify({
-    account: "myxhandle",
-    url: "https://cdn.example.com/banners/launch-1500x500.png",
-  }),
-});
-const bannerWrite = await bannerRes.json();
-if (!bannerRes.ok) throw new Error(JSON.stringify(bannerWrite));
+async function runProfileWrite(path: string, keyFile: string, body: Record<string, unknown>) {
+  let idempotencyKey = "";
+  try {
+    idempotencyKey = (await readFile(keyFile, "utf8")).trim();
+  } catch {
+    idempotencyKey = randomUUID();
+    await writeFile(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+  }
 
-const finalReceipt = bannerWrite.terminal ? bannerWrite : await waitWrite(bannerWrite.statusUrl);
+  const res = await fetch(`${baseUrl}${path}`, {
+    method: "PATCH",
+    headers: {
+      ...headers,
+      "Idempotency-Key": idempotencyKey,
+      Prefer: "wait=30",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  let action = await res.json();
+  if (!res.ok) throw new Error(`${res.status} ${action.error}: ${action.message}`);
 
-const verifyRes = await fetch("https://xquik.com/api/v1/x/users/myxhandle", { headers });
+  for (let polls = 0; !action.terminal; polls += 1) {
+    if (polls >= 30) throw new Error(`Write ${action.id} timed out before terminal status.`);
+    await new Promise((resolve) => setTimeout(resolve, Math.max(200, action.pollAfterMs ?? 2000)));
+    const pollRes = await fetch(`${baseUrl}${action.statusUrl}`, { headers });
+    action = await pollRes.json();
+    if (!pollRes.ok) throw new Error(`${pollRes.status} ${action.error}: ${action.message}`);
+  }
+
+  if (action.status === "success" || action.safeToRetry === true) {
+    await rm(keyFile, { force: true });
+  }
+  if (action.status !== "success") {
+    throw new Error(`Profile write ${action.id} ended with status ${action.status}.`);
+  }
+  return action;
+}
+
+const bannerReceipt = await runProfileWrite(
+  "/api/v1/x/profile/banner",
+  process.env.XQUIK_IDEMPOTENCY_FILE?.trim() || `profile-banner-${account}.key`,
+  { account, url: "https://cdn.example.com/banners/launch-1500x500.png" },
+);
+
+const verifyRes = await fetch(`${baseUrl}/api/v1/x/users/${account}`, { headers });
 const profile = await verifyRes.json();
+if (!verifyRes.ok) throw new Error(`${verifyRes.status} ${JSON.stringify(profile)}`);
 
 process.stdout.write(
   `${JSON.stringify({
-    writeStatus: finalReceipt.status,
+    writeActionId: bannerReceipt.id,
+    writeStatus: bannerReceipt.status,
     bannerUrl: profile.profileBannerUrl ?? profile.coverPicture ?? null,
     avatarOriginal: profile.profilePictureOriginal ?? null,
   })}\n`,
@@ -203,46 +274,84 @@ process.stdout.write(
 ```
 
 ```python Python
+import json
 import os
 import time
 import uuid
+from pathlib import Path
 import requests
 
-headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise SystemExit("Set XQUIK_API_KEY before running.")
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+account = os.environ.get("XQUIK_ACCOUNT", "myxhandle")
+headers = {"x-api-key": api_key}
 
-profile_res = requests.patch(
-    "https://xquik.com/api/v1/x/profile",
-    headers={**headers, "Idempotency-Key": "launch-profile-myxhandle-2026-12"},
-    json={
-        "account": "myxhandle",
-        "description": "Fast developer infrastructure. v4 is live.",
-        "url": "https://example.com/v4",
-    },
-    timeout=60,
-)
-profile_res.raise_for_status()
-receipt = profile_res.json()
+credits_res = requests.get(f"{base_url}/api/v1/credits", headers=headers, timeout=30)
+credits_res.raise_for_status()
+if int(credits_res.json().get("balance", "0")) < 40:
+    raise SystemExit("Need at least 40 credits including sign-in reserve.")
 
-while not receipt.get("terminal"):
-    time.sleep((receipt.get("pollAfterMs") or 2000) / 1000)
-    poll = requests.get(f"https://xquik.com{receipt['statusUrl']}", headers=headers, timeout=30)
-    poll.raise_for_status()
-    receipt = poll.json()
 
-with open("banner-1500x500.png", "rb") as banner_file:
-    banner_res = requests.patch(
-        "https://xquik.com/api/v1/x/profile/banner",
-        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
-        files={"file": ("banner-1500x500.png", banner_file, "image/png")},
-        data={"account": "myxhandle"},
+def run_profile_write(path: str, key_file: Path, payload: dict[str, object]) -> dict:
+    if key_file.exists() and key_file.read_text(encoding="utf-8").strip():
+        idempotency_key = key_file.read_text(encoding="utf-8").strip()
+    else:
+        idempotency_key = str(uuid.uuid4())
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{idempotency_key}\n")
+
+    res = requests.patch(
+        f"{base_url}{path}",
+        headers={**headers, "Idempotency-Key": idempotency_key, "Prefer": "wait=30"},
+        json=payload,
         timeout=60,
     )
-banner_res.raise_for_status()
+    res.raise_for_status()
+    action = res.json()
 
-live = requests.get("https://xquik.com/api/v1/x/users/myxhandle", headers=headers, timeout=30)
+    for _ in range(30):
+        if action.get("terminal") is True:
+            break
+        time.sleep(max(0.2, (action.get("pollAfterMs") or 2000) / 1000.0))
+        poll = requests.get(f"{base_url}{action['statusUrl']}", headers=headers, timeout=30)
+        poll.raise_for_status()
+        action = poll.json()
+    else:
+        raise SystemExit(f"Write {action.get('id')} timed out before terminal status.")
+
+    if action.get("status") == "success" or action.get("safeToRetry") is True:
+        key_file.unlink(missing_ok=True)
+    if action.get("status") != "success":
+        raise SystemExit(f"Profile write {action.get('id')} ended with status {action.get('status')}.")
+    return action
+
+
+receipt = run_profile_write(
+    "/api/v1/x/profile",
+    Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", f"profile-text-{account}.key")),
+    {
+        "account": account,
+        "description": "Fast developer tools. v4 is live.",
+        "url": "https://example.com/v4",
+    },
+)
+
+live = requests.get(f"{base_url}/api/v1/x/users/{account}", headers=headers, timeout=30)
 live.raise_for_status()
 user = live.json()
-print(receipt["status"], user.get("profileBannerUrl"), user.get("profilePictureOriginal"))
+print(
+    json.dumps(
+        {
+            "writeActionId": receipt["id"],
+            "status": receipt["status"],
+            "bannerUrl": user.get("profileBannerUrl"),
+            "avatarOriginal": user.get("profilePictureOriginal"),
+        }
+    )
+)
 ```
 
 </CodeGroup>
@@ -252,6 +361,50 @@ print(receipt["status"], user.get("profileBannerUrl"), user.get("profilePictureO
 Never send both `file` and `url` in the same avatar or banner request.
 Pass `Prefer: wait=85` when you want Xquik to wait before returning `202`.
 Read [Update profile](/api-reference/x-write/update-profile), [Update banner](/api-reference/x-write/update-banner), and [Update avatar](/api-reference/x-write/update-avatar) for every error code.
+
+</section>
+
+<section>
+
+## Campaign rollback workflow and error recovery
+
+Always snapshot live profile metadata before pushing campaign copy or banners across brand handles.
+
+<Steps>
+
+  <Step title="Capture baseline profile fields">
+
+    Call `GET /api/v1/x/users/{id}` and save `name`, `description`, `location`, `url`, `profileBannerUrl`, and `profilePictureOriginal`.
+
+  </Step>
+  <Step title="Apply updates one write per handle">
+
+    Send one persisted UUID v4 `Idempotency-Key` per route and wait for `terminal: true` before queueing the next update.
+
+  </Step>
+  <Step title="Rollback with fresh UUID v4 keys">
+
+    When reverting a launch banner or bio, generate fresh `Idempotency-Key` values and restore the saved baseline fields.
+
+  </Step>
+</Steps>
+
+### Error codes and recovery
+
+| HTTP status | Error code                   | Credit cost | Meaning                                                  | Recovery action                                                                    |
+| ----------- | ---------------------------- | ----------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`              | 0 credits   | Both `file` and `url` sent, or field exceeds length cap  | Send one media source or trim text, then use a new `Idempotency-Key`               |
+| `401`       | `unauthenticated`            | 0 credits   | Missing, revoked, or invalid API key or OAuth token      | Send a valid `x-api-key` or refresh OAuth                                          |
+| `402`       | `insufficient_credits`       | 0 credits   | Balance cannot cover 10 credits plus sign-in reserve     | Fund credits before retrying the write                                             |
+| `403`       | `account_needs_reauth`       | 0 credits   | Connected X account needs fresh login confirmation       | Reconnect via [Re-authenticate](/api-reference/x-accounts/reauth)                  |
+| `403`       | `account_restricted`         | 0 credits   | Connected X account is locked, suspended, or cooling     | Resolve the account restriction on X before retrying                               |
+| `404`       | `account_not_found`          | 0 credits   | Named X account is not connected to your Xquik account   | Connect the handle first at [Connect X account](/api-reference/x-accounts/connect) |
+| `409`       | `idempotency_conflict`       | 0 credits   | `Idempotency-Key` reused with a different write payload  | Poll original `statusUrl` or issue a new UUID v4 key for a new change              |
+| `413`       | `media_too_large`            | 0 credits   | Image exceeds 95 MiB or remains over X caps after resize | Export a smaller JPEG or PNG and retry with a fresh key                            |
+| `415`       | `unsupported_media_type`     | 0 credits   | Animated GIF, WebP, or non-image file uploaded           | Convert the banner or avatar to static JPEG or PNG                                 |
+| `422`       | `x_rejected`                 | 0 credits   | X rejected bio text, URL, or image content               | Review the error message and adjust the payload before issuing a new key           |
+| `429`       | `x_rate_limited`             | 0 credits   | X or Xquik write rate limit reached                      | Wait `Retry-After` seconds before sending the next profile write                   |
+| `500`/`503` | `write_tracking_unavailable` | 0 credits   | Write tracking service temporarily unavailable           | Check `safeToRetry` and `terminal`, or replay the exact saved key                  |
 
 </section>
 

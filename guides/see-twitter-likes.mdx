@@ -39,6 +39,8 @@ Connect your X account on the [X accounts dashboard](https://dashboard.xquik.com
 Open the [X (Twitter) Likes Viewer](https://xquik.com/en/twitter-likes-viewer) for web exports.
 Or call `GET /api/v1/x/users/{id}/likes` with a key from the
 [API keys dashboard](https://dashboard.xquik.com/en/api-keys).
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
 
 <Note>
 
@@ -131,57 +133,134 @@ Rows also include likes, reposts, replies, quotes, bookmarks, and view counts.
 ## Export your likes with the REST API
 
 Create an API key on the [API keys dashboard](https://dashboard.xquik.com/en/api-keys) first.
+Preflight `GET /api/v1/credits` using arbitrary-precision integers before reading pages.
 Call `GET /api/v1/x/accounts` to fetch your connected account's `xUserId`.
 Then paginate `GET /api/v1/x/users/{id}/likes` using `next_cursor` until `has_next_page` is `false`.
+Retry only idempotent `GET` calls on `429`, `502`, or `503` after waiting for `Retry-After`.
 Read the full [Get user likes](/api-reference/x/user-likes) reference for all query filters.
 
 <CodeGroup>
 
 ```bash cURL
-ME=$(curl -s "https://xquik.com/api/v1/x/accounts" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq -r '.accounts[0].xUserId')
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 
-curl -s "https://xquik.com/api/v1/x/users/$ME/likes?pageSize=100" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | tee likes-page-1.json | jq
+get_json() {
+  local url="$1"
+  local attempt=0
+  while [ "$attempt" -lt 4 ]; do
+    attempt=$((attempt + 1))
+    local headers_file body_file status retry_after
+    headers_file=$(mktemp)
+    body_file=$(mktemp)
+    status=$(curl -sS -D "$headers_file" -o "$body_file" -w '%{http_code}' \
+      "$url" -H "x-api-key: $XQUIK_API_KEY")
+    if [ "$status" -ge 200 ] && [ "$status" -lt 300 ]; then
+      cat "$body_file"
+      rm -f "$headers_file" "$body_file"
+      return 0
+    fi
+    if [ "$attempt" -lt 4 ] && { [ "$status" = "429" ] || [ "$status" = "502" ] || [ "$status" = "503" ]; }; then
+      retry_after=$(awk 'tolower($1)=="retry-after:" {gsub(/\r/,"",$2); print $2; exit}' "$headers_file")
+      rm -f "$headers_file" "$body_file"
+      python3 -c "import time; time.sleep(max(1, int('${retry_after:-1}')))"
+      continue
+    fi
+    cat "$body_file" >&2
+    rm -f "$headers_file" "$body_file"
+    return 1
+  done
+}
 
-CURSOR=$(jq -r '.next_cursor' likes-page-1.json)
-curl -sG "https://xquik.com/api/v1/x/users/$ME/likes" \
-  --data-urlencode "cursor=$CURSOR" \
-  --data-urlencode "pageSize=100" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+BALANCE=$(get_json "${BASE_URL}/api/v1/credits" | jq -r '.balance // "0"')
+python3 - "$BALANCE" <<'PY'
+import sys
+if int(sys.argv[1]) < 100:
+    raise SystemExit(f"Need at least 100 credits, found {sys.argv[1]}")
+PY
+
+ME=$(get_json "${BASE_URL}/api/v1/x/accounts" | jq -r '.accounts[0].xUserId // empty')
+if [ -z "$ME" ]; then
+  printf 'Connect an X account before reading likes\n' >&2
+  exit 1
+fi
+
+CURSOR=""
+for _ in 1 2 3 4 5; do
+  if [ -n "$CURSOR" ]; then
+    PAGE=$(curl -sS --fail-with-body -G "${BASE_URL}/api/v1/x/users/${ME}/likes" \
+      --data-urlencode "cursor=${CURSOR}" \
+      --data-urlencode "pageSize=100" \
+      -H "x-api-key: $XQUIK_API_KEY")
+  else
+    PAGE=$(get_json "${BASE_URL}/api/v1/x/users/${ME}/likes?pageSize=100")
+  fi
+  printf '%s\n' "$PAGE" | jq -c '{count: (.tweets | length), has_next_page, sample: (.tweets[:2] | map({id, author: .author.username, likeCount}))}'
+  HAS_NEXT=$(printf '%s' "$PAGE" | jq -r '.has_next_page')
+  CURSOR=$(printf '%s' "$PAGE" | jq -r '.next_cursor // empty')
+  if [ "$HAS_NEXT" != "true" ] || [ -z "$CURSOR" ]; then
+    break
+  fi
+done
 ```
 
 ```javascript Node.js
-const apiKey = process.env.XQUIK_API_KEY;
-const accountsRes = await fetch("https://xquik.com/api/v1/x/accounts", {
-  headers: { "x-api-key": apiKey },
-});
-const { accounts } = await accountsRes.json();
-const userId = accounts[0].xUserId;
+const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!apiKey) {
+  throw new Error("Set XQUIK_API_KEY before running.");
+}
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+const headers = { "x-api-key": apiKey };
 
+async function getJson(url) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const response = await fetch(url, { headers });
+    if (response.ok) return response.json();
+    if (attempt < 3 && [429, 502, 503].includes(response.status)) {
+      const retryAfter = Number.parseInt(response.headers.get("retry-after") ?? "1", 10);
+      const waitMs = Math.max(1000, (Number.isFinite(retryAfter) ? retryAfter : 1) * 1000);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
+    }
+    const body = await response.text();
+    throw new Error(`${response.status} ${body}`);
+  }
+  throw new Error("GET retries exhausted.");
+}
+
+const credits = await getJson(`${baseUrl}/api/v1/credits`);
+if (BigInt(credits.balance ?? "0") < 100n) {
+  throw new Error(`Need at least 100 credits, found ${credits.balance}.`);
+}
+
+const { accounts } = await getJson(`${baseUrl}/api/v1/x/accounts`);
+const userId = accounts?.[0]?.xUserId;
+if (!userId) {
+  throw new Error("Connect an X account before reading likes.");
+}
+
+const seenIds = new Set();
 let cursor = "";
 for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
   const params = new URLSearchParams({ pageSize: "100" });
   if (cursor) params.set("cursor", cursor);
+  const page = await getJson(`${baseUrl}/api/v1/x/users/${userId}/likes?${params}`);
 
-  const response = await fetch(`https://xquik.com/api/v1/x/users/${userId}/likes?${params}`, {
-    headers: { "x-api-key": apiKey },
-  });
-  const page = await response.json();
-  if (!response.ok) throw new Error(JSON.stringify(page));
-
-  for (const tweet of page.tweets) {
-    const row = {
-      liked_by_user_id: userId,
-      tweet_id: tweet.id,
-      text: tweet.text,
-      url: tweet.url ?? null,
-      created_at: tweet.createdAt ?? null,
-      author_username: tweet.author?.username ?? null,
-      like_count: tweet.likeCount ?? null,
-      view_count: tweet.viewCount ?? null,
-    };
-    process.stdout.write(`${JSON.stringify(row)}\n`);
+  for (const tweet of page.tweets ?? []) {
+    if (seenIds.has(tweet.id)) continue;
+    seenIds.add(tweet.id);
+    process.stdout.write(
+      `${JSON.stringify({
+        liked_by_user_id: userId,
+        tweet_id: tweet.id,
+        text: tweet.text,
+        url: tweet.url ?? null,
+        created_at: tweet.createdAt ?? null,
+        author_username: tweet.author?.username ?? null,
+        like_count: tweet.likeCount ?? null,
+        view_count: tweet.viewCount ?? null,
+      })}\n`,
+    );
   }
 
   if (!page.has_next_page || !page.next_cursor) break;
@@ -192,48 +271,66 @@ for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
 ```python Python
 import json
 import os
+import time
 import requests
 
-api_key = os.environ["XQUIK_API_KEY"]
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise SystemExit("Set XQUIK_API_KEY before running.")
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
 headers = {"x-api-key": api_key}
 
-accounts = requests.get(
-    "https://xquik.com/api/v1/x/accounts",
-    headers=headers,
-    timeout=30,
-).json()["accounts"]
+
+def get_json(url: str, params: dict[str, object] | None = None) -> dict:
+    for attempt in range(4):
+        response = requests.get(url, params=params, headers=headers, timeout=30)
+        if response.ok:
+            return response.json()
+        if attempt < 3 and response.status_code in (429, 502, 503):
+            retry_after = int(response.headers.get("Retry-After") or "1")
+            time.sleep(max(1, retry_after))
+            continue
+        raise RuntimeError(f"{response.status_code} {response.text}")
+    raise RuntimeError("GET retries exhausted.")
+
+
+credits = get_json(f"{base_url}/api/v1/credits")
+if int(credits.get("balance", "0")) < 100:
+    raise SystemExit(f"Need at least 100 credits, found {credits.get('balance')}.")
+
+accounts = get_json(f"{base_url}/api/v1/x/accounts").get("accounts", [])
+if not accounts:
+    raise SystemExit("Connect an X account before reading likes.")
 user_id = accounts[0]["xUserId"]
 
+seen_ids: set[str] = set()
 cursor = ""
 for _ in range(5):
-    params = {"pageSize": 100}
+    params: dict[str, object] = {"pageSize": 100}
     if cursor:
         params["cursor"] = cursor
+    page = get_json(f"{base_url}/api/v1/x/users/{user_id}/likes", params=params)
 
-    response = requests.get(
-        f"https://xquik.com/api/v1/x/users/{user_id}/likes",
-        params=params,
-        headers=headers,
-        timeout=30,
-    )
-    page = response.json()
-    if not response.ok:
-        raise RuntimeError(page)
+    for tweet in page.get("tweets", []):
+        if tweet["id"] in seen_ids:
+            continue
+        seen_ids.add(tweet["id"])
+        print(
+            json.dumps(
+                {
+                    "liked_by_user_id": user_id,
+                    "tweet_id": tweet["id"],
+                    "text": tweet["text"],
+                    "url": tweet.get("url"),
+                    "created_at": tweet.get("createdAt"),
+                    "author_username": (tweet.get("author") or {}).get("username"),
+                    "like_count": tweet.get("likeCount"),
+                    "view_count": tweet.get("viewCount"),
+                }
+            )
+        )
 
-    for tweet in page["tweets"]:
-        row = {
-            "liked_by_user_id": user_id,
-            "tweet_id": tweet["id"],
-            "text": tweet["text"],
-            "url": tweet.get("url"),
-            "created_at": tweet.get("createdAt"),
-            "author_username": (tweet.get("author") or {}).get("username"),
-            "like_count": tweet.get("likeCount"),
-            "view_count": tweet.get("viewCount"),
-        }
-        print(json.dumps(row))
-
-    if not page["has_next_page"] or not page["next_cursor"]:
+    if not page.get("has_next_page") or not page.get("next_cursor"):
         break
     cursor = page["next_cursor"]
 ```
@@ -243,22 +340,223 @@ for _ in range(5):
 ### Saved CSV, Excel, and JSON extraction job
 
 Use `POST /api/v1/extractions` with `toolType` set to `user_likes` for downloadable files.
-Pass `targetUsername` with your connected account handle and cap rows with `resultsLimit`.
-Poll `GET /api/v1/extractions/{id}`, then download CSV, XLSX, JSON, Markdown, PDF, or TXT free.
+Persist a mode `0600` UUID v4 `Idempotency-Key` file before calling `POST /api/v1/extractions`.
+Reuse that saved key if the create request times out.
+Poll `GET /api/v1/extractions/{id}` until `job.status` reaches `completed`, `failed`, or `canceled`.
+Delete the key file only on confirmed `completed` or on `failed` when `safeToRetry` is `true`.
+Exit non-zero on `failed`, `canceled`, or timeout without calling `/export`.
 
-```bash
-curl -s -X POST "https://xquik.com/api/v1/extractions" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: $(uuidgen)" \
+<CodeGroup>
+
+```bash cURL
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+TARGET_USERNAME="${XQUIK_TARGET_USERNAME:-your_connected_handle}"
+KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-user-likes-${TARGET_USERNAME}.key}"
+
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(tr -d '\r\n' < "$KEY_FILE")
+else
+  umask 077
+  IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+fi
+
+JOB=$(curl -sS --fail-with-body -X POST "${BASE_URL}/api/v1/extractions" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Content-Type: application/json" \
-  -d '{
-    "toolType": "user_likes",
-    "targetUsername": "your_connected_handle",
-    "resultsLimit": 1000
-  }' | jq
+  -d "{\"toolType\":\"user_likes\",\"targetUsername\":\"${TARGET_USERNAME}\",\"resultsLimit\":1000}")
+
+JOB_ID=$(printf '%s' "$JOB" | jq -r '.id')
+STATUS=$(printf '%s' "$JOB" | jq -r '.status')
+POLLS=0
+SAFE_TO_RETRY="false"
+
+while [ "$STATUS" != "completed" ] && [ "$STATUS" != "failed" ] && [ "$STATUS" != "canceled" ]; do
+  POLLS=$((POLLS + 1))
+  if [ "$POLLS" -gt 60 ]; then
+    printf 'Extraction %s timed out before terminal status\n' "$JOB_ID" >&2
+    exit 1
+  fi
+  POLL_MS=$(printf '%s' "$JOB" | jq -r '.pollAfterMs // 2000')
+  python3 -c "import time; time.sleep(max(0.2, int('${POLL_MS}') / 1000.0))"
+  JOB=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/extractions/${JOB_ID}?limit=1&outputMode=compact" \
+    -H "x-api-key: $XQUIK_API_KEY")
+  STATUS=$(printf '%s' "$JOB" | jq -r '.job.status // .status')
+  SAFE_TO_RETRY=$(printf '%s' "$JOB" | jq -r '.safeToRetry // false')
+done
+
+if [ "$STATUS" = "completed" ] || { [ "$STATUS" = "failed" ] && [ "$SAFE_TO_RETRY" = "true" ]; }; then
+  rm -f "$KEY_FILE"
+fi
+if [ "$STATUS" != "completed" ]; then
+  printf 'Extraction %s ended with status %s\n' "$JOB_ID" "$STATUS" >&2
+  exit 1
+fi
+
+curl -sS --fail-with-body "${BASE_URL}/api/v1/extractions/${JOB_ID}/export?format=csv" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -o "likes-${JOB_ID}.csv"
+printf 'Saved likes-%s.csv\n' "$JOB_ID"
 ```
 
+```ts TypeScript
+import { randomUUID } from "node:crypto";
+import { readFile, rm, writeFile } from "node:fs/promises";
+
+const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY before running.");
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+const targetUsername = process.env.XQUIK_TARGET_USERNAME?.trim() || "your_connected_handle";
+const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE?.trim() || `user-likes-${targetUsername}.key`;
+const headers = { "x-api-key": apiKey };
+
+let idempotencyKey = "";
+try {
+  idempotencyKey = (await readFile(keyFile, "utf8")).trim();
+} catch {
+  idempotencyKey = randomUUID();
+  await writeFile(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+}
+
+const createRes = await fetch(`${baseUrl}/api/v1/extractions`, {
+  method: "POST",
+  headers: { ...headers, "Idempotency-Key": idempotencyKey, "Content-Type": "application/json" },
+  body: JSON.stringify({ toolType: "user_likes", targetUsername, resultsLimit: 1000 }),
+});
+const created = await createRes.json();
+if (!createRes.ok) throw new Error(`${createRes.status} ${created.error}: ${created.message}`);
+
+let status: string = created.status;
+let pollAfterMs: number = created.pollAfterMs ?? 2000;
+let safeToRetry = false;
+for (let polls = 0; !["completed", "failed", "canceled"].includes(status); polls += 1) {
+  if (polls >= 60) throw new Error(`Extraction ${created.id} timed out.`);
+  await new Promise((resolve) => setTimeout(resolve, Math.max(200, pollAfterMs)));
+  const pollRes = await fetch(
+    `${baseUrl}/api/v1/extractions/${created.id}?limit=1&outputMode=compact`,
+    { headers },
+  );
+  const pollBody = await pollRes.json();
+  if (!pollRes.ok) throw new Error(`${pollRes.status} ${pollBody.error}: ${pollBody.message}`);
+  status = pollBody.job?.status ?? pollBody.status;
+  pollAfterMs = pollBody.pollAfterMs ?? 2000;
+  safeToRetry = pollBody.safeToRetry === true;
+}
+
+if (status === "completed" || (status === "failed" && safeToRetry)) {
+  await rm(keyFile, { force: true });
+}
+if (status !== "completed") {
+  throw new Error(`Extraction ${created.id} ended with status ${status}.`);
+}
+
+const exportRes = await fetch(`${baseUrl}/api/v1/extractions/${created.id}/export?format=csv`, {
+  headers,
+});
+if (!exportRes.ok) throw new Error(`Export failed with HTTP ${exportRes.status}.`);
+await writeFile(`likes-${created.id}.csv`, Buffer.from(await exportRes.arrayBuffer()));
+process.stdout.write(`${JSON.stringify({ jobId: created.id, status })}\n`);
+```
+
+```python Python
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+import requests
+
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise SystemExit("Set XQUIK_API_KEY before running.")
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+target_username = os.environ.get("XQUIK_TARGET_USERNAME", "your_connected_handle")
+key_path = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", f"user-likes-{target_username}.key"))
+headers = {"x-api-key": api_key}
+
+if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+    idempotency_key = key_path.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid.uuid4())
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{idempotency_key}\n")
+
+create_res = requests.post(
+    f"{base_url}/api/v1/extractions",
+    headers={**headers, "Idempotency-Key": idempotency_key},
+    json={"toolType": "user_likes", "targetUsername": target_username, "resultsLimit": 1000},
+    timeout=30,
+)
+create_res.raise_for_status()
+created = create_res.json()
+
+status = created["status"]
+poll_ms = created.get("pollAfterMs") or 2000
+safe_to_retry = False
+for _ in range(60):
+    if status in ("completed", "failed", "canceled"):
+        break
+    time.sleep(max(0.2, poll_ms / 1000.0))
+    poll_res = requests.get(
+        f"{base_url}/api/v1/extractions/{created['id']}",
+        params={"limit": 1, "outputMode": "compact"},
+        headers=headers,
+        timeout=30,
+    )
+    poll_res.raise_for_status()
+    poll_body = poll_res.json()
+    status = (poll_body.get("job") or {}).get("status") or poll_body.get("status")
+    poll_ms = poll_body.get("pollAfterMs") or 2000
+    safe_to_retry = poll_body.get("safeToRetry") is True
+else:
+    raise SystemExit(f"Extraction {created['id']} timed out.")
+
+if status == "completed" or (status == "failed" and safe_to_retry):
+    key_path.unlink(missing_ok=True)
+if status != "completed":
+    raise SystemExit(f"Extraction {created['id']} ended with status {status}.")
+
+export_res = requests.get(
+    f"{base_url}/api/v1/extractions/{created['id']}/export",
+    params={"format": "csv"},
+    headers=headers,
+    timeout=60,
+)
+export_res.raise_for_status()
+Path(f"likes-{created['id']}.csv").write_bytes(export_res.content)
+print(json.dumps({"jobId": created["id"], "status": status}))
+```
+
+</CodeGroup>
+
 Read [Create extraction](/api-reference/extractions/create) and [Export extraction](/api-reference/extractions/export) for all job export options.
+
+</section>
+
+<section>
+
+## Filter liked tweets before billing
+
+Apply server-side tweet filters on `GET /api/v1/x/users/{id}/likes` to keep only rows your archive needs.
+Filtered-out rows cost 0 credits because billing counts unique, delivered, filter-matching results.
+Use `fields` or `omit` to shrink JSON payloads without changing credit cost.
+
+| Filter goal                  | Query parameter             | Example value           | Billing effect                 |
+| ---------------------------- | --------------------------- | ----------------------- | ------------------------------ |
+| Keep likes from one author   | `fromUser`                  | `fromUser=NASA`         | Unmatched authors cost 0       |
+| Restrict to a date range     | `sinceDate` and `untilDate` | `sinceDate=2025-01-01`  | Older liked posts cost 0       |
+| Keep posts with media only   | `mediaType`                 | `mediaType=videos`      | Text-only likes cost 0         |
+| Match engagement thresholds  | `minLikes` or `minViews`    | `minLikes=500`          | Lower-engagement likes cost 0  |
+| Match keywords or hashtags   | `exactPhrase` or `hashtags` | `hashtags=ai,rust`      | Non-matching likes cost 0      |
+| Trim returned response shape | `fields` or `omit`          | `fields=id,text,author` | Same credit cost, smaller JSON |
+
+{"\n"}
+
+Store `tweets[].id` as a string primary key and checkpoint `next_cursor` only after writing the full page.
+If a later run encounters a `429` or `503` error, resume from the saved cursor without re-reading earlier pages.
 
 </section>
 
@@ -284,24 +582,30 @@ Every liked post returned from the direct API or extraction job includes core me
 
 Liked-post reads cost 1 credit per returned tweet on REST and extraction jobs.
 Connecting an X account, running estimates, and downloading finished files cost 0 credits.
+Unused paid subscription credits carry over across billing cycles.
 
 | Plan or top-up | Rate per credit | 1,000 liked posts | 10,000 liked posts |
 | -------------- | --------------- | ----------------- | ------------------ |
 | Pay-as-you-go  | USD 0.00015     | USD 0.15          | USD 1.50           |
-| Starter        | USD 0.00014     | USD 0.14          | USD 1.40           |
-| Pro            | USD 0.00013     | USD 0.13          | USD 1.30           |
-| Business       | USD 0.00012     | USD 0.12          | USD 1.20           |
+| Starter        | USD 0.000143    | USD 0.143         | USD 1.43           |
+| Pro            | USD 0.000129    | USD 0.129         | USD 1.29           |
+| Business       | USD 0.000119    | USD 0.119         | USD 1.19           |
 
 ### Common errors
 
-| Status and error           | Meaning                                                       | Next step                                                                                                |
-| -------------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `424 account_required`     | No connected X account is linked to your Xquik account        | Connect your X account at [dashboard.xquik.com/en/x-accounts](https://dashboard.xquik.com/en/x-accounts) |
-| `424 likes_unavailable`    | Target handle belongs to another user whose likes X hides     | Request your own connected handle instead                                                                |
-| `403 forbidden`            | Guest wallet key called an account-scoped route               | Use a full account API key with a connected X account                                                    |
-| `402 insufficient_credits` | Credit balance cannot cover any returned row                  | Subscribe or add credits in [Pricing & billing](/guides/billing)                                         |
-| `errorXAccountRequired`    | Extraction job `user_likes` ran without a connected X account | Connect your X account and create a new extraction job                                                   |
-| `503 x_api_unavailable`    | Route or data source is temporarily busy                      | Wait for the `Retry-After` header delay before retrying                                                  |
+| Status and error             | Meaning                                                       | Credit cost | Next step                                                                                                |
+| ---------------------------- | ------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------- |
+| `400 invalid_input`          | Invalid user identifier, cursor, or filter value              | 0 credits   | Fix the named parameter before retrying                                                                  |
+| `401 unauthenticated`        | Missing, revoked, or malformed API key or OAuth token         | 0 credits   | Send a valid `x-api-key` or refresh OAuth                                                                |
+| `402 insufficient_credits`   | Credit balance cannot cover any returned row                  | 0 credits   | Subscribe or add credits in [Pricing & billing](/guides/billing)                                         |
+| `403 forbidden`              | Guest wallet key called an account-scoped route               | 0 credits   | Use a full account API key with a connected X account                                                    |
+| `403 api_key_budget_reached` | Key reached its monthly credit cap                            | 0 credits   | Raise `monthlyBudgetCredits` on the API keys page                                                        |
+| `404 user_not_found`         | Target username or user ID does not exist on X                | 0 credits   | Verify your connected account's `xUserId` via `GET /api/v1/x/accounts`                                   |
+| `424 account_required`       | No connected X account is linked to your Xquik account        | 0 credits   | Connect your X account at [dashboard.xquik.com/en/x-accounts](https://dashboard.xquik.com/en/x-accounts) |
+| `424 likes_unavailable`      | Target handle belongs to another user whose likes X hides     | 0 credits   | Request your own connected handle instead                                                                |
+| `errorXAccountRequired`      | Extraction job `user_likes` ran without a connected X account | 0 credits   | Connect your X account and create a new extraction job                                                   |
+| `429 rate_limit_exceeded`    | Exceeded 500 read requests per second                         | 0 credits   | Wait for `Retry-After` seconds, then retry up to 3 times                                                 |
+| `502` or `503`               | Read service is temporarily busy or unavailable               | 0 credits   | Wait for `Retry-After` seconds, then retry the `GET` call                                                |
 
 </section>
 
@@ -343,7 +647,7 @@ Read [how to see who liked my tweet](/guides/see-who-liked-my-tweet).
 
 ### How can I read another account's public activity?
 
-Public posts, replies, media, and reposts need no connected X account.
+Public posts, replies, media, and reposts run on Xquik's own infrastructure without a connected X account.
 Use [Get user tweets](/api-reference/x/user-tweets), [Get user replies](/api-reference/x/user-replies), or [Get user media](/api-reference/x/user-media).
 
 <CardGroup cols={2}>
