@@ -136,10 +136,13 @@ Exit non-zero on `failed`, `expired`, or timeout so failed moderation jobs never
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 ACCOUNT="${XQUIK_ACCOUNT:-myxaccount}"
 TARGET_ID="${XQUIK_TARGET_USER_ID:-44196397}"
+RESP_FILE=$(mktemp)
+trap 'rm -f "$RESP_FILE"' EXIT
 
 BALANCE=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/credits" \
   -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
@@ -153,39 +156,49 @@ run_moderation_write() {
   local method="$1"
   local action_path="$2"
   local key_file="$3"
-  local key state polls status safe_to_retry status_url poll_ms
+  local key http_code state polls status safe_to_retry status_url poll_ms
 
   if [ -s "$key_file" ]; then
     key=$(tr -d '\r\n' < "$key_file")
   else
-    umask 077
     key=$(python3 -c 'import uuid; print(uuid.uuid4())')
-    printf '%s\n' "$key" > "$key_file"
+    (umask 077 && printf '%s\n' "$key" > "$key_file")
   fi
 
-  state=$(curl -sS --fail-with-body -X "$method" "${BASE_URL}${action_path}" \
+  http_code=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X "$method" "${BASE_URL}${action_path}" \
     -H "x-api-key: $XQUIK_API_KEY" \
     -H "Idempotency-Key: $key" \
     -H "Prefer: wait=50" \
     -H "Content-Type: application/json" \
     -d "{\"account\":\"${ACCOUNT}\"}")
 
+  safe_to_retry=$(jq -r 'if .safeToRetry == true then "true" else "false" end' "$RESP_FILE" 2>/dev/null || echo "false")
+  if [ "$http_code" -ne 200 ] && [ "$http_code" -ne 202 ]; then
+    if [ "$http_code" -eq 402 ] || [ "$safe_to_retry" = "true" ]; then
+      rm -f "$key_file"
+    fi
+    cat "$RESP_FILE" >&2
+    return 1
+  fi
+  state=$(cat "$RESP_FILE")
+
   polls=0
-  while [ "$(printf '%s' "$state" | jq -r '.terminal')" != "true" ]; do
+  while [ "$(printf '%s' "$state" | jq -r '.terminal // false')" != "true" ]; do
     polls=$((polls + 1))
     if [ "$polls" -gt 30 ]; then
       printf 'Moderation write timed out before terminal status\n' >&2
       return 1
     fi
-    status_url=$(printf '%s' "$state" | jq -r '.statusUrl')
+    status_url=$(printf '%s' "$state" | jq -r '.statusUrl // empty')
+    [ -n "$status_url" ] || { printf 'Pending moderation write missing statusUrl\n' >&2; return 1; }
     poll_ms=$(printf '%s' "$state" | jq -r '.pollAfterMs // 2000')
     python3 -c "import time; time.sleep(max(0.2, int('${poll_ms}') / 1000.0))"
     state=$(curl -sS --fail-with-body "${BASE_URL}${status_url}" \
       -H "x-api-key: $XQUIK_API_KEY")
   done
 
-  status=$(printf '%s' "$state" | jq -r '.status')
-  safe_to_retry=$(printf '%s' "$state" | jq -r '.safeToRetry')
+  status=$(printf '%s' "$state" | jq -r '.status // empty')
+  safe_to_retry=$(printf '%s' "$state" | jq -r 'if .safeToRetry == true then "true" else "false" end')
   if [ "$status" = "success" ] || [ "$safe_to_retry" = "true" ]; then
     rm -f "$key_file"
   fi
@@ -238,8 +251,19 @@ async function runModerationWrite(
     },
     body: JSON.stringify({ account }),
   });
-  let state = await res.json();
-  if (!res.ok) throw new Error(`${res.status} ${state.error}: ${state.message}`);
+  const raw = await res.text();
+  let state: Record<string, any> = {};
+  try {
+    state = JSON.parse(raw) as Record<string, any>;
+  } catch {
+    state = {};
+  }
+  if (!res.ok && res.status !== 202) {
+    if (res.status === 402 || state.safeToRetry === true) {
+      await rm(keyFile, { force: true });
+    }
+    throw new Error(`${res.status} ${state.error ?? "error"}: ${state.message ?? raw}`);
+  }
 
   for (let polls = 0; !state.terminal; polls += 1) {
     if (polls >= 30) throw new Error(`Write ${state.id} timed out before terminal status.`);
@@ -303,8 +327,14 @@ def moderate_user(user_id: str, action: str, method: str, key_file: Path) -> dic
         json={"account": account},
         timeout=95,
     )
-    res.raise_for_status()
-    state = res.json()
+    try:
+        state = res.json()
+    except ValueError:
+        state = {}
+    if not res.ok and res.status_code != 202:
+        if res.status_code == 402 or state.get("safeToRetry") is True:
+            key_file.unlink(missing_ok=True)
+        res.raise_for_status()
 
     for _ in range(30):
         if state.get("terminal") is True:

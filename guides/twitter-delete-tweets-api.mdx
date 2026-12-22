@@ -128,16 +128,21 @@ Read [Direct message workflow](/guides/direct-message-workflow) for DM history l
 
 Preflight `GET /api/v1/credits` using arbitrary-precision integers before starting a backup or cleanup sweep.
 Persist a mode `0600` UUID v4 `Idempotency-Key` file before each extraction or `DELETE` write call.
-Poll extractions until `completed`, `failed`, or `canceled`, and exit non-zero on failure without calling `/export`.
+Poll extractions until `completed`, `failed`, or `canceled`, delete the extraction key on any final status, and exit non-zero on failure without calling `/export`.
 Poll write actions until `terminal` is `true`, and remove the key file only on confirmed `success` or `safeToRetry: true`.
 
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 ACCOUNT="${XQUIK_ACCOUNT:-myxaccount}"
 TWEET_ID="${XQUIK_TWEET_ID:-1895432178065391234}"
+DM_USER_ID="${XQUIK_DM_USER_ID:-44196397}"
+DM_MESSAGE_ID="${XQUIK_DM_MESSAGE_ID:-1893726451029384192}"
+RESP_FILE=$(mktemp)
+trap 'rm -f "$RESP_FILE"' EXIT
 
 BALANCE=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/credits" \
   -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
@@ -151,19 +156,27 @@ BACKUP_KEY_FILE="${XQUIK_BACKUP_KEY_FILE:-backup-posts-${ACCOUNT}.key}"
 if [ -s "$BACKUP_KEY_FILE" ]; then
   BACKUP_KEY=$(tr -d '\r\n' < "$BACKUP_KEY_FILE")
 else
-  umask 077
   BACKUP_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  printf '%s\n' "$BACKUP_KEY" > "$BACKUP_KEY_FILE"
+  (umask 077 && printf '%s\n' "$BACKUP_KEY" > "$BACKUP_KEY_FILE")
 fi
 
-JOB=$(curl -sS --fail-with-body -X POST "${BASE_URL}/api/v1/extractions" \
+HTTP_CODE=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X POST "${BASE_URL}/api/v1/extractions" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Idempotency-Key: $BACKUP_KEY" \
   -H "Content-Type: application/json" \
   -d "{\"toolType\":\"tweet_search_extractor\",\"fromUser\":\"${ACCOUNT}\",\"untilDate\":\"2024-12-31\",\"resultsLimit\":500}")
-JOB_ID=$(printf '%s' "$JOB" | jq -r '.id')
-JOB_STATUS=$(printf '%s' "$JOB" | jq -r '.status')
-JOB_SAFE="false"
+if [ "$HTTP_CODE" -ne 200 ] && [ "$HTTP_CODE" -ne 202 ]; then
+  if [ "$HTTP_CODE" -eq 400 ] || [ "$HTTP_CODE" -eq 402 ]; then
+    rm -f "$BACKUP_KEY_FILE"
+  fi
+  cat "$RESP_FILE" >&2
+  exit 1
+fi
+JOB=$(cat "$RESP_FILE")
+
+JOB_ID=$(printf '%s' "$JOB" | jq -r '.id // empty')
+[ -n "$JOB_ID" ] || { printf 'Backup extraction response missing id\n' >&2; exit 1; }
+JOB_STATUS=$(printf '%s' "$JOB" | jq -r '.status // empty')
 POLLS=0
 while [ "$JOB_STATUS" != "completed" ] && [ "$JOB_STATUS" != "failed" ] && [ "$JOB_STATUS" != "canceled" ]; do
   POLLS=$((POLLS + 1))
@@ -176,55 +189,89 @@ while [ "$JOB_STATUS" != "completed" ] && [ "$JOB_STATUS" != "failed" ] && [ "$J
   JOB=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/extractions/${JOB_ID}?limit=1&outputMode=compact" \
     -H "x-api-key: $XQUIK_API_KEY")
   JOB_STATUS=$(printf '%s' "$JOB" | jq -r '.job.status // .status')
-  JOB_SAFE=$(printf '%s' "$JOB" | jq -r '.safeToRetry // false')
 done
-if [ "$JOB_STATUS" = "completed" ] || { [ "$JOB_STATUS" = "failed" ] && [ "$JOB_SAFE" = "true" ]; }; then
-  rm -f "$BACKUP_KEY_FILE"
-fi
+rm -f "$BACKUP_KEY_FILE"
 if [ "$JOB_STATUS" != "completed" ]; then
   printf 'Backup extraction %s ended with status %s\n' "$JOB_ID" "$JOB_STATUS" >&2
   exit 1
 fi
+
+BACKUP_TMP="backup-${JOB_ID}.csv.tmp"
 curl -sS --fail-with-body "${BASE_URL}/api/v1/extractions/${JOB_ID}/export?format=csv" \
-  -H "x-api-key: $XQUIK_API_KEY" -o "backup-${JOB_ID}.csv"
+  -H "x-api-key: $XQUIK_API_KEY" -o "$BACKUP_TMP"
+mv -f "$BACKUP_TMP" "backup-${JOB_ID}.csv"
 
-DEL_KEY_FILE="${XQUIK_DELETE_KEY_FILE:-delete-tweet-${TWEET_ID}.key}"
-if [ -s "$DEL_KEY_FILE" ]; then
-  DEL_KEY=$(tr -d '\r\n' < "$DEL_KEY_FILE")
-else
-  umask 077
-  DEL_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  printf '%s\n' "$DEL_KEY" > "$DEL_KEY_FILE"
-fi
+run_delete_write() {
+  local path="$1"
+  local key_file="$2"
+  local body="${3:-}"
+  local key http_code action polls status safe_to_retry status_url poll_ms
 
-ACTION=$(curl -sS --fail-with-body -X DELETE "${BASE_URL}/api/v1/x/tweets/${TWEET_ID}" \
-  -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Idempotency-Key: $DEL_KEY" \
-  -H "Prefer: wait=30" \
-  -H "Content-Type: application/json" \
-  -d "{\"account\":\"${ACCOUNT}\"}")
-
-POLLS=0
-while [ "$(printf '%s' "$ACTION" | jq -r '.terminal')" != "true" ]; do
-  POLLS=$((POLLS + 1))
-  if [ "$POLLS" -gt 30 ]; then
-    printf 'Delete action timed out\n' >&2
-    exit 1
+  if [ -s "$key_file" ]; then
+    key=$(tr -d '\r\n' < "$key_file")
+  else
+    key=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    (umask 077 && printf '%s\n' "$key" > "$key_file")
   fi
-  STATUS_URL=$(printf '%s' "$ACTION" | jq -r '.statusUrl')
-  POLL_MS=$(printf '%s' "$ACTION" | jq -r '.pollAfterMs // 2000')
-  python3 -c "import time; time.sleep(max(0.2, int('${POLL_MS}') / 1000.0))"
-  ACTION=$(curl -sS --fail-with-body "${BASE_URL}${STATUS_URL}" \
-    -H "x-api-key: $XQUIK_API_KEY")
-done
 
-STATUS=$(printf '%s' "$ACTION" | jq -r '.status')
-SAFE_TO_RETRY=$(printf '%s' "$ACTION" | jq -r '.safeToRetry')
-if [ "$STATUS" = "success" ] || [ "$SAFE_TO_RETRY" = "true" ]; then
-  rm -f "$DEL_KEY_FILE"
-fi
-printf '%s\n' "$ACTION" | jq -c '{writeActionId: .id, status, terminal, charged: .billing.chargedCredits}'
-[ "$STATUS" = "success" ]
+  if [ -n "$body" ]; then
+    http_code=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X DELETE "${BASE_URL}${path}" \
+      -H "x-api-key: $XQUIK_API_KEY" \
+      -H "Idempotency-Key: $key" \
+      -H "Prefer: wait=30" \
+      -H "Content-Type: application/json" \
+      -d "$body")
+  else
+    http_code=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X DELETE "${BASE_URL}${path}" \
+      -H "x-api-key: $XQUIK_API_KEY" \
+      -H "Idempotency-Key: $key" \
+      -H "Prefer: wait=30")
+  fi
+
+  safe_to_retry=$(jq -r 'if .safeToRetry == true then "true" else "false" end' "$RESP_FILE" 2>/dev/null || echo "false")
+  if [ "$http_code" -ne 200 ] && [ "$http_code" -ne 202 ]; then
+    if [ "$http_code" -eq 402 ] || [ "$safe_to_retry" = "true" ]; then
+      rm -f "$key_file"
+    fi
+    cat "$RESP_FILE" >&2
+    return 1
+  fi
+  action=$(cat "$RESP_FILE")
+
+  polls=0
+  while [ "$(printf '%s' "$action" | jq -r '.terminal // false')" != "true" ]; do
+    polls=$((polls + 1))
+    if [ "$polls" -gt 30 ]; then
+      printf 'Delete action timed out\n' >&2
+      return 1
+    fi
+    status_url=$(printf '%s' "$action" | jq -r '.statusUrl // empty')
+    [ -n "$status_url" ] || { printf 'Pending delete action missing statusUrl\n' >&2; return 1; }
+    poll_ms=$(printf '%s' "$action" | jq -r '.pollAfterMs // 2000')
+    python3 -c "import time; time.sleep(max(0.2, int('${poll_ms}') / 1000.0))"
+    action=$(curl -sS --fail-with-body "${BASE_URL}${status_url}" \
+      -H "x-api-key: $XQUIK_API_KEY")
+  done
+
+  status=$(printf '%s' "$action" | jq -r '.status // empty')
+  safe_to_retry=$(printf '%s' "$action" | jq -r 'if .safeToRetry == true then "true" else "false" end')
+  if [ "$status" = "success" ] || [ "$safe_to_retry" = "true" ]; then
+    rm -f "$key_file"
+  fi
+  printf '%s\n' "$action" | jq -c '{writeActionId: .id, status, terminal, charged: .billing.chargedCredits}'
+  [ "$status" = "success" ]
+}
+
+run_delete_write "/api/v1/x/tweets/${TWEET_ID}" \
+  "${XQUIK_DELETE_KEY_FILE:-delete-tweet-${TWEET_ID}.key}" \
+  "{\"account\":\"${ACCOUNT}\"}"
+
+run_delete_write "/api/v1/x/tweets/${TWEET_ID}/like" \
+  "${XQUIK_UNLIKE_KEY_FILE:-unlike-tweet-${TWEET_ID}.key}" \
+  "{\"account\":\"${ACCOUNT}\"}"
+
+run_delete_write "/api/v1/x/dm/${DM_USER_ID}/messages/${DM_MESSAGE_ID}?account=${ACCOUNT}" \
+  "${XQUIK_DELETE_DM_KEY_FILE:-delete-dm-${DM_MESSAGE_ID}.key}"
 ```
 
 ```ts TypeScript
@@ -282,8 +329,19 @@ for (const tweet of searchBody.tweets ?? []) {
     },
     body: JSON.stringify({ account }),
   });
-  let action = await delRes.json();
-  if (!delRes.ok) throw new Error(`${delRes.status} ${action.error}: ${action.message}`);
+  const delRaw = await delRes.text();
+  let action: Record<string, any> = {};
+  try {
+    action = JSON.parse(delRaw) as Record<string, any>;
+  } catch {
+    action = {};
+  }
+  if (!delRes.ok && delRes.status !== 202) {
+    if (delRes.status === 402 || action.safeToRetry === true) {
+      await rm(keyFile, { force: true });
+    }
+    throw new Error(`${delRes.status} ${action.error ?? "error"}: ${action.message ?? delRaw}`);
+  }
 
   for (let polls = 0; !action.terminal; polls += 1) {
     if (polls >= 30) throw new Error(`Cleanup write ${action.id} timed out.`);
@@ -369,8 +427,14 @@ for tweet in tweets:
         json={"account": account},
         timeout=60,
     )
-    res.raise_for_status()
-    action = res.json()
+    try:
+        action = res.json()
+    except ValueError:
+        action = {}
+    if not res.ok and res.status_code != 202:
+        if res.status_code == 402 or action.get("safeToRetry") is True:
+            key_path.unlink(missing_ok=True)
+        res.raise_for_status()
     for _ in range(30):
         if action.get("terminal") is True:
             break

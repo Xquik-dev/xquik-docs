@@ -130,9 +130,13 @@ Exit non-zero on `failed`, `expired`, or timeout, then verify live values with `
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 ACCOUNT="${XQUIK_ACCOUNT:-myxhandle}"
+AVATAR_FILE="${XQUIK_AVATAR_FILE:-avatar-400x400.png}"
+RESP_FILE=$(mktemp)
+trap 'rm -f "$RESP_FILE"' EXIT
 
 BALANCE=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/credits" \
   -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
@@ -142,43 +146,39 @@ if int(sys.argv[1]) < 40:
     raise SystemExit(f"Need at least 40 credits including sign-in reserve, found {sys.argv[1]}")
 PY
 
-run_profile_write() {
+settle_profile_write() {
   local path="$1"
   local key_file="$2"
-  local payload="$3"
-  local key action polls status safe_to_retry status_url poll_ms
+  local http_code="$3"
+  local action polls status safe_to_retry status_url poll_ms
 
-  if [ -s "$key_file" ]; then
-    key=$(tr -d '\r\n' < "$key_file")
-  else
-    umask 077
-    key=$(python3 -c 'import uuid; print(uuid.uuid4())')
-    printf '%s\n' "$key" > "$key_file"
+  safe_to_retry=$(jq -r 'if .safeToRetry == true then "true" else "false" end' "$RESP_FILE" 2>/dev/null || echo "false")
+  if [ "$http_code" -ne 200 ] && [ "$http_code" -ne 202 ]; then
+    if [ "$http_code" -eq 402 ] || [ "$safe_to_retry" = "true" ]; then
+      rm -f "$key_file"
+    fi
+    cat "$RESP_FILE" >&2
+    return 1
   fi
-
-  action=$(curl -sS --fail-with-body -X PATCH "${BASE_URL}${path}" \
-    -H "x-api-key: $XQUIK_API_KEY" \
-    -H "Idempotency-Key: $key" \
-    -H "Prefer: wait=30" \
-    -H "Content-Type: application/json" \
-    -d "$payload")
+  action=$(cat "$RESP_FILE")
 
   polls=0
-  while [ "$(printf '%s' "$action" | jq -r '.terminal')" != "true" ]; do
+  while [ "$(printf '%s' "$action" | jq -r '.terminal // false')" != "true" ]; do
     polls=$((polls + 1))
     if [ "$polls" -gt 30 ]; then
       printf 'Profile write %s timed out before terminal status\n' "$path" >&2
       return 1
     fi
-    status_url=$(printf '%s' "$action" | jq -r '.statusUrl')
+    status_url=$(printf '%s' "$action" | jq -r '.statusUrl // empty')
+    [ -n "$status_url" ] || { printf 'Pending profile write missing statusUrl\n' >&2; return 1; }
     poll_ms=$(printf '%s' "$action" | jq -r '.pollAfterMs // 2000')
     python3 -c "import time; time.sleep(max(0.2, int('${poll_ms}') / 1000.0))"
     action=$(curl -sS --fail-with-body "${BASE_URL}${status_url}" \
       -H "x-api-key: $XQUIK_API_KEY")
   done
 
-  status=$(printf '%s' "$action" | jq -r '.status')
-  safe_to_retry=$(printf '%s' "$action" | jq -r '.safeToRetry')
+  status=$(printf '%s' "$action" | jq -r '.status // empty')
+  safe_to_retry=$(printf '%s' "$action" | jq -r 'if .safeToRetry == true then "true" else "false" end')
   if [ "$status" = "success" ] || [ "$safe_to_retry" = "true" ]; then
     rm -f "$key_file"
   fi
@@ -186,11 +186,49 @@ run_profile_write() {
   [ "$status" = "success" ]
 }
 
-run_profile_write "/api/v1/x/profile" "profile-text-${ACCOUNT}.key" \
+load_or_create_key() {
+  local key_file="$1" key
+  if [ -s "$key_file" ]; then
+    tr -d '\r\n' < "$key_file"
+  else
+    key=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    (umask 077 && printf '%s\n' "$key" > "$key_file")
+    printf '%s' "$key"
+  fi
+}
+
+run_profile_json_write() {
+  local path="$1" key_file="$2" payload="$3" key http_code
+  key=$(load_or_create_key "$key_file")
+  http_code=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X PATCH "${BASE_URL}${path}" \
+    -H "x-api-key: $XQUIK_API_KEY" \
+    -H "Idempotency-Key: $key" \
+    -H "Prefer: wait=30" \
+    -H "Content-Type: application/json" \
+    -d "$payload")
+  settle_profile_write "$path" "$key_file" "$http_code"
+}
+
+run_profile_file_write() {
+  local path="$1" key_file="$2" image_file="$3" key http_code
+  [ -r "$image_file" ] || { printf 'Image file not readable: %s\n' "$image_file" >&2; return 1; }
+  key=$(load_or_create_key "$key_file")
+  http_code=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X PATCH "${BASE_URL}${path}" \
+    -H "x-api-key: $XQUIK_API_KEY" \
+    -H "Idempotency-Key: $key" \
+    -H "Prefer: wait=30" \
+    -F "account=${ACCOUNT}" \
+    -F "file=@${image_file}")
+  settle_profile_write "$path" "$key_file" "$http_code"
+}
+
+run_profile_json_write "/api/v1/x/profile" "profile-text-${ACCOUNT}.key" \
   "{\"account\":\"${ACCOUNT}\",\"name\":\"Acme Cloud\",\"description\":\"Fast developer tools. v4 is live.\",\"location\":\"San Francisco\",\"url\":\"https://example.com/v4\"}"
 
-run_profile_write "/api/v1/x/profile/banner" "profile-banner-${ACCOUNT}.key" \
+run_profile_json_write "/api/v1/x/profile/banner" "profile-banner-${ACCOUNT}.key" \
   "{\"account\":\"${ACCOUNT}\",\"url\":\"https://cdn.example.com/banners/launch-1500x500.png\"}"
+
+run_profile_file_write "/api/v1/x/profile/avatar" "profile-avatar-${ACCOUNT}.key" "$AVATAR_FILE"
 
 curl -sS --fail-with-body "${BASE_URL}/api/v1/x/users/${ACCOUNT}" \
   -H "x-api-key: $XQUIK_API_KEY" \
@@ -233,8 +271,19 @@ async function runProfileWrite(path: string, keyFile: string, body: Record<strin
     },
     body: JSON.stringify(body),
   });
-  let action = await res.json();
-  if (!res.ok) throw new Error(`${res.status} ${action.error}: ${action.message}`);
+  const raw = await res.text();
+  let action: Record<string, any> = {};
+  try {
+    action = JSON.parse(raw) as Record<string, any>;
+  } catch {
+    action = {};
+  }
+  if (!res.ok && res.status !== 202) {
+    if (res.status === 402 || action.safeToRetry === true) {
+      await rm(keyFile, { force: true });
+    }
+    throw new Error(`${res.status} ${action.error ?? "error"}: ${action.message ?? raw}`);
+  }
 
   for (let polls = 0; !action.terminal; polls += 1) {
     if (polls >= 30) throw new Error(`Write ${action.id} timed out before terminal status.`);
@@ -294,23 +343,25 @@ if int(credits_res.json().get("balance", "0")) < 40:
     raise SystemExit("Need at least 40 credits including sign-in reserve.")
 
 
-def run_profile_write(path: str, key_file: Path, payload: dict[str, object]) -> dict:
+def load_or_create_key(key_file: Path) -> str:
     if key_file.exists() and key_file.read_text(encoding="utf-8").strip():
-        idempotency_key = key_file.read_text(encoding="utf-8").strip()
-    else:
-        idempotency_key = str(uuid.uuid4())
-        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(f"{idempotency_key}\n")
+        return key_file.read_text(encoding="utf-8").strip()
+    idempotency_key = str(uuid.uuid4())
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{idempotency_key}\n")
+    return idempotency_key
 
-    res = requests.patch(
-        f"{base_url}{path}",
-        headers={**headers, "Idempotency-Key": idempotency_key, "Prefer": "wait=30"},
-        json=payload,
-        timeout=60,
-    )
-    res.raise_for_status()
-    action = res.json()
+
+def settle_profile_write(res: requests.Response, key_file: Path) -> dict:
+    try:
+        action = res.json()
+    except ValueError:
+        action = {}
+    if not res.ok and res.status_code != 202:
+        if res.status_code == 402 or action.get("safeToRetry") is True:
+            key_file.unlink(missing_ok=True)
+        res.raise_for_status()
 
     for _ in range(30):
         if action.get("terminal") is True:
@@ -329,6 +380,30 @@ def run_profile_write(path: str, key_file: Path, payload: dict[str, object]) -> 
     return action
 
 
+def run_profile_write(path: str, key_file: Path, payload: dict[str, object]) -> dict:
+    idempotency_key = load_or_create_key(key_file)
+    res = requests.patch(
+        f"{base_url}{path}",
+        headers={**headers, "Idempotency-Key": idempotency_key, "Prefer": "wait=30"},
+        json=payload,
+        timeout=60,
+    )
+    return settle_profile_write(res, key_file)
+
+
+def run_profile_file_upload(path: str, key_file: Path, image_path: Path) -> dict:
+    idempotency_key = load_or_create_key(key_file)
+    with image_path.open("rb") as image_file:
+        res = requests.patch(
+            f"{base_url}{path}",
+            headers={**headers, "Idempotency-Key": idempotency_key, "Prefer": "wait=30"},
+            files={"file": (image_path.name, image_file, "image/png")},
+            data={"account": account},
+            timeout=60,
+        )
+    return settle_profile_write(res, key_file)
+
+
 receipt = run_profile_write(
     "/api/v1/x/profile",
     Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", f"profile-text-{account}.key")),
@@ -339,6 +414,13 @@ receipt = run_profile_write(
     },
 )
 
+banner_path = Path(os.environ.get("XQUIK_BANNER_FILE", "banner-1500x500.png"))
+banner_receipt = run_profile_file_upload(
+    "/api/v1/x/profile/banner",
+    Path(os.environ.get("XQUIK_BANNER_KEY_FILE", f"profile-banner-{account}.key")),
+    banner_path,
+)
+
 live = requests.get(f"{base_url}/api/v1/x/users/{account}", headers=headers, timeout=30)
 live.raise_for_status()
 user = live.json()
@@ -346,6 +428,7 @@ print(
     json.dumps(
         {
             "writeActionId": receipt["id"],
+            "bannerWriteActionId": banner_receipt["id"],
             "status": receipt["status"],
             "bannerUrl": user.get("profileBannerUrl"),
             "avatarOriginal": user.get("profilePictureOriginal"),

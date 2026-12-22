@@ -106,10 +106,13 @@ Read replies on `GET /api/v1/x/tweets/{id}/replies` immediately after publishing
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 ACCOUNT="${XQUIK_ACCOUNT:-your_connected_handle}"
 KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-publish-post-${ACCOUNT}.key}"
+RESP_FILE=$(mktemp)
+trap 'rm -f "$RESP_FILE"' EXIT
 
 BALANCE=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/credits" \
   -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
@@ -122,34 +125,44 @@ PY
 if [ -s "$KEY_FILE" ]; then
   IDEMPOTENCY_KEY=$(tr -d '\r\n' < "$KEY_FILE")
 else
-  umask 077
   IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+  (umask 077 && printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE")
 fi
 
-ACTION=$(curl -sS --fail-with-body -X POST "${BASE_URL}/api/v1/x/tweets" \
+HTTP_CODE=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X POST "${BASE_URL}/api/v1/x/tweets" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Prefer: wait=30" \
   -H "Content-Type: application/json" \
   -d "{\"account\":\"${ACCOUNT}\",\"text\":\"Launch note from Xquik.\",\"media\":[\"https://cdn.example.com/chart.png\"]}")
 
+SAFE_TO_RETRY=$(jq -r 'if .safeToRetry == true then "true" else "false" end' "$RESP_FILE" 2>/dev/null || echo "false")
+if [ "$HTTP_CODE" -ne 200 ] && [ "$HTTP_CODE" -ne 202 ]; then
+  if [ "$HTTP_CODE" -eq 402 ] || [ "$SAFE_TO_RETRY" = "true" ]; then
+    rm -f "$KEY_FILE"
+  fi
+  cat "$RESP_FILE" >&2
+  exit 1
+fi
+ACTION=$(cat "$RESP_FILE")
+
 POLLS=0
-while [ "$(printf '%s' "$ACTION" | jq -r '.terminal')" != "true" ]; do
+while [ "$(printf '%s' "$ACTION" | jq -r '.terminal // false')" != "true" ]; do
   POLLS=$((POLLS + 1))
   if [ "$POLLS" -gt 30 ]; then
     printf 'Publish action timed out before terminal status\n' >&2
     exit 1
   fi
-  STATUS_URL=$(printf '%s' "$ACTION" | jq -r '.statusUrl')
+  STATUS_URL=$(printf '%s' "$ACTION" | jq -r '.statusUrl // empty')
+  [ -n "$STATUS_URL" ] || { printf 'Pending publish action missing statusUrl\n' >&2; exit 1; }
   POLL_MS=$(printf '%s' "$ACTION" | jq -r '.pollAfterMs // 2000')
   python3 -c "import time; time.sleep(max(0.2, int('${POLL_MS}') / 1000.0))"
   ACTION=$(curl -sS --fail-with-body "${BASE_URL}${STATUS_URL}" \
     -H "x-api-key: $XQUIK_API_KEY")
 done
 
-STATUS=$(printf '%s' "$ACTION" | jq -r '.status')
-SAFE_TO_RETRY=$(printf '%s' "$ACTION" | jq -r '.safeToRetry')
+STATUS=$(printf '%s' "$ACTION" | jq -r '.status // empty')
+SAFE_TO_RETRY=$(printf '%s' "$ACTION" | jq -r 'if .safeToRetry == true then "true" else "false" end')
 if [ "$STATUS" = "success" ] || [ "$SAFE_TO_RETRY" = "true" ]; then
   rm -f "$KEY_FILE"
 fi
@@ -207,8 +220,19 @@ const createRes = await fetch(`${baseUrl}/api/v1/x/tweets`, {
     media: ["https://cdn.example.com/chart.png"],
   }),
 });
-let action = await createRes.json();
-if (!createRes.ok) throw new Error(`${createRes.status} ${action.error}: ${action.message}`);
+const createRaw = await createRes.text();
+let action: Record<string, any> = {};
+try {
+  action = JSON.parse(createRaw) as Record<string, any>;
+} catch {
+  action = {};
+}
+if (!createRes.ok && createRes.status !== 202) {
+  if (createRes.status === 402 || action.safeToRetry === true) {
+    await rm(keyFile, { force: true });
+  }
+  throw new Error(`${createRes.status} ${action.error ?? "error"}: ${action.message ?? createRaw}`);
+}
 
 for (let polls = 0; !action.terminal; polls += 1) {
   if (polls >= 30) throw new Error(`Publish write ${action.id} timed out.`);
@@ -276,8 +300,14 @@ create_res = requests.post(
     },
     timeout=60,
 )
-create_res.raise_for_status()
-action = create_res.json()
+try:
+    action = create_res.json()
+except ValueError:
+    action = {}
+if not create_res.ok and create_res.status_code != 202:
+    if create_res.status_code == 402 or action.get("safeToRetry") is True:
+        key_path.unlink(missing_ok=True)
+    create_res.raise_for_status()
 
 for _ in range(30):
     if action.get("terminal") is True:

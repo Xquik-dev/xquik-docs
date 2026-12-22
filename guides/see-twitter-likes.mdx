@@ -44,7 +44,7 @@ No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
 
 <Note>
 
-**Account-scoped prerequisite.** X shows liked tweets only to the owning account, so this account-scoped route returns `424 account_required` without a connected X account. Guest wallet keys return `403 forbidden`.
+**Account-scoped prerequisite.** X shows liked tweets only to the owning account, so this account-scoped route returns `424 account_required` without a connected X account. Guest wallet keys return `403 insufficient_scope`.
 
 </Note>
 
@@ -142,6 +142,7 @@ Read the full [Get user likes](/api-reference/x/user-likes) reference for all qu
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 
@@ -343,35 +344,45 @@ Use `POST /api/v1/extractions` with `toolType` set to `user_likes` for downloada
 Persist a mode `0600` UUID v4 `Idempotency-Key` file before calling `POST /api/v1/extractions`.
 Reuse that saved key if the create request times out.
 Poll `GET /api/v1/extractions/{id}` until `job.status` reaches `completed`, `failed`, or `canceled`.
-Delete the key file only on confirmed `completed` or on `failed` when `safeToRetry` is `true`.
+Delete the key file on any final status (`completed`, `failed`, or `canceled`) so a rerun starts a fresh job.
 Exit non-zero on `failed`, `canceled`, or timeout without calling `/export`.
 
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 TARGET_USERNAME="${XQUIK_TARGET_USERNAME:-your_connected_handle}"
 KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-user-likes-${TARGET_USERNAME}.key}"
+RESP_FILE=$(mktemp)
+trap 'rm -f "$RESP_FILE"' EXIT
 
 if [ -s "$KEY_FILE" ]; then
   IDEMPOTENCY_KEY=$(tr -d '\r\n' < "$KEY_FILE")
 else
-  umask 077
   IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+  (umask 077 && printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE")
 fi
 
-JOB=$(curl -sS --fail-with-body -X POST "${BASE_URL}/api/v1/extractions" \
+HTTP_CODE=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X POST "${BASE_URL}/api/v1/extractions" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Content-Type: application/json" \
   -d "{\"toolType\":\"user_likes\",\"targetUsername\":\"${TARGET_USERNAME}\",\"resultsLimit\":1000}")
+if [ "$HTTP_CODE" -ne 200 ] && [ "$HTTP_CODE" -ne 202 ]; then
+  if [ "$HTTP_CODE" -eq 400 ] || [ "$HTTP_CODE" -eq 402 ]; then
+    rm -f "$KEY_FILE"
+  fi
+  cat "$RESP_FILE" >&2
+  exit 1
+fi
+JOB=$(cat "$RESP_FILE")
 
-JOB_ID=$(printf '%s' "$JOB" | jq -r '.id')
-STATUS=$(printf '%s' "$JOB" | jq -r '.status')
+JOB_ID=$(printf '%s' "$JOB" | jq -r '.id // empty')
+[ -n "$JOB_ID" ] || { printf 'Extraction response missing id\n' >&2; exit 1; }
+STATUS=$(printf '%s' "$JOB" | jq -r '.status // empty')
 POLLS=0
-SAFE_TO_RETRY="false"
 
 while [ "$STATUS" != "completed" ] && [ "$STATUS" != "failed" ] && [ "$STATUS" != "canceled" ]; do
   POLLS=$((POLLS + 1))
@@ -384,12 +395,9 @@ while [ "$STATUS" != "completed" ] && [ "$STATUS" != "failed" ] && [ "$STATUS" !
   JOB=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/extractions/${JOB_ID}?limit=1&outputMode=compact" \
     -H "x-api-key: $XQUIK_API_KEY")
   STATUS=$(printf '%s' "$JOB" | jq -r '.job.status // .status')
-  SAFE_TO_RETRY=$(printf '%s' "$JOB" | jq -r '.safeToRetry // false')
 done
 
-if [ "$STATUS" = "completed" ] || { [ "$STATUS" = "failed" ] && [ "$SAFE_TO_RETRY" = "true" ]; }; then
-  rm -f "$KEY_FILE"
-fi
+rm -f "$KEY_FILE"
 if [ "$STATUS" != "completed" ]; then
   printf 'Extraction %s ended with status %s\n' "$JOB_ID" "$STATUS" >&2
   exit 1
@@ -426,11 +434,15 @@ const createRes = await fetch(`${baseUrl}/api/v1/extractions`, {
   body: JSON.stringify({ toolType: "user_likes", targetUsername, resultsLimit: 1000 }),
 });
 const created = await createRes.json();
-if (!createRes.ok) throw new Error(`${createRes.status} ${created.error}: ${created.message}`);
+if (!createRes.ok && createRes.status !== 202) {
+  if (createRes.status === 400 || createRes.status === 402) {
+    await rm(keyFile, { force: true });
+  }
+  throw new Error(`${createRes.status} ${created.error}: ${created.message}`);
+}
 
 let status: string = created.status;
 let pollAfterMs: number = created.pollAfterMs ?? 2000;
-let safeToRetry = false;
 for (let polls = 0; !["completed", "failed", "canceled"].includes(status); polls += 1) {
   if (polls >= 60) throw new Error(`Extraction ${created.id} timed out.`);
   await new Promise((resolve) => setTimeout(resolve, Math.max(200, pollAfterMs)));
@@ -442,12 +454,9 @@ for (let polls = 0; !["completed", "failed", "canceled"].includes(status); polls
   if (!pollRes.ok) throw new Error(`${pollRes.status} ${pollBody.error}: ${pollBody.message}`);
   status = pollBody.job?.status ?? pollBody.status;
   pollAfterMs = pollBody.pollAfterMs ?? 2000;
-  safeToRetry = pollBody.safeToRetry === true;
 }
 
-if (status === "completed" || (status === "failed" && safeToRetry)) {
-  await rm(keyFile, { force: true });
-}
+await rm(keyFile, { force: true });
 if (status !== "completed") {
   throw new Error(`Extraction ${created.id} ended with status ${status}.`);
 }
@@ -490,12 +499,14 @@ create_res = requests.post(
     json={"toolType": "user_likes", "targetUsername": target_username, "resultsLimit": 1000},
     timeout=30,
 )
-create_res.raise_for_status()
+if not create_res.ok and create_res.status_code != 202:
+    if create_res.status_code in (400, 402):
+        key_path.unlink(missing_ok=True)
+    create_res.raise_for_status()
 created = create_res.json()
 
 status = created["status"]
 poll_ms = created.get("pollAfterMs") or 2000
-safe_to_retry = False
 for _ in range(60):
     if status in ("completed", "failed", "canceled"):
         break
@@ -510,12 +521,10 @@ for _ in range(60):
     poll_body = poll_res.json()
     status = (poll_body.get("job") or {}).get("status") or poll_body.get("status")
     poll_ms = poll_body.get("pollAfterMs") or 2000
-    safe_to_retry = poll_body.get("safeToRetry") is True
 else:
     raise SystemExit(f"Extraction {created['id']} timed out.")
 
-if status == "completed" or (status == "failed" and safe_to_retry):
-    key_path.unlink(missing_ok=True)
+key_path.unlink(missing_ok=True)
 if status != "completed":
     raise SystemExit(f"Extraction {created['id']} ended with status {status}.")
 
@@ -598,7 +607,7 @@ Unused paid subscription credits carry over across billing cycles.
 | `400 invalid_input`          | Invalid user identifier, cursor, or filter value              | 0 credits   | Fix the named parameter before retrying                                                                  |
 | `401 unauthenticated`        | Missing, revoked, or malformed API key or OAuth token         | 0 credits   | Send a valid `x-api-key` or refresh OAuth                                                                |
 | `402 insufficient_credits`   | Credit balance cannot cover any returned row                  | 0 credits   | Subscribe or add credits in [Pricing & billing](/guides/billing)                                         |
-| `403 forbidden`              | Guest wallet key called an account-scoped route               | 0 credits   | Use a full account API key with a connected X account                                                    |
+| `403 insufficient_scope`     | Guest wallet key called an account-scoped route               | 0 credits   | Use a full account API key with a connected X account                                                    |
 | `403 api_key_budget_reached` | Key reached its monthly credit cap                            | 0 credits   | Raise `monthlyBudgetCredits` on the API keys page                                                        |
 | `404 user_not_found`         | Target username or user ID does not exist on X                | 0 credits   | Verify your connected account's `xUserId` via `GET /api/v1/x/accounts`                                   |
 | `424 account_required`       | No connected X account is linked to your Xquik account        | 0 credits   | Connect your X account at [dashboard.xquik.com/en/x-accounts](https://dashboard.xquik.com/en/x-accounts) |
