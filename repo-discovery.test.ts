@@ -1623,7 +1623,7 @@ const REQUIRED_LLMS_SNIPPETS = [
   "https://xquik.com/mcp",
   "npx skills add Xquik-dev/x-twitter-scraper",
   "[OpenAPI schema](https://xquik.com/openapi.yaml)",
-  "[Xquik web tools directory](https://xquik.com)",
+  "[Xquik web tools directory](https://xquik.com/en)",
   "[Xquik site llms.txt](https://xquik.com/llms.txt)",
   "[Xquik site llms-full.txt](https://xquik.com/llms-full.txt)",
   "[Xquik site sitemap](https://xquik.com/sitemap.xml)",
