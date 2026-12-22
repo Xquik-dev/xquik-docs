@@ -49,8 +49,8 @@ Fresh tweets processed by `POST /api/v1/x/media/download` cost 1 credit each, wh
 Xquik PAYG starts at USD 10 for 66,666 credits that never expire, with no free tier on any marketplace.
 Xquik never charges for padding, retries, bad input, empty searches, failed calls, duplicates, or non-matching filtered rows.
 Xquik spans 226 documented REST operations across 187 paths, including 1-second monitors, signed webhooks, 24 bulk extractors, AI analysis, and 25 write actions.
-For public reads, media lookups, and monitors, you need no X account.
-Posting, write actions, and account-scoped routes require a connected X account.
+Public reads, media lookups, and monitors run on Xquik's own infrastructure and need only an API key.
+Connected X accounts serve only posting and write actions.
 One key covers REST, 8 official SDKs, CLI, Terraform, hosted remote [X MCP](/mcp/overview), and 27 paid-plan Apify Actors.
 Check [Xquik benchmarks](https://xquik.com/en/benchmarks) or generate keys in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 
@@ -115,39 +115,53 @@ Xquik provides a lower-cost remote MCP server, prepaid guest wallets, and direct
 ## SSSTwitter manual saves to Xquik batch media API
 
 Replace manual SSSTwitter link pasting with `POST /api/v1/x/media/download`, bulk `user_media` extractions, and signed 1-second media webhooks.
-Check `GET /api/v1/account` at 0 credits and parse `creditInfo.balance` as a number.
-Generate one dynamic UUID v4 `Idempotency-Key` per distinct write and reuse that exact key on retries.
-Persist every returned webhook secret to a mode-`0600` file and reject blank secrets before calling `POST /api/v1/webhooks/{id}/test`.
-For public reads, media downloads, and monitors, you need no X account.
+Check `GET /api/v1/account` at 0 credits and parse `creditInfo.balance` as an exact integer or `BigInt`.
+Save one dynamic UUID v4 `Idempotency-Key` to disk before each write and reuse it across retries and reruns.
+Keep every webhook secret in a mode-`0600` file outside temp folders and reject blank secrets before `POST /api/v1/webhooks/{id}/test`.
+Create a monitor on `POST /api/v1/monitors` or `POST /api/v1/monitors/keywords` after the webhook test succeeds so live events arrive.
+Public reads, media downloads, and monitors run on Xquik's own infrastructure and need only an API key.
 
 <CodeGroup>
 
 ```bash Batch media and extraction retry (cURL)
 BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
 AUTH="x-api-key: ${XQUIK_API_KEY}"
+STATE_DIR="${XQUIK_STATE_DIR:-${HOME}/.xquik}"
+mkdir -p -m 700 "${STATE_DIR}"
 
-BALANCE="$(curl -fsS "${BASE}/account" -H "${AUTH}" | python3 -c 'import json, sys; print(int(json.load(sys.stdin)["creditInfo"]["balance"]))')"
+BALANCE="$(curl -fsS --max-time 30 "${BASE}/account" -H "${AUTH}" | python3 -c 'import json, sys; print(int(json.load(sys.stdin)["creditInfo"]["balance"]))')" || exit 1
 echo "balance=${BALANCE}"
 
-curl -fsS -X POST "${BASE}/x/media/download" \
+curl -fsS --max-time 30 -X POST "${BASE}/x/media/download" \
   -H "${AUTH}" \
   -H "Content-Type: application/json" \
-  -d '{"tweetIds":["2102882545427714266","1893456789012345999"]}'
+  -d '{"tweetIds":["2102882545427714266","1893456789012345999"]}' || exit 1
 
-IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+KEY_FILE="${STATE_DIR}/ssstwitter-user-media.key"
+if [ -s "${KEY_FILE}" ]; then
+  IDEMPOTENCY_KEY="$(tr -d '\r\n' < "${KEY_FILE}")"
+else
+  IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')" || exit 1
+  (umask 077 && printf '%s\n' "${IDEMPOTENCY_KEY}" > "${KEY_FILE}")
+fi
+
 RESP_FILE="$(mktemp)"
 trap 'rm -f "${RESP_FILE}"' EXIT
 for attempt in 1 2 3; do
-  STATUS="$(curl -sS -o "${RESP_FILE}" -w '%{http_code}' -X POST "${BASE}/extractions" \
+  STATUS="$(curl -sS --max-time 30 -o "${RESP_FILE}" -w '%{http_code}' -X POST "${BASE}/extractions" \
     -H "${AUTH}" \
     -H "Content-Type: application/json" \
     -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
-    -d '{"toolType":"user_media","targetUsername":"nasa","resultsLimit":25}')"
+    -d '{"toolType":"user_media","targetUsername":"nasa","resultsLimit":25}')" || STATUS="000"
   if [ "${STATUS}" = "200" ] || [ "${STATUS}" = "202" ]; then
-    cat "${RESP_FILE}"
-    break
+    if python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert "id" in d' "${RESP_FILE}" 2>/dev/null; then
+      cat "${RESP_FILE}"
+      rm -f "${KEY_FILE}"
+      break
+    fi
+    STATUS="000"
   fi
-  if [ "${STATUS}" -lt 500 ] || [ "${attempt}" -eq 3 ]; then
+  if [ "${attempt}" -eq 3 ] || { [ "${STATUS}" != "000" ] && [ "${STATUS}" -lt 500 ]; }; then
     echo "extraction failed with HTTP ${STATUS}" >&2
     exit 1
   fi
@@ -157,7 +171,6 @@ done
 ```python Python (batch media and signed webhook)
 import json
 import os
-import tempfile
 import urllib.request
 
 base = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
@@ -165,6 +178,8 @@ headers = {
     "x-api-key": os.environ["XQUIK_API_KEY"],
     "Content-Type": "application/json",
 }
+state_dir = os.environ.get("XQUIK_STATE_DIR") or os.path.expanduser("~/.xquik")
+os.makedirs(state_dir, mode=0o700, exist_ok=True)
 
 req_acc = urllib.request.Request(f"{base}/account", headers=headers)
 with urllib.request.urlopen(req_acc, timeout=30) as resp:
@@ -187,7 +202,7 @@ secret = (webhook.get("secret") or "").strip()
 if not secret:
     raise RuntimeError("Webhook creation returned a blank secret")
 
-secret_path = os.path.join(tempfile.gettempdir(), f"xquik-wh-{webhook['id']}.secret")
+secret_path = os.path.join(state_dir, f"xquik-wh-{webhook['id']}.secret")
 fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as handle:
     handle.write(secret + "\n")
@@ -197,22 +212,29 @@ req_test = urllib.request.Request(f"{base}/webhooks/{webhook['id']}/test", data=
 with urllib.request.urlopen(req_test, timeout=30) as resp:
     test_result = json.loads(resp.read().decode())
 
-os.remove(secret_path)
-print(balance, media["totalMedia"], test_result["success"])
+if not test_result.get("success"):
+    raise RuntimeError(f"Webhook test failed with status {test_result.get('statusCode')}")
+
+print(balance, media["totalMedia"], test_result["success"], secret_path)
 ```
 
 ```js Node.js (batch media and idempotent extraction)
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const base = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 const headers = {
   "x-api-key": process.env.XQUIK_API_KEY ?? "",
   "Content-Type": "application/json",
 };
+const stateDir = process.env.XQUIK_STATE_DIR || path.join(os.homedir(), ".xquik");
+fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
 
 const accRes = await fetch(`${base}/account`, { headers });
 if (!accRes.ok) throw new Error(`account ${accRes.status}`);
-const balance = Number((await accRes.json()).creditInfo.balance);
+const balance = BigInt((await accRes.json()).creditInfo.balance);
 
 const mediaRes = await fetch(`${base}/x/media/download`, {
   method: "POST",
@@ -222,24 +244,46 @@ const mediaRes = await fetch(`${base}/x/media/download`, {
 if (!mediaRes.ok) throw new Error(`media ${mediaRes.status}`);
 const media = await mediaRes.json();
 
-const idempotencyKey = crypto.randomUUID();
+const keyPath = path.join(stateDir, "ssstwitter-user-media.key");
+let idempotencyKey = "";
+if (fs.existsSync(keyPath)) {
+  idempotencyKey = fs.readFileSync(keyPath, "utf8").trim();
+}
+if (!idempotencyKey) {
+  idempotencyKey = crypto.randomUUID();
+  fs.writeFileSync(keyPath, `${idempotencyKey}\n`, { mode: 0o600 });
+  fs.chmodSync(keyPath, 0o600);
+}
+
 let job = null;
 for (let attempt = 1; attempt <= 3; attempt += 1) {
-  const res = await fetch(`${base}/extractions`, {
-    method: "POST",
-    headers: { ...headers, "Idempotency-Key": idempotencyKey },
-    body: JSON.stringify({ toolType: "user_media", targetUsername: "nasa", resultsLimit: 25 }),
-  });
+  let res;
+  try {
+    res = await fetch(`${base}/extractions`, {
+      method: "POST",
+      headers: { ...headers, "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify({ toolType: "user_media", targetUsername: "nasa", resultsLimit: 25 }),
+    });
+  } catch (err) {
+    if (attempt === 3) throw err;
+    continue;
+  }
   if (res.ok) {
-    job = await res.json();
-    break;
+    try {
+      job = await res.json();
+      break;
+    } catch (err) {
+      if (attempt === 3) throw err;
+      continue;
+    }
   }
   if (res.status < 500 || attempt === 3) {
     throw new Error(`extractions ${res.status}`);
   }
 }
 
-console.log(balance, media.totalMedia, job.id);
+fs.rmSync(keyPath, { force: true });
+console.log(balance.toString(), media.totalMedia, job.id);
 ```
 
 </CodeGroup>
@@ -254,16 +298,17 @@ Read [Download media API](/api-reference/x/download-media), [User media API](/ap
 
 Map manual SSSTwitter downloads onto Xquik REST endpoints, bulk extractions, and real-time media monitors.
 
-| Media workflow               | SSSTwitter (`ssstwitter.com`)                       | Xquik endpoint                            | Key workflow improvement                                   |
-| ---------------------------- | --------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------------- |
-| Single tweet video or GIF    | Copy link, paste in browser form, click Download    | `POST /api/v1/x/media/download`           | Programmatic gallery URL at 1 credit fresh, 0 cached       |
-| Batch media from many tweets | Manual one-by-one pasting with mandatory wait delay | `POST /api/v1/x/media/download`           | Pass `tweetIds` array in 1 API request with zero clicks    |
-| Full profile media gallery   | Not supported                                       | `GET /api/v1/x/users/{id}/media`          | Paginate every public photo, video, and GIF by account     |
-| Bulk media metadata export   | Not supported                                       | `POST /api/v1/extractions` (`user_media`) | Export CSV, JSON, XLSX, Markdown, PDF, or TXT datasets     |
-| Live stream and broadcast    | Manual broadcast link download in browser           | `GET /api/v1/x/broadcasts/{id}`           | Structured broadcast state, host, times, and watch count   |
-| Tweet text and engagement    | Not returned                                        | `GET /api/v1/x/tweets/{id}`               | Full 67-field tweet payload alongside media attachments    |
-| Alert on new media posts     | Not supported                                       | `POST /api/v1/monitors/keywords`          | 1-second `tweet.media` and `broadcast.started` webhooks    |
-| Audio-only extraction        | Manual `/download-twitter-mp3` web page             | Xquik web tool plus REST MP4 pipelines    | Combine `POST /api/v1/x/media/download` with your pipeline |
+| Media workflow               | SSSTwitter (`ssstwitter.com`)                       | Xquik endpoint                            | Key workflow improvement                                     |
+| ---------------------------- | --------------------------------------------------- | ----------------------------------------- | ------------------------------------------------------------ |
+| Single tweet video or GIF    | Copy link, paste in browser form, click Download    | `POST /api/v1/x/media/download`           | Programmatic gallery URL at 1 credit fresh, 0 cached         |
+| Batch media from many tweets | Manual one-by-one pasting with mandatory wait delay | `POST /api/v1/x/media/download`           | Pass `tweetIds` array in 1 API request with zero clicks      |
+| Full profile media gallery   | Not supported                                       | `GET /api/v1/x/users/{id}/media`          | Paginate every public photo, video, and GIF by account       |
+| Bulk media metadata export   | Not supported                                       | `POST /api/v1/extractions` (`user_media`) | Export CSV, JSON, XLSX, Markdown, PDF, or TXT datasets       |
+| Live stream and broadcast    | Manual broadcast link download in browser           | `GET /api/v1/x/broadcasts/{id}`           | Structured broadcast state, host, times, and watch count     |
+| Tweet text and engagement    | Not returned                                        | `GET /api/v1/x/tweets/{id}`               | Full 67-field tweet payload alongside media attachments      |
+| Alert on keyword media posts | Not supported                                       | `POST /api/v1/monitors/keywords`          | 1-second `tweet.media` webhooks for matching search queries  |
+| Alert on live broadcasts     | Not supported                                       | `POST /api/v1/monitors`                   | 1-second `broadcast.started` webhooks for monitored accounts |
+| Audio-only extraction        | Manual `/download-twitter-mp3` web page             | Xquik web tool plus REST MP4 pipelines    | Combine `POST /api/v1/x/media/download` with your pipeline   |
 
 </section>
 
@@ -364,8 +409,8 @@ For exportable manifests in CSV, JSON, XLSX, Markdown, PDF, or TXT, start a `use
 
 ### Do I need a connected X account to download public tweet media with Xquik?
 
-No. For public tweet media downloads, profile media inventories, broadcast lookups, and 1-second media monitors, you need no X account.
-Only posting, write actions, and account-scoped routes require a connected X account.
+No. Public tweet media downloads, profile media inventories, broadcast lookups, and 1-second media monitors run on Xquik's own infrastructure and need only an API key.
+Connected X accounts serve only posting and write actions.
 
 </section>
 
@@ -385,7 +430,7 @@ Create a key in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) to tes
   </Card>
   <Card title="Generate an API key" icon="key-round" href="https://dashboard.xquik.com/en/api-keys">
 
-    Generate one `x-api-key` for public X media reads where you need no X account.
+    Generate one `x-api-key` for public X media reads on Xquik's own infrastructure.
 
   </Card>
   <Card title="Download media API" icon="download" href="/api-reference/x/download-media">

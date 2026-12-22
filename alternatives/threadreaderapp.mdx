@@ -52,8 +52,8 @@ Full X Articles cost 5 credits (USD 0.00075 PAYG) via REST or direct MPP 402.
 Xquik PAYG starts at USD 10 for 66,666 credits that never expire, with no free tier on any marketplace.
 Xquik never charges for padding, retries, bad input, empty searches, failed calls, duplicates, or non-matching filtered rows.
 Xquik spans 226 documented REST operations across 187 paths, including 1-second monitors, signed webhooks, 24 bulk extractors, AI analysis, and 25 write actions.
-For public thread reads, X Articles, and monitors, you need no X account.
-Posting, write actions, and account-scoped routes require a connected X account.
+Public thread reads, X Articles, and monitors run on Xquik's own infrastructure and need only an API key.
+Connected X accounts serve only posting and write actions.
 One key covers REST, 8 official SDKs, CLI, Terraform, hosted remote [X MCP](/mcp/overview), and 27 paid-plan Apify Actors.
 Review [Xquik benchmarks](https://xquik.com/en/benchmarks) or generate keys in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 
@@ -119,48 +119,79 @@ Xquik gives developers and AI agents direct thread reads, X Articles, guest wall
 ## ThreadReaderApp to Xquik programmatic thread pipeline
 
 Replace manual `@threadreaderapp unroll` mentions with `GET /api/v1/x/tweets/{id}/thread`, `GET /api/v1/x/articles/{tweetId}`, exportable `thread_extractor` jobs, and 1-second author monitors.
-Check `GET /api/v1/account` at 0 credits and parse `creditInfo.balance` as a number.
-Generate one dynamic UUID v4 `Idempotency-Key` per distinct write and reuse that exact key on retries.
-Persist every webhook secret to a mode-`0600` file and reject blank secrets before calling `POST /api/v1/webhooks/{id}/test`.
-For public thread reads, X Articles, and monitors, you need no X account.
+Check `GET /api/v1/account` at 0 credits and parse `creditInfo.balance` as an exact integer or `BigInt`.
+Save one dynamic UUID v4 `Idempotency-Key` to disk before each extraction and reuse it across retries and reruns.
+Poll `GET /api/v1/extractions/{id}?wait=10` until `status` is `completed`, and stop on `failed` or `canceled` before exporting.
+Keep every webhook secret in a mode-`0600` file outside temp folders and start a monitor only after `POST /api/v1/webhooks/{id}/test` succeeds.
+Public thread reads, X Articles, and monitors run on Xquik's own infrastructure and need only an API key.
 
 <CodeGroup>
 
 ```bash Thread, Article, and Markdown export (cURL)
 BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
 AUTH="x-api-key: ${XQUIK_API_KEY}"
+STATE_DIR="${XQUIK_STATE_DIR:-${HOME}/.xquik}"
+mkdir -p -m 700 "${STATE_DIR}"
 
-BALANCE="$(curl -fsS "${BASE}/account" -H "${AUTH}" | python3 -c 'import json, sys; print(int(json.load(sys.stdin)["creditInfo"]["balance"]))')"
+BALANCE="$(curl -fsS --max-time 30 "${BASE}/account" -H "${AUTH}" | python3 -c 'import json, sys; print(int(json.load(sys.stdin)["creditInfo"]["balance"]))')" || exit 1
 echo "balance=${BALANCE}"
 
-curl -fsS "${BASE}/x/tweets/2102882545427714266/thread" -H "${AUTH}"
-curl -fsS "${BASE}/x/articles/2102882545427714266" -H "${AUTH}"
+curl -fsS --max-time 30 "${BASE}/x/tweets/2102882545427714266/thread" -H "${AUTH}" || exit 1
+curl -fsS --max-time 30 "${BASE}/x/articles/2102882545427714266" -H "${AUTH}" || exit 1
 
-IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+KEY_FILE="${STATE_DIR}/threadreaderapp-thread-extraction.key"
+if [ -s "${KEY_FILE}" ]; then
+  IDEMPOTENCY_KEY="$(tr -d '\r\n' < "${KEY_FILE}")"
+else
+  IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')" || exit 1
+  (umask 077 && printf '%s\n' "${IDEMPOTENCY_KEY}" > "${KEY_FILE}")
+fi
+
 RESP_FILE="$(mktemp)"
 trap 'rm -f "${RESP_FILE}"' EXIT
 for attempt in 1 2 3; do
-  STATUS="$(curl -sS -o "${RESP_FILE}" -w '%{http_code}' -X POST "${BASE}/extractions" \
+  STATUS="$(curl -sS --max-time 30 -o "${RESP_FILE}" -w '%{http_code}' -X POST "${BASE}/extractions" \
     -H "${AUTH}" \
     -H "Content-Type: application/json" \
     -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
-    -d '{"toolType":"thread_extractor","targetTweetId":"2102882545427714266"}')"
+    -d '{"toolType":"thread_extractor","targetTweetId":"2102882545427714266"}')" || STATUS="000"
   if [ "${STATUS}" = "200" ] || [ "${STATUS}" = "202" ]; then
-    JOB_ID="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "${RESP_FILE}")"
-    curl -fsS "${BASE}/extractions/${JOB_ID}/export?format=md-document" -H "${AUTH}"
-    break
+    if python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert "id" in d' "${RESP_FILE}" 2>/dev/null; then
+      break
+    fi
+    STATUS="000"
   fi
-  if [ "${STATUS}" -lt 500 ] || [ "${attempt}" -eq 3 ]; then
+  if [ "${attempt}" -eq 3 ] || { [ "${STATUS}" != "000" ] && [ "${STATUS}" -lt 500 ]; }; then
     echo "thread extraction failed with HTTP ${STATUS}" >&2
     exit 1
   fi
 done
+
+JOB_INFO="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print("\t".join([str(d["id"]), str(d.get("status", "pending")), str(d.get("pollAfterMs", 0) or 0), str(d.get("waitUrl") or "")]))' "${RESP_FILE}")" || exit 1
+IFS=$'\t' read -r JOB_ID JOB_STATUS POLL_MS WAIT_URL <<< "${JOB_INFO}"
+
+while [ "${JOB_STATUS}" = "pending" ] || [ "${JOB_STATUS}" = "running" ]; do
+  if [ "${POLL_MS}" -gt 0 ]; then
+    python3 -c 'import sys, time; time.sleep(int(sys.argv[1]) / 1000.0)' "${POLL_MS}"
+  fi
+  POLL_TARGET="$(python3 -c 'import sys, urllib.parse; base, wait_url, job_id = sys.argv[1:4]; print(urllib.parse.urljoin(base, wait_url) if wait_url else f"{base}/extractions/{job_id}?wait=10")' "${BASE}" "${WAIT_URL}" "${JOB_ID}")" || exit 1
+  curl -fsS --max-time 30 -o "${RESP_FILE}" "${POLL_TARGET}" -H "${AUTH}" || exit 1
+  POLL_INFO="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); job = d.get("job", d); print("\t".join([str(job["status"]), str(d.get("pollAfterMs", 0) or 0), str(d.get("waitUrl") or "")]))' "${RESP_FILE}")" || exit 1
+  IFS=$'\t' read -r JOB_STATUS POLL_MS WAIT_URL <<< "${POLL_INFO}"
+done
+
+if [ "${JOB_STATUS}" != "completed" ]; then
+  echo "thread extraction ended with status ${JOB_STATUS}" >&2
+  exit 1
+fi
+
+curl -fsS --max-time 30 "${BASE}/extractions/${JOB_ID}/export?format=md-document" -H "${AUTH}" || exit 1
+rm -f "${KEY_FILE}"
 ```
 
 ```python Python (thread, Article, and signed webhook)
 import json
 import os
-import tempfile
 import urllib.request
 
 base = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
@@ -168,6 +199,8 @@ headers = {
     "x-api-key": os.environ["XQUIK_API_KEY"],
     "Content-Type": "application/json",
 }
+state_dir = os.environ.get("XQUIK_STATE_DIR") or os.path.expanduser("~/.xquik")
+os.makedirs(state_dir, mode=0o700, exist_ok=True)
 
 req_acc = urllib.request.Request(f"{base}/account", headers=headers)
 with urllib.request.urlopen(req_acc, timeout=30) as resp:
@@ -193,7 +226,7 @@ secret = (webhook.get("secret") or "").strip()
 if not secret:
     raise RuntimeError("Webhook creation returned a blank secret")
 
-secret_path = os.path.join(tempfile.gettempdir(), f"xquik-thread-wh-{webhook['id']}.secret")
+secret_path = os.path.join(state_dir, f"xquik-thread-wh-{webhook['id']}.secret")
 fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as handle:
     handle.write(secret + "\n")
@@ -203,6 +236,9 @@ req_test = urllib.request.Request(f"{base}/webhooks/{webhook['id']}/test", data=
 with urllib.request.urlopen(req_test, timeout=30) as resp:
     test_result = json.loads(resp.read().decode())
 
+if not test_result.get("success"):
+    raise RuntimeError(f"Webhook test failed with status {test_result.get('statusCode')}")
+
 mon_body = json.dumps({
     "username": "nasa",
     "eventTypes": ["tweet.new", "tweet.longform"],
@@ -211,44 +247,93 @@ req_mon = urllib.request.Request(f"{base}/monitors", data=mon_body, headers=head
 with urllib.request.urlopen(req_mon, timeout=30) as resp:
     monitor = json.loads(resp.read().decode())
 
-os.remove(secret_path)
-print(balance, len(thread["tweets"]), article["article"]["title"], test_result["success"], monitor["id"])
+print(balance, len(thread["tweets"]), article["article"]["title"], test_result["success"], monitor["id"], secret_path)
 ```
 
 ```js Node.js (idempotent thread extraction and export)
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const base = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 const headers = {
   "x-api-key": process.env.XQUIK_API_KEY ?? "",
   "Content-Type": "application/json",
 };
+const stateDir = process.env.XQUIK_STATE_DIR || path.join(os.homedir(), ".xquik");
+fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
 
 const accRes = await fetch(`${base}/account`, { headers });
 if (!accRes.ok) throw new Error(`account ${accRes.status}`);
-const balance = Number((await accRes.json()).creditInfo.balance);
+const balance = BigInt((await accRes.json()).creditInfo.balance);
 
-const idempotencyKey = crypto.randomUUID();
+const keyPath = path.join(stateDir, "threadreaderapp-thread-extraction.key");
+let idempotencyKey = "";
+if (fs.existsSync(keyPath)) {
+  idempotencyKey = fs.readFileSync(keyPath, "utf8").trim();
+}
+if (!idempotencyKey) {
+  idempotencyKey = crypto.randomUUID();
+  fs.writeFileSync(keyPath, `${idempotencyKey}\n`, { mode: 0o600 });
+  fs.chmodSync(keyPath, 0o600);
+}
+
 let job = null;
 for (let attempt = 1; attempt <= 3; attempt += 1) {
-  const res = await fetch(`${base}/extractions`, {
-    method: "POST",
-    headers: { ...headers, "Idempotency-Key": idempotencyKey },
-    body: JSON.stringify({ toolType: "thread_extractor", targetTweetId: "2102882545427714266" }),
-  });
+  let res;
+  try {
+    res = await fetch(`${base}/extractions`, {
+      method: "POST",
+      headers: { ...headers, "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify({ toolType: "thread_extractor", targetTweetId: "2102882545427714266" }),
+    });
+  } catch (err) {
+    if (attempt === 3) throw err;
+    continue;
+  }
   if (res.ok) {
-    job = await res.json();
-    break;
+    try {
+      job = await res.json();
+      break;
+    } catch (err) {
+      if (attempt === 3) throw err;
+      continue;
+    }
   }
   if (res.status < 500 || attempt === 3) {
     throw new Error(`extractions ${res.status}`);
   }
 }
 
+let status = job.status ?? "pending";
+let pollAfterMs = Number(job.pollAfterMs ?? 0);
+let nextWaitUrl = job.waitUrl
+  ? new URL(job.waitUrl, base).toString()
+  : `${base}/extractions/${job.id}?wait=10`;
+while (status === "pending" || status === "running") {
+  if (pollAfterMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, pollAfterMs));
+  }
+  const pollRes = await fetch(nextWaitUrl, { headers });
+  if (!pollRes.ok) throw new Error(`extraction status ${pollRes.status}`);
+  const pollData = await pollRes.json();
+  status = (pollData.job ?? pollData).status;
+  pollAfterMs = Number(pollData.pollAfterMs ?? 0);
+  if (pollData.waitUrl) {
+    nextWaitUrl = new URL(pollData.waitUrl, base).toString();
+  }
+}
+
+if (status !== "completed") {
+  throw new Error(`extraction ended with status ${status}`);
+}
+
 const exportRes = await fetch(`${base}/extractions/${job.id}/export?format=md`, { headers });
 if (!exportRes.ok) throw new Error(`export ${exportRes.status}`);
 const markdown = await exportRes.text();
-console.log(balance, job.id, markdown.length);
+fs.rmSync(keyPath, { force: true });
+console.log(balance.toString(), job.id, markdown.length);
 ```
 
 </CodeGroup>
@@ -374,8 +459,9 @@ Failed calls and empty responses cost 0 credits, per [actor filtering evidence](
 
 ### Do I need an X account to unroll public threads with Xquik?
 
-No. Unlike mentioning `@threadreaderapp unroll` publicly from an X account, public thread reads, X Articles, and author monitors on Xquik mean you need no X account.
-Only posting, write actions, and account-scoped routes require a connected X account.
+No. You do not mention a bot publicly from an X account.
+Public thread reads, X Articles, and author monitors run on Xquik's own infrastructure and need only an API key.
+Connected X accounts serve only posting and write actions.
 
 </section>
 
@@ -395,7 +481,7 @@ Generate a key in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) or c
   </Card>
   <Card title="Generate an API key" icon="key-round" href="https://dashboard.xquik.com/en/api-keys">
 
-    Generate one `x-api-key` for public thread and Article reads where you need no X account.
+    Generate one `x-api-key` for public thread and Article reads on Xquik's own infrastructure.
 
   </Card>
   <Card title="Get tweet thread API" icon="messages-square" href="/api-reference/x/tweet-thread">
