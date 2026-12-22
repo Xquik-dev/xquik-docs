@@ -258,14 +258,21 @@ print(json.dumps({"matchedProfiles": len(profiles), "translatedCount": len(trans
 
 ## Draft a 160-character bio and publish with idempotent polling
 
-Cache your account's writing tone via `POST /api/v1/styles`, generate concise candidates via `POST /api/v1/compose`, and enforce X's 160-character limit where emoji count as 2 units.
-Submit the approved bio to `PATCH /api/v1/x/profile` with a dynamic UUID v4 `Idempotency-Key` and poll `GET /api/v1/x/write-actions/{id}` on `202` until `terminal` is `true`.
+Cache an account's writing tone via `POST /api/v1/styles`, then pass `styleUsername` to `POST /api/v1/compose`.
+Enforce X's 160-character limit, where each emoji counts as 2 units and CJK characters count as 1.
+Save 1 UUID v4 `Idempotency-Key` before calling `PATCH /api/v1/x/profile`, and poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`.
 
 <CodeGroup>
 
 ```bash cURL
 API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
-PROFILE_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+KEY_FILE="bio-update.idempotency-key"
+if [ -s "${KEY_FILE}" ]; then
+  PROFILE_KEY=$(cat "${KEY_FILE}")
+else
+  PROFILE_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  printf '%s\n' "${PROFILE_KEY}" > "${KEY_FILE}"
+fi
 
 curl -fsS -X POST "${API_BASE}/styles" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
@@ -276,7 +283,7 @@ curl -fsS -X POST "${API_BASE}/styles" \
 curl -fsS -X POST "${API_BASE}/compose" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"step":"generate","topic":"Developer API platform bio under 160 characters","goal":"authority","candidateCount":3}' \
+  -d '{"step":"generate","topic":"Developer API platform bio under 160 characters","goal":"authority","styleUsername":"NASA","candidateCount":3}' \
   | jq '{generated, draftCount: (.drafts | length), creditsCharged}'
 
 curl -fsS -X PATCH "${API_BASE}/x/profile" \
@@ -289,6 +296,7 @@ curl -fsS -X PATCH "${API_BASE}/x/profile" \
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
+import { readFile, unlink, writeFile } from "node:fs/promises";
 
 const API_BASE = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = process.env.XQUIK_API_KEY ?? "";
@@ -299,33 +307,42 @@ function bioWeightedLength(text: string): number {
   let units = 0;
   for (const ch of text) {
     const cp = ch.codePointAt(0) ?? 0;
-    const isEmojiOrWide =
-      (cp >= 0x1100 && cp <= 0x11ff) ||
-      (cp >= 0x2e80 && cp <= 0x9fff) ||
-      (cp >= 0xac00 && cp <= 0xd7af) ||
-      (cp >= 0xf900 && cp <= 0xfaff) ||
-      (cp >= 0xff00 && cp <= 0xffef) ||
-      cp >= 0x1f300;
-    units += isEmojiOrWide ? 2 : 1;
+    units += cp > 0xffff ? 2 : 1;
   }
   return units;
+}
+
+async function loadOrPersistKey(filePath: string): Promise<string> {
+  try {
+    const existing = (await readFile(filePath, "utf8")).trim();
+    if (existing) return existing;
+  } catch {}
+  const fresh = randomUUID();
+  await writeFile(filePath, `${fresh}\n`, "utf8");
+  return fresh;
 }
 
 async function pollWriteAction(statusUrl: string): Promise<Record<string, unknown>> {
   const fullUrl = statusUrl.startsWith("http")
     ? statusUrl
     : `${API_BASE.replace(/\/api\/v1$/u, "")}${statusUrl}`;
-  for (let attempt = 0; attempt < 5; attempt += 1) {
+  for (;;) {
     const res = await fetch(fullUrl, { headers: { "x-api-key": apiKey } });
     const body = (await res.json()) as Record<string, unknown>;
     if (!res.ok) throw new Error(JSON.stringify(body));
     if (body["terminal"] === true) return body;
-    await new Promise((resolve) =>
-      setTimeout(resolve, Math.min(Number(body["pollAfterMs"] ?? 250), 2000)),
-    );
+    await new Promise((resolve) => setTimeout(resolve, Number(body["pollAfterMs"] ?? 2_000)));
   }
-  throw new Error("Profile update did not reach terminal state.");
 }
+
+const styleUsername = "NASA";
+const styleRes = await fetch(`${API_BASE}/styles`, {
+  method: "POST",
+  headers: jsonHeaders,
+  body: JSON.stringify({ username: styleUsername }),
+});
+const styleBody = (await styleRes.json()) as Record<string, unknown>;
+if (!styleRes.ok) throw new Error(JSON.stringify(styleBody));
 
 const composeRes = await fetch(`${API_BASE}/compose`, {
   method: "POST",
@@ -334,12 +351,13 @@ const composeRes = await fetch(`${API_BASE}/compose`, {
     step: "generate",
     topic: "Concise developer infrastructure bio under 160 characters",
     goal: "authority",
+    styleUsername,
     candidateCount: 3,
   }),
 });
 const composeBody = (await composeRes.json()) as {
   generated: boolean;
-  drafts: Array<{ text: string; rank: number }>;
+  drafts: Array<{ text: string; humanScore: number }>;
 };
 if (!composeRes.ok) throw new Error(JSON.stringify(composeBody));
 
@@ -349,9 +367,11 @@ const chosenBio =
 const bioLength = bioWeightedLength(chosenBio);
 if (bioLength > 160) throw new Error(`Bio exceeds 160 units (${bioLength}).`);
 
+const keyFile = "bio-update.idempotency-key";
+const idempotencyKey = await loadOrPersistKey(keyFile);
 const patchRes = await fetch(`${API_BASE}/x/profile`, {
   method: "PATCH",
-  headers: { ...jsonHeaders, "Idempotency-Key": randomUUID() },
+  headers: { ...jsonHeaders, "Idempotency-Key": idempotencyKey },
   body: JSON.stringify({
     account: "your_brand",
     description: chosenBio,
@@ -362,6 +382,12 @@ let patchBody = (await patchRes.json()) as Record<string, unknown>;
 if (!patchRes.ok) throw new Error(JSON.stringify(patchBody));
 if (patchRes.status === 202 && typeof patchBody["statusUrl"] === "string") {
   patchBody = await pollWriteAction(patchBody["statusUrl"]);
+}
+if (
+  patchBody["status"] === "success" ||
+  (patchBody["terminal"] === true && patchBody["safeToRetry"] === true)
+) {
+  await unlink(keyFile).catch(() => {});
 }
 
 process.stdout.write(
@@ -378,6 +404,7 @@ import json
 import os
 import time
 import uuid
+from pathlib import Path
 import requests
 
 API_BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
@@ -385,32 +412,38 @@ HEADERS = {"x-api-key": os.environ["XQUIK_API_KEY"]}
 
 
 def bio_weighted_length(text: str) -> int:
-    total = 0
-    for ch in text:
-        cp = ord(ch)
-        is_wide = (
-            0x1100 <= cp <= 0x11FF
-            or 0x2E80 <= cp <= 0x9FFF
-            or 0xAC00 <= cp <= 0xD7AF
-            or 0xF900 <= cp <= 0xFAFF
-            or 0xFF00 <= cp <= 0xFFEF
-            or cp >= 0x1F300
-        )
-        total += 2 if is_wide else 1
-    return total
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
+
+
+def load_or_persist_key(key_file: Path) -> str:
+    if key_file.exists():
+        existing = key_file.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    fresh = str(uuid.uuid4())
+    key_file.write_text(f"{fresh}\n", encoding="utf-8")
+    return fresh
 
 
 def poll_write_action(status_url: str) -> dict:
     full_url = status_url if status_url.startswith("http") else API_BASE.removesuffix("/api/v1") + status_url
-    for _ in range(5):
+    while True:
         res = requests.get(full_url, headers=HEADERS, timeout=20)
         res.raise_for_status()
         body = res.json()
         if body.get("terminal") is True:
             return body
-        time.sleep(min(int(body.get("pollAfterMs", 250)), 2000) / 1000.0)
-    raise RuntimeError("Profile update timed out.")
+        time.sleep(int(body.get("pollAfterMs") or 2000) / 1000.0)
 
+
+style_username = "NASA"
+style_res = requests.post(
+    f"{API_BASE}/styles",
+    headers=HEADERS,
+    json={"username": style_username},
+    timeout=30,
+)
+style_res.raise_for_status()
 
 compose_res = requests.post(
     f"{API_BASE}/compose",
@@ -419,6 +452,7 @@ compose_res = requests.post(
         "step": "generate",
         "topic": "Concise developer infrastructure bio under 160 characters",
         "goal": "authority",
+        "styleUsername": style_username,
         "candidateCount": 3,
     },
     timeout=30,
@@ -430,9 +464,11 @@ chosen = next(
     "Fast REST APIs, signed webhooks, and SDKs for production pipelines.",
 )
 
+key_file = Path("bio-update.idempotency-key")
+idempotency_key = load_or_persist_key(key_file)
 patch_res = requests.patch(
     f"{API_BASE}/x/profile",
-    headers={**HEADERS, "Idempotency-Key": str(uuid.uuid4())},
+    headers={**HEADERS, "Idempotency-Key": idempotency_key},
     json={"account": "your_brand", "description": chosen, "url": "https://example.com"},
     timeout=30,
 )
@@ -440,6 +476,10 @@ patch_res.raise_for_status()
 patch_body = patch_res.json()
 if patch_res.status_code == 202 and patch_body.get("statusUrl"):
     patch_body = poll_write_action(patch_body["statusUrl"])
+if patch_body.get("status") == "success" or (
+    patch_body.get("terminal") is True and patch_body.get("safeToRetry") is True
+):
+    key_file.unlink(missing_ok=True)
 
 print(
     json.dumps(
@@ -453,6 +493,10 @@ print(
 ```
 
 </CodeGroup>
+
+{"\n"}
+
+Delete the saved key after success so the next bio update uses a fresh UUID.
 
 </section>
 
@@ -576,7 +620,7 @@ print(json.dumps(verify_bio_webhook(raw, str(now_ms), nonce, sig, secret, now_ms
 ### What is the X (Twitter) bio character limit on `PATCH /api/v1/x/profile`?
 
 X allows up to 160 characters in `description`, 50 characters in `name`, 30 characters in `location`, and 100 characters in `url`.
-Emoji and wide CJK characters count as 2 units each toward those caps.
+Each emoji counts as 2 units toward those caps, while CJK characters count as 1 unit each.
 
 ### How much does translating a Twitter bio cost when the bio is empty?
 
