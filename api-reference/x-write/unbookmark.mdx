@@ -48,32 +48,70 @@ Store the returned write action and poll `statusUrl` when needed.
 <CodeGroup>
 
 ```bash cURL
-KEY_FILE="./unbookmark-1895432178065391234.key"
-if [ ! -s "$KEY_FILE" ]; then
-  python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE"
+set -euo pipefail
+BASE_ORIGIN="https://xquik.com"
+STATE_DIR="${XQUIK_STATE_DIR:-${HOME}/.xquik}"
+mkdir -p "${STATE_DIR}"
+chmod 700 "${STATE_DIR}"
+KEY_FILE="${STATE_DIR}/unbookmark-1895432178065391234.key"
+if [ ! -s "${KEY_FILE}" ]; then
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "${KEY_FILE}")
+  chmod 600 "${KEY_FILE}"
 fi
-WRITE_KEY=$(cat "$KEY_FILE")
+WRITE_KEY="$(tr -d '[:space:]' < "${KEY_FILE}")"
+HDR_FILE="$(mktemp)"
+trap 'rm -f "${HDR_FILE}"' EXIT
 
-curl -fsS --max-time 90 -X DELETE \
-  "https://xquik.com/api/v1/x/tweets/1895432178065391234/bookmark" \
+RESPONSE="$(curl -fsS --max-time 90 -D "${HDR_FILE}" -X DELETE \
+  "${BASE_ORIGIN}/api/v1/x/tweets/1895432178065391234/bookmark" \
   -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: $WRITE_KEY" \
+  -H "Idempotency-Key: ${WRITE_KEY}" \
   -H "Prefer: wait=15" \
   -H "Content-Type: application/json" \
-  -d '{"account":"myxaccount"}' | jq '{
-    status,
-    terminal,
-    safe_to_retry: .safeToRetry,
-    write_action_id: .id,
-    requested_tweet_id: "1895432178065391234",
-    confirmed_tweet_id: (.result.id // .targetId),
-    state: (.result.state // null),
-    charged_credits: (.billing.chargedCredits // "0"),
-    poll_path: (if .terminal then null else .statusUrl end)
-  }'
+  -d '{"account":"myxaccount"}')"
+
+for _ in $(seq 1 20); do
+  if [ "$(jq -r '.terminal' <<< "${RESPONSE}")" = "true" ]; then
+    break
+  fi
+  POLL_MS="$(jq -r 'if .pollAfterMs == null then 2000 else .pollAfterMs end' <<< "${RESPONSE}")"
+  RETRY_AFTER="$(awk 'BEGIN{IGNORECASE=1} /^retry-after:/ {sub(/\r$/,"",$2); if ($2 ~ /^[0-9]+$/) print $2; exit}' "${HDR_FILE}")"
+  STATUS_URL="$(jq -r '.statusUrl' <<< "${RESPONSE}")"
+  python3 -c 'import sys, time; time.sleep(max(int(sys.argv[1]), int(sys.argv[2]) / 1000.0))' "${RETRY_AFTER:-0}" "${POLL_MS}"
+  RESPONSE="$(curl -fsS --max-time 30 -D "${HDR_FILE}" "${BASE_ORIGIN}${STATUS_URL}" \
+    -H "x-api-key: xq_YOUR_KEY_HERE")"
+done
+
+TERMINAL="$(jq -r '.terminal' <<< "${RESPONSE}")"
+STATUS="$(jq -r '.status' <<< "${RESPONSE}")"
+if [ "${TERMINAL}" = "true" ]; then
+  rm -f "${KEY_FILE}"
+fi
+
+jq '{
+  status,
+  terminal,
+  safe_to_retry: .safeToRetry,
+  write_action_id: .id,
+  requested_tweet_id: "1895432178065391234",
+  confirmed_tweet_id: (.result.id // .targetId),
+  state: (.result.state // null),
+  charged_credits: (.billing.chargedCredits // "0"),
+  poll_path: (if .terminal then null else .statusUrl end)
+}' <<< "${RESPONSE}"
+
+if [ "${TERMINAL}" != "true" ] || [ "${STATUS}" != "success" ]; then
+  echo "Write did not succeed: terminal=${TERMINAL} status=${STATUS}" >&2
+  exit 1
+fi
 ```
 
 ```typescript TypeScript
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 interface CreditsResponse {
   balance: string;
 }
@@ -118,7 +156,20 @@ if (BigInt(credits.balance) < 10n) {
   throw new Error("At least 10 credits are required before removing a bookmark.");
 }
 
-const persistedIdempotencyKey = crypto.randomUUID();
+const stateDir = process.env.XQUIK_STATE_DIR ?? path.join(os.homedir(), ".xquik");
+fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+fs.chmodSync(stateDir, 0o700);
+const keyFile = path.join(stateDir, `unbookmark-${tweetId}.key`);
+
+let persistedIdempotencyKey = "";
+if (fs.existsSync(keyFile)) {
+  persistedIdempotencyKey = fs.readFileSync(keyFile, "utf8").trim();
+}
+if (persistedIdempotencyKey === "") {
+  persistedIdempotencyKey = crypto.randomUUID();
+  fs.writeFileSync(keyFile, `${persistedIdempotencyKey}\n`, { mode: 0o600 });
+  fs.chmodSync(keyFile, 0o600);
+}
 
 const submitResponse = await fetch(
   `${baseOrigin}/api/v1/x/tweets/${encodeURIComponent(tweetId)}/bookmark`,
@@ -142,19 +193,28 @@ if (!submitResponse.ok && submitResponse.status !== 202) {
   );
 }
 
+let retryAfterHeader = submitResponse.headers.get("retry-after");
 for (let attempt = 0; attempt < 20 && !result.terminal; attempt += 1) {
-  const waitMs = result.pollAfterMs ?? 2_000;
+  const retryAfterSec = Number(retryAfterHeader ?? "0");
+  const retryAfterMs =
+    Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : 0;
+  const waitMs = Math.max(retryAfterMs, result.pollAfterMs ?? 2_000);
   await new Promise((resolve) => setTimeout(resolve, waitMs));
   const pollResponse = await fetch(`${baseOrigin}${result.statusUrl}`, {
     headers: { "x-api-key": apiKey },
     signal: AbortSignal.timeout(30_000),
   });
+  retryAfterHeader = pollResponse.headers.get("retry-after");
   result = (await pollResponse.json()) as WriteActionResponse;
   if (!pollResponse.ok && pollResponse.status !== 202) {
     throw new Error(
       `${pollResponse.status} ${result.error ?? "poll_failed"} ${result.message ?? ""}`,
     );
   }
+}
+
+if (result.terminal) {
+  fs.rmSync(keyFile, { force: true });
 }
 
 const removalRecord = {
@@ -169,10 +229,20 @@ const removalRecord = {
   poll_path: result.terminal ? null : result.statusUrl,
 };
 process.stdout.write(`${JSON.stringify(removalRecord)}\n`);
+
+if (!result.terminal) {
+  throw new Error(`Write action ${result.id} did not reach a terminal state (${result.status}).`);
+}
+if (result.status !== "success") {
+  throw new Error(
+    `Write action ${result.id} ended with status ${result.status}: ${result.error ?? result.message ?? "write_failed"}`,
+  );
+}
 ```
 
 ```python Python
 import json
+import os
 import time
 import uuid
 
@@ -191,7 +261,21 @@ credit_response.raise_for_status()
 if int(credit_response.json()["balance"]) < 10:
     raise RuntimeError("At least 10 credits are required before removing a bookmark.")
 
-persisted_idempotency_key = str(uuid.uuid4())
+state_dir = os.environ.get("XQUIK_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".xquik")
+os.makedirs(state_dir, mode=0o700, exist_ok=True)
+os.chmod(state_dir, 0o700)
+key_file = os.path.join(state_dir, f"unbookmark-{tweet_id}.key")
+
+persisted_idempotency_key = ""
+if os.path.exists(key_file):
+    with open(key_file, encoding="utf-8") as handle:
+        persisted_idempotency_key = handle.read().strip()
+if not persisted_idempotency_key:
+    persisted_idempotency_key = str(uuid.uuid4())
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{persisted_idempotency_key}\n")
+    os.chmod(key_file, 0o600)
 
 response = requests.delete(
     f"{base_origin}/api/v1/x/tweets/{tweet_id}/bookmark",
@@ -211,7 +295,9 @@ for _ in range(20):
     if result["terminal"]:
         break
     retry_after = int(response.headers.get("Retry-After", "0") or "0")
-    wait_seconds = max(retry_after, (result.get("pollAfterMs") or 2000) / 1000)
+    poll_ms = result.get("pollAfterMs")
+    poll_ms = 2000 if poll_ms is None else poll_ms
+    wait_seconds = max(retry_after, poll_ms / 1000)
     time.sleep(wait_seconds)
     response = requests.get(
         f'{base_origin}{result["statusUrl"]}',
@@ -221,6 +307,9 @@ for _ in range(20):
     result = response.json()
     if response.status_code not in {200, 202}:
         raise RuntimeError(f'{response.status_code} {result.get("error")} {result.get("message")}')
+
+if result["terminal"] and os.path.exists(key_file):
+    os.remove(key_file)
 
 removal_record = {
     "status": result["status"],
@@ -234,6 +323,14 @@ removal_record = {
     "poll_path": None if result["terminal"] else result["statusUrl"],
 }
 print(json.dumps(removal_record))
+
+if not result["terminal"]:
+    raise RuntimeError(f'Write action {result["id"]} did not finish ({result["status"]}).')
+if result["status"] != "success":
+    raise RuntimeError(
+        f'Write action {result["id"]} ended with status {result["status"]}: '
+        f'{result.get("error") or result.get("message") or "write_failed"}'
+    )
 ```
 
 </CodeGroup>
@@ -298,6 +395,7 @@ Check remaining credits with [Get credits](/api-reference/credits/get) and parse
 
 Generate and persist one dynamic UUID v4 `Idempotency-Key` before each bookmark removal.
 Replay that stored key only after an uncertain network failure on the exact same Tweet ID and account.
+Delete the stored key file once `terminal` is `true` so a later removal uses a fresh UUID v4.
 When `terminal` is `false`, poll `statusUrl` after `Retry-After` or `pollAfterMs` until completion.
 Use [Bookmark tweet](/api-reference/x-write/bookmark) if the owner later wants to save the post again.
 
@@ -341,18 +439,18 @@ Each removal costs 10 credits.
 Never infer failure from a client timeout.
 Poll a returned action before sending another request.
 
-| HTTP status | Error code                                                      | Credits billed | Recovery action                                                              |
-| ----------- | --------------------------------------------------------------- | -------------- | ---------------------------------------------------------------------------- |
-| `400`       | `missing_idempotency_key`, `invalid_input`                      | 0              | Send a persisted UUID v4 `Idempotency-Key`, valid Tweet ID, and `account`.   |
-| `401`       | `unauthenticated`                                               | 0              | Replace the missing or invalid API key or OAuth bearer token.                |
-| `402`       | `insufficient_credits`                                          | 0              | Add at least 10 credits before submitting another removal.                   |
-| `403`       | `insufficient_scope`, `api_key_paused`, `x_account_auth_failed` | 0              | Add the `write` scope, resume the key, or reconnect the X account.           |
-| `404`       | `account_not_found`                                             | 0              | Connect the acting X account before retrying.                                |
-| `409`       | `idempotency_conflict`                                          | 0              | Keep the original action, or generate a fresh UUID v4 for a different tweet. |
-| `422`       | `x_rejected`                                                    | 0              | Confirm the Tweet ID exists and check the account on x.com.                  |
-| `429`       | `x_rate_limited`, `rate_limit_exceeded`                         | 0              | Wait for `Retry-After` seconds, up to 15 minutes for X account limits.       |
-| `500`       | `x_write_failed`                                                | 0              | Inspect `terminal`, `safeToRetry`, and `statusUrl` before retrying.          |
-| `503`       | `write_tracking_unavailable`                                    | 0              | Wait for `Retry-After` and replay with the same stored UUID v4.              |
+| HTTP status | Error code                                                                           | Credits billed | Recovery action                                                                          |
+| ----------- | ------------------------------------------------------------------------------------ | -------------- | ---------------------------------------------------------------------------------------- |
+| `400`       | `missing_idempotency_key`, `invalid_input`                                           | 0              | Send a persisted UUID v4 `Idempotency-Key`, valid Tweet ID, and `account`.               |
+| `401`       | `unauthenticated`                                                                    | 0              | Replace the missing or invalid API key or OAuth bearer token.                            |
+| `402`       | `insufficient_credits`                                                               | 0              | Add at least 10 credits before submitting another removal.                               |
+| `403`       | `insufficient_scope`, `api_key_paused`, `account_needs_reauth`, `account_restricted` | 0              | Add the `write` scope, resume the key, reconnect the X account, or clear X restrictions. |
+| `404`       | `account_not_found`                                                                  | 0              | Connect the acting X account before retrying.                                            |
+| `409`       | `idempotency_conflict`                                                               | 0              | Keep the original action, or generate a fresh UUID v4 for a different tweet.             |
+| `422`       | `x_rejected`                                                                         | 0              | Confirm the Tweet ID exists and check the account on x.com.                              |
+| `429`       | `x_rate_limited`, `rate_limit_exceeded`                                              | 0              | Wait for `Retry-After` seconds, up to 15 minutes for X account limits.                   |
+| `500`       | `x_write_failed`                                                                     | 0              | Inspect `terminal`, `safeToRetry`, and `statusUrl` before retrying.                      |
+| `503`       | `write_tracking_unavailable`                                                         | 0              | Wait for `Retry-After` and replay with the same stored UUID v4.                          |
 
 - For `400`, correct the Tweet ID or account value.
 - For `401`, replace invalid Xquik authentication.
