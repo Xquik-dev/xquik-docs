@@ -27,7 +27,8 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 Build a Go daemon that consumes live X (Twitter) monitor events over Server-Sent Events (SSE) with `github.com/Xquik-dev/x-twitter-scraper-go` (`v0.25.0`).
 Your service opens one outbound HTTPS connection to `GET /api/v1/events/stream`, so it needs no public webhook URL and no inbound firewall rules.
-Public reads, search, and 1-second monitors run on Xquik's own infrastructure with only an API key.
+You need no X account for public reads, search, or 1-second monitors.
+Public reads run on Xquik's own infrastructure with only an API key.
 Connected X accounts serve only posting and write actions.
 
 Xquik is the cheapest X (Twitter) API and monitor option per unique, delivered, filter-matching result.
@@ -471,10 +472,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -500,17 +503,25 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	parentCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
 
 	client := xtwitterscraper.NewClient(option.WithAPIKey(apiKey))
 	eventsCh := make(chan xtwitterscraper.Event, 256)
 
-	var wg sync.WaitGroup
+	var (
+		wg      sync.WaitGroup
+		procErr error
+	)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		runBatchProcessor(ctx, &client, store, logger, eventsCh)
+		if err := runBatchProcessor(ctx, &client, store, logger, eventsCh); err != nil {
+			procErr = err
+			cancel()
+		}
 	}()
 
 	consumer := &stream.Consumer{
@@ -528,6 +539,10 @@ func main() {
 
 	close(eventsCh)
 	wg.Wait()
+	if procErr != nil {
+		logger.Error("worker halted on failed batch", "err", procErr, "lastEventId", store.LastEventID())
+		os.Exit(1)
+	}
 	logger.Info("worker drained cleanly", "lastEventId", store.LastEventID())
 }
 
@@ -537,34 +552,73 @@ func runBatchProcessor(
 	store *checkpoint.Store,
 	logger *slog.Logger,
 	eventsCh <-chan xtwitterscraper.Event,
-) {
+) error {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
 	var batch []xtwitterscraper.Event
-	flush := func() {
+	flush := func() error {
 		if len(batch) == 0 {
-			return
+			return nil
 		}
-		processBatch(ctx, client, store, logger, batch)
+		if err := processBatchWithRetry(ctx, client, store, logger, batch); err != nil {
+			return err
+		}
 		batch = batch[:0]
+		return nil
 	}
 
 	for {
 		select {
 		case ev, ok := <-eventsCh:
 			if !ok {
-				flush()
-				return
+				return flush()
 			}
 			batch = append(batch, ev)
 			if len(batch) >= 50 {
-				flush()
+				if err := flush(); err != nil {
+					return err
+				}
 			}
 		case <-ticker.C:
-			flush()
+			if err := flush(); err != nil {
+				return err
+			}
 		}
 	}
+}
+
+func processBatchWithRetry(
+	ctx context.Context,
+	client *xtwitterscraper.Client,
+	store *checkpoint.Store,
+	logger *slog.Logger,
+	events []xtwitterscraper.Event,
+) error {
+	backoff := time.Second
+	for attempt := 0; attempt < 3; attempt++ {
+		err := processBatch(ctx, client, store, logger, events)
+		if err == nil {
+			return nil
+		}
+		var apierr *xtwitterscraper.Error
+		if errors.As(err, &apierr) && apierr.StatusCode >= 400 && apierr.StatusCode < 500 && apierr.StatusCode != http.StatusTooManyRequests {
+			logger.Error("non-retryable hydration error, halting before advancing checkpoint", "status", apierr.StatusCode)
+			return err
+		}
+		if attempt == 2 {
+			return err
+		}
+		wait := hydrationRetryDelay(err, backoff)
+		logger.Warn("hydration failed, retrying same batch", "attempt", attempt+1, "retryIn", wait.String(), "err", err)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return err
+		}
+		backoff = min(backoff*2, 10*time.Second)
+	}
+	return nil
 }
 
 func processBatch(
@@ -573,12 +627,25 @@ func processBatch(
 	store *checkpoint.Store,
 	logger *slog.Logger,
 	events []xtwitterscraper.Event,
-) {
+) error {
+	pending := make([]xtwitterscraper.Event, 0, len(events))
+	seenTweets := make(map[string]struct{}, len(events))
 	var tweetIDs []string
+
 	for _, ev := range events {
-		if rawID, ok := ev.Data["tweetId"].(string); ok && rawID != "" {
-			tweetIDs = append(tweetIDs, rawID)
+		if store.AlreadySeen(ev.ID) {
+			continue
 		}
+		pending = append(pending, ev)
+		if tweetID := tweetIDFromEvent(ev); tweetID != "" {
+			if _, dup := seenTweets[tweetID]; !dup {
+				seenTweets[tweetID] = struct{}{}
+				tweetIDs = append(tweetIDs, tweetID)
+			}
+		}
+	}
+	if len(pending) == 0 {
+		return nil
 	}
 
 	if len(tweetIDs) > 0 {
@@ -588,13 +655,7 @@ func processBatch(
 			IDs: strings.Join(tweetIDs, ","),
 		})
 		if err != nil {
-			var apierr *xtwitterscraper.Error
-			if errors.As(err, &apierr) && apierr.StatusCode == http.StatusPaymentRequired {
-				logger.Error("insufficient credits during hydration", "status", apierr.StatusCode)
-				return
-			}
-			logger.Warn("tweet hydration failed", "err", err, "count", len(tweetIDs))
-			return
+			return fmt.Errorf("hydrate %d tweets: %w", len(tweetIDs), err)
 		}
 		for _, tweet := range hydrated.Tweets {
 			logger.Info("hydrated tweet",
@@ -606,18 +667,47 @@ func processBatch(
 		}
 	}
 
-	for _, ev := range events {
+	for _, ev := range pending {
 		if err := store.Record(ev.ID); err != nil {
-			logger.Error("checkpoint write failed", "eventId", ev.ID, "err", err)
+			return fmt.Errorf("record checkpoint %s: %w", ev.ID, err)
 		}
 	}
+	return nil
+}
+
+func tweetIDFromEvent(ev xtwitterscraper.Event) string {
+	eventType := string(ev.Type)
+	isPostPayload := (strings.HasPrefix(eventType, "tweet.") && eventType != "tweet.deleted") ||
+		eventType == "post.reply.new" ||
+		eventType == "post.quote.new" ||
+		eventType == "broadcast.started" ||
+		eventType == "space.started"
+	if !isPostPayload {
+		return ""
+	}
+	if rawID, ok := ev.Data["id"].(string); ok && rawID != "" {
+		return rawID
+	}
+	return ""
+}
+
+func hydrationRetryDelay(err error, defaultDelay time.Duration) time.Duration {
+	var apierr *xtwitterscraper.Error
+	if errors.As(err, &apierr) && apierr.Response != nil && apierr.StatusCode == http.StatusTooManyRequests {
+		if secs, parseErr := strconv.Atoi(apierr.Response.Header.Get("Retry-After")); parseErr == nil && secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	return defaultDelay
 }
 ```
 
 {"\n"}
 
-Notice that `store.Record(ev.ID)` runs only after downstream hydration succeeds.
-If a batch fails on `402 insufficient_credits` or a temporary timeout, the checkpoint stays behind that event so restarts replay it cleanly.
+Read post IDs from `ev.Data["id"]` on post-bearing events and skip non-post payloads such as profile or follow changes.
+Call `store.Record(ev.ID)` only after hydration succeeds.
+When a batch fails on `402 insufficient_credits` or exhausts transient retries, `runBatchProcessor` cancels the worker immediately.
+Later buffered events never advance `lastEventId` past the failed batch, so the next restart replays from before the failure.
 On `SIGTERM`, `signal.NotifyContext` closes the stream, flushes the final buffered batch with `context.WithoutCancel`, and saves the last processed ID.
 
 </section>
@@ -654,7 +744,7 @@ func TestConsumerResumesWithLastEventID(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "retry: 3000\n\n"+
 			"id: 102\nevent: tweet.new\n"+
-			`data: {"id":"102","type":"tweet.new","monitorId":"7","monitorType":"keyword","occurredAt":"2026-12-21T12:00:00Z","data":{"tweetId":"2102882545427714266"}}`+"\n\n")
+			`data: {"id":"102","type":"tweet.new","monitorId":"7","monitorType":"keyword","occurredAt":"2026-12-21T12:00:00Z","data":{"id":"2102882545427714266","text":"Go 1.27 ships today"}}`+"\n\n")
 	}))
 	defer server.Close()
 
@@ -687,7 +777,8 @@ func TestConsumerResumesWithLastEventID(t *testing.T) {
 
 	ev := <-out
 	cancel()
-	if seenHeader != "101" || ev.ID != "102" || ev.MonitorType != xtwitterscraper.EventMonitorTypeKeyword {
+	tweetID, _ := ev.Data["id"].(string)
+	if seenHeader != "101" || ev.ID != "102" || ev.MonitorType != xtwitterscraper.EventMonitorTypeKeyword || tweetID != "2102882545427714266" {
 		t.Fatalf("unexpected header=%q event=%+v", seenHeader, ev)
 	}
 }
@@ -717,9 +808,10 @@ Read [Golang scraper tutorial](/guides/twitter-scraper-golang-tutorial) for the 
 Yes. Pass `Include: xtwitterscraper.EventStreamParamsIncludePostMetrics` on `GET /api/v1/events/stream`.
 Because `post.metrics` frames carry no `id` and a different JSON body, decode raw SSE frames with `ssestream.NewDecoder` and branch on `event.Type`.
 
-### Does Xquik read public tweets through my connected X account?
+### Do I need an X account for public reads or monitors?
 
-No. Public reads, search, and 1-second monitors run on Xquik's own infrastructure with only an API key.
+No. You need no X account for public reads, search, or 1-second monitors.
+Public reads run on Xquik's own infrastructure with only an API key.
 Connected X accounts serve only posting and write actions.
 
 </section>

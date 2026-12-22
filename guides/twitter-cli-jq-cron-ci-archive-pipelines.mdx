@@ -29,9 +29,10 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 <LlmsDirective />
 
 Build scheduled X (Twitter) tweet archives, follower-change diffs, and monitor-event syncs on Linux servers and GitLab CI with `x-twitter-scraper-cli` (`v0.13.6`), `jq`, and `flock`.
-Every script uses atomic file swaps, `since-id` high-watermarks, and deterministic idempotency keys so cron overlaps and CI retries never duplicate rows or waste credits.
-Public reads, search, and extractions run on Xquik's own infrastructure with only an API key.
-Connected X accounts serve only posting and write actions.
+Use `flock` locks, atomic file swaps, `since-id` checkpoints, and `Idempotency-Key` headers.
+Cron overlaps and CI retries then avoid duplicate rows and wasted credits.
+You need no X account for public reads, search, or extractions.
+Public reads run on Xquik's own infrastructure with only an API key, and connected X accounts serve only posting and write actions.
 
 Xquik is the cheapest X (Twitter) API and CLI option per unique, delivered, filter-matching result.
 Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits that never expire, or USD 0.00015 per standard read (USD 0.15 per 1,000).
@@ -97,7 +98,7 @@ Check `credits retrieve-balance` at 0 credits before scheduling recurring jobs.
 npm install --global x-twitter-scraper-cli
 command -v x-twitter-scraper jq flock gzip
 export X_TWITTER_SCRAPER_API_KEY="xq_your_api_key_here"
-x-twitter-scraper credits retrieve-balance --format json | jq '{balance, autoTopupEnabled}'
+x-twitter-scraper credits retrieve-balance --format json | jq '{balance, auto_topup_enabled}'
 ```
 
 ```bash Go binary install
@@ -121,8 +122,10 @@ The `/api/v1/api-keys` routes accept only dashboard sessions (`cookieSession`), 
 ## Step 2. Build a flock-locked incremental tweet archiver
 
 Wrap cron jobs with `flock -n` so a slow run never overlaps the next scheduled trigger.
-Persist `--since-id` atomically after each full run so every trigger fetches only posts newer than your high-watermark.
-Pass `--format-error json` to branch cleanly on HTTP `429` (`Retry-After`) and `402` (`insufficient_credits`) without losing progress.
+Persist every page and its cursor atomically after each call so a mid-run `402` or `429` never discards paid tweets.
+Keep `since_id` unchanged while `cursor` is non-empty, and promote `pending_high_id` to `since_id` only after `has_next_page` returns `false`.
+With `--format-error json`, `x-twitter-scraper` writes the HTTP status line to stderr and the JSON error body to stdout.
+Parse both streams to branch on `402` and `429`.
 
 ```bash /usr/local/bin/archive-tweets.sh
 #!/usr/bin/env bash
@@ -133,6 +136,7 @@ QUERY="${1:?Pass a search query as argument 1}"
 STATE_DIR="${ARCHIVE_STATE_DIR:-/var/lib/tweet-archiver}"
 ARCHIVE_DIR="${ARCHIVE_OUTPUT_DIR:-/var/backups/tweet-archiver}"
 MAX_PAGES="${ARCHIVE_MAX_PAGES:-10}"
+RETRY_BASE="${ARCHIVE_RETRY_BASE_SEC:-5}"
 
 mkdir -p "$STATE_DIR" "$ARCHIVE_DIR"
 exec 9>"$STATE_DIR/archive.lock"
@@ -141,25 +145,42 @@ if ! flock -n 9; then
   exit 0
 fi
 
-SINCE_FILE="$STATE_DIR/since_id.txt"
+STATE_FILE="$STATE_DIR/checkpoint.json"
 SINCE_ID=""
-if [ -s "$SINCE_FILE" ]; then
-  SINCE_ID=$(cat "$SINCE_FILE")
+PENDING_HIGH_ID=""
+CURSOR=""
+if [ -s "$STATE_FILE" ]; then
+  SINCE_ID=$(jq -r '.since_id // empty' "$STATE_FILE")
+  PENDING_HIGH_ID=$(jq -r '.pending_high_id // empty' "$STATE_FILE")
+  CURSOR=$(jq -r '.cursor // empty' "$STATE_FILE")
 fi
 
+save_checkpoint() {
+  jq -nc \
+    --arg since_id "$1" \
+    --arg pending_high_id "$2" \
+    --arg cursor "$3" \
+    '{since_id: $since_id, pending_high_id: $pending_high_id, cursor: $cursor}' > "${STATE_FILE}.tmp"
+  mv "${STATE_FILE}.tmp" "$STATE_FILE"
+}
+
+is_newer_id() {
+  local candidate="$1" current="$2"
+  [ -z "$current" ] || [ "${#candidate}" -gt "${#current}" ] || { [ "${#candidate}" -eq "${#current}" ] && [[ "$candidate" > "$current" ]]; }
+}
+
 DAY_STAMP=$(date -u +%Y-%m-%d)
-RUN_TMP=$(mktemp "$STATE_DIR/run.XXXXXX.jsonl")
-ERR_TMP=$(mktemp "$STATE_DIR/err.XXXXXX.json")
+DAY_FILE="$ARCHIVE_DIR/tweets-$DAY_STAMP.jsonl"
+ERR_TMP=$(mktemp "$STATE_DIR/err.XXXXXX.log")
 PAGE_TMP=$(mktemp "$STATE_DIR/page.XXXXXX.json")
-trap 'rm -f "$RUN_TMP" "$ERR_TMP" "$PAGE_TMP"' EXIT
+ROWS_TMP=$(mktemp "$STATE_DIR/rows.XXXXXX.jsonl")
+trap 'rm -f "$ERR_TMP" "$PAGE_TMP" "$ROWS_TMP"' EXIT
 
-CURSOR=""
-HIGHEST_ID="$SINCE_ID"
-
-for _ in $(seq 1 "$MAX_PAGES"); do
+PAGES_FETCHED=0
+while [ "$PAGES_FETCHED" -lt "$MAX_PAGES" ]; do
   ARGS=(
     x:tweets search
-    --q "$QUERY"
+    -q "$QUERY"
     --query-type Latest
     --language en
     --limit 100
@@ -174,23 +195,41 @@ for _ in $(seq 1 "$MAX_PAGES"); do
   fi
 
   ATTEMPT=0
+  RESET_CURSOR=0
   while :; do
     if x-twitter-scraper "${ARGS[@]}" > "$PAGE_TMP" 2> "$ERR_TMP"; then
       break
     fi
-    STATUS=$(jq -r '.status // 0' "$ERR_TMP" 2>/dev/null || echo 0)
-    if [ "$STATUS" = "402" ]; then
+    STATUS=$(sed -nE 's/^.*": ([0-9]{3})( .*)?$/\1/p' "$ERR_TMP" | head -n 1)
+    ERR_CODE=$(jq -r '.error // empty' "$PAGE_TMP" 2>/dev/null || true)
+    if [ "$STATUS" = "402" ] || [ "$ERR_CODE" = "insufficient_credits" ]; then
       printf '{"event":"insufficient_credits","status":402}\n' >&2
       exit 42
     fi
-    if [ "$STATUS" = "429" ] && [ "$ATTEMPT" -lt 3 ]; then
+    if [ -n "$CURSOR" ] && { [ "$ERR_CODE" = "invalid_coverage_cursor" ] || [ "$ERR_CODE" = "coverage_cursor_gone" ]; }; then
+      CURSOR=""
+      PENDING_HIGH_ID=""
+      save_checkpoint "$SINCE_ID" "" ""
+      RESET_CURSOR=1
+      break
+    fi
+    if { [ "$STATUS" = "429" ] || [ "$ERR_CODE" = "rate_limit_exceeded" ]; } && [ "$ATTEMPT" -lt 3 ]; then
       ATTEMPT=$((ATTEMPT + 1))
-      sleep $((ATTEMPT * 5))
+      sleep $((ATTEMPT * RETRY_BASE))
       continue
     fi
     cat "$ERR_TMP" >&2
+    if [ -s "$PAGE_TMP" ]; then
+      cat "$PAGE_TMP" >&2
+    fi
     exit 1
   done
+
+  if [ "$RESET_CURSOR" -eq 1 ]; then
+    continue
+  fi
+
+  PAGES_FETCHED=$((PAGES_FETCHED + 1))
 
   jq -c '.tweets[] | {
     tweet_id: .id,
@@ -202,42 +241,44 @@ for _ in $(seq 1 "$MAX_PAGES"); do
     retweets: (.retweetCount // 0),
     replies: (.replyCount // 0),
     views: (.viewCount // 0)
-  }' "$PAGE_TMP" >> "$RUN_TMP"
+  }' "$PAGE_TMP" > "$ROWS_TMP"
+
+  if [ -s "$ROWS_TMP" ]; then
+    cat "$ROWS_TMP" >> "$DAY_FILE"
+    jq -cs 'unique_by(.tweet_id)[]' "$DAY_FILE" > "${DAY_FILE}.tmp"
+    mv "${DAY_FILE}.tmp" "$DAY_FILE"
+  fi
 
   PAGE_MAX=$(jq -r '[.tweets[].id] | map(select(test("^[0-9]+$"))) | sort_by(length, .) | last // empty' "$PAGE_TMP")
-  if [ -n "$PAGE_MAX" ]; then
-    if [ -z "$HIGHEST_ID" ] || [ "${#PAGE_MAX}" -gt "${#HIGHEST_ID}" ] || { [ "${#PAGE_MAX}" -eq "${#HIGHEST_ID}" ] && [[ "$PAGE_MAX" > "$HIGHEST_ID" ]]; }; then
-      HIGHEST_ID="$PAGE_MAX"
-    fi
+  if [ -n "$PAGE_MAX" ] && is_newer_id "$PAGE_MAX" "$PENDING_HIGH_ID" && is_newer_id "$PAGE_MAX" "$SINCE_ID"; then
+    PENDING_HIGH_ID="$PAGE_MAX"
   fi
 
   HAS_NEXT=$(jq -r '.has_next_page // false' "$PAGE_TMP")
   NEXT_CURSOR=$(jq -r '.next_cursor // empty' "$PAGE_TMP")
   if [ "$HAS_NEXT" != "true" ] || [ -z "$NEXT_CURSOR" ] || [ "$NEXT_CURSOR" = "$CURSOR" ]; then
+    if [ -n "$PENDING_HIGH_ID" ]; then
+      SINCE_ID="$PENDING_HIGH_ID"
+    fi
+    PENDING_HIGH_ID=""
+    CURSOR=""
+    save_checkpoint "$SINCE_ID" "" ""
     break
   fi
+
   CURSOR="$NEXT_CURSOR"
+  save_checkpoint "$SINCE_ID" "$PENDING_HIGH_ID" "$CURSOR"
 done
 
-if [ -s "$RUN_TMP" ]; then
-  DAY_FILE="$ARCHIVE_DIR/tweets-$DAY_STAMP.jsonl"
-  cat "$RUN_TMP" >> "$DAY_FILE"
-  jq -cs 'unique_by(.tweet_id)[]' "$DAY_FILE" > "${DAY_FILE}.tmp"
-  mv "${DAY_FILE}.tmp" "$DAY_FILE"
-fi
-
-if [ -n "$HIGHEST_ID" ] && [ "$HIGHEST_ID" != "$SINCE_ID" ]; then
-  printf '%s\n' "$HIGHEST_ID" > "${SINCE_FILE}.tmp"
-  mv "${SINCE_FILE}.tmp" "$SINCE_FILE"
-fi
-
 find "$ARCHIVE_DIR" -name 'tweets-*.jsonl' ! -name "tweets-$DAY_STAMP.jsonl" -exec gzip -f {} +
-printf '{"event":"archived","day":"%s","highestId":"%s"}\n' "$DAY_STAMP" "$HIGHEST_ID"
+printf '{"event":"archived","day":"%s","sinceId":"%s","cursorPending":%s}\n' \
+  "$DAY_STAMP" "$SINCE_ID" "$([ -n "$CURSOR" ] && echo true || echo false)"
 ```
 
 {"\n"}
 
-Numeric string length comparison (`${#PAGE_MAX}`) handles 64-bit Snowflake Tweet IDs safely in Bash without integer overflow.
+Numeric string length comparison (`${#candidate}`) handles 64-bit Snowflake Tweet IDs safely in Bash without integer overflow.
+When more than `MAX_PAGES` pages wait, the next scheduled trigger resumes with the saved `cursor` and unchanged `since_id` until the full backlog finishes.
 Finished days compress automatically with `gzip`, while the active UTC day stays deduplicated by `tweet_id`.
 
 </section>
@@ -284,20 +325,32 @@ WantedBy=timers.target
 ```
 
 ```cron crontab
-SHELL=/usr/bin/env bash
+SHELL=/bin/bash
 PATH=/usr/local/bin:/usr/bin:/bin
 ARCHIVE_STATE_DIR=/var/lib/tweet-archiver
 ARCHIVE_OUTPUT_DIR=/var/backups/tweet-archiver
 
-*/15 * * * * . /etc/tweet-archiver/archive.env && /usr/local/bin/archive-tweets.sh '"xquik" OR #devtools -is:retweet' >> /var/log/tweet-archiver.log 2>&1
+*/15 * * * * set -a && . /etc/tweet-archiver/archive.env && set +a && /usr/local/bin/archive-tweets.sh '"xquik" OR #devtools -is:retweet' >> /var/log/tweet-archiver.log 2>&1
+```
+
+```bash Host setup
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin archiver
+sudo install -d -o archiver -g archiver -m 0750 /var/lib/tweet-archiver /var/backups/tweet-archiver
+sudo install -d -o root -g archiver -m 0750 /etc/tweet-archiver
+sudo install -o archiver -g archiver -m 0600 /dev/null /etc/tweet-archiver/archive.env
+printf 'X_TWITTER_SCRAPER_API_KEY=xq_your_api_key_here\n' | sudo tee /etc/tweet-archiver/archive.env >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl enable --now tweet-archiver.timer
 ```
 
 </CodeGroup>
 
 {"\n"}
 
-Keep `/etc/tweet-archiver/archive.env` owned by the service user with `chmod 600` containing `export X_TWITTER_SCRAPER_API_KEY="xq_your_api_key_here"`.
-Enable the timer with `systemctl enable --now tweet-archiver.timer` and inspect runs via `journalctl -u tweet-archiver.service`.
+Create both `ReadWritePaths` directories before starting the unit, because `ProtectSystem=strict` fails if either folder is missing.
+Store plain `X_TWITTER_SCRAPER_API_KEY=xq_your_api_key_here` lines without `export` in `/etc/tweet-archiver/archive.env`.
+`systemd` ignores lines starting with `export` in an `EnvironmentFile`, while `crontab` exports plain assignments through `set -a`.
+Inspect timer runs with `journalctl -u tweet-archiver.service`.
 
 </section>
 
@@ -306,7 +359,8 @@ Enable the timer with `systemctl enable --now tweet-archiver.timer` and inspect 
 ## Step 4. Diff daily follower snapshots with jq
 
 Use bulk extractions to export follower snapshots and compare consecutive runs locally with `jq`.
-Check `extractions estimate-cost` at 0 credits first, then start the job.
+Check `extractions estimate-cost` at 0 credits first, then call `POST /api/v1/extractions` with a persisted per-day UUID v4 `Idempotency-Key`.
+`x-twitter-scraper` `v0.13.6` does not expose an `--idempotency-key` flag on `extractions run`, so `curl` starts the job safely while the CLI handles polling and export.
 Poll until `"completed"`, `"failed"`, or `"canceled"`, and join snapshots on immutable `xUserId`.
 
 ```bash /usr/local/bin/diff-followers.sh
@@ -315,6 +369,8 @@ set -euo pipefail
 
 HANDLE="${1:?Pass a target X username without @}"
 OUT_DIR="${2:-./follower-snapshots/$HANDLE}"
+API_BASE="${X_TWITTER_SCRAPER_BASE_URL:-https://xquik.com/api/v1}"
+API_BASE="${API_BASE%/}"
 mkdir -p "$OUT_DIR"
 
 ESTIMATE=$(x-twitter-scraper extractions estimate-cost \
@@ -327,11 +383,23 @@ if [ "$ALLOWED" != "true" ]; then
   exit 1
 fi
 
-JOB_ID=$(x-twitter-scraper extractions run \
-  --tool-type follower_explorer \
-  --target-username "$HANDLE" \
-  --transform id \
-  --raw-output)
+TODAY_STAMP=$(date -u +%Y-%m-%d)
+KEY_FILE="$OUT_DIR/.idempotency-$TODAY_STAMP"
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+else
+  IDEMPOTENCY_KEY=$(uuidgen 2>/dev/null | tr '[:upper:]' '[:lower:]' || cat /proc/sys/kernel/random/uuid)
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "${KEY_FILE}.tmp"
+  mv "${KEY_FILE}.tmp" "$KEY_FILE"
+fi
+
+PAYLOAD=$(jq -nc --arg target "$HANDLE" '{toolType: "follower_explorer", targetUsername: $target}')
+JOB_ID=$(curl -fsS -X POST "$API_BASE/extractions" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD" \
+  | jq -r '.id')
 
 while :; do
   PAGE=$(x-twitter-scraper extractions retrieve --id "$JOB_ID" --limit 1 --format json)
@@ -346,7 +414,7 @@ while :; do
   sleep 5
 done
 
-TODAY="$OUT_DIR/$(date -u +%Y-%m-%d).jsonl"
+TODAY="$OUT_DIR/$TODAY_STAMP.jsonl"
 TODAY_TMP="${TODAY}.tmp"
 : > "$TODAY_TMP"
 CURSOR=""
@@ -357,7 +425,7 @@ while :; do
     ARGS+=(--cursor "$CURSOR")
   fi
   PAGE=$(x-twitter-scraper "${ARGS[@]}")
-  printf '%s\n' "$PAGE" | jq -c '.results[] | {xUserId, username, name, followersCount, verified}' >> "$TODAY_TMP"
+  printf '%s\n' "$PAGE" | jq -c '.results[] | {xUserId, xUsername, xDisplayName, xFollowersCount, xVerified}' >> "$TODAY_TMP"
 
   HAS_MORE=$(printf '%s\n' "$PAGE" | jq -r '.hasMore // false')
   NEXT_CURSOR=$(printf '%s\n' "$PAGE" | jq -r '.nextCursor // empty')
@@ -371,7 +439,7 @@ mv "$TODAY_TMP" "$TODAY"
 x-twitter-scraper extractions export-results \
   --id "$JOB_ID" \
   --format csv \
-  --output "$OUT_DIR/$(date -u +%Y-%m-%d).csv"
+  --output "$OUT_DIR/$TODAY_STAMP.csv"
 
 PREV="$OUT_DIR/latest.jsonl"
 if [ -s "$PREV" ]; then
@@ -384,7 +452,7 @@ if [ -s "$PREV" ]; then
       gained: [$cur[] | select($oldMap[.xUserId] == null)],
       lost: [$old[] | select($curMap[.xUserId] == null)]
     }
-  ' > "$OUT_DIR/diff-$(date -u +%Y-%m-%d).json"
+  ' > "$OUT_DIR/diff-$TODAY_STAMP.json"
 fi
 cp "$TODAY" "${PREV}.tmp"
 mv "${PREV}.tmp" "$PREV"
@@ -476,8 +544,9 @@ That prevents duplicate `since-id` reads and avoids concurrent writes to the sam
 
 ### What exit code does x-twitter-scraper return on 429 or 402 errors?
 
-`x-twitter-scraper` exits non-zero on every HTTP 4xx and 5xx error and writes structured error JSON to stderr with `--format-error json`.
-Parse `.status` with `jq` to sleep on `429` or stop immediately on `402`.
+`x-twitter-scraper` exits with code `1` on HTTP 4xx and 5xx errors.
+With `--format-error json`, the CLI writes the HTTP status line to stderr and prints the JSON error body to stdout.
+Parse the 3-digit status code from stderr or `.error` from stdout to sleep on `429` or exit `42` on `402`.
 
 ### How much do extraction exports and monitor event syncs cost?
 
