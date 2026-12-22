@@ -46,22 +46,70 @@ Follows removed when the original block took effect stay removed after unblockin
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
+
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
-ACCOUNT_JSON="$(curl -fsS "https://xquik.com/api/v1/account" \
+KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-./unblock-44196397.idempotency-key}"
+
+ACCOUNT_JSON="$(curl -sS --fail-with-body "${BASE_URL}/api/v1/account" \
   -H "x-api-key: ${API_KEY}")"
-BALANCE="$(printf '%s' "${ACCOUNT_JSON}" | jq -r '.creditInfo.balance')"
+BALANCE="$(printf '%s' "${ACCOUNT_JSON}" | jq -r '.creditInfo.balance // "0"')"
 if [ "${#BALANCE}" -eq 1 ] && [ "${BALANCE}" -lt 10 ]; then
   echo "Need at least 10 credits, found ${BALANCE}" >&2
   exit 1
 fi
 
-IDEM_KEY="$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid)"
-curl -fsS -X DELETE "https://xquik.com/api/v1/x/users/44196397/block" \
+if [ ! -s "${KEY_FILE}" ]; then
+  umask 077
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid > "${KEY_FILE}"
+  else
+    python3 -c 'import uuid; print(uuid.uuid4())' > "${KEY_FILE}"
+  fi
+fi
+chmod 600 "${KEY_FILE}"
+IDEM_KEY="$(tr -d '[:space:]' < "${KEY_FILE}")"
+
+RAW="$(curl -sS -w '\n%{http_code}' -X DELETE "${BASE_URL}/api/v1/x/users/44196397/block" \
   -H "x-api-key: ${API_KEY}" \
   -H "Idempotency-Key: ${IDEM_KEY}" \
   -H "Prefer: wait=30" \
   -H "Content-Type: application/json" \
-  -d '{"account":"myxaccount"}' | jq --arg balance "${BALANCE}" --arg idem "${IDEM_KEY}" '{
+  -d '{"account":"myxaccount"}')"
+HTTP_CODE="${RAW##*$'\n'}"
+BODY="${RAW%$'\n'*}"
+
+if [ "${HTTP_CODE}" != "200" ] && [ "${HTTP_CODE}" != "202" ]; then
+  if printf '%s' "${BODY}" | jq -e '(.nextAction.requiresNewIdempotencyKey == true) or (.status == "failed" and .safeToRetry == true)' >/dev/null 2>&1; then
+    rm -f "${KEY_FILE}"
+  fi
+  printf '%s\n' "${BODY}" >&2
+  exit 1
+fi
+
+CURRENT="${BODY}"
+POLLS=0
+while [ "$(printf '%s' "${CURRENT}" | jq -r '.terminal // false')" != "true" ]; do
+  POLLS=$((POLLS + 1))
+  if [ "${POLLS}" -gt 60 ]; then
+    echo "Timed out waiting for terminal write status" >&2
+    exit 1
+  fi
+  POLL_MS="$(printf '%s' "${CURRENT}" | jq -r '.pollAfterMs // 2000')"
+  STATUS_URL="$(printf '%s' "${CURRENT}" | jq -r '.statusUrl')"
+  case "${STATUS_URL}" in
+    http://*|https://*) NEXT_URL="${STATUS_URL}" ;;
+    *) NEXT_URL="${BASE_URL}${STATUS_URL}" ;;
+  esac
+  sleep "$(awk -v ms="${POLL_MS}" 'BEGIN { s = ms / 1000; if (s < 0.05) s = 0.05; if (s > 10) s = 10; printf "%.2f", s }')"
+  CURRENT="$(curl -sS --fail-with-body "${NEXT_URL}" -H "x-api-key: ${API_KEY}")"
+done
+
+STATUS="$(printf '%s' "${CURRENT}" | jq -r '.status')"
+if [ "${STATUS}" = "success" ]; then
+  rm -f "${KEY_FILE}"
+  printf '%s' "${CURRENT}" | jq --arg balance "${BALANCE}" --arg idem "${IDEM_KEY}" '{
     balance: $balance,
     idempotency_key: $idem,
     write_action_id: .id,
@@ -73,9 +121,19 @@ curl -fsS -X DELETE "https://xquik.com/api/v1/x/users/44196397/block" \
     poll_after_ms: .pollAfterMs,
     charged_credits: .chargedCredits
   }'
+else
+  if [ "${STATUS}" = "failed" ] && printf '%s' "${CURRENT}" | jq -e '(.safeToRetry == true) or (.nextAction.requiresNewIdempotencyKey == true)' >/dev/null 2>&1; then
+    rm -f "${KEY_FILE}"
+  fi
+  printf '%s\n' "${CURRENT}" >&2
+  exit 1
+fi
 ```
 
 ```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
 interface AccountResponse {
   creditInfo: { balance: string };
 }
@@ -91,26 +149,38 @@ interface WriteActionReceipt {
   statusUrl: string;
   pollAfterMs: number | null;
   chargedCredits?: string;
+  nextAction?: { requiresNewIdempotencyKey?: boolean; type?: string } | null;
+  error?: string;
+  message?: string;
 }
 
+const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
 const apiKey = process.env.XQUIK_API_KEY ?? "xq_YOUR_KEY_HERE";
-const accountRes = await fetch("https://xquik.com/api/v1/account", {
+const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? "./unblock-44196397.idempotency-key";
+
+const accountRes = await fetch(`${baseUrl}/api/v1/account`, {
   headers: { "x-api-key": apiKey },
   signal: AbortSignal.timeout(30_000),
 });
 if (!accountRes.ok) {
-  throw new Error(`Account check failed with HTTP ${accountRes.status}`);
+  throw new Error(`Account check failed with HTTP ${String(accountRes.status)}`);
 }
 const account = (await accountRes.json()) as AccountResponse;
 const balance = BigInt(account.creditInfo.balance);
 if (balance < 10n) {
-  throw new Error(`Need at least 10 credits, found ${balance}`);
+  throw new Error(`Need at least 10 credits, found ${balance.toString()}`);
 }
 
+let idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+if (!idempotencyKey) {
+  idempotencyKey = randomUUID();
+  writeFileSync(keyFile, `${idempotencyKey}\n`, { encoding: "utf8", mode: 0o600 });
+}
+chmodSync(keyFile, 0o600);
+
 const targetUserId = "44196397";
-const idempotencyKey = crypto.randomUUID();
 const response = await fetch(
-  `https://xquik.com/api/v1/x/users/${encodeURIComponent(targetUserId)}/block`,
+  `${baseUrl}/api/v1/x/users/${encodeURIComponent(targetUserId)}/block`,
   {
     method: "DELETE",
     headers: {
@@ -123,11 +193,48 @@ const response = await fetch(
     signal: AbortSignal.timeout(45_000),
   },
 );
-const body = await response.json();
+const body = (await response.json()) as WriteActionReceipt;
 if (!response.ok) {
-  throw new Error(`${response.status} ${body.error} ${body.message}`);
+  if (
+    body.nextAction?.requiresNewIdempotencyKey === true ||
+    (body.status === "failed" && body.safeToRetry === true)
+  ) {
+    rmSync(keyFile, { force: true });
+  }
+  throw new Error(`${String(response.status)} ${body.error ?? "error"} ${body.message ?? ""}`);
 }
-const action = body as WriteActionReceipt;
+
+let action = body;
+for (let attempt = 0; !action.terminal; attempt += 1) {
+  if (attempt >= 60) {
+    throw new Error(`Timed out waiting for write action ${action.id}`);
+  }
+  const delayMs = Math.min(Math.max(action.pollAfterMs ?? 2000, 50), 10_000);
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
+  const pollUrl = action.statusUrl.startsWith("http")
+    ? action.statusUrl
+    : `${baseUrl}${action.statusUrl}`;
+  const pollRes = await fetch(pollUrl, {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!pollRes.ok) {
+    throw new Error(`Status poll failed with HTTP ${String(pollRes.status)}`);
+  }
+  action = (await pollRes.json()) as WriteActionReceipt;
+}
+
+if (action.status !== "success") {
+  if (
+    action.status === "failed" &&
+    (action.safeToRetry === true || action.nextAction?.requiresNewIdempotencyKey === true)
+  ) {
+    rmSync(keyFile, { force: true });
+  }
+  throw new Error(`Unblock ended with status ${action.status}`);
+}
+
+rmSync(keyFile, { force: true });
 process.stdout.write(
   `${JSON.stringify({
     balance: balance.toString(),
@@ -144,12 +251,17 @@ process.stdout.write(
 ```python Python
 import json
 import os
+from pathlib import Path
+import time
 import uuid
 import requests
 
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
 api_key = os.environ.get("XQUIK_API_KEY", "xq_YOUR_KEY_HERE")
+key_path = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", "unblock-44196397.idempotency-key"))
+
 account_res = requests.get(
-    "https://xquik.com/api/v1/account",
+    f"{base_url}/api/v1/account",
     headers={"x-api-key": api_key},
     timeout=30,
 )
@@ -158,10 +270,17 @@ balance = int(account_res.json()["creditInfo"]["balance"])
 if balance < 10:
     raise RuntimeError(f"Need at least 10 credits, found {balance}")
 
+idempotency_key = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else ""
+if not idempotency_key:
+    idempotency_key = str(uuid.uuid4())
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{idempotency_key}\n")
+os.chmod(key_path, 0o600)
+
 target_user_id = "44196397"
-idempotency_key = str(uuid.uuid4())
 response = requests.delete(
-    f"https://xquik.com/api/v1/x/users/{target_user_id}/block",
+    f"{base_url}/api/v1/x/users/{target_user_id}/block",
     headers={
         "x-api-key": api_key,
         "Idempotency-Key": idempotency_key,
@@ -172,18 +291,48 @@ response = requests.delete(
 )
 body = response.json()
 if not response.ok:
+    next_action = body.get("nextAction") or {}
+    if next_action.get("requiresNewIdempotencyKey") is True or (
+        body.get("status") == "failed" and body.get("safeToRetry") is True
+    ):
+        key_path.unlink(missing_ok=True)
     raise RuntimeError(f"{response.status_code} {body.get('error')} {body.get('message')}")
 
+action = body
+for _ in range(60):
+    if action.get("terminal") is True:
+        break
+    delay_ms = action.get("pollAfterMs") or 2000
+    time.sleep(min(max(delay_ms / 1000.0, 0.05), 10.0))
+    status_url = action["statusUrl"]
+    poll_url = status_url if status_url.startswith("http") else f"{base_url}{status_url}"
+    poll_res = requests.get(poll_url, headers={"x-api-key": api_key}, timeout=30)
+    poll_res.raise_for_status()
+    action = poll_res.json()
+
+if action.get("terminal") is not True:
+    raise RuntimeError(f"Timed out waiting for write action {action.get('id')}")
+
+if action.get("status") != "success":
+    next_action = action.get("nextAction") or {}
+    if action.get("status") == "failed" and (
+        action.get("safeToRetry") is True
+        or next_action.get("requiresNewIdempotencyKey") is True
+    ):
+        key_path.unlink(missing_ok=True)
+    raise RuntimeError(f"Unblock ended with status {action.get('status')}")
+
+key_path.unlink(missing_ok=True)
 print(
     json.dumps(
         {
             "balance": str(balance),
             "idempotency_key": idempotency_key,
-            "write_action_id": body["id"],
-            "status": body["status"],
-            "terminal": body["terminal"],
-            "status_url": body["statusUrl"],
-            "poll_after_ms": body.get("pollAfterMs"),
+            "write_action_id": action["id"],
+            "status": action["status"],
+            "terminal": action["terminal"],
+            "status_url": action["statusUrl"],
+            "poll_after_ms": action.get("pollAfterMs"),
         }
     )
 )
@@ -222,24 +371,24 @@ Use [Block user](/api-reference/x-write/block) to block an account or [Unmute us
 
 Save the returned action record before updating your local moderation list.
 
-| Column            | Source                 | Rule                                                  |
-| ----------------- | ---------------------- | ----------------------------------------------------- |
-| `acting_account`  | Request `account`      | Keep the connected X account paired with this action. |
-| `user_id`         | Path `id`              | Keep the exact target user ID string.                 |
-| `idempotency_key` | Request header         | Generate 1 unique key per account and unblock intent. |
-| `write_action_id` | Response `id`          | Store the action ID before polling `statusUrl`.       |
-| `terminal`        | Response `terminal`    | Update local block state only when `true`.            |
-| `safe_to_retry`   | Response `safeToRetry` | Retry only when this value is `true`.                 |
+| Column            | Source                 | Rule                                                          |
+| ----------------- | ---------------------- | ------------------------------------------------------------- |
+| `acting_account`  | Request `account`      | Keep the connected X account paired with this action.         |
+| `user_id`         | Path `id`              | Keep the exact target user ID string.                         |
+| `idempotency_key` | Request header         | Generate 1 unique key per account and unblock intent.         |
+| `write_action_id` | Response `id`          | Store the action ID before polling `statusUrl`.               |
+| `terminal`        | Response `terminal`    | Update local block state only when `true`.                    |
+| `safe_to_retry`   | Response `safeToRetry` | Retry only when `true`, following `nextAction` for key reuse. |
 
 ### Async polling and `safeToRetry` decision rules
 
-| Returned state                                        | Worker decision                                                            |
-| ----------------------------------------------------- | -------------------------------------------------------------------------- |
-| HTTP `200` with `terminal: true`, `status: "success"` | Mark the user unblocked and record `chargedCredits`.                       |
-| HTTP `202` with `terminal: false`                     | Sleep `pollAfterMs` and poll `GET /x/write-actions/{id}` until `terminal`. |
-| Client timeout before any HTTP response               | Replay the identical request with the exact original `Idempotency-Key`.    |
-| Error with `safeToRetry: true`                        | Fix any prerequisite issue, then retry with the same `Idempotency-Key`.    |
-| Error with `safeToRetry: false`                       | Poll `statusUrl` first and never resend blind duplicates.                  |
+| Returned state                                        | Worker decision                                                                                                                |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| HTTP `200` with `terminal: true`, `status: "success"` | Mark the user unblocked and record `chargedCredits`.                                                                           |
+| HTTP `202` with `terminal: false`                     | Sleep `pollAfterMs` and poll `GET /x/write-actions/{id}` until `terminal`.                                                     |
+| Client timeout before any HTTP response               | Replay the identical request with the exact original `Idempotency-Key`.                                                        |
+| Error with `safeToRetry: true`                        | Follow `nextAction`. Use a new key when `nextAction.requiresNewIdempotencyKey` is `true`, because old keys replay the failure. |
+| Error with `safeToRetry: false`                       | Poll `statusUrl` first and never resend blind duplicates.                                                                      |
 
 </section>
 
@@ -265,19 +414,19 @@ Idempotency protection lasts at least 90 days.
 An identical replay after a dropped response returns the original result with `idempotent: true` and costs 0 extra credits.
 Never infer failure from a client timeout, and poll `statusUrl` whenever `terminal` is `false`.
 
-| Status | Common error code                                 | Recovery action                                                                             |
-| ------ | ------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `400`  | `missing_idempotency_key`, `invalid_input`        | Send a 1 to 255 ASCII `Idempotency-Key` and valid `account` and path `id`.                  |
-| `401`  | `unauthenticated`                                 | Replace the missing or invalid `x-api-key` or OAuth 2.1 bearer token.                       |
-| `402`  | `insufficient_credits`                            | Add credits at [Top up credits](/api-reference/credits/topup) to cover 10+ credits.         |
-| `403`  | `insufficient_scope`, `api_key_paused`            | Add the `write` scope, resume the key, or verify IP allowlist rules.                        |
-| `403`  | `account_needs_reauth`, `account_restricted`      | Run [Re-authenticate](/api-reference/x-accounts/reauth) or resolve the X lock first.        |
-| `404`  | `account_not_found`                               | Connect the acting account first at [Connect X account](/api-reference/x-accounts/connect). |
-| `409`  | `idempotency_conflict`                            | Poll the original action or create a new `Idempotency-Key` for a different payload.         |
-| `422`  | `x_target_not_found`, `x_rejected`                | Verify the target username or user ID exists on X before retrying with a new key.           |
-| `429`  | `rate_limit_exceeded`, `x_rate_limited`           | Wait `Retry-After` seconds and follow `nextAction` before sending another write.            |
-| `500`  | `x_write_failed`                                  | Inspect `terminal` and `safeToRetry` before retrying.                                       |
-| `503`  | `write_tracking_unavailable`, `x_transient_error` | Retry only when `safeToRetry` is `true`, keeping the same `Idempotency-Key`.                |
+| Status | Common error code                                 | Recovery action                                                                                  |
+| ------ | ------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `400`  | `missing_idempotency_key`, `invalid_input`        | Send a 1 to 255 ASCII `Idempotency-Key` and valid `account` and path `id`.                       |
+| `401`  | `unauthenticated`                                 | Replace the missing or invalid `x-api-key` or OAuth 2.1 bearer token.                            |
+| `402`  | `insufficient_credits`                            | Add credits at [Top up credits](/api-reference/credits/topup) to cover 10+ credits.              |
+| `403`  | `insufficient_scope`, `api_key_paused`            | Add the `write` scope, resume the key, or verify IP allowlist rules.                             |
+| `403`  | `account_needs_reauth`, `account_restricted`      | Run [Re-authenticate](/api-reference/x-accounts/reauth) or resolve the X lock first.             |
+| `404`  | `account_not_found`                               | Connect the acting account first at [Connect X account](/api-reference/x-accounts/connect).      |
+| `409`  | `idempotency_conflict`                            | Poll the original action or create a new `Idempotency-Key` for a different payload.              |
+| `422`  | `x_target_not_found`, `x_rejected`                | Verify the target username or user ID exists on X before retrying with a new key.                |
+| `429`  | `rate_limit_exceeded`, `x_rate_limited`           | Wait `Retry-After` seconds and follow `nextAction` before sending another write.                 |
+| `500`  | `x_write_failed`                                  | Inspect `terminal` and `safeToRetry` before retrying.                                            |
+| `503`  | `write_tracking_unavailable`, `x_transient_error` | Follow `nextAction`. Retry with a new key when `nextAction.requiresNewIdempotencyKey` is `true`. |
 
 </section>
 

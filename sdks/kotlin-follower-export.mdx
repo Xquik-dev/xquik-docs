@@ -34,7 +34,7 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 Export public X (Twitter) followers in Kotlin with `client.extractions().run` and `follower_explorer`.
 Public follower exports run on Xquik's own infrastructure with zero X developer account or connected X account.
-Connected X accounts serve only posting, write actions, and account-scoped routes.
+Connected X accounts serve only posting and write actions.
 Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result, with no free tier on xquik.com, Apify, RapidAPI, or any marketplace.
 Each unique, delivered, filter-matching follower costs 1 credit, or USD 0.00015 on PAYG (USD 10 minimum for 66,666 non-expiring credits).
 Business plans lower that rate to USD 0.000119 per follower.
@@ -222,25 +222,89 @@ Save that `Idempotency-Key` with your job metadata so retries return the origina
 <CodeGroup>
 
 ```bash cURL
-API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
-BALANCE=$(curl -fsS "https://xquik.com/api/v1/account" \
-  -H "x-api-key: ${API_KEY}" | jq -r '.creditInfo.balance // "0"')
+set -euo pipefail
 
-ESTIMATE=$(curl -fsS -X POST "https://xquik.com/api/v1/extractions/estimate" \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-./kotlin-follower-export.idempotency-key}"
+
+BALANCE="$(curl -sS --fail-with-body "${BASE_URL}/api/v1/account" \
+  -H "x-api-key: ${API_KEY}" | jq -r '.creditInfo.balance // "0"')"
+
+ESTIMATE="$(curl -sS --fail-with-body -X POST "${BASE_URL}/api/v1/extractions/estimate" \
   -H "x-api-key: ${API_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"toolType":"follower_explorer","targetUsername":"NASA","resultsLimit":1000}')
+  -d '{"toolType":"follower_explorer","targetUsername":"NASA","resultsLimit":1000}')"
+if [ "$(printf '%s' "${ESTIMATE}" | jq -r '.allowed // false')" != "true" ]; then
+  printf '%s\n' "${ESTIMATE}" >&2
+  exit 1
+fi
 
-IDEMPOTENCY_KEY=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid)
-curl -fsS -X POST "https://xquik.com/api/v1/extractions" \
+if [ ! -s "${KEY_FILE}" ]; then
+  umask 077
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid > "${KEY_FILE}"
+  else
+    python3 -c 'import uuid; print(uuid.uuid4())' > "${KEY_FILE}"
+  fi
+fi
+chmod 600 "${KEY_FILE}"
+IDEMPOTENCY_KEY="$(tr -d '[:space:]' < "${KEY_FILE}")"
+
+RAW="$(curl -sS -w '\n%{http_code}' -X POST "${BASE_URL}/api/v1/extractions" \
   -H "x-api-key: ${API_KEY}" \
   -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"toolType":"follower_explorer","targetUsername":"NASA","resultsLimit":1000}' \
-  | jq --arg bal "$BALANCE" --argjson est "$ESTIMATE" '{balance: $bal, allowed: $est.allowed, id, status, waitUrl, pollAfterMs}'
+  -d '{"toolType":"follower_explorer","targetUsername":"NASA","resultsLimit":1000}')"
+HTTP_CODE="${RAW##*$'\n'}"
+BODY="${RAW%$'\n'*}"
+
+if [ "${HTTP_CODE}" != "200" ] && [ "${HTTP_CODE}" != "202" ]; then
+  if [ "${HTTP_CODE}" = "409" ]; then
+    rm -f "${KEY_FILE}"
+  fi
+  printf '%s\n' "${BODY}" >&2
+  exit 1
+fi
+
+JOB_ID="$(printf '%s' "${BODY}" | jq -r '.id')"
+WAIT_URL="$(printf '%s' "${BODY}" | jq -r '.waitUrl // ""')"
+STATUS="$(printf '%s' "${BODY}" | jq -r '.status')"
+POLL_MS="$(printf '%s' "${BODY}" | jq -r '.pollAfterMs // 2000')"
+POLLS=0
+
+while [ "${STATUS}" != "completed" ] && [ "${STATUS}" != "failed" ] && [ "${STATUS}" != "canceled" ]; do
+  POLLS=$((POLLS + 1))
+  if [ "${POLLS}" -gt 60 ]; then
+    echo "Timed out waiting for extraction ${JOB_ID}" >&2
+    exit 1
+  fi
+  sleep "$(awk -v ms="${POLL_MS}" 'BEGIN { s = ms / 1000; if (s < 0.05) s = 0.05; if (s > 10) s = 10; printf "%.2f", s }')"
+  NEXT_PATH="${WAIT_URL:-/api/v1/extractions/${JOB_ID}?limit=1&wait=10}"
+  case "${NEXT_PATH}" in
+    http://*|https://*) NEXT_URL="${NEXT_PATH}" ;;
+    *) NEXT_URL="${BASE_URL}${NEXT_PATH}" ;;
+  esac
+  POLL_JSON="$(curl -sS --fail-with-body "${NEXT_URL}" -H "x-api-key: ${API_KEY}")"
+  STATUS="$(printf '%s' "${POLL_JSON}" | jq -r '.job.status')"
+  WAIT_URL="$(printf '%s' "${POLL_JSON}" | jq -r '.waitUrl // ""')"
+  POLL_MS="$(printf '%s' "${POLL_JSON}" | jq -r '.pollAfterMs // 2000')"
+done
+
+rm -f "${KEY_FILE}"
+if [ "${STATUS}" != "completed" ]; then
+  echo "Extraction ${JOB_ID} ended with status ${STATUS}" >&2
+  exit 1
+fi
+
+jq -n --arg bal "${BALANCE}" --arg idem "${IDEMPOTENCY_KEY}" --argjson est "${ESTIMATE}" --arg id "${JOB_ID}" --arg status "${STATUS}" \
+  '{balance: $bal, allowed: $est.allowed, idempotency_key: $idem, id: $id, status: $status}'
 ```
 
 ```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
 interface AccountResponse {
   creditInfo?: { balance: string };
 }
@@ -258,18 +322,27 @@ interface ExtractionAccepted {
   pollAfterMs: number;
 }
 
+interface ExtractionPollResponse {
+  job: { id: string; status: string };
+  waitUrl?: string;
+  pollAfterMs?: number;
+}
+
+const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
 const apiKey = process.env.XQUIK_API_KEY ?? "xq_YOUR_KEY_HERE";
-const accountRes = await fetch("https://xquik.com/api/v1/account", {
+const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? "./kotlin-follower-export.idempotency-key";
+
+const accountRes = await fetch(`${baseUrl}/api/v1/account`, {
   headers: { "x-api-key": apiKey },
   signal: AbortSignal.timeout(30_000),
 });
 const account = (await accountRes.json()) as AccountResponse;
 if (!accountRes.ok) {
-  throw new Error(`Account check failed with HTTP ${accountRes.status}`);
+  throw new Error(`Account check failed with HTTP ${String(accountRes.status)}`);
 }
 
 const balance = BigInt(account.creditInfo?.balance ?? "0");
-const estimateRes = await fetch("https://xquik.com/api/v1/extractions/estimate", {
+const estimateRes = await fetch(`${baseUrl}/api/v1/extractions/estimate`, {
   method: "POST",
   headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
   body: JSON.stringify({
@@ -281,11 +354,17 @@ const estimateRes = await fetch("https://xquik.com/api/v1/extractions/estimate",
 });
 const estimate = (await estimateRes.json()) as EstimateResponse;
 if (!estimateRes.ok || !estimate.allowed) {
-  throw new Error(`Estimate denied (${estimate.creditsRequired} credits required).`);
+  throw new Error(`Estimate denied (${String(estimate.creditsRequired)} credits required).`);
 }
 
-const idempotencyKey = crypto.randomUUID();
-const startRes = await fetch("https://xquik.com/api/v1/extractions", {
+let idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+if (!idempotencyKey) {
+  idempotencyKey = randomUUID();
+  writeFileSync(keyFile, `${idempotencyKey}\n`, { encoding: "utf8", mode: 0o600 });
+}
+chmodSync(keyFile, 0o600);
+
+const startRes = await fetch(`${baseUrl}/api/v1/extractions`, {
   method: "POST",
   headers: {
     "x-api-key": apiKey,
@@ -301,7 +380,42 @@ const startRes = await fetch("https://xquik.com/api/v1/extractions", {
 });
 const job = (await startRes.json()) as ExtractionAccepted;
 if (!startRes.ok && startRes.status !== 202) {
-  throw new Error(`Start extraction failed with HTTP ${startRes.status}`);
+  if (startRes.status === 409) {
+    rmSync(keyFile, { force: true });
+  }
+  throw new Error(`Start extraction failed with HTTP ${String(startRes.status)}`);
+}
+
+let status = job.status;
+let waitUrl = job.waitUrl || `/api/v1/extractions/${job.id}?limit=1&wait=10`;
+let pollAfterMs = job.pollAfterMs ?? 2000;
+for (
+  let attempt = 0;
+  status !== "completed" && status !== "failed" && status !== "canceled";
+  attempt += 1
+) {
+  if (attempt >= 60) {
+    throw new Error(`Timed out waiting for extraction ${job.id}`);
+  }
+  const delayMs = Math.min(Math.max(pollAfterMs, 50), 10_000);
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
+  const nextUrl = waitUrl.startsWith("http") ? waitUrl : `${baseUrl}${waitUrl}`;
+  const pollRes = await fetch(nextUrl, {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!pollRes.ok) {
+    throw new Error(`Extraction poll failed with HTTP ${String(pollRes.status)}`);
+  }
+  const page = (await pollRes.json()) as ExtractionPollResponse;
+  status = page.job.status;
+  waitUrl = page.waitUrl || `/api/v1/extractions/${job.id}?limit=1&wait=10`;
+  pollAfterMs = page.pollAfterMs ?? 2000;
+}
+
+rmSync(keyFile, { force: true });
+if (status !== "completed") {
+  throw new Error(`Extraction ${job.id} ended with status ${status}`);
 }
 
 process.stdout.write(
@@ -309,9 +423,7 @@ process.stdout.write(
     balance: balance.toString(),
     idempotencyKey,
     jobId: job.id,
-    status: job.status,
-    waitUrl: job.waitUrl,
-    pollAfterMs: job.pollAfterMs,
+    status,
   })}\n`,
 );
 ```
@@ -319,33 +431,73 @@ process.stdout.write(
 ```python Python
 import json
 import os
+from pathlib import Path
+import time
 import uuid
 import requests
 
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
 api_key = os.environ.get("XQUIK_API_KEY", "xq_YOUR_KEY_HERE")
 headers = {"x-api-key": api_key, "Content-Type": "application/json"}
+key_path = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", "kotlin-follower-export.idempotency-key"))
 
-account_res = requests.get("https://xquik.com/api/v1/account", headers={"x-api-key": api_key}, timeout=30)
+account_res = requests.get(f"{base_url}/api/v1/account", headers={"x-api-key": api_key}, timeout=30)
 account_res.raise_for_status()
 balance = int(account_res.json().get("creditInfo", {}).get("balance", "0"))
 
 payload = {"toolType": "follower_explorer", "targetUsername": "NASA", "resultsLimit": 1000}
-estimate_res = requests.post("https://xquik.com/api/v1/extractions/estimate", headers=headers, json=payload, timeout=30)
+estimate_res = requests.post(
+    f"{base_url}/api/v1/extractions/estimate",
+    headers=headers,
+    json=payload,
+    timeout=30,
+)
 estimate_res.raise_for_status()
 estimate = estimate_res.json()
 if not estimate.get("allowed"):
     raise RuntimeError(f"Estimate denied ({estimate.get('creditsRequired')} credits required).")
 
-idempotency_key = str(uuid.uuid4())
+idempotency_key = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else ""
+if not idempotency_key:
+    idempotency_key = str(uuid.uuid4())
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{idempotency_key}\n")
+os.chmod(key_path, 0o600)
+
 start_res = requests.post(
-    "https://xquik.com/api/v1/extractions",
+    f"{base_url}/api/v1/extractions",
     headers={**headers, "Idempotency-Key": idempotency_key},
     json=payload,
     timeout=30,
 )
 if start_res.status_code not in (200, 202):
+    if start_res.status_code == 409:
+        key_path.unlink(missing_ok=True)
     start_res.raise_for_status()
 job = start_res.json()
+
+status = job["status"]
+wait_url = job.get("waitUrl") or f"/api/v1/extractions/{job['id']}?limit=1&wait=10"
+poll_ms = job.get("pollAfterMs", 2000)
+for _ in range(60):
+    if status in ("completed", "failed", "canceled"):
+        break
+    time.sleep(min(max(poll_ms / 1000.0, 0.05), 10.0))
+    next_url = wait_url if wait_url.startswith("http") else f"{base_url}{wait_url}"
+    poll_res = requests.get(next_url, headers={"x-api-key": api_key}, timeout=30)
+    poll_res.raise_for_status()
+    page = poll_res.json()
+    status = page["job"]["status"]
+    wait_url = page.get("waitUrl") or f"/api/v1/extractions/{job['id']}?limit=1&wait=10"
+    poll_ms = page.get("pollAfterMs", 2000)
+
+if status not in ("completed", "failed", "canceled"):
+    raise RuntimeError(f"Timed out waiting for extraction {job['id']}")
+
+key_path.unlink(missing_ok=True)
+if status != "completed":
+    raise RuntimeError(f"Extraction {job['id']} ended with status {status}")
 
 print(
     json.dumps(
@@ -353,9 +505,7 @@ print(
             "balance": str(balance),
             "idempotency_key": idempotency_key,
             "job_id": job["id"],
-            "status": job["status"],
-            "wait_url": job["waitUrl"],
-            "poll_after_ms": job["pollAfterMs"],
+            "status": status,
         }
     )
 )
