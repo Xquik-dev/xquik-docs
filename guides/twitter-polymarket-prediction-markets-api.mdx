@@ -1,7 +1,7 @@
 ---
 title: "Polymarket and prediction markets X (Twitter) API"
 sidebarTitle: "Prediction markets API"
-description: "Build Polymarket and Kalshi prediction market signal pipelines on X (Twitter) with free Radar odds, 1-second monitors, AI news scoring, and signed webhooks."
+description: "Build Polymarket and Kalshi pipelines on X (Twitter) using free Polymarket-only Radar odds, 1-second monitors, AI news scoring, and HMAC-SHA256 webhooks."
 keywords:
   [
     "polymarket",
@@ -28,7 +28,7 @@ import XquikCapabilities from "/snippets/xquik-capabilities.mdx";
 <LlmsDirective />
 
 Build real-time Polymarket, Kalshi, and prediction market signal pipelines from public X (Twitter) posts and tweets.
-Pair free Radar prediction market movers with 1-second account monitors, 1-second keyword monitors, and AI news verification through one REST API.
+Free Radar odds (`source=polymarket`) cover Polymarket only, while Kalshi coverage comes from public X posts, 1-second monitors, and AI news scoring.
 Public reads and monitors run on Xquik's own infrastructure without a connected X account.
 Connected X accounts serve only posting and write actions.
 
@@ -106,7 +106,7 @@ Keyword monitors support the 10 `tweet.*` event types only.
 
 <section>
 
-## Poll live Polymarket odds and volume movers from Radar
+## Polymarket odds and volume movers from Radar
 
 Call `GET /api/v1/radar` with `source=polymarket` at 0 credits to discover contracts with active liquidity and rapid 1-hour price moves.
 Each Polymarket `RadarItem` exposes `metadata.volume24hr`, `metadata.liquidity`, `metadata.move1h`, `metadata.move1d`, `metadata.closesAt`, and `metadata.odds`.
@@ -443,17 +443,52 @@ if __name__ == "__main__":
 
 ## Stream events over SSE or signed HMAC webhooks
 
-Use `POST /api/v1/webhooks` for server-to-server push delivery with 30-day automatic retries, or open `GET /api/v1/events/stream` when your worker runs behind a firewall.
+Register your HTTPS receiver on [Create Webhook](/api-reference/webhooks/create), save the one-time `secret` with mode `0600`, and verify reachability on [Test Webhook](/api-reference/webhooks/test) before creating paid monitors.
+Use `GET /api/v1/events/stream` when your worker runs behind a firewall.
 Both delivery paths cost 0 extra credits beyond active monitor-hours.
 
 {"\n"}
 
-For HTTPS webhooks, read raw unparsed bytes and check `X-Xquik-Timestamp` within 300,000 ms of current time.
+For HTTPS webhooks, reject a missing, `null`, or blank secret before computing HMAC-SHA256.
+Read raw unparsed bytes and check `X-Xquik-Timestamp` within 300,000 ms.
 Verify `X-Xquik-Signature` (`sha256=<hex>`) in constant time over `<timestamp>.<nonce>.<rawBody>`, then claim `X-Xquik-Nonce` for 5 minutes.
-Deduplicate alert dispatch by `streamEventId` so retries or failover receivers never fire twice on one catalyst.
+Return a `duplicate` flag from `streamEventId` checks so retries never trigger a second alert.
+See [Signature verification](/webhooks/verification) for Redis and database replay stores.
 For SSE consumers, persist each frame's `id` and send `Last-Event-ID` on reconnect after the 30-minute stream reset.
 
 <CodeGroup>
+
+```bash cURL setup and test
+set -euo pipefail
+
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-polymarket-webhook.secret}"
+WEBHOOK_URL="${XQUIK_WEBHOOK_TARGET_URL:-https://alerts.example.com/webhooks/xquik}"
+
+WEBHOOK_JSON=$(curl -fsS -X POST "$BASE_URL/webhooks" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"url\":\"$WEBHOOK_URL\",\"eventTypes\":[\"tweet.new\",\"tweet.link\"]}")
+
+WEBHOOK_ID=$(printf '%s' "$WEBHOOK_JSON" | jq -r 'if (.id | type) == "string" then .id else "" end')
+WEBHOOK_SECRET=$(printf '%s' "$WEBHOOK_JSON" | jq -r 'if (.secret | type) == "string" then .secret else "" end')
+if [ -z "${WEBHOOK_ID//[[:space:]]/}" ] || [ -z "${WEBHOOK_SECRET//[[:space:]]/}" ]; then
+  echo "Webhook creation returned a missing or blank secret." >&2
+  exit 1
+fi
+
+umask 077
+printf '%s' "$WEBHOOK_SECRET" > "$SECRET_FILE"
+chmod 600 "$SECRET_FILE"
+
+TEST_JSON=$(curl -fsS -X POST "$BASE_URL/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $XQUIK_API_KEY")
+printf '%s' "$TEST_JSON" | jq '{success, statusCode}'
+if ! printf '%s' "$TEST_JSON" | jq -e '.success == true' >/dev/null; then
+  echo "Webhook test failed, so do not create monitors yet." >&2
+  exit 1
+fi
+```
 
 ```ts TypeScript
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -464,12 +499,17 @@ const processedEvents = new Set<string>();
 
 interface WebhookEventPayload {
   readonly eventType: string;
-  readonly deliveryId: string;
-  readonly streamEventId: string;
-  readonly monitorId: string;
-  readonly monitorType: "account" | "keyword" | "post";
-  readonly occurredAt: string;
-  readonly data: { readonly id?: string; readonly text?: string };
+  readonly deliveryId?: string;
+  readonly streamEventId?: string;
+  readonly monitorId?: string;
+  readonly monitorType?: "account" | "keyword" | "post";
+  readonly occurredAt?: string;
+  readonly data: { readonly id?: string; readonly text?: string; readonly message?: string };
+}
+
+interface VerifiedWebhookResult {
+  readonly payload: WebhookEventPayload;
+  readonly duplicate: boolean;
 }
 
 function verifyWebhookRequest(
@@ -477,15 +517,18 @@ function verifyWebhookRequest(
   headers: Record<string, string | undefined>,
   secret: string,
   nowMs: number = Date.now(),
-): WebhookEventPayload {
+): VerifiedWebhookResult {
+  if (!secret || !secret.trim()) {
+    throw new Error("Webhook secret must not be blank");
+  }
   const timestamp = headers["x-xquik-timestamp"];
   const nonce = headers["x-xquik-nonce"];
   const signature = headers["x-xquik-signature"];
-  if (!timestamp || !nonce || !signature) {
-    throw new Error("Missing Xquik signature headers");
+  if (!timestamp || !nonce || !signature || !signature.startsWith("sha256=")) {
+    throw new Error("Missing or malformed Xquik signature headers");
   }
   const tsNum = Number(timestamp);
-  if (!Number.isInteger(tsNum) || Math.abs(nowMs - tsNum) > MAX_SKEW_MS) {
+  if (!Number.isSafeInteger(tsNum) || Math.abs(nowMs - tsNum) > MAX_SKEW_MS) {
     throw new Error("Webhook timestamp outside 5-minute window");
   }
   const expected = `sha256=${createHmac("sha256", secret).update(`${timestamp}.${nonce}.${rawBody}`).digest("hex")}`;
@@ -494,17 +537,26 @@ function verifyWebhookRequest(
   if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
     throw new Error("Invalid Xquik HMAC signature");
   }
+  for (const [seenNonce, expiresAt] of usedNonces) {
+    if (expiresAt <= nowMs) usedNonces.delete(seenNonce);
+  }
   if (usedNonces.has(nonce)) {
     throw new Error("Replayed webhook nonce");
   }
   usedNonces.set(nonce, nowMs + MAX_SKEW_MS);
 
   const payload = JSON.parse(rawBody) as WebhookEventPayload;
+  if (payload.eventType === "webhook.test") {
+    return { payload, duplicate: false };
+  }
+  if (!payload.streamEventId) {
+    throw new Error("Missing streamEventId on monitor webhook payload");
+  }
   if (processedEvents.has(payload.streamEventId)) {
-    return payload;
+    return { payload, duplicate: true };
   }
   processedEvents.add(payload.streamEventId);
-  return payload;
+  return { payload, duplicate: false };
 }
 
 export { verifyWebhookRequest };
@@ -521,14 +573,21 @@ used_nonces: dict[str, int] = {}
 processed_events: set[str] = set()
 
 
-def verify_webhook_request(raw_body: bytes, headers: dict[str, str], secret: str, now_ms: int | None = None) -> dict:
+def verify_webhook_request(
+    raw_body: bytes,
+    headers: dict[str, str],
+    secret: str,
+    now_ms: int | None = None,
+) -> dict:
+    if not secret or not secret.strip():
+        raise ValueError("Webhook secret must not be blank")
     current_ms = int(time.time() * 1000) if now_ms is None else now_ms
     lower = {k.lower(): v for k, v in headers.items()}
     timestamp = lower.get("x-xquik-timestamp")
     nonce = lower.get("x-xquik-nonce")
     signature = lower.get("x-xquik-signature")
-    if not timestamp or not nonce or not signature:
-        raise ValueError("Missing Xquik signature headers")
+    if not timestamp or not nonce or not signature or not signature.startswith("sha256="):
+        raise ValueError("Missing or malformed Xquik signature headers")
     ts_num = int(timestamp)
     if abs(current_ms - ts_num) > MAX_SKEW_MS:
         raise ValueError("Webhook timestamp outside 5-minute window")
@@ -537,15 +596,22 @@ def verify_webhook_request(raw_body: bytes, headers: dict[str, str], secret: str
     expected = "sha256=" + hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(signature, expected):
         raise ValueError("Invalid Xquik HMAC signature")
+    for seen_nonce in [k for k, exp in used_nonces.items() if exp <= current_ms]:
+        used_nonces.pop(seen_nonce, None)
     if nonce in used_nonces:
         raise ValueError("Replayed webhook nonce")
     used_nonces[nonce] = current_ms + MAX_SKEW_MS
 
     payload = json.loads(raw_body.decode("utf-8"))
-    stream_event_id = payload["streamEventId"]
-    if stream_event_id not in processed_events:
-        processed_events.add(stream_event_id)
-    return payload
+    if payload.get("eventType") == "webhook.test":
+        return {"payload": payload, "duplicate": False}
+    stream_event_id = payload.get("streamEventId")
+    if not stream_event_id:
+        raise ValueError("Missing streamEventId on monitor webhook payload")
+    if stream_event_id in processed_events:
+        return {"payload": payload, "duplicate": True}
+    processed_events.add(stream_event_id)
+    return {"payload": payload, "duplicate": False}
 ```
 
 </CodeGroup>

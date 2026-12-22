@@ -160,35 +160,85 @@ interface UserProvenance {
 const apiKey = process.env.XQUIK_API_KEY ?? "";
 const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 
+async function fetchProvenanceWithRetry(userId: string): Promise<Response> {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const res = await fetch(`${baseUrl}/x/users/${userId}`, {
+      headers: { "x-api-key": apiKey },
+    });
+    if (res.status === 429 && attempt < 3) {
+      const retrySec = Number(res.headers.get("Retry-After") ?? "1");
+      const waitMs =
+        Number.isFinite(retrySec) && retrySec > 0 ? Math.min(retrySec * 1000, 10_000) : 1000;
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
+    }
+    return res;
+  }
+  throw new Error(`Rate limited while checking user ${userId}`);
+}
+
 async function findSuspectImpersonators(
   brandQuery: string,
   officialUserIds: ReadonlySet<string>,
-): Promise<readonly Record<string, unknown>[]> {
-  const params = new URLSearchParams({ q: brandQuery, pageSize: "20" });
-  const searchRes = await fetch(`${baseUrl}/x/users/search?${params}`, {
-    headers: { "x-api-key": apiKey },
-  });
-  const searchBody = (await searchRes.json()) as {
-    users: readonly UserSearchItem[];
-    error?: string;
-    message?: string;
-  };
-  if (!searchRes.ok)
-    throw new Error(
-      `${searchRes.status} ${searchBody.error ?? "search_error"}: ${searchBody.message ?? ""}`,
-    );
+  maxPages = 5,
+): Promise<{
+  readonly suspects: readonly Record<string, unknown>[];
+  readonly unchecked: readonly Record<string, unknown>[];
+}> {
+  const candidates: UserSearchItem[] = [];
+  const seen = new Set<string>();
+  let cursor = "";
 
-  const flagged: Record<string, unknown>[] = [];
-  for (const candidate of searchBody.users) {
-    if (officialUserIds.has(candidate.id)) continue;
-    const provRes = await fetch(`${baseUrl}/x/users/${candidate.id}`, {
+  for (let page = 0; page < maxPages; page += 1) {
+    const params = new URLSearchParams({
+      q: brandQuery,
+      pageSize: "20",
+      ...(cursor ? { cursor } : {}),
+    });
+    const searchRes = await fetch(`${baseUrl}/x/users/search?${params}`, {
       headers: { "x-api-key": apiKey },
     });
-    if (!provRes.ok) continue;
+    const searchBody = (await searchRes.json()) as {
+      users: readonly UserSearchItem[];
+      has_next_page?: boolean;
+      next_cursor?: string;
+      error?: string;
+      message?: string;
+    };
+    if (!searchRes.ok) {
+      throw new Error(
+        `${searchRes.status} ${searchBody.error ?? "search_error"}: ${searchBody.message ?? ""}`,
+      );
+    }
+    for (const user of searchBody.users) {
+      if (officialUserIds.has(user.id) || seen.has(user.id)) continue;
+      seen.add(user.id);
+      candidates.push(user);
+    }
+    if (!searchBody.has_next_page || !searchBody.next_cursor) break;
+    cursor = searchBody.next_cursor;
+  }
+
+  const suspects: Record<string, unknown>[] = [];
+  const unchecked: Record<string, unknown>[] = [];
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i]!;
+    const provRes = await fetchProvenanceWithRetry(candidate.id);
+    if (provRes.status === 404) {
+      unchecked.push({ id: candidate.id, username: candidate.username, reason: "user_not_found" });
+      continue;
+    }
+    if (!provRes.ok) {
+      const remaining = candidates.slice(i).map((c) => c.id);
+      throw new Error(
+        `Provenance lookup failed with HTTP ${provRes.status}; unchecked accounts: ${remaining.join(",")}`,
+      );
+    }
     const prov = (await provRes.json()) as UserProvenance;
     const isUnlabeled = !prov.parodyCommentaryFanLabel && !prov.affiliatesHighlightedLabel;
     if (isUnlabeled) {
-      flagged.push({
+      suspects.push({
         id: prov.id,
         username: prov.username,
         createdAt: prov.createdAt ?? null,
@@ -198,37 +248,81 @@ async function findSuspectImpersonators(
       });
     }
   }
-  return flagged;
+  return { suspects, unchecked };
 }
 
-const suspects = await findSuspectImpersonators("AcmePay Support", new Set(["100001"]));
-process.stdout.write(`${JSON.stringify({ suspects: suspects.length, rows: suspects })}\n`);
+const scan = await findSuspectImpersonators("AcmePay Support", new Set(["100001"]));
+process.stdout.write(
+  `${JSON.stringify({ suspects: scan.suspects.length, unchecked: scan.unchecked, rows: scan.suspects })}\n`,
+);
 ```
 
 ```python Python
 import json
 import os
+import time
 import requests
 
 API_KEY = os.environ["XQUIK_API_KEY"]
 BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
 
 
-def find_suspect_impersonators(brand_query: str, official_user_ids: set[str]) -> list[dict]:
-    resp = requests.get(
-        f"{BASE_URL}/x/users/search",
-        headers={"x-api-key": API_KEY},
-        params={"q": brand_query, "pageSize": 20},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    flagged = []
-    for candidate in resp.json().get("users", []):
-        if candidate["id"] in official_user_ids:
+def fetch_provenance_with_retry(user_id: str) -> requests.Response:
+    for attempt in range(1, 4):
+        resp = requests.get(f"{BASE_URL}/x/users/{user_id}", headers={"x-api-key": API_KEY}, timeout=30)
+        if resp.status_code == 429 and attempt < 3:
+            retry_after = resp.headers.get("Retry-After", "1")
+            wait_sec = float(retry_after) if retry_after.replace(".", "", 1).isdigit() and float(retry_after) > 0 else 1.0
+            time.sleep(min(wait_sec, 10.0))
             continue
-        prov_resp = requests.get(f"{BASE_URL}/x/users/{candidate['id']}", headers={"x-api-key": API_KEY}, timeout=30)
+        return resp
+    raise RuntimeError(f"Rate limited while checking user {user_id}")
+
+
+def find_suspect_impersonators(
+    brand_query: str,
+    official_user_ids: set[str],
+    max_pages: int = 5,
+) -> dict:
+    candidates: list[dict] = []
+    seen: set[str] = set()
+    cursor = ""
+
+    for _ in range(max_pages):
+        params: dict[str, str | int] = {"q": brand_query, "pageSize": 20}
+        if cursor:
+            params["cursor"] = cursor
+        resp = requests.get(
+            f"{BASE_URL}/x/users/search",
+            headers={"x-api-key": API_KEY},
+            params=params,
+            timeout=30,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        for candidate in payload.get("users", []):
+            cid = candidate["id"]
+            if cid in official_user_ids or cid in seen:
+                continue
+            seen.add(cid)
+            candidates.append(candidate)
+        if not payload.get("has_next_page") or not payload.get("next_cursor"):
+            break
+        cursor = payload["next_cursor"]
+
+    flagged: list[dict] = []
+    unchecked: list[dict] = []
+
+    for idx, candidate in enumerate(candidates):
+        prov_resp = fetch_provenance_with_retry(candidate["id"])
+        if prov_resp.status_code == 404:
+            unchecked.append({"id": candidate["id"], "username": candidate.get("username"), "reason": "user_not_found"})
+            continue
         if not prov_resp.ok:
-            continue
+            remaining = [c["id"] for c in candidates[idx:]]
+            raise RuntimeError(
+                f"Provenance lookup failed with HTTP {prov_resp.status_code}; unchecked accounts: {','.join(remaining)}"
+            )
         prov = prov_resp.json()
         if not prov.get("parodyCommentaryFanLabel") and not prov.get("affiliatesHighlightedLabel"):
             flagged.append(
@@ -240,12 +334,20 @@ def find_suspect_impersonators(brand_query: str, official_user_ids: set[str]) ->
                     "accountBasedIn": prov.get("accountBasedIn"),
                 }
             )
-    return flagged
+    return {"suspects": flagged, "unchecked": unchecked}
 
 
 if __name__ == "__main__":
-    rows = find_suspect_impersonators("AcmePay Support", {"100001"})
-    print(json.dumps({"suspects": len(rows), "rows": rows}))
+    result = find_suspect_impersonators("AcmePay Support", {"100001"})
+    print(
+        json.dumps(
+            {
+                "suspects": len(result["suspects"]),
+                "unchecked": result["unchecked"],
+                "rows": result["suspects"],
+            }
+        )
+    )
 ```
 
 </CodeGroup>
@@ -323,13 +425,17 @@ async function unwrapAndScoreAbuse(
   allowedDomains: ReadonlySet<string>,
 ): Promise<{
   readonly rogueLinks: readonly ResolvedLink[];
+  readonly unprocessedUrls: readonly string[];
   readonly highRiskTweets: readonly ClassifyRow[];
 }> {
   const linkRes = await fetch(
     `${baseUrl}/x/links/resolve?${new URLSearchParams({ urls: shortUrls.join(",") })}`,
     { headers: { "x-api-key": apiKey } },
   );
-  const linkBody = (await linkRes.json()) as { links: readonly ResolvedLink[] };
+  const linkBody = (await linkRes.json()) as {
+    links: readonly ResolvedLink[];
+    unprocessedUrls?: readonly string[];
+  };
   if (!linkRes.ok) throw new Error(`Link resolve failed with status ${linkRes.status}`);
 
   const rogueLinks = linkBody.links.filter((item) => {
@@ -341,6 +447,7 @@ async function unwrapAndScoreAbuse(
       return true;
     }
   });
+  const unprocessedUrls = linkBody.unprocessedUrls ?? [];
 
   const classifyRes = await fetch(`${baseUrl}/x/analysis/classify`, {
     method: "POST",
@@ -380,7 +487,7 @@ async function unwrapAndScoreAbuse(
   const highRiskTweets = classifyBody.results.filter(
     (row) => row.answers.abuse_category !== "legitimate" && row.answers.takedown_confidence >= 0.8,
   );
-  return { rogueLinks, highRiskTweets };
+  return { rogueLinks, unprocessedUrls, highRiskTweets };
 }
 
 export { unwrapAndScoreAbuse };
@@ -403,14 +510,16 @@ def unwrap_and_score_abuse(short_urls: list[str], tweet_ids: list[str], allowed_
         timeout=30,
     )
     links_resp.raise_for_status()
+    links_payload = links_resp.json()
     rogue_links = []
-    for item in links_resp.json().get("links", []):
+    for item in links_payload.get("links", []):
         target = item.get("resolvedUrl")
         if not target:
             continue
         host = (urlparse(target).hostname or "").lower()
         if host not in allowed_domains:
             rogue_links.append(item)
+    unprocessed_urls = links_payload.get("unprocessedUrls", [])
 
     cls_resp = requests.post(
         f"{BASE_URL}/x/analysis/classify",
@@ -449,7 +558,11 @@ def unwrap_and_score_abuse(short_urls: list[str], tweet_ids: list[str], allowed_
         if row["answers"].get("abuse_category") != "legitimate"
         and float(row["answers"].get("takedown_confidence", 0)) >= 0.8
     ]
-    return {"rogueLinks": rogue_links, "highRiskCount": len(high_risk)}
+    return {
+        "rogueLinks": rogue_links,
+        "unprocessedUrls": unprocessed_urls,
+        "highRiskCount": len(high_risk),
+    }
 ```
 
 </CodeGroup>
@@ -461,7 +574,8 @@ def unwrap_and_score_abuse(short_urls: list[str], tweet_ids: list[str], allowed_
 ## Archive evidence media and monitor suspect swaps
 
 Impersonators swap handles, avatars, and pinned phishing links minutes after a scam campaign launches.
-Attach `POST /api/v1/monitors` to confirmed repeat offenders with `profile.username.changed`, `profile.avatar.changed`, `profile.url.changed`, and `tweet.deleted`.
+Register your incident receiver on [Create Webhook](/api-reference/webhooks/create), store its one-time `secret` with mode `0600`, and verify delivery on [Test Webhook](/api-reference/webhooks/test) before creating a paid monitor.
+Review [Signature verification](/webhooks/verification) to verify HMAC-SHA256 headers on incoming alerts.
 
 {"\n"}
 
@@ -471,7 +585,37 @@ Hash the canonical JSON evidence bundle (`tweet`, `author`, `resolvedLinks`, `me
 <CodeGroup>
 
 ```bash cURL
-curl -fsS -X POST "https://xquik.com/api/v1/monitors" \
+set -euo pipefail
+
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-brand-webhook.secret}"
+WEBHOOK_URL="${XQUIK_WEBHOOK_TARGET_URL:-https://security.example.com/webhooks/xquik}"
+
+WEBHOOK_JSON=$(curl -fsS -X POST "$BASE_URL/webhooks" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"url\":\"$WEBHOOK_URL\",\"eventTypes\":[\"profile.username.changed\",\"profile.avatar.changed\",\"profile.url.changed\",\"tweet.new\",\"tweet.deleted\"]}")
+
+WEBHOOK_ID=$(printf '%s' "$WEBHOOK_JSON" | jq -r 'if (.id | type) == "string" then .id else "" end')
+WEBHOOK_SECRET=$(printf '%s' "$WEBHOOK_JSON" | jq -r 'if (.secret | type) == "string" then .secret else "" end')
+if [ -z "${WEBHOOK_ID//[[:space:]]/}" ] || [ -z "${WEBHOOK_SECRET//[[:space:]]/}" ]; then
+  echo "Webhook creation returned a missing or blank secret." >&2
+  exit 1
+fi
+
+umask 077
+printf '%s' "$WEBHOOK_SECRET" > "$SECRET_FILE"
+chmod 600 "$SECRET_FILE"
+
+TEST_JSON=$(curl -fsS -X POST "$BASE_URL/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $XQUIK_API_KEY")
+printf '%s' "$TEST_JSON" | jq '{success, statusCode}'
+if ! printf '%s' "$TEST_JSON" | jq -e '.success == true' >/dev/null; then
+  echo "Webhook test failed, so no monitor was created." >&2
+  exit 1
+fi
+
+curl -fsS -X POST "$BASE_URL/monitors" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -480,7 +624,7 @@ curl -fsS -X POST "https://xquik.com/api/v1/monitors" \
     "eventTypes": ["profile.username.changed", "profile.avatar.changed", "profile.url.changed", "tweet.new", "tweet.deleted"]
   }' | jq '{id, xUserId, eventTypes, nextBillingAt}'
 
-curl -fsS -X POST "https://xquik.com/api/v1/x/media/download" \
+curl -fsS -X POST "$BASE_URL/x/media/download" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{ "tweetId": "2102882545427714266" }' | jq '{tweetId, totalMedia, galleryUrl, items}'
