@@ -90,7 +90,9 @@ BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
 H_AUTH="x-api-key: $X_TWITTER_SCRAPER_API_KEY"
 WID="${XQUIK_WEBHOOK_ID:-$(jq -r '.id // empty' wh.json 2>/dev/null || true)}"
 : "${WID:?Export XQUIK_WEBHOOK_ID or keep wh.json}"
-curl -fsS -X POST "$BASE/webhooks/$WID/test" -H "$H_AUTH" | jq -e '.success == true' >/dev/null
+TEST_RES="$(curl -fsS -X POST "$BASE/webhooks/$WID/test" -H "$H_AUTH")"
+printf '%s\n' "$TEST_RES" | jq '{success, statusCode, error}'
+printf '%s\n' "$TEST_RES" | jq -e '.success == true' >/dev/null || { echo "Webhook test failed. Fix your receiver before creating monitors." >&2; exit 1; }
 curl -fsS -X POST "$BASE/monitors/keywords" -H "$H_AUTH" -H "Content-Type: application/json" \
   -d '{"query":"(AcmeCloud OR @AcmeCloud) lang:en -is:retweet","name":"acme-brand-watch","eventTypes":["tweet.new","tweet.reply","tweet.quote"]}' | jq '{id, isActive}'
 curl -fsS -X POST "$BASE/monitors/posts" -H "$H_AUTH" -H "Content-Type: application/json" \
@@ -117,6 +119,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 import httpx, psycopg
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, generate_latest
 
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("xquik.exporter")
 BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1").rstrip("/")
 API_KEY = os.environ["X_TWITTER_SCRAPER_API_KEY"].strip()
@@ -181,6 +184,8 @@ async def poll_kpis_once(client: httpx.AsyncClient) -> None:
             CREDIT_BALANCE.set(float(int(ci["balance"])))
         MONITOR_HOURLY_BURN.set(float(int(acct.get("monitorBilling", {}).get("activeHourlyBurn", "0"))))
         ACTIVE_MONITORS.set(float(int(acct.get("monitorsUsed", 0))))
+    else:
+        logger.warning("GET /account failed with %s (requires a Full access API key): %s", r.status_code, r.text)
 
     r = await client.get("/x/trends", params={"woeid": TREND_WOEID, "count": 10})
     if r.is_success:
@@ -194,6 +199,8 @@ async def poll_kpis_once(client: httpx.AsyncClient) -> None:
             TREND_RANK.labels(woeid=str(TREND_WOEID), slot=f"top_{i}").set(float(t.get("rank") or i))
             if isinstance(t.get("tweetVolume"), int):
                 TREND_VOLUME.labels(woeid=str(TREND_WOEID), slot=f"top_{i}").set(float(t["tweetVolume"]))
+    else:
+        logger.warning("GET /x/trends failed with %s: %s", r.status_code, r.text)
 
     r = await client.post("/x/analysis/brand", json={"query": BRAND_QUERY, "queryType": "Latest", "limit": BRAND_LIMIT, "analysis": {"targets": [{"name": BRAND_NAME}]}}, timeout=120.0)
     if r.is_success:
@@ -215,14 +222,19 @@ async def poll_kpis_once(client: httpx.AsyncClient) -> None:
             "ON CONFLICT (tweet_id,target_name) DO UPDATE SET sentiment=EXCLUDED.sentiment,experience=EXCLUDED.experience,like_count=EXCLUDED.like_count,view_count=EXCLUDED.view_count",
             rows,
         )
+    else:
+        logger.warning("POST /x/analysis/brand failed with %s: %s", r.status_code, r.text)
 
     if POST_MONITOR_ID:
         r = await client.get(f"/monitors/posts/{POST_MONITOR_ID}/metrics", params={"hours": 2})
-        if r.is_success and (buckets := r.json().get("buckets", [])):
-            latest = buckets[-1].get("metrics", {})
-            for name in ("views", "likes", "retweets", "replies", "quotes"):
-                if isinstance(gain := latest.get(name, {}).get("gain"), int):
-                    POST_HOURLY_GAIN.labels(monitor_id=POST_MONITOR_ID, metric=name).set(float(gain))
+        if r.is_success:
+            if buckets := r.json().get("buckets", []):
+                latest = buckets[-1].get("metrics", {})
+                for name in ("views", "likes", "retweets", "replies", "quotes"):
+                    if isinstance(gain := latest.get(name, {}).get("gain"), int):
+                        POST_HOURLY_GAIN.labels(monitor_id=POST_MONITOR_ID, metric=name).set(float(gain))
+        else:
+            logger.warning("GET /monitors/posts/%s/metrics failed with %s: %s", POST_MONITOR_ID, r.status_code, r.text)
 
 
 async def scheduler_loop() -> None:
@@ -279,10 +291,11 @@ For multi-worker setups, store nonces and `streamEventId` keys in Redis or Postg
 Inside a private VPC without public HTTPS ingress, stream `GET /api/v1/events/stream` at 0 credits with `Last-Event-ID`, `lookBack=true`, and `include=post_metrics`.
 
 ```python
-import json, os, time
+import json, logging, os, time
 from pathlib import Path
 import httpx
 
+logger = logging.getLogger("xquik.sse")
 BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1").rstrip("/")
 CHECKPOINT = Path("last_event_id.txt")
 
@@ -319,11 +332,16 @@ def stream_events_to_callback(on_event) -> None:
                             frame[k] = v.lstrip(" ")
         except httpx.HTTPStatusError as exc:
             ra = exc.response.headers.get("Retry-After")
-            time.sleep(min(float(ra) if ra and ra.isdigit() else backoff, 60.0))
+            wait_s = min(float(ra) if ra and ra.isdigit() else backoff, 60.0)
+            logger.warning("SSE stream returned HTTP %s; reconnecting in %.1fs", exc.response.status_code, wait_s)
+            time.sleep(wait_s)
             backoff = min(backoff * 2.0, 30.0)
             continue
-        except httpx.TransportError:
-            pass
+        except httpx.TransportError as exc:
+            logger.warning("SSE stream disconnected (%s); reconnecting in %.1fs", exc, backoff)
+            time.sleep(backoff)
+            backoff = min(backoff * 2.0, 30.0)
+            continue
         time.sleep(backoff)
         backoff = min(backoff * 2.0, 30.0)
 ```
