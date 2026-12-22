@@ -1,0 +1,745 @@
+---
+title: "Nuxt 3 X (Twitter) API server routes tutorial"
+sidebarTitle: "Nuxt 3 API tutorial"
+description: "Integrate the X (Twitter) API in Nuxt 3 Nitro server routes with raw-body HMAC webhooks, SSE streams, paginated search, and bulk exports at USD 0.00015."
+keywords:
+  [
+    "Nuxt Twitter API",
+    "Nuxt 3 X API",
+    "Nitro server routes Twitter",
+    "Vue Twitter API tutorial",
+    "Nuxt webhook HMAC",
+    "Twitter API TypeScript",
+    "Twitter webhook API",
+    "Twitter monitor",
+    "scrape tweets",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build Nuxt 3 Nitro server routes (`server/api/*.ts`) against the X (Twitter) API with private `runtimeConfig` secrets, raw-body HMAC verification, and SSE streaming.
+You need no X account for public tweet search, timelines, profile lookups, bulk extractions, or monitor streams.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits that never expire, at USD 0.00015 per result.
+Starter costs USD 20 per month for 140,000 credits (USD 0.000143 per result).
+Pro costs USD 99 per month for 770,000 credits (USD 0.000129 per result).
+Business costs USD 199 per month for 1,670,000 credits (USD 0.000119 per result).
+Unused subscription credits carry over between billing periods.
+Active 1-second monitors bill 30 credits per active monitor-hour, or 720 credits per day (USD 0.108 PAYG).
+AI post analysis costs 2 credits per analyzed post, and X Articles cost 5 credits per article.
+Standard writes cost 10 credits, and text-only tweets cost 30 credits plus 2 credits per started MB of media.
+Compose drafts cost 1 credit when verified drafts return and 0 credits when none return.
+Failed calls, invalid inputs, empty filtered searches, cost estimates, polling, exports, webhooks, and SSE streams cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Create an API key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+<section>
+
+## Nitro server architecture for Nuxt 3 apps
+
+Keep `xquikApiKey` and `xquikWebhookSecret` inside private `runtimeConfig` in `nuxt.config.ts`, never under `runtimeConfig.public`.
+Vue pages call your local `/api/x/*` Nitro routes with `useFetch`, while Nitro authenticates upstream requests to `https://xquik.com/api/v1`.
+
+| Nuxt 3 Nitro route or helper              | Xquik REST endpoint               | Purpose                           | Credit cost (PAYG)       |
+| ----------------------------------------- | --------------------------------- | --------------------------------- | ------------------------ |
+| `server/utils/xquik.ts`                   | `GET /api/v1/account`             | Shared fetch helper and `BigInt`  | 0 credits                |
+| `server/api/x/search.get.ts`              | `GET /api/v1/x/tweets/search`     | Cursor-paginated search (`limit`) | 1 credit per tweet       |
+| `server/api/x/timeline/[username].get.ts` | `GET /api/v1/x/users/{id}/tweets` | User video timeline (`pageSize`)  | 1 credit per tweet       |
+| `server/api/x/extractions.post.ts`        | `POST /api/v1/extractions`        | Estimate, start, poll, export CSV | 1 credit per row         |
+| `server/api/webhooks/xquik.post.ts`       | Incoming signed webhook `POST`    | Raw-body HMAC-SHA256 verifier     | 0 credits                |
+| `server/api/x/stream.get.ts`              | `GET /api/v1/events/stream`       | Outbound SSE monitor consumer     | 0 credits (30/hr active) |
+| `server/api/x/tweets.post.ts`             | `POST /api/v1/x/tweets`           | Idempotent write and status poll  | 30 credits text-only     |
+
+{"\n"}
+
+For accountless Nuxt 3 backends without an Xquik signup, prepaid [guest wallets](/guides/guest-wallets) cover all 93 eligible paid-read routes.
+Direct [MPP](/mpp/machine-payments-protocol) over HTTP `402` covers only the 21 fixed-price GET lookup routes carrying `x-payment-info` in `openapi.yaml`.
+Direct MPP never covers `GET /api/v1/x/tweets/search` or timeline feeds.
+
+</section>
+
+<section>
+
+## Configure private runtimeConfig and verify balance
+
+Declare private runtime keys in `nuxt.config.ts` and override them with `NUXT_XQUIK_API_KEY` and `NUXT_XQUIK_WEBHOOK_SECRET` at deploy time.
+Parse `creditInfo.balance` with `BigInt` before starting paid batch runs.
+
+<CodeGroup>
+
+```ts nuxt.config.ts
+export default {
+  runtimeConfig: {
+    xquikApiKey: "",
+    xquikWebhookSecret: "",
+    xquikBaseUrl: "https://xquik.com/api/v1",
+  },
+};
+```
+
+```bash Shell
+export X_TWITTER_SCRAPER_API_KEY="xq_your_api_key_here"
+export XQUIK_BASE_URL="https://xquik.com/api/v1"
+
+curl -fsS "$XQUIK_BASE_URL/account" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Accept: application/json" | jq '{plan, balance: .creditInfo.balance}'
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Place the typed HTTP client inside `server/utils/xquik.ts` so Nitro auto-imports it across every server route without exposing it to the Vue bundle.
+
+```ts server/utils/xquik.ts
+export interface NitroXquikConfig {
+  xquikApiKey: string;
+  xquikBaseUrl?: string;
+}
+
+export interface AccountBalanceResponse {
+  plan: string;
+  creditInfo?: {
+    balance: string;
+  };
+}
+
+export interface TweetItem {
+  id: string;
+  text: string;
+  createdAt?: string;
+  likeCount?: number;
+  author?: {
+    id: string;
+    username: string;
+  };
+}
+
+export interface TweetPage {
+  tweets: TweetItem[];
+  has_next_page: boolean;
+  next_cursor: string;
+}
+
+export function createNitroXquikClient(config: NitroXquikConfig) {
+  const apiKey = config.xquikApiKey.trim();
+  if (!apiKey) {
+    throw new Error("Configure runtimeConfig.xquikApiKey via NUXT_XQUIK_API_KEY.");
+  }
+  const baseUrl = (config.xquikBaseUrl ?? "https://xquik.com/api/v1").replace(/\/+$/, "");
+
+  async function request<T>(
+    path: string,
+    init: RequestInit = {},
+    maxAttempts = 3,
+  ): Promise<{ status: number; data: T | null; raw: string }> {
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const response = await fetch(`${baseUrl}${path}`, {
+        ...init,
+        headers: {
+          "x-api-key": apiKey,
+          Accept: "application/json",
+          ...init.headers,
+        },
+        signal: AbortSignal.timeout(30_000),
+      });
+
+      const raw = await response.text();
+      if (
+        (response.status === 429 || response.status === 502 || response.status === 503) &&
+        attempt < maxAttempts
+      ) {
+        const retryHeader = Number(response.headers.get("Retry-After") ?? "0");
+        const waitSec = Number.isFinite(retryHeader) && retryHeader > 0 ? retryHeader : attempt * 2;
+        await new Promise((resolve) => setTimeout(resolve, waitSec * 1000));
+        continue;
+      }
+
+      let data: T | null = null;
+      try {
+        data = JSON.parse(raw) as T;
+      } catch {
+        data = null;
+      }
+      return { status: response.status, data, raw };
+    }
+    throw new Error("Xquik request exhausted retries.");
+  }
+
+  async function getCreditBalance(): Promise<bigint> {
+    const res = await request<AccountBalanceResponse>("/account");
+    if (res.status < 200 || res.status >= 300 || !res.data) {
+      throw new Error(`Account check failed with HTTP ${res.status}. ${res.raw}`);
+    }
+    return BigInt(res.data.creditInfo?.balance ?? "0");
+  }
+
+  return { apiKey, baseUrl, request, getCreditBalance };
+}
+```
+
+</section>
+
+<section>
+
+## Nitro routes for search and user timelines
+
+Use `limit` on `GET /api/v1/x/tweets/search` and `pageSize` on `GET /api/v1/x/users/{id}/tweets`.
+Pass `mediaType=videos` for native video feeds, and keep query filters unchanged when resuming with `cursor`.
+
+<CodeGroup>
+
+```ts server/api/x/search.get.ts
+import {
+  createNitroXquikClient,
+  type NitroXquikConfig,
+  type TweetPage,
+} from "../../utils/xquik.ts";
+
+export interface SearchQueryInput {
+  q?: string;
+  cursor?: string;
+  limit?: number;
+  mediaType?: string;
+}
+
+export async function searchTweetsHandler(
+  query: SearchQueryInput,
+  config: NitroXquikConfig,
+): Promise<{ tweets: TweetPage["tweets"]; hasNextPage: boolean; nextCursor: string }> {
+  const q = (query.q ?? "").trim();
+  if (!q) {
+    throw new Error("Query parameter q is required.");
+  }
+
+  const client = createNitroXquikClient(config);
+  const params = new URLSearchParams({
+    q,
+    queryType: "Latest",
+    limit: String(Math.min(Math.max(query.limit ?? 20, 1), 100)),
+  });
+  if (query.cursor?.trim()) {
+    params.set("cursor", query.cursor.trim());
+  }
+  if (query.mediaType === "videos" || query.mediaType === "images" || query.mediaType === "media") {
+    params.set("mediaType", query.mediaType);
+  }
+
+  const res = await client.request<TweetPage>(`/x/tweets/search?${params.toString()}`);
+  if (res.status < 200 || res.status >= 300 || !res.data) {
+    throw new Error(`Search failed with HTTP ${res.status}. ${res.raw}`);
+  }
+
+  const nextCursor = res.data.next_cursor ?? "";
+  return {
+    tweets: res.data.tweets ?? [],
+    hasNextPage: res.data.has_next_page === true && nextCursor.length > 0,
+    nextCursor,
+  };
+}
+```
+
+```ts server/api/x/timeline/[username].get.ts
+import {
+  createNitroXquikClient,
+  type NitroXquikConfig,
+  type TweetPage,
+} from "../../../utils/xquik.ts";
+
+export async function userTimelineHandler(
+  username: string,
+  pageSize: number,
+  cursor: string,
+  config: NitroXquikConfig,
+): Promise<{ tweets: TweetPage["tweets"]; hasNextPage: boolean; nextCursor: string }> {
+  const clean = username.replace(/^@/, "").trim();
+  if (!clean) {
+    throw new Error("Username route parameter is required.");
+  }
+
+  const client = createNitroXquikClient(config);
+  const params = new URLSearchParams({
+    pageSize: String(Math.min(Math.max(pageSize, 1), 100)),
+    includeReplies: "false",
+    mediaType: "videos",
+  });
+  if (cursor.trim()) {
+    params.set("cursor", cursor.trim());
+  }
+
+  const res = await client.request<TweetPage>(
+    `/x/users/${encodeURIComponent(clean)}/tweets?${params.toString()}`,
+  );
+  if (res.status < 200 || res.status >= 300 || !res.data) {
+    throw new Error(`User timeline failed with HTTP ${res.status}. ${res.raw}`);
+  }
+
+  const nextCursor = res.data.next_cursor ?? "";
+  return {
+    tweets: res.data.tweets ?? [],
+    hasNextPage: res.data.has_next_page === true && nextCursor.length > 0,
+    nextCursor,
+  };
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Wrap `searchTweetsHandler` and `userTimelineHandler` inside `defineEventHandler` in your Nuxt 3 routes using `getQuery(event)`, `getRouterParam(event, "username")`, and `useRuntimeConfig(event)`.
+
+</section>
+
+<section>
+
+## Run bulk extractions and download zero-credit exports
+
+Call `POST /api/v1/extractions/estimate` first and compare `BigInt(creditsAvailable)` against `BigInt(creditsRequired)`.
+Start `POST /api/v1/extractions` with a dynamic UUID v4 `Idempotency-Key`, poll `GET /api/v1/extractions/{id}` until `"completed"`, and stop on `"failed"` or `"canceled"`.
+
+```ts server/api/x/extractions.post.ts
+import { createNitroXquikClient, type NitroXquikConfig } from "../../utils/xquik.ts";
+
+interface EstimateBody {
+  allowed: boolean;
+  creditsAvailable: string;
+  creditsRequired: string;
+  estimatedResults: number;
+}
+
+interface StartBody {
+  id: string;
+  status: string;
+  pollAfterMs?: number;
+}
+
+interface PollBody {
+  job: {
+    id: string;
+    status: "pending" | "running" | "canceled" | "completed" | "failed";
+    totalResults: number;
+  };
+  pollAfterMs?: number;
+}
+
+export async function runNitroExtractionCsv(
+  targetUsername: string,
+  resultsLimit: number,
+  config: NitroXquikConfig,
+): Promise<{ jobId: string; totalResults: number; csv: string }> {
+  const client = createNitroXquikClient(config);
+  const payload = JSON.stringify({
+    toolType: "post_extractor",
+    targetUsername: targetUsername.replace(/^@/, "").trim(),
+    resultsLimit,
+  });
+
+  const estimate = await client.request<EstimateBody>("/extractions/estimate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: payload,
+  });
+  if (estimate.status < 200 || estimate.status >= 300 || !estimate.data) {
+    throw new Error(`Estimate failed with HTTP ${estimate.status}. ${estimate.raw}`);
+  }
+  const available = BigInt(estimate.data.creditsAvailable);
+  const required = BigInt(estimate.data.creditsRequired);
+  if (!estimate.data.allowed || available < required) {
+    throw new Error(
+      `Extraction needs ${required.toString()} credits, available ${available.toString()}.`,
+    );
+  }
+
+  const started = await client.request<StartBody>("/extractions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": crypto.randomUUID().toLowerCase(),
+    },
+    body: payload,
+  });
+  if ((started.status !== 200 && started.status !== 202) || !started.data?.id) {
+    throw new Error(`Extraction start failed with HTTP ${started.status}. ${started.raw}`);
+  }
+
+  const jobId = started.data.id;
+  let totalResults = 0;
+
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const poll = await client.request<PollBody>(
+      `/extractions/${encodeURIComponent(jobId)}?limit=1&wait=10`,
+    );
+    if (poll.status < 200 || poll.status >= 300 || !poll.data) {
+      throw new Error(`Extraction poll failed with HTTP ${poll.status}. ${poll.raw}`);
+    }
+    const { status } = poll.data.job;
+    if (status === "completed") {
+      totalResults = poll.data.job.totalResults;
+      break;
+    }
+    if (status === "failed" || status === "canceled") {
+      throw new Error(`Extraction ${jobId} ended with status ${status}.`);
+    }
+    const waitMs = Math.max(1000, poll.data.pollAfterMs ?? 2000);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+
+  const exported = await fetch(
+    `${client.baseUrl}/extractions/${encodeURIComponent(jobId)}/export?format=csv`,
+    {
+      headers: { "x-api-key": client.apiKey },
+      signal: AbortSignal.timeout(120_000),
+    },
+  );
+  if (!exported.ok) {
+    throw new Error(`CSV export failed with HTTP ${exported.status}.`);
+  }
+  return { jobId, totalResults, csv: await exported.text() };
+}
+```
+
+Read [Export extraction results](/api-reference/extractions/export) for `json`, `xlsx`, `md`, `pdf`, and `txt` export formats.
+
+</section>
+
+<section>
+
+## Verify raw-body webhooks and stream SSE events
+
+Use `readRawBody(event, false)` inside Nitro's `server/api/webhooks/xquik.post.ts` so the receiver hashes exact unparsed bytes.
+Reject empty or whitespace-only secrets before computing HMAC-SHA256, check the 5-minute window, compare digests with `timingSafeEqual`, and record nonces only after the signature passes.
+
+```ts server/api/webhooks/xquik.post.ts
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+const WINDOW_MS = 5 * 60 * 1000;
+
+export interface WebhookHeaders {
+  timestamp: string;
+  nonce: string;
+  signature: string;
+}
+
+export function createNitroWebhookVerifier(secret: string) {
+  const seenNonces = new Map<string, number>();
+  const seenDeliveries = new Set<string>();
+  const seenEvents = new Set<string>();
+
+  return function verifyAndAccept(
+    rawBody: Buffer,
+    headers: WebhookHeaders,
+    nowMs = Date.now(),
+  ): { status: number; body: Record<string, unknown> } {
+    const trimmedSecret = secret.trim();
+    if (
+      !trimmedSecret ||
+      !headers.timestamp ||
+      !headers.nonce.trim() ||
+      !headers.signature.startsWith("sha256=")
+    ) {
+      return { status: 401, body: { error: "invalid_signature" } };
+    }
+    const tsMs = Number(headers.timestamp);
+    if (!Number.isSafeInteger(tsMs) || Math.abs(nowMs - tsMs) > WINDOW_MS) {
+      return { status: 401, body: { error: "stale_timestamp" } };
+    }
+
+    const prefix = Buffer.from(`${headers.timestamp}.${headers.nonce}.`, "utf8");
+    const digest = createHmac("sha256", trimmedSecret).update(prefix).update(rawBody).digest("hex");
+    const expected = Buffer.from(`sha256=${digest}`, "utf8");
+    const received = Buffer.from(headers.signature, "utf8");
+    if (expected.length !== received.length || !timingSafeEqual(expected, received)) {
+      return { status: 401, body: { error: "invalid_signature" } };
+    }
+
+    for (const [storedNonce, expiresAt] of seenNonces) {
+      if (expiresAt <= nowMs) {
+        seenNonces.delete(storedNonce);
+      }
+    }
+    if (seenNonces.has(headers.nonce)) {
+      return { status: 401, body: { error: "replayed_nonce" } };
+    }
+    seenNonces.set(headers.nonce, nowMs + WINDOW_MS);
+
+    const event = JSON.parse(rawBody.toString("utf8")) as {
+      eventType?: string;
+      deliveryId?: string;
+      streamEventId?: string;
+    };
+    if (event.eventType === "webhook.test") {
+      return { status: 200, body: { ok: true, mode: "test" } };
+    }
+    if (event.deliveryId && seenDeliveries.has(event.deliveryId)) {
+      return { status: 200, body: { ok: true, duplicate: "delivery" } };
+    }
+    if (event.streamEventId && seenEvents.has(event.streamEventId)) {
+      return { status: 200, body: { ok: true, duplicate: "event" } };
+    }
+    if (event.deliveryId) seenDeliveries.add(event.deliveryId);
+    if (event.streamEventId) seenEvents.add(event.streamEventId);
+
+    return { status: 200, body: { ok: true, eventType: event.eventType ?? "" } };
+  };
+}
+```
+
+{"\n"}
+
+Register the webhook, persist its one-time `secret` to `NUXT_XQUIK_WEBHOOK_SECRET`, and run `POST /api/v1/webhooks/{id}/test` before creating billing monitors.
+Remember that `POST /api/v1/monitors` returns `id`, `username`, `xUserId`, `eventTypes`, `isActive`, `createdAt`, and `nextBillingAt` without a `name` field in its create response.
+
+```bash
+WEBHOOK=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://nuxt.example.com/api/webhooks/xquik",
+    "eventTypes": ["tweet.new", "tweet.reply"]
+  }') || exit 1
+export WEBHOOK_ID=$(echo "$WEBHOOK" | jq -r '.id')
+echo "$WEBHOOK" | jq '{id, url, eventTypes}'
+
+PROBE=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY") || exit 1
+echo "$PROBE" | jq -e '.success == true' > /dev/null || exit 1
+
+curl -fsS -X POST "$XQUIK_BASE_URL/monitors" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "username": "nuxt_js",
+    "eventTypes": ["tweet.new", "tweet.reply"]
+  }' | jq '{id, username, xUserId, isActive, nextBillingAt}'
+```
+
+### Relay monitor events with SSE from Nitro
+
+For internal dashboards that cannot expose a public HTTPS webhook, read `GET /api/v1/events/stream` from Nitro with `Last-Event-ID` and `lookBack=true` at 0 extra credits.
+
+```ts server/api/x/stream.get.ts
+import { createNitroXquikClient, type NitroXquikConfig } from "../../utils/xquik.ts";
+
+export interface StreamEventItem {
+  id: string;
+  type: string;
+  occurredAt?: string;
+}
+
+export async function readNitroMonitorEvents(
+  config: NitroXquikConfig,
+  lastEventId = "",
+  limit = 20,
+): Promise<{ events: StreamEventItem[]; lastEventId: string }> {
+  const client = createNitroXquikClient(config);
+  const headers: Record<string, string> = {
+    "x-api-key": client.apiKey,
+    Accept: "text/event-stream",
+  };
+  if (lastEventId) {
+    headers["Last-Event-ID"] = lastEventId;
+  }
+
+  const response = await fetch(
+    `${client.baseUrl}/events/stream?include=post_metrics&lookBack=true`,
+    { headers, signal: AbortSignal.timeout(60_000) },
+  );
+  if (!response.ok || !response.body) {
+    throw new Error(`SSE stream refused with HTTP ${response.status}.`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const seen = new Set<string>();
+  const events: StreamEventItem[] = [];
+  let currentId = lastEventId;
+  let buffer = "";
+
+  while (events.length < limit) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const frames = buffer.split("\n\n");
+    buffer = frames.pop() ?? "";
+
+    for (const frame of frames) {
+      const fields: Record<string, string> = {};
+      for (const line of frame.split("\n")) {
+        if (!line || line.startsWith(":")) continue;
+        const idx = line.indexOf(":");
+        if (idx === -1) continue;
+        fields[line.slice(0, idx)] = line.slice(idx + 1).replace(/^ /, "");
+      }
+      if (!fields.data) continue;
+      const item = JSON.parse(fields.data) as StreamEventItem;
+      const id = fields.id ?? item.id;
+      if (id && seen.has(id)) continue;
+      if (id) {
+        seen.add(id);
+        currentId = id;
+      }
+      events.push(item);
+      if (events.length >= limit) {
+        await reader.cancel();
+        break;
+      }
+    }
+  }
+
+  return { events, lastEventId: currentId };
+}
+```
+
+</section>
+
+<section>
+
+## Publish tweets safely from server routes
+
+Connected X accounts serve only posting and write actions.
+Generate one dynamic lowercase UUID v4 `Idempotency-Key` per distinct post and reuse it only on retry of that exact post.
+Poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true` before confirming publication in your UI.
+
+<CodeGroup>
+
+```ts server/api/x/tweets.post.ts
+import { createNitroXquikClient, type NitroXquikConfig } from "../../utils/xquik.ts";
+
+interface WriteActionResult {
+  id?: string;
+  writeActionId?: string;
+  status?: string;
+  terminal?: boolean;
+  success?: boolean;
+  safeToRetry?: boolean;
+  pollAfterMs?: number;
+  tweetId?: string;
+  error?: string;
+}
+
+export async function publishTweetFromNitro(
+  account: string,
+  text: string,
+  config: NitroXquikConfig,
+  idempotencyKey = crypto.randomUUID().toLowerCase(),
+): Promise<WriteActionResult> {
+  const client = createNitroXquikClient(config);
+  const create = await client.request<WriteActionResult>("/x/tweets", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: JSON.stringify({ account, text }),
+  });
+  if ((create.status !== 200 && create.status !== 202) || !create.data) {
+    throw new Error(`Tweet write failed with HTTP ${create.status}. ${create.raw}`);
+  }
+
+  let action = create.data;
+  const actionId = action.writeActionId ?? action.id ?? "";
+  for (let attempt = 0; attempt < 15 && action.terminal !== true; attempt += 1) {
+    const waitMs = Math.max(1000, action.pollAfterMs ?? 2000);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    const poll = await client.request<WriteActionResult>(
+      `/x/write-actions/${encodeURIComponent(actionId)}`,
+    );
+    if ((poll.status !== 200 && poll.status !== 202) || !poll.data) {
+      throw new Error(`Write status poll failed with HTTP ${poll.status}. ${poll.raw}`);
+    }
+    action = poll.data;
+  }
+
+  return action;
+}
+```
+
+```bash Shell
+IDEM_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+curl -fsS -X POST "$XQUIK_BASE_URL/x/tweets" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Idempotency-Key: $IDEM_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"account":"nuxt_js","text":"Nuxt 3 Nitro idempotent post check"}' | jq '{id, status, terminal, safeToRetry}'
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Nuxt 3 backend pricing and credit tiers
+
+Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result.
+Check balances via `GET /api/v1/account` or manage plans on [Xquik billing](https://dashboard.xquik.com/en/billing).
+
+| Plan or top-up | Price             | Included credits  | Per result   | Carry-over                |
+| -------------- | ----------------- | ----------------- | ------------ | ------------------------- |
+| PAYG top-up    | USD 10 minimum    | 66,666 credits    | USD 0.00015  | Credits never expire      |
+| Starter        | USD 20 per month  | 140,000 credits   | USD 0.000143 | Unused credits carry over |
+| Pro            | USD 99 per month  | 770,000 credits   | USD 0.000129 | Unused credits carry over |
+| Business       | USD 199 per month | 1,670,000 credits | USD 0.000119 | Unused credits carry over |
+
+</section>
+
+<section>
+
+## FAQ
+
+### Why must Nitro keep Xquik keys outside runtimeConfig.public?
+
+Values under `runtimeConfig.public` serialize into client JavaScript bundles where any visitor can read them.
+Private `runtimeConfig` fields stay inside the Nitro server process.
+
+### How do I read raw bytes for HMAC verification in Nitro?
+
+Call `readRawBody(event, false)` so h3 returns the exact `Buffer` before any JSON parser touches the body.
+Pass that buffer into `createHmac("sha256", secret)` with `<timestamp>.<nonce>.`.
+
+### Which status values terminate an extraction poll loop?
+
+Stop polling when `job.status` is `"completed"`, `"failed"`, or `"canceled"`.
+Download `GET /api/v1/extractions/{id}/export` only after `"completed"`.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Stream events API" icon="radio" href="/api-reference/events/stream">
+
+    Consume real-time monitor events over SSE with Last-Event-ID replay.
+
+  </Card>
+  <Card title="Webhook verification" icon="shield-check" href="/webhooks/verification">
+
+    Harden raw-body HMAC signatures and shared Redis nonce stores.
+
+  </Card>
+  <Card title="Extraction workflow" icon="database" href="/guides/extraction-workflow">
+
+    Estimate credits, long-poll jobs, and export CSV or XLSX files.
+
+  </Card>
+  <Card title="Pricing and billing" icon="coins" href="/guides/billing">
+
+    Compare PAYG top-ups, subscriptions, guest wallets, and MPP.
+
+  </Card>
+</CardGroup>
+
+</section>

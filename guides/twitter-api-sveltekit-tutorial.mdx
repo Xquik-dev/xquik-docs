@@ -1,0 +1,666 @@
+---
+title: "SvelteKit Twitter API routes and webhook tutorial"
+sidebarTitle: "SvelteKit API tutorial"
+description: "Build SvelteKit server routes for the X (Twitter) API with Web Crypto HMAC webhooks, cursor search, bulk extractions, and safe writes at USD 0.00015 each."
+keywords:
+  [
+    "SvelteKit Twitter API",
+    "SvelteKit X API",
+    "SvelteKit server routes Twitter",
+    "SvelteKit webhook HMAC",
+    "Twitter API TypeScript",
+    "Twitter webhook API",
+    "scrape tweets",
+    "Twitter monitor",
+    "X API Svelte",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Integrate the X (Twitter) API into SvelteKit using `+server.ts` API endpoints, `+page.server.ts` loaders, and private server environment variables.
+You need no X account for public tweet search, timelines, profile lookups, bulk extractions, or monitor alerts.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits that never expire, at USD 0.00015 per result.
+Starter costs USD 20 per month for 140,000 credits (USD 0.000143 per result).
+Pro costs USD 99 per month for 770,000 credits (USD 0.000129 per result).
+Business costs USD 199 per month for 1,670,000 credits (USD 0.000119 per result).
+Unused subscription credits carry over between billing periods.
+Active 1-second monitors bill 30 credits per active monitor-hour, or 720 credits per day (USD 0.108 PAYG).
+AI post analysis costs 2 credits per analyzed post, and X Articles cost 5 credits per article.
+Standard writes cost 10 credits, and text-only tweets cost 30 credits plus 2 credits per started MB of media.
+Compose drafts cost 1 credit when verified drafts return and 0 credits when none return.
+Failed calls, invalid inputs, empty filtered searches, cost estimates, polling, exports, and webhooks cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Create an API key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+<section>
+
+## Server route architecture for SvelteKit apps
+
+Never place `X_TWITTER_SCRAPER_API_KEY` in a `PUBLIC_` variable or browser component.
+Read secrets only from `$env/dynamic/private` inside `src/lib/server/` modules, `+page.server.ts`, and `+server.ts` route handlers.
+
+| SvelteKit route or module                     | Xquik REST endpoint               | Purpose                           | Credit cost (PAYG)   |
+| --------------------------------------------- | --------------------------------- | --------------------------------- | -------------------- |
+| `src/lib/server/xquik.ts`                     | `GET /api/v1/account`             | Shared fetch client and `BigInt`  | 0 credits            |
+| `src/routes/api/x/search/+server.ts`          | `GET /api/v1/x/tweets/search`     | Cursor-paginated search (`limit`) | 1 credit per tweet   |
+| `src/routes/api/x/timeline/[user]/+server.ts` | `GET /api/v1/x/users/{id}/tweets` | User video timeline (`pageSize`)  | 1 credit per tweet   |
+| `src/routes/api/x/extractions/+server.ts`     | `POST /api/v1/extractions`        | Estimate, start, poll, export CSV | 1 credit per row     |
+| `src/routes/api/webhooks/xquik/+server.ts`    | Incoming signed webhook `POST`    | Raw-body Web Crypto HMAC verify   | 0 credits            |
+| `src/routes/api/x/tweets/+server.ts`          | `POST /api/v1/x/tweets`           | Idempotent write and status poll  | 30 credits text-only |
+| Admin monitor setup script                    | `POST /api/v1/monitors/keywords`  | 1-second keyword alert monitor    | 30 credits per hour  |
+
+{"\n"}
+
+For accountless reads without an Xquik signup, prepaid [guest wallets](/guides/guest-wallets) cover all 93 eligible paid-read routes.
+Direct [MPP](/mpp/machine-payments-protocol) over HTTP `402` covers only the 21 fixed-price GET lookup routes carrying `x-payment-info` in `openapi.yaml`.
+Direct MPP never covers `GET /api/v1/x/tweets/search` or timeline feeds.
+
+</section>
+
+<section>
+
+## Step 1. Build a private server client and credit guard
+
+Keep all Xquik calls inside `src/lib/server/xquik.ts` so SvelteKit blocks accidental client imports at build time.
+Parse `creditInfo.balance` with `BigInt` because Xquik returns credit balances as decimal strings.
+
+```ts src/lib/server/xquik.ts
+export interface XquikAccount {
+  plan: string;
+  creditInfo?: {
+    balance: string;
+  };
+}
+
+export interface XquikTweet {
+  id: string;
+  text: string;
+  createdAt?: string;
+  likeCount?: number;
+  author?: {
+    id: string;
+    username: string;
+    name?: string;
+  };
+}
+
+export interface SearchTweetsPage {
+  tweets: XquikTweet[];
+  has_next_page: boolean;
+  next_cursor: string;
+}
+
+export interface ServerConfig {
+  apiKey: string;
+  baseUrl?: string;
+}
+
+export function createXquikServerClient(config: ServerConfig) {
+  const apiKey = config.apiKey.trim();
+  if (!apiKey) {
+    throw new Error("Set X_TWITTER_SCRAPER_API_KEY in server environment variables.");
+  }
+  const baseUrl = (config.baseUrl ?? "https://xquik.com/api/v1").replace(/\/+$/, "");
+
+  async function requestJson<T>(
+    path: string,
+    init: RequestInit = {},
+    maxAttempts = 3,
+  ): Promise<{ status: number; data: T | null; raw: string }> {
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const resp = await fetch(`${baseUrl}${path}`, {
+        ...init,
+        headers: {
+          "x-api-key": apiKey,
+          Accept: "application/json",
+          ...init.headers,
+        },
+        signal: AbortSignal.timeout(30_000),
+      });
+
+      const raw = await resp.text();
+      if (
+        (resp.status === 429 || resp.status === 502 || resp.status === 503) &&
+        attempt < maxAttempts
+      ) {
+        const retryHeader = Number(resp.headers.get("Retry-After") ?? "0");
+        const waitSec = Number.isFinite(retryHeader) && retryHeader > 0 ? retryHeader : attempt * 2;
+        await new Promise((resolve) => setTimeout(resolve, waitSec * 1000));
+        continue;
+      }
+
+      let data: T | null = null;
+      try {
+        data = JSON.parse(raw) as T;
+      } catch {
+        data = null;
+      }
+      return { status: resp.status, data, raw };
+    }
+    throw new Error("Xquik request exhausted retries.");
+  }
+
+  async function readCreditBalance(): Promise<bigint> {
+    const res = await requestJson<XquikAccount>("/account");
+    if (res.status < 200 || res.status >= 300 || !res.data) {
+      throw new Error(`Account check failed with HTTP ${res.status}. ${res.raw}`);
+    }
+    return BigInt(res.data.creditInfo?.balance ?? "0");
+  }
+
+  return { baseUrl, apiKey, requestJson, readCreditBalance };
+}
+```
+
+Verify your server credentials locally with `curl -fsS` at 0 credits before wiring route handlers.
+
+```bash
+export X_TWITTER_SCRAPER_API_KEY="xq_your_api_key_here"
+export XQUIK_BASE_URL="https://xquik.com/api/v1"
+
+curl -fsS "$XQUIK_BASE_URL/account" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Accept: application/json" | jq '{plan, balance: .creditInfo.balance}'
+```
+
+</section>
+
+<section>
+
+## Step 2. Expose search and user timeline endpoints
+
+Use `limit` on `GET /api/v1/x/tweets/search` and `pageSize` on `GET /api/v1/x/users/{id}/tweets`.
+Pass `mediaType=videos` when filtering for video posts, and forward `next_cursor` back unchanged on subsequent pages.
+
+<CodeGroup>
+
+```ts src/routes/api/x/search/+server.ts
+import { createXquikServerClient, type SearchTweetsPage } from "../../../../lib/server/xquik.ts";
+
+export async function handleSearchGet(
+  url: URL,
+  apiKey: string,
+  baseUrl?: string,
+): Promise<Response> {
+  const q = (url.searchParams.get("q") ?? "").trim();
+  const cursor = (url.searchParams.get("cursor") ?? "").trim();
+  const mediaType = (url.searchParams.get("mediaType") ?? "").trim();
+  const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? "20") || 20, 1), 100);
+
+  if (!q) {
+    return Response.json({ error: "missing_query" }, { status: 400 });
+  }
+
+  const client = createXquikServerClient({ apiKey, baseUrl });
+  const params = new URLSearchParams({
+    q,
+    queryType: "Latest",
+    limit: String(limit),
+  });
+  if (cursor) {
+    params.set("cursor", cursor);
+  }
+  if (mediaType === "videos" || mediaType === "images" || mediaType === "media") {
+    params.set("mediaType", mediaType);
+  }
+
+  const res = await client.requestJson<SearchTweetsPage>(`/x/tweets/search?${params.toString()}`);
+  if (res.status < 200 || res.status >= 300 || !res.data) {
+    return Response.json({ error: "xquik_search_failed", status: res.status }, { status: 502 });
+  }
+
+  return Response.json(
+    {
+      tweets: res.data.tweets ?? [],
+      hasNextPage: res.data.has_next_page === true && (res.data.next_cursor ?? "").length > 0,
+      nextCursor: res.data.next_cursor ?? "",
+    },
+    { headers: { "Cache-Control": "private, max-age=30" } },
+  );
+}
+```
+
+```ts src/routes/api/x/timeline/[user]/+server.ts
+import { createXquikServerClient, type SearchTweetsPage } from "../../../../../lib/server/xquik.ts";
+
+export async function handleTimelineGet(
+  username: string,
+  url: URL,
+  apiKey: string,
+  baseUrl?: string,
+): Promise<Response> {
+  const cleanUser = username.replace(/^@/, "").trim();
+  if (!cleanUser) {
+    return Response.json({ error: "missing_username" }, { status: 400 });
+  }
+
+  const pageSize = Math.min(
+    Math.max(Number(url.searchParams.get("pageSize") ?? "25") || 25, 1),
+    100,
+  );
+  const params = new URLSearchParams({
+    pageSize: String(pageSize),
+    includeReplies: "false",
+    mediaType: "videos",
+  });
+  const cursor = (url.searchParams.get("cursor") ?? "").trim();
+  if (cursor) {
+    params.set("cursor", cursor);
+  }
+
+  const client = createXquikServerClient({ apiKey, baseUrl });
+  const res = await client.requestJson<SearchTweetsPage>(
+    `/x/users/${encodeURIComponent(cleanUser)}/tweets?${params.toString()}`,
+  );
+  if (res.status < 200 || res.status >= 300 || !res.data) {
+    return Response.json({ error: "xquik_timeline_failed", status: res.status }, { status: 502 });
+  }
+
+  return Response.json({
+    tweets: res.data.tweets ?? [],
+    hasNextPage: res.data.has_next_page === true && (res.data.next_cursor ?? "").length > 0,
+    nextCursor: res.data.next_cursor ?? "",
+  });
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+In your SvelteKit `+server.ts` route file, export `GET` by passing `event.url` and `env.X_TWITTER_SCRAPER_API_KEY` from `$env/dynamic/private` into `handleSearchGet` or `handleTimelineGet`.
+
+</section>
+
+<section>
+
+## Step 3. Run bulk extractions and stream CSV exports
+
+Estimate extraction cost first via `POST /api/v1/extractions/estimate` and parse `creditsAvailable` and `creditsRequired` with `BigInt`.
+Pass a dynamic UUID v4 `Idempotency-Key` to `POST /api/v1/extractions`, poll `GET /api/v1/extractions/{id}` until `"completed"`, and abort on `"failed"` or `"canceled"`.
+
+```ts src/routes/api/x/extractions/+server.ts
+import { createXquikServerClient } from "../../../../lib/server/xquik.ts";
+
+interface EstimateResponse {
+  allowed: boolean;
+  creditsAvailable: string;
+  creditsRequired: string;
+  estimatedResults: number;
+}
+
+interface StartResponse {
+  id: string;
+  status: string;
+  pollAfterMs?: number;
+}
+
+interface PollResponse {
+  job: {
+    id: string;
+    status: "pending" | "running" | "canceled" | "completed" | "failed";
+    totalResults: number;
+  };
+  pollAfterMs?: number;
+}
+
+export async function runExtractionExport(
+  searchQuery: string,
+  resultsLimit: number,
+  apiKey: string,
+  baseUrl?: string,
+): Promise<{ jobId: string; totalResults: number; csv: string }> {
+  const client = createXquikServerClient({ apiKey, baseUrl });
+  const payload = JSON.stringify({
+    toolType: "tweet_search_extractor",
+    searchQuery,
+    resultsLimit,
+  });
+
+  const estimate = await client.requestJson<EstimateResponse>("/extractions/estimate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: payload,
+  });
+  if (estimate.status < 200 || estimate.status >= 300 || !estimate.data) {
+    throw new Error(`Estimate failed with HTTP ${estimate.status}. ${estimate.raw}`);
+  }
+  const available = BigInt(estimate.data.creditsAvailable);
+  const required = BigInt(estimate.data.creditsRequired);
+  if (!estimate.data.allowed || available < required) {
+    throw new Error(
+      `Insufficient credits for extraction (${available.toString()} < ${required.toString()}).`,
+    );
+  }
+
+  const started = await client.requestJson<StartResponse>("/extractions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": crypto.randomUUID().toLowerCase(),
+    },
+    body: payload,
+  });
+  if ((started.status !== 200 && started.status !== 202) || !started.data?.id) {
+    throw new Error(`Extraction start failed with HTTP ${started.status}. ${started.raw}`);
+  }
+
+  const jobId = started.data.id;
+  let totalResults = 0;
+
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const poll = await client.requestJson<PollResponse>(
+      `/extractions/${encodeURIComponent(jobId)}?limit=1&wait=10`,
+    );
+    if (poll.status < 200 || poll.status >= 300 || !poll.data) {
+      throw new Error(`Extraction poll failed with HTTP ${poll.status}. ${poll.raw}`);
+    }
+    const { status } = poll.data.job;
+    if (status === "completed") {
+      totalResults = poll.data.job.totalResults;
+      break;
+    }
+    if (status === "failed" || status === "canceled") {
+      throw new Error(`Extraction ${jobId} stopped with status ${status}.`);
+    }
+    const waitMs = Math.max(1000, poll.data.pollAfterMs ?? 2000);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+
+  const exportResp = await fetch(
+    `${client.baseUrl}/extractions/${encodeURIComponent(jobId)}/export?format=csv`,
+    {
+      headers: { "x-api-key": client.apiKey },
+      signal: AbortSignal.timeout(120_000),
+    },
+  );
+  if (!exportResp.ok) {
+    throw new Error(`Export download failed with HTTP ${exportResp.status}.`);
+  }
+  return { jobId, totalResults, csv: await exportResp.text() };
+}
+```
+
+Exporting `csv`, `json`, `xlsx`, `md`, `md-document`, `pdf`, or `txt` costs 0 extra credits after the job completes.
+
+</section>
+
+<section>
+
+## Step 4. Verify raw-body HMAC webhooks in SvelteKit
+
+Read raw bytes with `request.arrayBuffer()` inside `src/routes/api/webhooks/xquik/+server.ts` before parsing JSON.
+Reject empty or whitespace-only webhook secrets immediately, check the 5-minute timestamp window, compare HMAC-SHA256 in constant time, and record nonces only after the signature matches.
+
+```ts src/routes/api/webhooks/xquik/+server.ts
+const WINDOW_MS = 5 * 60 * 1000;
+const encoder = new TextEncoder();
+
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+export function createSvelteKitWebhookPost(secret: string) {
+  const seenNonces = new Map<string, number>();
+  const seenDeliveries = new Set<string>();
+  const seenEvents = new Set<string>();
+
+  return async (request: Request, nowMs = Date.now()): Promise<Response> => {
+    const trimmedSecret = secret.trim();
+    const timestamp = request.headers.get("x-xquik-timestamp") ?? "";
+    const nonce = request.headers.get("x-xquik-nonce") ?? "";
+    const signature = request.headers.get("x-xquik-signature") ?? "";
+
+    if (!trimmedSecret || !timestamp || !nonce.trim() || !signature.startsWith("sha256=")) {
+      return Response.json({ error: "invalid_signature" }, { status: 401 });
+    }
+    const tsMs = Number(timestamp);
+    if (!Number.isSafeInteger(tsMs) || Math.abs(nowMs - tsMs) > WINDOW_MS) {
+      return Response.json({ error: "stale_timestamp" }, { status: 401 });
+    }
+
+    const rawBody = new Uint8Array(await request.arrayBuffer());
+    const prefix = encoder.encode(`${timestamp}.${nonce}.`);
+    const signingBytes = new Uint8Array(prefix.length + rawBody.length);
+    signingBytes.set(prefix, 0);
+    signingBytes.set(rawBody, prefix.length);
+
+    const key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(trimmedSecret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, signingBytes));
+    const expected = encoder.encode(`sha256=${toHex(mac)}`);
+    const received = encoder.encode(signature);
+    if (!constantTimeEqual(expected, received)) {
+      return Response.json({ error: "invalid_signature" }, { status: 401 });
+    }
+
+    for (const [storedNonce, expiresAt] of seenNonces) {
+      if (expiresAt <= nowMs) {
+        seenNonces.delete(storedNonce);
+      }
+    }
+    if (seenNonces.has(nonce)) {
+      return Response.json({ error: "replayed_nonce" }, { status: 401 });
+    }
+    seenNonces.set(nonce, nowMs + WINDOW_MS);
+
+    const event = JSON.parse(new TextDecoder().decode(rawBody)) as {
+      eventType?: string;
+      deliveryId?: string;
+      streamEventId?: string;
+    };
+    if (event.eventType === "webhook.test") {
+      return Response.json({ ok: true, mode: "test" });
+    }
+    if (event.deliveryId && seenDeliveries.has(event.deliveryId)) {
+      return Response.json({ ok: true, duplicate: "delivery" });
+    }
+    if (event.streamEventId && seenEvents.has(event.streamEventId)) {
+      return Response.json({ ok: true, duplicate: "event" });
+    }
+    if (event.deliveryId) seenDeliveries.add(event.deliveryId);
+    if (event.streamEventId) seenEvents.add(event.streamEventId);
+
+    return Response.json({ ok: true, eventType: event.eventType ?? "" });
+  };
+}
+```
+
+{"\n"}
+
+Register the webhook first, deploy `XQUIK_WEBHOOK_SECRET` to your SvelteKit host, and verify `POST /api/v1/webhooks/{id}/test` returns `success: true` before creating billing monitors.
+`POST /api/v1/monitors` returns `id`, `username`, `xUserId`, `eventTypes`, `isActive`, `createdAt`, and `nextBillingAt` without a `name` field in the response.
+
+```bash
+WEBHOOK=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://app.example.com/api/webhooks/xquik",
+    "eventTypes": ["tweet.new", "tweet.reply"]
+  }') || exit 1
+export WEBHOOK_ID=$(echo "$WEBHOOK" | jq -r '.id')
+echo "$WEBHOOK" | jq '{id, url, eventTypes}'
+
+PROBE=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY") || exit 1
+echo "$PROBE" | jq -e '.success == true' > /dev/null || exit 1
+
+curl -fsS -X POST "$XQUIK_BASE_URL/monitors/keywords" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "\"SvelteKit\" lang:en -is:retweet",
+    "name": "sveltekit-alerts",
+    "eventTypes": ["tweet.new"]
+  }' | jq '{id, query, name, isActive, nextBillingAt}'
+```
+
+</section>
+
+<section>
+
+## Step 5. Publish tweets with per-post UUID idempotency
+
+Connected X accounts serve only posting and write actions.
+Generate one dynamic UUID v4 `Idempotency-Key` per distinct post, store it before sending, and reuse it only on retry of that exact post.
+Poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`, and clear the saved key only when `success` or `safeToRetry` is `true`.
+
+<CodeGroup>
+
+```ts src/routes/api/x/tweets/+server.ts
+import { createXquikServerClient } from "../../../../lib/server/xquik.ts";
+
+interface WriteActionRecord {
+  id?: string;
+  writeActionId?: string;
+  status?: string;
+  terminal?: boolean;
+  success?: boolean;
+  safeToRetry?: boolean;
+  pollAfterMs?: number;
+  tweetId?: string;
+  error?: string;
+}
+
+export async function publishTweetFromServer(
+  account: string,
+  text: string,
+  apiKey: string,
+  idempotencyKey = crypto.randomUUID().toLowerCase(),
+  baseUrl?: string,
+): Promise<WriteActionRecord> {
+  const client = createXquikServerClient({ apiKey, baseUrl });
+  const create = await client.requestJson<WriteActionRecord>("/x/tweets", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: JSON.stringify({ account, text }),
+  });
+  if ((create.status !== 200 && create.status !== 202) || !create.data) {
+    throw new Error(`Tweet write failed with HTTP ${create.status}. ${create.raw}`);
+  }
+
+  let action = create.data;
+  const actionId = action.writeActionId ?? action.id ?? "";
+  for (let attempt = 0; attempt < 15 && action.terminal !== true; attempt += 1) {
+    const waitMs = Math.max(1000, action.pollAfterMs ?? 2000);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    const poll = await client.requestJson<WriteActionRecord>(
+      `/x/write-actions/${encodeURIComponent(actionId)}`,
+    );
+    if ((poll.status !== 200 && poll.status !== 202) || !poll.data) {
+      throw new Error(`Write poll failed with HTTP ${poll.status}. ${poll.raw}`);
+    }
+    action = poll.data;
+  }
+
+  return action;
+}
+```
+
+```bash Shell
+IDEM_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+curl -fsS -X POST "$XQUIK_BASE_URL/x/tweets" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Idempotency-Key: $IDEM_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"account":"sveltejs","text":"SvelteKit server route post check"}' | jq '{id, status, terminal, safeToRetry}'
+```
+
+</CodeGroup>
+
+Read [Create tweet](/api-reference/x-write/create-tweet) and [Get write action status](/api-reference/x-write/get-write-action-status) for media uploads and retry rules.
+
+</section>
+
+<section>
+
+## Pricing summary for SvelteKit apps
+
+Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result.
+Inspect plans anytime on [Xquik billing](https://dashboard.xquik.com/en/billing).
+
+| Plan or top-up | Price             | Included credits  | Per result   | Carry-over                |
+| -------------- | ----------------- | ----------------- | ------------ | ------------------------- |
+| PAYG top-up    | USD 10 minimum    | 66,666 credits    | USD 0.00015  | Credits never expire      |
+| Starter        | USD 20 per month  | 140,000 credits   | USD 0.000143 | Unused credits carry over |
+| Pro            | USD 99 per month  | 770,000 credits   | USD 0.000129 | Unused credits carry over |
+| Business       | USD 199 per month | 1,670,000 credits | USD 0.000119 | Unused credits carry over |
+
+</section>
+
+<section>
+
+## FAQ
+
+### Where should SvelteKit store the Xquik API key?
+
+Store `X_TWITTER_SCRAPER_API_KEY` in private server environment variables and read it via `$env/dynamic/private`.
+Never expose it in a `PUBLIC_` variable or browser bundle.
+
+### Why does the webhook route read request.arrayBuffer() instead of request.json()?
+
+Xquik computes `X-Xquik-Signature` over the exact raw request bytes `<timestamp>.<nonce>.<rawBody>`.
+Parsing and re-serializing JSON alters whitespace or key ordering and breaks HMAC checks.
+
+### How does SvelteKit handle both Cloudflare and Node.js adapters?
+
+Using standard `fetch`, `crypto.subtle`, and `crypto.randomUUID()` runs identically on Node.js, Cloudflare Workers, and Deno adapters.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Webhook verification" icon="shield-check" href="/webhooks/verification">
+
+    Review HMAC verification, 5-minute replay windows, and Redis stores.
+
+  </Card>
+  <Card title="Webhook idempotency" icon="repeat" href="/webhooks/idempotency">
+
+    Deduplicate 30-day webhook retries with deliveryId and streamEventId.
+
+  </Card>
+  <Card title="Search tweets API" icon="search" href="/api-reference/x/search-tweets">
+
+    Filter tweets by date window, engagement count, language, and mediaType.
+
+  </Card>
+  <Card title="Pricing and billing" icon="coins" href="/guides/billing">
+
+    Compare PAYG top-ups, subscriptions, guest wallets, and MPP.
+
+  </Card>
+</CardGroup>
+
+</section>
