@@ -38,9 +38,10 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 Search public X (Twitter) posts in Node.js or Bun with `x-twitter-scraper` and `client.x.tweets.search`.
 Install with `npm install x-twitter-scraper` and create a key on the [API keys page](https://dashboard.xquik.com/en/api-keys).
-Public reads and searches run on Xquik's own infrastructure with zero X developer account or connected X account.
-Xquik is the cheapest X (Twitter) API option.
-Each unique, delivered, filter-matching tweet costs 1 credit, or USD 0.00015 on PAYG (USD 0.15 per 1,000).
+Public reads and searches run on Xquik's own infrastructure, and you need no X account.
+Connected X accounts serve only posting and write actions.
+Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or marketplaces.
+Each unique, delivered, filter-matching tweet costs 1 credit, equal to USD 0.00015 on PAYG or USD 0.15 per 1,000 tweets.
 Business plans lower the rate to USD 0.119 per 1,000 tweets.
 Bad input, failed calls, and empty filtered searches cost 0 credits.
 This guide builds on the [TypeScript SDK setup](/sdks/typescript), which covers install and authentication.
@@ -196,12 +197,12 @@ The generated params map directly to the REST endpoint.
   </Card>
   <Card title="sinceTime" icon="clock">
 
-    Maps to REST `sinceTime`. Use the inclusive ISO bound on every page.
+    Maps to REST `sinceTime`. Use the inclusive UTC timestamp bound on every page.
 
   </Card>
   <Card title="untilTime" icon="clock">
 
-    Maps to REST `untilTime`. Use the exclusive ISO bound on every page.
+    Maps to REST `untilTime`. Use the exclusive UTC timestamp bound on every page.
 
   </Card>
   <Card title="queryType" icon="sliders-horizontal">
@@ -231,9 +232,169 @@ See the [search tweets by date guide](/guides/search-tweets-by-date) for UTC dat
 
 <section>
 
-## Returned data & handoff
+## Credit preflight with BigInt and bulk extraction polling
+
+Before starting a large search crawl, check `GET /api/v1/account` with a Full access key or `GET /api/v1/credits`.
+Parse `creditInfo.balance` with `BigInt()` in TypeScript so balances above `Number.MAX_SAFE_INTEGER` stay exact.
+For saved CSV exports over thousands of tweets, submit `POST /api/v1/extractions` with a persisted UUID v4 `Idempotency-Key`.
+Poll `waitUrl` using `pollAfterMs` until `job.status` equals `completed`, then download CSV at 0 extra credits.
+
+<CodeGroup>
+
+```typescript TypeScript REST preflight and extraction
+import { randomUUID } from "node:crypto";
+import { chmod, readFile, writeFile } from "node:fs/promises";
+
+interface AccountResponse {
+  readonly creditInfo: {
+    readonly balance: string;
+  };
+}
+
+interface ExtractionAccepted {
+  readonly id: string;
+  readonly status: string;
+  readonly pollAfterMs: number;
+  readonly waitUrl: string;
+}
+
+interface ExtractionPoll {
+  readonly job: {
+    readonly id: string;
+    readonly status: string;
+    readonly totalResults?: number;
+  };
+  readonly pollAfterMs?: number;
+  readonly waitUrl?: string;
+}
+
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before running.");
+}
+
+const headers = {
+  "x-api-key": apiKey,
+  "Content-Type": "application/json",
+};
+
+const accountRes = await fetch("https://xquik.com/api/v1/account", { headers });
+if (!accountRes.ok) {
+  throw new Error(`GET /account failed with HTTP ${String(accountRes.status)}`);
+}
+const account = (await accountRes.json()) as AccountResponse;
+const balance = BigInt(account.creditInfo.balance);
+if (balance < 200n) {
+  throw new Error(`Need at least 200 credits, have ${balance.toString()}`);
+}
+
+const keyFile = process.env.XQUIK_EXTRACT_KEY_FILE ?? "./ts-search-extract.key";
+let idempotencyKey = "";
+try {
+  idempotencyKey = (await readFile(keyFile, "utf8")).trim();
+} catch {
+  idempotencyKey = randomUUID();
+  await writeFile(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+  await chmod(keyFile, 0o600);
+}
+
+const startRes = await fetch("https://xquik.com/api/v1/extractions", {
+  method: "POST",
+  headers: { ...headers, "Idempotency-Key": idempotencyKey },
+  body: JSON.stringify({
+    toolType: "tweet_search_extractor",
+    searchQuery: "from:nasa webhook OR SDK",
+    resultsLimit: 200,
+  }),
+});
+if (startRes.status !== 202) {
+  throw new Error(`POST /extractions failed with HTTP ${String(startRes.status)}`);
+}
+const started = (await startRes.json()) as ExtractionAccepted;
+
+let pollUrl = started.waitUrl.startsWith("http")
+  ? started.waitUrl
+  : `https://xquik.com${started.waitUrl}`;
+let pollDelayMs = Math.max(started.pollAfterMs, 100);
+let status = started.status;
+
+while (status !== "completed" && status !== "failed" && status !== "cancelled") {
+  await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
+  const pollRes = await fetch(pollUrl, { headers });
+  if (!pollRes.ok) {
+    throw new Error(`Extraction poll failed with HTTP ${String(pollRes.status)}`);
+  }
+  const poll = (await pollRes.json()) as ExtractionPoll;
+  status = poll.job.status;
+  pollDelayMs = Math.max(poll.pollAfterMs ?? 1000, 100);
+  if (poll.waitUrl) {
+    pollUrl = poll.waitUrl.startsWith("http") ? poll.waitUrl : `https://xquik.com${poll.waitUrl}`;
+  }
+}
+
+if (status !== "completed") {
+  throw new Error(`Extraction ended in status ${status}`);
+}
+
+const exportRes = await fetch(
+  `https://xquik.com/api/v1/extractions/${started.id}/export?format=csv`,
+  { headers },
+);
+if (!exportRes.ok) {
+  throw new Error(`Export failed with HTTP ${String(exportRes.status)}`);
+}
+const csvText = await exportRes.text();
+process.stdout.write(
+  `${JSON.stringify({ extraction_id: started.id, csv_bytes: csvText.length, balance: balance.toString() })}\n`,
+);
+```
+
+```bash cURL extraction handoff
+umask 077
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
+KEY_FILE="${XQUIK_EXTRACT_KEY_FILE:-./ts-search-extract.key}"
+
+if [ ! -s "$KEY_FILE" ]; then
+  if command -v uuidgen >/dev/null 2>&1; then
+    uuidgen | tr '[:upper:]' '[:lower:]' > "$KEY_FILE"
+  elif [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid > "$KEY_FILE"
+  else
+    python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE"
+  fi
+  chmod 600 "$KEY_FILE"
+fi
+IDEMPOTENCY_KEY="$(cat "$KEY_FILE")"
+
+JOB_JSON="$(curl -fsS -X POST "https://xquik.com/api/v1/extractions" \
+  -H "x-api-key: ${XQUIK_API_KEY}" \
+  -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"toolType":"tweet_search_extractor","searchQuery":"from:nasa webhook OR SDK","resultsLimit":200}')"
+
+JOB_ID="$(printf '%s' "$JOB_JSON" | jq -r '.id')"
+WAIT_URL="$(printf '%s' "$JOB_JSON" | jq -r '.waitUrl')"
+[[ "$WAIT_URL" == http* ]] || WAIT_URL="https://xquik.com${WAIT_URL}"
+
+POLL_JSON="$(curl -fsS "$WAIT_URL" -H "x-api-key: ${XQUIK_API_KEY}")"
+STATUS="$(printf '%s' "$POLL_JSON" | jq -r '.job.status')"
+if [ "$STATUS" = "completed" ]; then
+  curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
+    -H "x-api-key: ${XQUIK_API_KEY}" | head -n 5
+fi
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Returned data and handoff
 
 `client.x.tweets.search` returns `PaginatedTweets`.
+On default v1 responses, `tweet.createdAt` carries X's wire date string format.
+Parse it with `Date.parse()`, or send `xquik-api-contract: 2026-04-29` for integer Unix seconds in `created_at`.
 
 <CardGroup cols={2}>
 
@@ -255,11 +416,10 @@ See the [search tweets by date guide](/guides/search-tweets-by-date) for UTC dat
 </CardGroup>
 
 Project `page.tweets` into JSON Lines rows in `xquik-tweet-search.jsonl` for queues and data lakes.
-Transform those projected records into CSV for analysts.
-For account spreadsheets, produce XLSX from those rows.
+Transform those projected records into CSV for analysts, or generate XLSX for spreadsheets.
 Store `tweet_id`, `author_username`, engagement counts, `page_index`, `page_cursor`, `next_cursor`, and `has_next_page`.
 Workers then resume from the saved cursor without replaying raw SDK objects.
-For explicit `limit` pulls, resume with the same query, filters, `queryType`, and `limit`. Only `cursor` changes.
+For explicit `limit` pulls, resume with the same query, filters, `queryType`, and `limit` while changing only `cursor`.
 
 </section>
 
@@ -267,8 +427,20 @@ For explicit `limit` pulls, resume with the same query, filters, `queryType`, an
 
 ## Handle rate limits and credit errors
 
-The TypeScript SDK retries connection errors, 408, 409, 429, and 5xx failures automatically.
+The TypeScript SDK retries connection errors, `408`, `409`, `429`, and `5xx` failures automatically.
 Catch `RateLimitError` to honor `Retry-After` and catch `APIError` for `402` credit exhaustion.
+Live search uses the read rate-limit tier at 500 reads per second with `RateLimit-Policy: "read";q=500;w=1`.
+
+| Status and error code        | Cause                                          | Recovery action                                                   |
+| ---------------------------- | ---------------------------------------------- | ----------------------------------------------------------------- |
+| `400 invalid_input`          | Missing `q` or out-of-range `limit`            | Fix query syntax or keep `limit` between `1` and `200`.           |
+| `400 unknown_field`          | Invalid field name in `fields` or `omit`       | Read `fieldErrors[].suggestion` and fix the query parameter.      |
+| `401 unauthenticated`        | Missing or invalid `x-api-key` or bearer token | Export `XQUIK_API_KEY` or check your guest `paid_reads` token.    |
+| `402 insufficient_credits`   | Balance cannot afford 1 matching tweet         | Check `GET /credits` with `BigInt()` and top up before resuming.  |
+| `403 api_key_paused`         | Key is paused on the dashboard                 | Resume the key on the API Keys page.                              |
+| `403 api_key_budget_reached` | Scoped key reached `monthlyBudgetCredits`      | Increase the key cap or rotate keys.                              |
+| `429 rate_limit_exceeded`    | Account exceeded 500 reads per second          | Wait `Retry-After` seconds, then resume from the saved cursor.    |
+| `424`, `502`, or `503`       | Read service returned a transient error        | Retry with exponential backoff from the last saved `next_cursor`. |
 
 ```ts
 import XTwitterScraper from "x-twitter-scraper";
@@ -303,16 +475,17 @@ Check [rate limits](/guides/rate-limits) for retry header details and backoff wi
 Tweet search costs 1 credit per tweet returned.
 Xquik is the cheapest X (Twitter) API option and charges only for unique, delivered, filter-matching tweets.
 Bad input, failed calls, and empty filtered searches cost 0 credits.
+Official X API pay-per-usage pricing was verified on 2026-12-22 at [docs.x.com/x-api/getting-started/pricing](https://docs.x.com/x-api/getting-started/pricing) at USD 0.005 per post read with a 3 million monthly post cap.
 
-| Volume           | Xquik PAYG (USD 0.15/1k) | Xquik Starter (USD 0.143/1k) | Xquik Pro (USD 0.129/1k) | Xquik Business (USD 0.119/1k) | Official X API (USD 5.00/1k) |
-| ---------------- | ------------------------ | ---------------------------- | ------------------------ | ----------------------------- | ---------------------------- |
-| 1,000 tweets     | USD 0.15                 | USD 0.14                     | USD 0.13                 | USD 0.12                      | USD 5.00                     |
-| 10,000 tweets    | USD 1.50                 | USD 1.43                     | USD 1.29                 | USD 1.19                      | USD 50.00                    |
-| 100,000 tweets   | USD 15.00                | USD 14.29                    | USD 12.86                | USD 11.92                     | USD 500.00                   |
-| 1,000,000 tweets | USD 150.00               | USD 142.86                   | USD 128.57               | USD 119.16                    | USD 5,000.00                 |
+| Volume           | Xquik PAYG | Xquik Starter | Xquik Pro  | Xquik Business | Official X API |
+| ---------------- | ---------- | ------------- | ---------- | -------------- | -------------- |
+| 1,000 tweets     | USD 0.15   | USD 0.14      | USD 0.13   | USD 0.12       | USD 5.00       |
+| 10,000 tweets    | USD 1.50   | USD 1.43      | USD 1.29   | USD 1.19       | USD 50.00      |
+| 100,000 tweets   | USD 15.00  | USD 14.29     | USD 12.86  | USD 11.92      | USD 500.00     |
+| 1,000,000 tweets | USD 150.00 | USD 142.86    | USD 128.57 | USD 119.16     | USD 5,000.00   |
 
-PAYG top-ups start at USD 10 for 66,666 credits (USD 0.00015 per credit) and never expire.
-Monthly plans are USD 20 Starter (140,000 credits), USD 99 Pro (770,000 credits), and USD 199 Business (1,670,000 credits).
+PAYG top-ups start at USD 10 for 66,666 credits at USD 0.00015 per credit and never expire.
+Monthly plans are USD 20 Starter for 140,000 credits, USD 99 Pro for 770,000 credits, and USD 199 Business for 1,670,000 credits.
 For accountless tweet search, use a prepaid [guest wallet](/guides/guest-wallets).
 Direct MPP HTTP 402 covers only 21 fixed-price GET routes, never `GET /api/v1/x/tweets/search`.
 Review full tier details in [pricing and billing](/guides/billing) or check [Xquik benchmarks](https://xquik.com/en/benchmarks).
@@ -332,20 +505,21 @@ Track seen cursors in a `Set` to stop if a cursor repeats.
 ### How much does TypeScript tweet search cost in 2026?
 
 Each unique, delivered, filter-matching tweet costs 1 credit.
-PAYG top-ups cost USD 0.00015 per credit, or USD 0.15 per 1,000 tweets.
-Monthly plans are USD 20 Starter (140,000 credits), USD 99 Pro (770,000 credits), and USD 199 Business (1,670,000 credits).
+PAYG top-ups cost USD 0.00015 per credit, equal to USD 0.15 per 1,000 tweets.
+Monthly plans are USD 20 Starter for 140,000 credits, USD 99 Pro for 770,000 credits, and USD 199 Business for 1,670,000 credits.
 Empty filtered searches, bad input, and failed calls cost 0 credits.
 
 ### Do I need an X developer account to search tweets in Node.js?
 
-No. Public search runs on Xquik's own infrastructure using your Xquik API key or prepaid guest key.
-Create your key on the [API keys page](https://dashboard.xquik.com/en/api-keys) with zero connected X account.
+No.
+Public search runs on Xquik's own infrastructure, and you need no X account.
+Create your key on the [API keys page](https://dashboard.xquik.com/en/api-keys) or fund a prepaid guest wallet.
 Connected X accounts serve only posting and write actions.
 
 ### When should I use tweet_search_extractor instead of live search?
 
 Use `client.x.tweets.search` for live JSON pages and streaming queue workers.
-Use `client.extractions.run` with `tweet_search_extractor` when you want saved CSV, JSON, or XLSX downloads.
+Use `POST /api/v1/extractions` with `tweet_search_extractor` when you want saved CSV, JSON, or XLSX downloads.
 
 </section>
 
