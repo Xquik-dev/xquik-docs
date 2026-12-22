@@ -183,13 +183,17 @@ Read stored events with `GET /events?postMonitorId={id}`. Read hourly values wit
 
 ## Credit recovery and webhook secret verification
 
-When an automation worker finds `pausedReason === "insufficient_credits"`, verify that `GET /credits` has at least 30 credits before calling `PATCH /monitors/posts/{id}` to resume tracking. Save webhook signing secrets to a mode `0o600` file. Fail closed when the secret is blank before checking `X-Xquik-Signature`.
+When an automation worker finds `pausedReason === "insufficient_credits"`, verify `GET /credits` holds at least 30 credits before resuming with `PATCH /monitors/posts/{id}`.
+Save webhook signing secrets to a mode `0o600` file, and reject blank or whitespace-only secrets.
+Verify `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature` over `<timestamp>.<nonce>.<rawBody>`, enforce the 5-minute window, and block replayed nonces per [webhook verification](/webhooks/verification).
 
 <CodeGroup>
 
 ```typescript TypeScript
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
 
 interface CreditsResponse {
   readonly balance: string;
@@ -209,16 +213,45 @@ function saveWebhookSecret(secretPath: string, secret: string): void {
   chmodSync(secretPath, 0o600);
 }
 
-function verifyWebhookSignature(rawBody: string, signatureHeader: string, secret: string): boolean {
-  if (secret.trim() === "" || !signatureHeader.startsWith("sha256=")) {
+function verifyWebhookDelivery(
+  rawBody: string,
+  timestamp: string,
+  nonce: string,
+  signatureHeader: string,
+  secret: string,
+  seenNonces: Map<string, number>,
+): boolean {
+  if (
+    secret.trim() === "" ||
+    !/^\d+$/u.test(timestamp) ||
+    nonce.trim() === "" ||
+    !signatureHeader.startsWith("sha256=")
+  ) {
     return false;
   }
-  const expected = createHmac("sha256", secret).update(rawBody).digest();
-  const receivedHex = signatureHeader.slice("sha256=".length);
-  if (receivedHex.length !== expected.length * 2) {
+  const ts = Number(timestamp);
+  const nowMs = Date.now();
+  if (!Number.isSafeInteger(ts) || Math.abs(nowMs - ts) > FIVE_MINUTES_MS) {
     return false;
   }
-  return timingSafeEqual(expected, Buffer.from(receivedHex, "hex"));
+  const digest = createHmac("sha256", secret)
+    .update(`${timestamp}.${nonce}.${rawBody}`)
+    .digest("hex");
+  const expected = Buffer.from(`sha256=${digest}`, "utf8");
+  const received = Buffer.from(signatureHeader, "utf8");
+  if (expected.length !== received.length || !timingSafeEqual(expected, received)) {
+    return false;
+  }
+  for (const [storedNonce, expiresAt] of seenNonces) {
+    if (expiresAt <= nowMs) {
+      seenNonces.delete(storedNonce);
+    }
+  }
+  if (seenNonces.has(nonce)) {
+    return false;
+  }
+  seenNonces.set(nonce, nowMs + FIVE_MINUTES_MS);
+  return true;
 }
 
 const apiKey = process.env["XQUIK_API_KEY"] ?? "";
@@ -265,16 +298,33 @@ if (!monitor.isActive && monitor.pausedReason === "insufficient_credits") {
 const secretPath = "./xquik-post-monitor-webhook-secret.txt";
 saveWebhookSecret(secretPath, "whsec_example_local_test");
 const loadedSecret = readFileSync(secretPath, "utf8").trim();
+const sampleTimestamp = String(Date.now());
+const sampleNonce = randomBytes(16).toString("hex");
 const samplePayload = '{"event":"post.reply.new"}';
-const sampleSig = `sha256=${createHmac("sha256", loadedSecret).update(samplePayload).digest("hex")}`;
-console.log(monitor.id, verifyWebhookSignature(samplePayload, sampleSig, loadedSecret));
+const sampleSig = `sha256=${createHmac("sha256", loadedSecret).update(`${sampleTimestamp}.${sampleNonce}.${samplePayload}`).digest("hex")}`;
+const seenNonces = new Map<string, number>();
+console.log(
+  monitor.id,
+  verifyWebhookDelivery(
+    samplePayload,
+    sampleTimestamp,
+    sampleNonce,
+    sampleSig,
+    loadedSecret,
+    seenNonces,
+  ),
+);
 ```
 
 ```python Python
 import hashlib
 import hmac
 import os
+import secrets
+import time
 import requests
+
+FIVE_MINUTES_MS = 5 * 60 * 1000
 
 
 def save_webhook_secret(secret_path: str, secret: str) -> None:
@@ -286,12 +336,38 @@ def save_webhook_secret(secret_path: str, secret: str) -> None:
     os.chmod(secret_path, 0o600)
 
 
-def verify_webhook_signature(raw_body: bytes, signature_header: str, secret: str) -> bool:
-    if not secret.strip() or not signature_header.startswith("sha256="):
+def verify_webhook_delivery(
+    raw_body: bytes,
+    timestamp: str,
+    nonce: str,
+    signature_header: str,
+    secret: str,
+    seen_nonces: dict[str, int],
+) -> bool:
+    if (
+        not secret.strip()
+        or not (timestamp.isascii() and timestamp.isdigit())
+        or not nonce.strip()
+        or not signature_header.startswith("sha256=")
+    ):
         return False
-    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    received = signature_header.removeprefix("sha256=")
-    return hmac.compare_digest(expected, received)
+    ts = int(timestamp)
+    now_ms = int(time.time() * 1000)
+    if abs(now_ms - ts) > FIVE_MINUTES_MS:
+        return False
+    signing_input = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    expected = "sha256=" + hmac.new(
+        secret.encode("utf-8"), signing_input, hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(expected, signature_header):
+        return False
+    expired = [key for key, expires_at in seen_nonces.items() if expires_at <= now_ms]
+    for key in expired:
+        seen_nonces.pop(key, None)
+    if nonce in seen_nonces:
+        return False
+    seen_nonces[nonce] = now_ms + FIVE_MINUTES_MS
+    return True
 
 
 api_key = os.environ["XQUIK_API_KEY"]
@@ -327,11 +403,25 @@ secret_path = "./xquik-post-monitor-webhook-secret.txt"
 save_webhook_secret(secret_path, "whsec_example_local_test")
 with open(secret_path, "r", encoding="utf-8") as handle:
     loaded_secret = handle.read().strip()
+sample_timestamp = str(int(time.time() * 1000))
+sample_nonce = secrets.token_hex(16)
 sample_payload = b'{"event":"post.reply.new"}'
+signing_input = f"{sample_timestamp}.{sample_nonce}.".encode("utf-8") + sample_payload
 sample_sig = "sha256=" + hmac.new(
-    loaded_secret.encode("utf-8"), sample_payload, hashlib.sha256
+    loaded_secret.encode("utf-8"), signing_input, hashlib.sha256
 ).hexdigest()
-print(monitor["id"], verify_webhook_signature(sample_payload, sample_sig, loaded_secret))
+seen_nonces: dict[str, int] = {}
+print(
+    monitor["id"],
+    verify_webhook_delivery(
+        sample_payload,
+        sample_timestamp,
+        sample_nonce,
+        sample_sig,
+        loaded_secret,
+        seen_nonces,
+    ),
+)
 ```
 
 </CodeGroup>
@@ -403,7 +493,8 @@ print(monitor["id"], verify_webhook_signature(sample_payload, sample_sig, loaded
 | ----------- | --------------------- | --------------- | ------------------------------------------------------------------ |
 | `400`       | `invalid_id`          | 0               | Send a positive integer post monitor ID in `id`.                   |
 | `401`       | `unauthenticated`     | 0               | Send a valid `x-api-key`, OAuth bearer token, or session.          |
-| `403`       | `api_key_paused`      | 0               | Resume the key or grant the monitors scope in the dashboard.       |
+| `403`       | `api_key_paused`      | 0               | Resume the paused API key in the dashboard.                        |
+| `403`       | `insufficient_scope`  | 0               | Add the `monitors` scope to the API key in the dashboard.          |
 | `404`       | `not_found`           | 0               | Verify the monitor ID belongs to your account and was not deleted. |
 | `429`       | `rate_limit_exceeded` | 0               | Wait for `Retry-After` seconds before retrying.                    |
 
@@ -417,7 +508,7 @@ Missing or invalid API key.
 
 ### 403 forbidden
 
-The API key is paused, IP-restricted, or lacks the monitors scope.
+The API key is paused with `api_key_paused`, IP-restricted with `ip_not_allowed`, or missing the `monitors` scope with `insufficient_scope`.
 
 ### 404 Not found
 
