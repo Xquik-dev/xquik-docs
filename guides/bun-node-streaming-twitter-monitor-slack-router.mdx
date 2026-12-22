@@ -1,0 +1,778 @@
+---
+title: "Bun and Node.js Twitter monitor stream to Slack"
+sidebarTitle: "Streaming Slack router"
+description: "Stream live X (Twitter) monitor events in Bun or Node.js over SSE with Last-Event-ID replay, atomic state checkpoints, and Block Kit routing to Slack."
+keywords:
+  [
+    "slack api",
+    "twitter alerts for keywords",
+    "twitter keyword alerts",
+    "twitter monitor",
+    "monitor twitter",
+    "twitter monitoring",
+    "streaming api",
+    "monitor twitter account",
+    "tweet alerts",
+    "monitor twitter keywords",
+    "twitter slack integration",
+    "slack twitter integration",
+    "twitter alerts",
+    "Bun Twitter SSE stream",
+    "Node.js Twitter stream Slack",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a Bun or Node.js 24+ worker that reads live X (Twitter) monitor events from `GET /api/v1/events/stream` and routes alerts to Slack channels.
+Your worker opens one outbound HTTPS Server-Sent Events (SSE) connection, so it needs no public webhook URL and no inbound firewall rules.
+Public reads, 1-second monitors, and SSE streams need only an API key.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) streaming and monitoring API per unique, delivered, filter-matching result.
+Streaming stored monitor events over `GET /api/v1/events/stream` costs 0 credits.
+Active 1-second account, keyword, and post monitors cost 30 credits per active monitor hour (720 credits per day).
+That equals USD 0.108 per day on pay-as-you-go (PAYG) top-ups (USD 3.24 for 30 days) or USD 0.086 per day on Business.
+Official X API v2 pay-per-usage bills USD 0.005 per post read (USD 5.00 per 1,000), verified on 2026-12-21 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
+PAYG top-ups start at USD 10 for 66,666 credits that never expire.
+Starter costs USD 20 per month for 140,000 credits, Pro costs USD 99 for 770,000, and Business costs USD 199 for 1,670,000.
+Unused subscription credits carry over, and failed or empty calls cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Create a key with the `monitors` or `full` scope at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+<section>
+
+## SSE stream architecture and Slack delivery comparison
+
+Choose outbound SSE streaming when your Slack alert worker runs inside a private VPC, container, or developer workstation.
+Keep up to 200 concurrent streams open per account, and reconnect every 30 minutes with `Last-Event-ID`.
+
+| Routing path               | Inbound HTTPS needed | Multi-channel Block Kit  | Replay window after outage        | Credit cost     |
+| -------------------------- | -------------------- | ------------------------ | --------------------------------- | --------------- |
+| Direct Slack webhook URL   | No                   | Single Slack channel     | 30-day webhook delivery retries   | 0 extra credits |
+| Signed HTTPS webhook relay | Yes                  | Custom rules per channel | 30-day retries plus `/replay`     | 0 extra credits |
+| Bun or Node.js SSE router  | No (outbound only)   | Custom rules per channel | 30-day replay via `Last-Event-ID` | 0 extra credits |
+
+{"\n"}
+
+For direct Slack webhooks or signed HTTPS relays, read [Twitter Slack alerts integration](/guides/twitter-slack-alerts-integration).
+Review every streaming header and error code in [Stream events](/api-reference/events/stream).
+
+</section>
+
+<section>
+
+## Step 1. Create monitors and test the live SSE stream
+
+Check your credit balance first, then create account, keyword, or post monitors.
+Each new active monitor requires at least 30 available credits for its first hour.
+
+<CodeGroup>
+
+```bash cURL setup and stream probe
+curl -fsS "https://xquik.com/api/v1/account" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" | jq '{plan, balance: .creditInfo.balance}'
+
+curl -fsS -X POST "https://xquik.com/api/v1/monitors" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "username": "NASA",
+    "name": "nasa-launches",
+    "eventTypes": ["tweet.new", "tweet.quote", "profile.bio.changed"]
+  }' | jq '{id, username, xUserId, isActive}'
+
+curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "\"Slack API\" OR #DevOps lang:en -is:retweet",
+    "name": "brand-mentions",
+    "eventTypes": ["tweet.new", "tweet.mention"]
+  }' | jq '{id, query, isActive}'
+
+curl -fsS -N "https://xquik.com/api/v1/events/stream?lookBack=true&include=post_metrics" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Accept: text/event-stream"
+```
+
+```ts scripts/setup-monitors.ts
+import XTwitterScraper from "x-twitter-scraper";
+
+const client = new XTwitterScraper({
+  apiKey: process.env["X_TWITTER_SCRAPER_API_KEY"],
+});
+
+const account = await client.account.retrieve();
+const balance = Number(account.creditInfo?.balance ?? 0);
+if (balance < 60) {
+  throw new Error(`Add credits before starting 2 monitors (balance ${String(balance)})`);
+}
+
+const accountMonitor = await client.monitors.create({
+  username: "NASA",
+  name: "nasa-launches",
+  eventTypes: ["tweet.new", "tweet.quote", "profile.bio.changed"],
+});
+
+const keywordMonitor = await client.monitors.keywords.create({
+  query: '"Slack API" OR #DevOps lang:en -is:retweet',
+  name: "brand-mentions",
+  eventTypes: ["tweet.new", "tweet.mention"],
+});
+
+process.stdout.write(
+  `${JSON.stringify({ accountMonitorId: accountMonitor.id, keywordMonitorId: keywordMonitor.id })}\n`,
+);
+```
+
+</CodeGroup>
+
+The stream opens with `retry: 3000` and sends a `: keep-alive` comment every 15 seconds while idle.
+Pause any monitor with `PATCH /api/v1/monitors/{id}` or `PATCH /api/v1/monitors/keywords/{id}` setting `isActive: false` to stop hourly billing immediately.
+
+</section>
+
+<section>
+
+## Step 2. Persist checkpoints and deduplicate late events
+
+Sending `lookBack=true` resumes 30 seconds before `Last-Event-ID` so late-saved events still arrive.
+Because `lookBack=true` can resend events you already processed, persist `lastEventId` and a bounded set of seen IDs atomically on disk.
+
+```ts src/checkpoint-store.ts
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+
+interface CheckpointSnapshot {
+  lastEventId: string | null;
+  seenIds: string[];
+  deliveredChannels: string[];
+}
+
+const MAX_SEEN_IDS = 5_000;
+const MAX_DELIVERED_CHANNELS = 20_000;
+
+export class CheckpointStore {
+  private readonly filePath: string;
+  private lastEventId: string | null = null;
+  private readonly seenOrder: string[] = [];
+  private readonly seenSet = new Set<string>();
+  private readonly deliveredOrder: string[] = [];
+  private readonly deliveredSet = new Set<string>();
+
+  constructor(filePath: string) {
+    this.filePath = filePath;
+  }
+
+  private deliveryKey(eventId: string, channelName: string): string {
+    return `${eventId}::${channelName}`;
+  }
+
+  private async persist(): Promise<void> {
+    await mkdir(dirname(this.filePath), { recursive: true });
+    const tempPath = `${this.filePath}.tmp`;
+    const body: CheckpointSnapshot = {
+      lastEventId: this.lastEventId,
+      seenIds: this.seenOrder,
+      deliveredChannels: this.deliveredOrder,
+    };
+    await writeFile(tempPath, `${JSON.stringify(body)}\n`, "utf8");
+    await rename(tempPath, this.filePath);
+  }
+
+  async load(): Promise<void> {
+    try {
+      const raw = await readFile(this.filePath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<CheckpointSnapshot>;
+      this.lastEventId = typeof parsed.lastEventId === "string" ? parsed.lastEventId : null;
+      for (const id of parsed.seenIds ?? []) {
+        if (typeof id === "string" && id.length > 0 && !this.seenSet.has(id)) {
+          this.seenSet.add(id);
+          this.seenOrder.push(id);
+        }
+      }
+      for (const key of parsed.deliveredChannels ?? []) {
+        if (typeof key === "string" && key.length > 0 && !this.deliveredSet.has(key)) {
+          this.deliveredSet.add(key);
+          this.deliveredOrder.push(key);
+        }
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") throw error;
+    }
+  }
+
+  getLastEventId(): string | null {
+    return this.lastEventId;
+  }
+
+  hasProcessed(eventId: string): boolean {
+    return this.seenSet.has(eventId);
+  }
+
+  hasDeliveredToChannel(eventId: string, channelName: string): boolean {
+    return this.deliveredSet.has(this.deliveryKey(eventId, channelName));
+  }
+
+  async recordChannelDelivered(eventId: string, channelName: string): Promise<void> {
+    const key = this.deliveryKey(eventId, channelName);
+    if (!this.deliveredSet.has(key)) {
+      this.deliveredSet.add(key);
+      this.deliveredOrder.push(key);
+      while (this.deliveredOrder.length > MAX_DELIVERED_CHANNELS) {
+        const evicted = this.deliveredOrder.shift();
+        if (evicted !== undefined) this.deliveredSet.delete(evicted);
+      }
+    }
+    await this.persist();
+  }
+
+  async recordProcessed(eventId: string): Promise<void> {
+    this.lastEventId = eventId;
+    if (!this.seenSet.has(eventId)) {
+      this.seenSet.add(eventId);
+      this.seenOrder.push(eventId);
+      while (this.seenOrder.length > MAX_SEEN_IDS) {
+        const evicted = this.seenOrder.shift();
+        if (evicted !== undefined) this.seenSet.delete(evicted);
+      }
+    }
+    await this.persist();
+  }
+}
+```
+
+Write the checkpoint only after Slack accepts the alert so a crash mid-delivery replays the missed message on restart.
+Never pass an empty `post.metrics` frame ID into `recordProcessed`, because `post.metrics` frames carry no event ID.
+
+</section>
+
+<section>
+
+## Step 3. Route monitor events to Slack channels
+
+Map each event to a Slack destination using `monitorName`, `monitorType`, `username`, or `type`.
+Skip transient X follow churn where `follower.removed` carries `reason: "unavailable"` or `follower.added` carries `followKind: "return"`.
+Escape `&`, `<`, and `>` in post text so untrusted tweets cannot inject Slack links or channel mentions.
+
+```ts src/slack-router.ts
+export interface MonitorEventEnvelope {
+  id: string;
+  type: string;
+  monitorId: string;
+  monitorType: "account" | "keyword" | "post";
+  monitorName?: string;
+  username?: string;
+  xUserId?: string;
+  query?: string;
+  postId?: string;
+  postUrl?: string;
+  authorUsername?: string;
+  occurredAt: string;
+  data: Record<string, unknown>;
+}
+
+export interface SlackRouteRule {
+  name: string;
+  webhookUrl: string;
+  monitorTypes?: readonly ("account" | "keyword" | "post")[];
+  monitorNames?: readonly string[];
+  eventTypes?: readonly string[];
+}
+
+export function escapeSlackMrkdwn(input: string): string {
+  return input.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+export function isNoiseFollowEvent(event: MonitorEventEnvelope): boolean {
+  if (event.type === "follower.removed" || event.type === "following.removed") {
+    return event.data["reason"] === "unavailable";
+  }
+  if (event.type === "follower.added" || event.type === "following.added") {
+    return event.data["followKind"] === "return";
+  }
+  return false;
+}
+
+export function matchSlackRoutes(
+  event: MonitorEventEnvelope,
+  rules: readonly SlackRouteRule[],
+): SlackRouteRule[] {
+  return rules.filter((rule) => {
+    if (rule.monitorTypes && !rule.monitorTypes.includes(event.monitorType)) {
+      return false;
+    }
+    if (
+      rule.monitorNames &&
+      (!event.monitorName || !rule.monitorNames.includes(event.monitorName))
+    ) {
+      return false;
+    }
+    if (rule.eventTypes && !rule.eventTypes.includes(event.type)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function buildSlackBlockKitPayload(event: MonitorEventEnvelope): Record<string, unknown> {
+  const sourceLabel =
+    event.monitorName ?? event.username ?? event.query ?? event.authorUsername ?? event.monitorId;
+  const rawText = typeof event.data["text"] === "string" ? event.data["text"] : "";
+  const tweetId = typeof event.data["id"] === "string" ? event.data["id"] : event.postId;
+  const tweetLink =
+    event.postUrl ??
+    (event.username && tweetId ? `https://x.com/${event.username}/status/${tweetId}` : undefined);
+
+  const summaryLine = rawText
+    ? escapeSlackMrkdwn(rawText.slice(0, 500))
+    : `Event ${escapeSlackMrkdwn(event.type)} on ${escapeSlackMrkdwn(sourceLabel)}`;
+
+  const blocks: Record<string, unknown>[] = [
+    {
+      type: "header",
+      text: {
+        type: "plain_text",
+        text: `${event.type} (${sourceLabel})`.slice(0, 150),
+        emoji: false,
+      },
+    },
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: tweetLink ? `${summaryLine}\n<${tweetLink}|Open post on X>` : summaryLine,
+      },
+    },
+    {
+      type: "context",
+      elements: [
+        {
+          type: "mrkdwn",
+          text: `Monitor ${escapeSlackMrkdwn(event.monitorType)} ${escapeSlackMrkdwn(event.monitorId)} | Event ${escapeSlackMrkdwn(event.id)} | ${escapeSlackMrkdwn(event.occurredAt)}`,
+        },
+      ],
+    },
+  ];
+
+  return {
+    text: `${event.type} from ${sourceLabel}`,
+    blocks,
+  };
+}
+
+export class SlackDeliveryError extends Error {
+  readonly status: number;
+  readonly permanent: boolean;
+
+  constructor(status: number, body: string) {
+    super(`Slack webhook HTTP ${String(status)} ${body}`);
+    this.name = "SlackDeliveryError";
+    this.status = status;
+    this.permanent = status >= 400 && status < 500 && status !== 408 && status !== 429;
+  }
+}
+
+export interface ChannelDeliveryStore {
+  hasDeliveredToChannel(eventId: string, channelName: string): boolean;
+  recordChannelDelivered(eventId: string, channelName: string): Promise<void>;
+}
+
+export interface DeliveryLogger {
+  error(message: string): void;
+}
+
+export async function postToSlackWebhook(
+  webhookUrl: string,
+  payload: Record<string, unknown>,
+  maxAttempts: number = 4,
+): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const response = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    if (response.ok) return;
+
+    if (response.status === 408 || response.status === 429 || response.status >= 500) {
+      const retryAfterSeconds = Number(response.headers.get("retry-after") ?? "2");
+      const delayMs = Math.max(
+        1_000,
+        (Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : 2) * 1_000,
+      );
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+    }
+
+    const body = await response.text();
+    throw new SlackDeliveryError(response.status, body);
+  }
+}
+
+export async function deliverEventToSlackChannels(
+  event: MonitorEventEnvelope,
+  eventId: string,
+  rules: readonly SlackRouteRule[],
+  store: ChannelDeliveryStore,
+  logger: DeliveryLogger = console,
+): Promise<void> {
+  const matchedRules = matchSlackRoutes(event, rules);
+  if (matchedRules.length === 0) return;
+
+  const payload = buildSlackBlockKitPayload(event);
+  let transientError: unknown = null;
+
+  for (const rule of matchedRules) {
+    if (store.hasDeliveredToChannel(eventId, rule.name)) {
+      continue;
+    }
+    try {
+      await postToSlackWebhook(rule.webhookUrl, payload);
+      await store.recordChannelDelivered(eventId, rule.name);
+    } catch (error) {
+      if (error instanceof SlackDeliveryError && error.permanent) {
+        logger.error(
+          `Permanent Slack failure for channel "${rule.name}" on event ${eventId}: ${error.message}`,
+        );
+        await store.recordChannelDelivered(eventId, rule.name);
+        continue;
+      }
+      logger.error(
+        `Transient Slack failure for channel "${rule.name}" on event ${eventId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      transientError ??= error;
+    }
+  }
+
+  if (transientError !== null) {
+    throw transientError;
+  }
+}
+```
+
+Matching rules isolate delivery per channel and record each completed channel before advancing the event checkpoint.
+Permanent Slack `4xx` errors such as `410 channel_is_archived` are logged and marked final.
+One archived channel never blocks healthy channels or repeats alerts.
+
+</section>
+
+<section>
+
+## Step 4. Run the reconnecting Bun and Node.js SSE loop
+
+Use either the `x-twitter-scraper` SDK (`client.events.stream`) or the raw Fetch Web Streams client below.
+Both share the same `CheckpointStore` and `SlackRouteRule` table and run identically under `bun run` and `node` 24+ using explicit `.ts` imports.
+
+<CodeGroup>
+
+```ts src/stream-router-fetch.ts
+import { CheckpointStore } from "./checkpoint-store.ts";
+import {
+  deliverEventToSlackChannels,
+  isNoiseFollowEvent,
+  type DeliveryLogger,
+  type MonitorEventEnvelope,
+  type SlackRouteRule,
+} from "./slack-router.ts";
+
+const FATAL_ERROR_CODES = new Set([
+  "invalid_input",
+  "unauthenticated",
+  "insufficient_scope",
+  "api_key_paused",
+  "too_many_streams",
+]);
+
+export class FatalStreamError extends Error {
+  readonly status: number;
+  readonly errorCode: string;
+
+  constructor(status: number, errorCode: string) {
+    super(`Fatal stream error ${String(status)} ${errorCode}`);
+    this.name = "FatalStreamError";
+    this.status = status;
+    this.errorCode = errorCode;
+  }
+}
+
+export interface StreamRouterConfig {
+  apiKey: string;
+  baseUrl?: string;
+  includePostMetrics?: boolean;
+  rules: readonly SlackRouteRule[];
+  store: CheckpointStore;
+  signal?: AbortSignal;
+  logger?: DeliveryLogger;
+  onPostMetrics?: (snapshot: Record<string, unknown>) => void;
+}
+
+export async function consumeStreamOnce(config: StreamRouterConfig): Promise<number> {
+  const baseUrl = (config.baseUrl ?? "https://xquik.com/api/v1").replace(/\/+$/u, "");
+  const params = new URLSearchParams({ lookBack: "true" });
+  if (config.includePostMetrics) params.set("include", "post_metrics");
+
+  const headers: Record<string, string> = {
+    "x-api-key": config.apiKey,
+    Accept: "text/event-stream",
+  };
+  const lastEventId = config.store.getLastEventId();
+  if (lastEventId) headers["Last-Event-ID"] = lastEventId;
+
+  const response = await fetch(`${baseUrl}/events/stream?${params.toString()}`, {
+    headers,
+    signal: config.signal,
+  });
+
+  if (!response.ok) {
+    const problem = (await response.json().catch(() => ({}))) as {
+      error?: string;
+      message?: string;
+    };
+    const errorCode = problem.error ?? `http_${String(response.status)}`;
+    if (
+      response.status === 400 ||
+      response.status === 401 ||
+      response.status === 403 ||
+      FATAL_ERROR_CODES.has(errorCode)
+    ) {
+      throw new FatalStreamError(response.status, errorCode);
+    }
+    const retryAfter = Number(response.headers.get("retry-after") ?? "3");
+    return Math.max(3_000, (Number.isFinite(retryAfter) ? retryAfter : 3) * 1_000);
+  }
+
+  if (!response.body) {
+    throw new Error("Stream response returned an empty body");
+  }
+
+  let retryDelayMs = 3_000;
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  for await (const chunk of response.body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    const frames = buffer.split(/\r?\n\r?\n/u);
+    buffer = frames.pop() ?? "";
+
+    for (const frame of frames) {
+      let frameId = "";
+      let frameEvent = "";
+      const dataLines: string[] = [];
+
+      for (const rawLine of frame.split(/\r?\n/u)) {
+        if (rawLine === "" || rawLine.startsWith(":")) continue;
+        const separator = rawLine.indexOf(":");
+        const name = separator === -1 ? rawLine : rawLine.slice(0, separator);
+        const value = (separator === -1 ? "" : rawLine.slice(separator + 1)).replace(/^ /u, "");
+
+        if (name === "id") frameId = value;
+        else if (name === "event") frameEvent = value;
+        else if (name === "data") dataLines.push(value);
+        else if (name === "retry") {
+          const parsed = Number(value);
+          if (Number.isFinite(parsed) && parsed >= 1_000) retryDelayMs = parsed;
+        }
+      }
+
+      if (dataLines.length === 0) continue;
+      const parsedData = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+
+      if (frameEvent === "post.metrics") {
+        config.onPostMetrics?.(parsedData);
+        continue;
+      }
+
+      const event = parsedData as unknown as MonitorEventEnvelope;
+      const eventId = frameId || event.id;
+      if (!eventId || config.store.hasProcessed(eventId)) continue;
+
+      if (!isNoiseFollowEvent(event)) {
+        await deliverEventToSlackChannels(
+          event,
+          eventId,
+          config.rules,
+          config.store,
+          config.logger ?? console,
+        );
+      }
+
+      await config.store.recordProcessed(eventId);
+    }
+  }
+
+  return retryDelayMs;
+}
+
+export async function runReconnectingStreamRouter(config: StreamRouterConfig): Promise<void> {
+  await config.store.load();
+  const logger = config.logger ?? console;
+
+  while (!config.signal?.aborted) {
+    let delayMs = 3_000;
+    try {
+      delayMs = await consumeStreamOnce(config);
+    } catch (error) {
+      if (error instanceof FatalStreamError || config.signal?.aborted) {
+        throw error;
+      }
+      logger.error(
+        `Stream router error, reconnecting: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (config.signal?.aborted) break;
+    const jitterMs = Math.floor(Math.random() * 1_000);
+    await new Promise((resolve) => setTimeout(resolve, delayMs + jitterMs));
+  }
+}
+```
+
+```ts src/stream-router-sdk.ts
+import XTwitterScraper from "x-twitter-scraper";
+import { CheckpointStore } from "./checkpoint-store.ts";
+import {
+  deliverEventToSlackChannels,
+  isNoiseFollowEvent,
+  type DeliveryLogger,
+  type MonitorEventEnvelope,
+  type SlackRouteRule,
+} from "./slack-router.ts";
+
+export async function runSdkStreamRouter(options: {
+  apiKey: string;
+  baseURL?: string;
+  rules: readonly SlackRouteRule[];
+  store: CheckpointStore;
+  signal?: AbortSignal;
+  logger?: DeliveryLogger;
+}): Promise<void> {
+  await options.store.load();
+  const logger = options.logger ?? console;
+  const client = new XTwitterScraper({
+    apiKey: options.apiKey,
+    ...(options.baseURL ? { baseURL: options.baseURL } : {}),
+  });
+
+  while (!options.signal?.aborted) {
+    try {
+      const lastEventId = options.store.getLastEventId();
+      const stream = await client.events.stream(
+        {
+          ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}),
+          lookBack: true,
+        },
+        { signal: options.signal },
+      );
+
+      for await (const rawEvent of stream) {
+        const event = rawEvent as unknown as MonitorEventEnvelope;
+        if (typeof event.id !== "string" || event.id.length === 0) continue;
+        if (options.store.hasProcessed(event.id)) continue;
+
+        if (!isNoiseFollowEvent(event)) {
+          await deliverEventToSlackChannels(event, event.id, options.rules, options.store, logger);
+        }
+
+        await options.store.recordProcessed(event.id);
+      }
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      if (
+        error instanceof XTwitterScraper.APIError &&
+        (error.status === 400 ||
+          error.status === 401 ||
+          error.status === 403 ||
+          String(error.message).includes("too_many_streams"))
+      ) {
+        throw error;
+      }
+      logger.error(
+        `SDK stream router error, reconnecting: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (options.signal?.aborted) break;
+    await new Promise((resolve) => setTimeout(resolve, 3_000 + Math.floor(Math.random() * 1_000)));
+  }
+}
+```
+
+</CodeGroup>
+
+`runReconnectingStreamRouter` rethrows `FatalStreamError` on `400`, `401`, `403`, or `429 too_many_streams` so workers exit instead of spinning.
+On clean 30-minute closes or transient drops, it sleeps for the returned delay plus random jitter before reconnecting.
+
+| Stream response status | `error` code          | Router action                                                                                           |
+| ---------------------- | --------------------- | ------------------------------------------------------------------------------------------------------- |
+| `400`                  | `invalid_input`       | Stop immediately and check `include` (`post_metrics` only) and `lookBack` (`boolean`).                  |
+| `401`                  | `unauthenticated`     | Stop immediately and verify `X_TWITTER_SCRAPER_API_KEY`.                                                |
+| `403`                  | `insufficient_scope`  | Stop immediately and grant the `monitors` scope in [API keys](https://dashboard.xquik.com/en/api-keys). |
+| `403`                  | `api_key_paused`      | Stop immediately and resume the key in the dashboard.                                                   |
+| `429`                  | `too_many_streams`    | Stop immediately and close an idle worker to stay at 200 streams or fewer.                              |
+| `429`                  | `rate_limit_exceeded` | Sleep for `Retry-After` seconds plus jitter, then reconnect with `Last-Event-ID`.                       |
+
+</section>
+
+<section>
+
+## Streaming Slack router FAQ
+
+### Does SSE event streaming consume extra Xquik credits?
+
+No.
+Reading `GET /api/v1/events/stream` costs 0 credits.
+Only active monitors bill 30 credits per active monitor hour.
+
+### What happens when the 30-minute SSE connection closes?
+
+Your worker reconnects with the saved `Last-Event-ID` header.
+Xquik replays every missed event from the last 30 days in oldest-first order, then continues sending live events.
+
+### Why should I pass `lookBack=true` when reconnecting?
+
+Passing `lookBack=true` resumes 30 seconds before `Last-Event-ID` so events saved late still reach Slack.
+Your local `CheckpointStore` skips duplicate `event.id` values automatically.
+
+### Can an accountless guest wallet open `GET /api/v1/events/stream`?
+
+No.
+Monitors, webhooks, and event streams require an Xquik account API key with the `monitors` or `full` scope.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Stream events API reference" icon="radio" href="/api-reference/events/stream">
+
+    Inspect SSE frames, Last-Event-ID replay rules, and 200-stream limits.
+
+  </Card>
+  <Card title="Slack keyword alerts guide" icon="bell" href="/guides/twitter-slack-alerts-integration">
+
+    Compare direct Slack webhooks, HTTPS relays, and Pushover alerts.
+
+  </Card>
+  <Card title="Streaming alternatives and monitors" icon="workflow" href="/guides/twitter-api-streaming-alternatives-monitors">
+
+    Map retired Twitter v1.1 and v2 Filtered Stream rules to Xquik monitors.
+
+  </Card>
+  <Card title="TypeScript SDK overview" icon="code" href="/sdks/typescript">
+
+    Explore typed methods for monitors, events, extractions, and search.
+
+  </Card>
+</CardGroup>
+
+</section>

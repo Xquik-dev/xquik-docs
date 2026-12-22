@@ -63,93 +63,152 @@ moderators, invitations, posts, analytics, or membership settings.
 <CodeGroup>
 
 ```bash cURL
-WRITE_KEY=$(uuidgen)
-curl -fsS -X POST https://xquik.com/api/v1/x/communities \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: $WRITE_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "account": "myxhandle",
-    "name": "Crypto Traders Hub",
-    "description": "A community for crypto traders to share insights and strategies."
-  }' | jq '{
-    action_id: (.writeActionId // null),
-    status: (.status // null),
-    error: (.error // null),
-    charged_credits: (.billing.chargedCredits // "0")
-  }'
+set -euo pipefail
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-${TMPDIR:-.}/create-community.key}"
+[ -s "$KEY_FILE" ] || (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
+WRITE_KEY=$(cat "$KEY_FILE")
+
+TB=$(mktemp); trap 'rm -f "$TB"' EXIT
+STATUS=$(curl -sS -o "$TB" -w '%{http_code}' -X POST "${API_BASE}/x/communities" \
+  -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${WRITE_KEY}" -H "Content-Type: application/json" \
+  -d '{"account":"myxhandle","name":"Crypto Traders Hub","description":"A community for crypto traders."}')
+JSON=$(cat "$TB")
+if [ "$STATUS" -eq 422 ]; then
+  [ "$(jq -r '.safeToRetry // true' <<<"$JSON")" != "false" ] && rm -f "$KEY_FILE"
+elif [ "$STATUS" -ge 400 ]; then
+  SF=$(jq -r 'if has("safeToRetry") then .safeToRetry else "" end' <<<"$JSON" 2>/dev/null || true)
+  [ "$STATUS" -lt 500 ] && { [ "$SF" = "true" ] || { [ "$STATUS" -eq 402 -o "$STATUS" -eq 403 ] && [ "$SF" != "false" ]; }; } && rm -f "$KEY_FILE"
+  printf '%s\n' "$JSON" >&2; exit 1
+elif [ "$(jq -r '.terminal' <<<"$JSON")" = "true" ]; then
+  ST=$(jq -r '.status' <<<"$JSON"); SF=$(jq -r '.safeToRetry // false' <<<"$JSON")
+  if [ "$ST" = "success" ]; then rm -f "$KEY_FILE"
+  else [ "$ST" = "failed" ] && [ "$SF" = "true" ] && rm -f "$KEY_FILE"; printf '%s\n' "$JSON" >&2; exit 1; fi
+fi
+printf '%s\n' "$JSON" | jq '{action_id: (.writeActionId // null), status: (.status // null), error: (.error // null)}'
 ```
 
 ```javascript Node.js
-const writeKey = crypto.randomUUID();
-const response = await fetch("https://xquik.com/api/v1/x/communities", {
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
+const headers = { "x-api-key": apiKey };
+const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? join(tmpdir(), "create-community-node.key");
+if (!existsSync(keyFile)) writeFileSync(keyFile, `${randomUUID()}\n`, { mode: 0o600 });
+chmodSync(keyFile, 0o600);
+const writeKey = readFileSync(keyFile, "utf8").trim();
+
+const res = await fetch(`${apiBase}/x/communities`, {
   method: "POST",
-  headers: {
-    "x-api-key": "xq_YOUR_KEY_HERE",
-    "Idempotency-Key": writeKey,
-    "Content-Type": "application/json",
-  },
+  headers: { ...headers, "Idempotency-Key": writeKey, "Content-Type": "application/json" },
   body: JSON.stringify({
     account: "myxhandle",
     name: "Crypto Traders Hub",
-    description: "A community for crypto traders to share insights and strategies.",
+    description: "A community for crypto traders.",
   }),
 });
-const data = await response.json();
-if (response.status === 422 && data.error === "x_community_creation_closed") {
+let data = await res.json();
+if (res.status === 422 && data.error === "x_community_creation_closed") {
+  if (data.safeToRetry !== false && existsSync(keyFile)) unlinkSync(keyFile);
   process.stdout.write(
     `${JSON.stringify({ closed: true, error: data.error, retry: false, charged_credits: 0 })}\n`,
   );
-} else if (!response.ok) {
-  throw new Error(`${response.status} ${data.error}: ${data.message}`);
+} else if (!res.ok && res.status !== 202) {
+  if (
+    res.status < 500 &&
+    (data.safeToRetry === true ||
+      ((res.status === 402 || res.status === 403) && data.safeToRetry !== false))
+  ) {
+    if (existsSync(keyFile)) unlinkSync(keyFile);
+  }
+  throw new Error(`${res.status} ${data.error}: ${data.message}`);
 } else {
-  process.stdout.write(
-    `${JSON.stringify({
-      write_action_id: data.writeActionId,
-      status: data.status,
-      terminal: data.terminal,
-      status_url: data.statusUrl,
-    })}\n`,
-  );
+  const origin = apiBase.replace(/\/api\/v1$/u, "");
+  for (let i = 0; !data.terminal && i < 15; i += 1) {
+    await new Promise((r) => setTimeout(r, data.pollAfterMs ?? 2000));
+    const poll = await fetch(
+      data.statusUrl.startsWith("http") ? data.statusUrl : `${origin}${data.statusUrl}`,
+      { headers },
+    );
+    if (poll.status === 429 || poll.status === 502 || poll.status === 503) continue;
+    data = await poll.json();
+    if (!poll.ok && poll.status !== 202)
+      throw new Error(`${poll.status} ${data.error}: ${data.message}`);
+  }
+  if (!data.terminal) throw new Error(`Write action ${data.id} still pending`);
+  if (data.status === "success") {
+    if (existsSync(keyFile)) unlinkSync(keyFile);
+    process.stdout.write(
+      `${JSON.stringify({ write_action_id: data.writeActionId, status: data.status, terminal: data.terminal })}\n`,
+    );
+  } else {
+    if (data.status === "failed" && data.safeToRetry === true && existsSync(keyFile)) {
+      unlinkSync(keyFile);
+    }
+    throw new Error(`Write action ${data.id} ended as ${data.status}`);
+  }
 }
 ```
 
 ```python Python
-import json
-import uuid
+import json, os, tempfile, time, uuid, requests
 
-import requests
+api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+key_file = os.environ.get("XQUIK_IDEMPOTENCY_FILE", os.path.join(tempfile.gettempdir(), "create-community-py.key"))
+if not os.path.exists(key_file):
+    with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+        fh.write(f"{uuid.uuid4()}\n")
+os.chmod(key_file, 0o600)
+write_key = open(key_file, encoding="utf-8").read().strip()
 
-write_key = str(uuid.uuid4())
-response = requests.post(
-    "https://xquik.com/api/v1/x/communities",
-    headers={
-        "x-api-key": "xq_YOUR_KEY_HERE",
-        "Idempotency-Key": write_key,
-    },
-    json={
-        "account": "myxhandle",
-        "name": "Crypto Traders Hub",
-        "description": "A community for crypto traders to share insights and strategies.",
-    },
+res = requests.post(
+    f"{api_base}/x/communities",
+    headers={**headers, "Idempotency-Key": write_key},
+    json={"account": "myxhandle", "name": "Crypto Traders Hub", "description": "A community for crypto traders."},
     timeout=30,
 )
-data = response.json()
-if response.status_code == 422 and data.get("error") == "x_community_creation_closed":
+data = res.json()
+if res.status_code == 422 and data.get("error") == "x_community_creation_closed":
+    if data.get("safeToRetry") is not False and os.path.exists(key_file):
+        os.unlink(key_file)
     print(json.dumps({"closed": True, "error": data["error"], "retry": False, "charged_credits": 0}))
-elif response.status_code not in {200, 202}:
-    raise RuntimeError(f'{response.status_code} {data["error"]}: {data["message"]}')
+elif res.status_code not in {200, 202}:
+    if res.status_code < 500 and (
+        data.get("safeToRetry") is True
+        or (res.status_code in {402, 403} and data.get("safeToRetry") is not False)
+    ):
+        if os.path.exists(key_file):
+            os.unlink(key_file)
+    raise RuntimeError(f"{res.status_code} {data.get('error')}: {data.get('message')}")
 else:
-    print(
-        json.dumps(
-            {
-                "write_action_id": data["writeActionId"],
-                "status": data["status"],
-                "terminal": data["terminal"],
-                "status_url": data["statusUrl"],
-            }
-        )
-    )
+    origin = api_base.removesuffix("/api/v1")
+    for _ in range(15):
+        if data.get("terminal"):
+            break
+        time.sleep((data.get("pollAfterMs") or 2000) / 1000)
+        url = data["statusUrl"] if data["statusUrl"].startswith("http") else f"{origin}{data['statusUrl']}"
+        pr = requests.get(url, headers=headers, timeout=30)
+        if pr.status_code in {429, 502, 503}:
+            continue
+        pr.raise_for_status()
+        data = pr.json()
+    if not data.get("terminal"):
+        raise RuntimeError(f"Write action {data['id']} still pending")
+    if data.get("status") == "success":
+        if os.path.exists(key_file):
+            os.unlink(key_file)
+        print(json.dumps({"write_action_id": data["writeActionId"], "status": data["status"], "terminal": data["terminal"]}))
+    else:
+        if data.get("status") == "failed" and data.get("safeToRetry") is True and os.path.exists(key_file):
+            os.unlink(key_file)
+        raise RuntimeError(f"Write action {data['id']} ended as {data.get('status')}")
 ```
 
 ```go Go
@@ -164,78 +223,58 @@ import (
     "log"
     "net/http"
     "os"
+    "path/filepath"
+    "strings"
     "time"
 )
 
-type CommunityCreateResponse struct {
-    WriteActionID string `json:"writeActionId"`
-    Status        string `json:"status"`
-    Terminal      bool   `json:"terminal"`
-    StatusURL     string `json:"statusUrl"`
-    Error         string `json:"error"`
-    Message       string `json:"message"`
-}
-
-func newUUIDv4() (string, error) {
-    var b [16]byte
-    if _, err := rand.Read(b[:]); err != nil {
-        return "", err
+func loadKey(p string) string {
+    if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
+        return strings.TrimSpace(string(b))
     }
-    b[6] = (b[6] & 0x0f) | 0x40
-    b[8] = (b[8] & 0x3f) | 0x80
-    return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+    var r [16]byte
+    if _, err := rand.Read(r[:]); err != nil { log.Fatal(err) }
+    r[6], r[8] = (r[6]&0x0f)|0x40, (r[8]&0x3f)|0x80
+    k := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", r[0:4], r[4:6], r[6:8], r[8:10], r[10:16])
+    if err := os.WriteFile(p, []byte(k+"\n"), 0o600); err != nil { log.Fatal(err) }
+    return k
 }
 
 func main() {
-    writeKey, err := newUUIDv4()
-    if err != nil {
-        log.Fatal(err)
-    }
-    body, err := json.Marshal(map[string]string{
-        "account":     "myxhandle",
-        "name":        "Crypto Traders Hub",
-        "description": "A community for crypto traders to share insights and strategies.",
-    })
-    if err != nil {
-        log.Fatal(err)
-    }
-
-    req, err := http.NewRequest(http.MethodPost, "https://xquik.com/api/v1/x/communities", bytes.NewReader(body))
-    if err != nil {
-        log.Fatal(err)
-    }
-    req.Header.Set("x-api-key", "xq_YOUR_KEY_HERE")
-    req.Header.Set("Idempotency-Key", writeKey)
+    apiBase, apiKey := os.Getenv("XQUIK_API_BASE"), os.Getenv("XQUIK_API_KEY")
+    if apiBase == "" { apiBase = "https://xquik.com/api/v1" }
+    if apiKey == "" { log.Fatal("Set XQUIK_API_KEY") }
+    keyFile := os.Getenv("XQUIK_IDEMPOTENCY_FILE")
+    if keyFile == "" { keyFile = filepath.Join(os.TempDir(), "create-community-go.key") }
+    body, _ := json.Marshal(map[string]string{"account": "myxhandle", "name": "Crypto Traders Hub", "description": "A community for crypto traders."})
+    req, _ := http.NewRequest(http.MethodPost, apiBase+"/x/communities", bytes.NewReader(body))
+    req.Header.Set("x-api-key", apiKey)
+    req.Header.Set("Idempotency-Key", loadKey(keyFile))
     req.Header.Set("Content-Type", "application/json")
-
-    client := &http.Client{Timeout: 30 * time.Second}
-    resp, err := client.Do(req)
-    if err != nil {
-        log.Fatal(err)
-    }
+    resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+    if err != nil { log.Fatal(err) }
     defer resp.Body.Close()
-
-    raw, err := io.ReadAll(resp.Body)
-    if err != nil {
-        log.Fatal(err)
-    }
-    var data CommunityCreateResponse
-    if err := json.Unmarshal(raw, &data); err != nil {
-        log.Fatal(err)
-    }
-    if resp.StatusCode == http.StatusUnprocessableEntity && data.Error == "x_community_creation_closed" {
-        out := map[string]any{"closed": true, "error": data.Error, "retry": false, "charged_credits": 0}
-        if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
-            log.Fatal(err)
-        }
+    raw, _ := io.ReadAll(resp.Body)
+    var rec map[string]any
+    _ = json.Unmarshal(raw, &rec)
+    safe, hasSafe := rec["safeToRetry"].(bool)
+    if resp.StatusCode == 422 {
+        if !hasSafe || safe { _ = os.Remove(keyFile) }
+        os.Stdout.Write(raw)
         return
     }
-    if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
-        log.Fatalf("create community failed with %d: %s", resp.StatusCode, string(raw))
+    if resp.StatusCode != 200 && resp.StatusCode != 202 {
+        if resp.StatusCode < 500 && ((hasSafe && safe) || ((resp.StatusCode == 402 || resp.StatusCode == 403) && (!hasSafe || safe))) { _ = os.Remove(keyFile) }
+        log.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
     }
-    if err := json.NewEncoder(os.Stdout).Encode(data); err != nil {
-        log.Fatal(err)
+    if term, _ := rec["terminal"].(bool); term {
+        st, _ := rec["status"].(string)
+        if st == "success" { _ = os.Remove(keyFile) } else {
+            if st == "failed" && safe { _ = os.Remove(keyFile) }
+            log.Fatalf("ended as %s: %s", st, raw)
+        }
     }
+    os.Stdout.Write(raw)
 }
 ```
 
@@ -267,59 +306,32 @@ undocumented fields.
 Treat `422 x_community_creation_closed` as final, and don't retry it. Send people
 to an existing Community, an XChat group link or an X List.
 
+### Does this deprecated route validate fields before returning 422?
+
+Yes. `POST /x/communities` is marked deprecated in OpenAPI, yet still validates `Idempotency-Key`, `account`, and `name` (1 to 100 characters). Optional `description` accepts up to 640 characters. Invalid inputs return `400` at 0 credits.
+
+</section>
+
+<section>
+
+## Migrate existing community automation workflows
+
+Replace community creation flows with [Find Communities](/api-reference/x/community-find), [Community Info](/api-reference/x/community-info), [Join Community](/api-reference/x-write/join-community), or `POST /monitors/keywords`.
+Persist each write's UUID v4 `Idempotency-Key` in a mode-`0600` file and check `creditInfo.balance` with `BigInt()` or `int()` before batch joins.
+Write actions and account-scoped routes need a connected X account. Public Community reads and keyword monitors need only an API key.
+
 </section>
 
 <section>
 
 ## Handle creation failures
 
-`422 x_community_creation_closed` means X isn't accepting new Communities. Don't
-retry it or add credits for it. Xquik charges nothing.
-
-{"\n"}
-
-Public reads and monitors need no connected X account.
-Posting, write actions, and account-scoped routes require a connected X account.
-Write routes accept an API key with the `write` scope or an OAuth 2.1 bearer token.
-X action tier allows 120 writes per minute per account.
-
-{"\n"}
-
-Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or marketplaces.
-PAYG top-ups cost USD 0.00015 per credit.
-Active 1-second keyword monitors bill 30 credits per monitor-hour (USD 0.0045 PAYG) when you track existing topics instead.
-
-| Workflow replacement       | API route                       | Connected X account | Credit cost                                    |
-| -------------------------- | ------------------------------- | ------------------- | ---------------------------------------------- |
-| Join an existing Community | `POST /x/communities/{id}/join` | Required            | 10 credits (USD 0.0015 PAYG)                   |
-| Inspect Community metadata | `GET /x/communities/{id}/info`  | Not needed          | 1 credit per call (USD 0.00015 PAYG)           |
-| Read an X List timeline    | `GET /x/lists/{id}/tweets`      | Not needed          | 1 credit per tweet returned (USD 0.00015 PAYG) |
-| Track topic posts in 1s    | `POST /monitors/keywords`       | Not needed          | 30 credits per monitor-hour (USD 0.0045 PAYG)  |
-
-{"\n"}
-
-A `409` means the key already identifies another request. Compare both request
-bodies. Reuse the key only when every input matches.
-
-{"\n"}
-
-After `503`, check the write lifecycle before you retry. A disconnected client
-doesn't prove failure.
-
-| Status | Common error code             | Cause                                          | Recovery                                                     |
-| ------ | ----------------------------- | ---------------------------------------------- | ------------------------------------------------------------ |
-| `400`  | `missing_idempotency_key`     | Missing `Idempotency-Key` or invalid body      | Send a new UUID key and `name` between 1 and 100 characters. |
-| `401`  | `unauthenticated`             | Missing or invalid API key or bearer token     | Replace the credential in headers.                           |
-| `402`  | `insufficient_credits`        | Balance cannot cover the write preflight check | Top up credits if you run active write routes.               |
-| `403`  | `insufficient_scope`          | API key lacks `write` scope                    | Add the `write` scope on the API Keys dashboard.             |
-| `403`  | `account_needs_reauth`        | Connected X account session expired            | Re-authenticate the account before other writes.             |
-| `403`  | `api_key_paused`              | API key is paused                              | Resume the key on the API Keys dashboard.                    |
-| `404`  | `account_not_found`           | Account is not connected to this Xquik user    | Connect the X account on the dashboard first.                |
-| `409`  | `idempotency_conflict`        | Key already used for another payload           | Generate a new UUID for any changed request.                 |
-| `422`  | `x_community_creation_closed` | X stopped accepting new Communities            | Do not retry. Route users to an existing Community.          |
-| `429`  | `rate_limit_exceeded`         | Exceeded 120 X actions per minute limit        | Wait `Retry-After` seconds and follow `nextAction`.          |
-| `500`  | `x_write_failed`              | Unexpected write failure                       | Check `safeToRetry` and `nextAction` before retrying.        |
-| `503`  | `write_tracking_unavailable`  | Write tracking is temporarily unavailable      | Retry only when `safeToRetry` is `true`.                     |
+`422 x_community_creation_closed` means X isn't accepting new Communities.
+Don't retry it or add credits for it, since Xquik charges 0 credits.
+Write routes require a `write` or `full` API key or OAuth 2.1 bearer token at 120 X actions per minute.
+Xquik is the cheapest X (Twitter) API option with no free tier.
+A `409` means the key already identifies another request, so reuse a key only when every input matches.
+After `503`, check the write lifecycle before retrying.
 
 </section>
 
