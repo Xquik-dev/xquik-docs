@@ -68,168 +68,100 @@ not send the credentials again while the attempt is `pending`.
 <CodeGroup>
 
 ```bash cURL
-BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
-ATTEMPT_ID="xatt_$(openssl rand -hex 16)"
-
-HTTP_CODE=$(curl -sS -o connect-response.json -w '%{http_code}' \
-  -X POST "${BASE_URL}/x/accounts" \
-  -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"username\": \"${X_ACCOUNT_USERNAME:?Set X_ACCOUNT_USERNAME}\",
-    \"email\": \"${X_ACCOUNT_EMAIL:?Set X_ACCOUNT_EMAIL}\",
-    \"password\": \"${X_ACCOUNT_PASSWORD:?Set X_ACCOUNT_PASSWORD}\",
-    \"totp_secret\": \"${X_ACCOUNT_TOTP_SECRET:?Set X_ACCOUNT_TOTP_SECRET}\",
-    \"connection_attempt_id\": \"${ATTEMPT_ID}\"
-  }")
-
-if [ "$HTTP_CODE" -ge 400 ]; then
-  cat connect-response.json >&2
-  exit 1
-fi
-
-STATUS=$(jq -r '.status // empty' connect-response.json)
-if [ "$HTTP_CODE" = "201" ]; then
-  jq '{id, xUsername, xUserId, status, health}' connect-response.json
-elif [ "$STATUS" = "pending" ]; then
-  ATTEMPT=$(jq -r '.id' connect-response.json)
-  MAX_POLLS="${XQUIK_MAX_POLLS:-40}"
-  for _ in $(seq 1 "$MAX_POLLS"); do
-    DELAY_MS=$(jq -r '.pollAfterMs // 3000' connect-response.json)
-    sleep "$(( (DELAY_MS + 999) / 1000 ))"
-    curl -sS --fail-with-body "${BASE_URL}/x/account-connection-attempts/${ATTEMPT}" \
-      -H "x-api-key: ${XQUIK_API_KEY}" > connect-response.json
-    STATUS=$(jq -r '.status' connect-response.json)
-    if [ "$STATUS" = "success" ]; then
-      jq '{id, accountId, status}' connect-response.json
-      break
-    elif [ "$STATUS" = "requires_email_code" ]; then
-      jq '{challengeId, status, expiresAt, message}' connect-response.json
-      break
-    elif [ "$STATUS" = "failed" ]; then
-      jq '{id, status, error, reason, retryable}' connect-response.json >&2
-      exit 1
-    fi
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+ATTEMPT="xatt_$(openssl rand -hex 16)"
+umask 077
+CODE=$(curl -sS -o connect.json -w '%{http_code}' -X POST "${BASE}/x/accounts" \
+  -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" -H "Content-Type: application/json" \
+  -d "{\"username\":\"${X_ACCOUNT_USERNAME:?Set X_ACCOUNT_USERNAME}\",\"email\":\"${X_ACCOUNT_EMAIL:?Set X_ACCOUNT_EMAIL}\",\"password\":\"${X_ACCOUNT_PASSWORD:?Set X_ACCOUNT_PASSWORD}\",\"totp_secret\":\"${X_ACCOUNT_TOTP_SECRET:?Set X_ACCOUNT_TOTP_SECRET}\",\"connection_attempt_id\":\"${ATTEMPT}\"}")
+[ "$CODE" -lt 400 ] || { cat connect.json >&2; exit 1; }
+ST=$(jq -r '.status // empty' connect.json)
+if [ "$CODE" = "202" ] && [ "$ST" = "pending" ]; then
+  ID=$(jq -r '.id' connect.json)
+  for _ in $(seq 1 "${XQUIK_MAX_POLLS:-40}"); do
+    sleep "$(( ($(jq -r '.pollAfterMs // 3000' connect.json) + 999) / 1000 ))"
+    curl -sS --fail-with-body "${BASE}/x/account-connection-attempts/${ID}" -H "x-api-key: ${XQUIK_API_KEY}" > connect.json
+    ST=$(jq -r '.status' connect.json)
+    [ "$ST" = "pending" ] || break
   done
-  [ "$STATUS" != "pending" ] || { echo "Timed out waiting for connection attempt" >&2; exit 1; }
-elif [ "$STATUS" = "requires_email_code" ]; then
-  jq '{challengeId, status, expiresAt, message}' connect-response.json
+  [ "$ST" = "failed" ] && { cat connect.json >&2; exit 1; }
+  [ "$ST" != "pending" ] || { echo "Timed out" >&2; exit 1; }
 fi
+jq '{id, accountId, challengeId, xUsername, status, health}' connect.json
 ```
 
 ```javascript Node.js
 import { randomBytes } from "node:crypto";
 
-const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
-const apiKey = process.env.XQUIK_API_KEY ?? "";
-if (!apiKey.trim()) throw new Error("Set XQUIK_API_KEY before connecting.");
-
-const attemptId = `xatt_${randomBytes(16).toString("hex")}`;
-const response = await fetch(`${baseUrl}/x/accounts`, {
+const base = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const key = process.env.XQUIK_API_KEY ?? "";
+const res = await fetch(`${base}/x/accounts`, {
   method: "POST",
-  headers: {
-    "x-api-key": apiKey,
-    "Content-Type": "application/json",
-  },
+  headers: { "x-api-key": key, "Content-Type": "application/json" },
   body: JSON.stringify({
     username: process.env.X_ACCOUNT_USERNAME,
     email: process.env.X_ACCOUNT_EMAIL,
     password: process.env.X_ACCOUNT_PASSWORD,
     totp_secret: process.env.X_ACCOUNT_TOTP_SECRET,
-    connection_attempt_id: attemptId,
+    connection_attempt_id: `xatt_${randomBytes(16).toString("hex")}`,
   }),
   signal: AbortSignal.timeout(45_000),
 });
-let result = await response.json();
-if (!response.ok) {
-  throw new Error(
-    `HTTP ${response.status} ${result.error ?? "connect_failed"} ${result.message ?? ""}`,
-  );
-}
-
-if (response.status === 202 && result.status === "pending") {
-  const maxPolls = Number(process.env.XQUIK_MAX_POLLS ?? "40");
-  const pollPath =
-    response.headers.get("location") ?? `/api/v1/x/account-connection-attempts/${result.id}`;
-  const origin = new URL(baseUrl).origin;
-  for (let poll = 0; poll < maxPolls && result.status === "pending"; poll += 1) {
-    const retryAfterSec = Number(response.headers.get("retry-after"));
-    const delayMs =
-      typeof result.pollAfterMs === "number"
-        ? result.pollAfterMs
-        : Number.isFinite(retryAfterSec) && retryAfterSec > 0
-          ? retryAfterSec * 1000
-          : 3000;
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
-    const pollRes = await fetch(pollPath.startsWith("http") ? pollPath : `${origin}${pollPath}`, {
-      headers: { "x-api-key": apiKey },
-      signal: AbortSignal.timeout(30_000),
-    });
-    result = await pollRes.json();
-    if (!pollRes.ok) {
-      throw new Error(`Poll failed with HTTP ${pollRes.status} ${JSON.stringify(result)}`);
-    }
+let result = await res.json();
+if (!res.ok) throw new Error(`HTTP ${res.status} ${result.error ?? "connect_failed"}`);
+if (res.status === 202 && result.status === "pending") {
+  const loc = res.headers.get("location") ?? `/api/v1/x/account-connection-attempts/${result.id}`;
+  const pollUrl = loc.startsWith("http") ? loc : `${new URL(base).origin}${loc}`;
+  for (
+    let i = 0;
+    i < Number(process.env.XQUIK_MAX_POLLS ?? "40") && result.status === "pending";
+    i += 1
+  ) {
+    await new Promise((r) => setTimeout(r, result.pollAfterMs ?? 3000));
+    const p = await fetch(pollUrl, { headers: { "x-api-key": key } });
+    result = await p.json();
+    if (!p.ok) throw new Error(`Poll HTTP ${p.status}`);
   }
-  if (result.status === "pending") {
-    throw new Error(`Connection attempt ${attemptId} timed out.`);
-  }
-  if (result.status === "failed") {
-    throw new Error(
-      `Connection failed ${result.error ?? "unknown"} retryable=${String(result.retryable)}`,
-    );
+  if (result.status === "pending" || result.status === "failed") {
+    throw new Error(`Connection ${result.status}`);
   }
 }
-
 process.stdout.write(`${JSON.stringify(result)}\n`);
 ```
 
 ```python Python
-import json
-import os
-import secrets
-import time
-import urllib.parse
+import json, os, secrets, time, urllib.parse
 import requests
 
-base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
-api_key = os.environ["XQUIK_API_KEY"].strip()
-if not api_key:
-    raise RuntimeError("Set XQUIK_API_KEY before connecting.")
-
-attempt_id = f"xatt_{secrets.token_hex(16)}"
-response = requests.post(
-    f"{base_url}/x/accounts",
-    headers={"x-api-key": api_key, "Content-Type": "application/json"},
+base = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+key = os.environ["XQUIK_API_KEY"].strip()
+res = requests.post(
+    f"{base}/x/accounts",
+    headers={"x-api-key": key},
     json={
         "username": os.environ["X_ACCOUNT_USERNAME"],
         "email": os.environ["X_ACCOUNT_EMAIL"],
         "password": os.environ["X_ACCOUNT_PASSWORD"],
         "totp_secret": os.environ["X_ACCOUNT_TOTP_SECRET"],
-        "connection_attempt_id": attempt_id,
+        "connection_attempt_id": f"xatt_{secrets.token_hex(16)}",
     },
     timeout=45,
 )
-response.raise_for_status()
-result = response.json()
-
-if response.status_code == 202 and result.get("status") == "pending":
-    max_polls = int(os.environ.get("XQUIK_MAX_POLLS", "40"))
-    location = response.headers.get("Location") or f"/api/v1/x/account-connection-attempts/{result['id']}"
-    parsed = urllib.parse.urlparse(base_url)
-    poll_url = location if location.startswith("http") else f"{parsed.scheme}://{parsed.netloc}{location}"
-    for _ in range(max_polls):
+res.raise_for_status()
+result = res.json()
+if res.status_code == 202 and result.get("status") == "pending":
+    loc = res.headers.get("Location") or f"/api/v1/x/account-connection-attempts/{result['id']}"
+    u = urllib.parse.urlparse(base)
+    poll_url = loc if loc.startswith("http") else f"{u.scheme}://{u.netloc}{loc}"
+    for _ in range(int(os.environ.get("XQUIK_MAX_POLLS", "40"))):
         if result.get("status") != "pending":
             break
-        delay_ms = result.get("pollAfterMs", 3000)
-        time.sleep(max(0.05, delay_ms / 1000))
-        poll_res = requests.get(poll_url, headers={"x-api-key": api_key}, timeout=30)
-        poll_res.raise_for_status()
-        result = poll_res.json()
-    if result.get("status") == "pending":
-        raise RuntimeError(f"Connection attempt {attempt_id} timed out.")
-    if result.get("status") == "failed":
-        raise RuntimeError(f"Connection failed {result.get('error')} retryable={result.get('retryable')}")
-
+        time.sleep(max(0.05, (result.get("pollAfterMs") or 3000) / 1000))
+        p = requests.get(poll_url, headers={"x-api-key": key}, timeout=30)
+        p.raise_for_status()
+        result = p.json()
+    if result.get("status") in ("pending", "failed"):
+        raise RuntimeError(f"Connection {result.get('status')}")
 print(json.dumps(result))
 ```
 
@@ -509,21 +441,18 @@ The X connection service is temporarily unavailable. Retry after a short delay.
 
 ## Handle connection errors and challenge handoffs
 
-When `POST /api/v1/x/accounts` returns `202` with `status: "requires_email_code"`, submit the code to `POST /api/v1/x/account-connection-challenges/{id}/submit` with `{"email_code": "<CODE>"}` before `expiresAt`.
+When `POST /api/v1/x/accounts` returns `202` with `status: "requires_email_code"`, submit `{"email_code": "<CODE>"}` to `POST /api/v1/x/account-connection-challenges/{id}/submit` before `expiresAt`.
 Never resend credentials while an earlier `connection_attempt_id` stays `pending`.
-Inspect `error`, `reason`, and `retryAfterMs` before starting another attempt.
 
-| HTTP status | Common `error` code                      | Cause                                              | Safe recovery step                                                                |
-| ----------- | ---------------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `400`       | `invalid_input`                          | Missing `username`, `email`, `password`, or secret | Send all four fields and use the base32 TOTP secret key.                          |
-| `401`       | `unauthenticated`                        | Invalid API key or expired dashboard session       | Send a valid key or sign in again before connecting.                              |
-| `403`       | `x_account_connect_permission_required`  | Key lacks **Connect X accounts** permission        | Enable that permission in [API keys](https://dashboard.xquik.com/en/api-keys).    |
-| `403`       | `session_required`                       | Caller sent an OAuth token or MCP call             | Call this route from a backend holding an authorized key or dashboard session.    |
-| `409`       | `account_already_connected`              | X account is already linked in Xquik               | Check [List X Accounts](/api-reference/x-accounts/list) or use re-authentication. |
-| `422`       | `login_failed` or `passkey_required`     | Bad credentials, unconfirmed sign-in, or passkey   | Wait `retryAfterMs`, remove any X passkey, and retry with current credentials.    |
-| `429`       | `rate_limit_exceeded` / `login_cooldown` | Too many failed logins or temporary X cooldown     | Wait for `Retry-After` seconds before sending one fresh attempt.                  |
-| `502`       | `x_user_lookup_failed`                   | X username could not be resolved                   | Confirm the exact X handle exists before retrying.                                |
-| `503`       | `service_unavailable`                    | Connection service temporarily busy                | Poll your `connection_attempt_id` first, then retry after a short pause.          |
+| Status | Error code                              | Safe recovery step                                                                    |
+| ------ | --------------------------------------- | ------------------------------------------------------------------------------------- |
+| `400`  | `invalid_input`                         | Send `username`, `email`, `password`, and base32 `totp_secret`.                       |
+| `403`  | `x_account_connect_permission_required` | Enable **Connect X accounts** in [API keys](https://dashboard.xquik.com/en/api-keys). |
+| `403`  | `session_required`                      | Use an authorized backend key or dashboard session, never OAuth or MCP.               |
+| `409`  | `account_already_connected`             | Check [List X Accounts](/api-reference/x-accounts/list) or run re-authentication.     |
+| `422`  | `login_failed`, `passkey_required`      | Wait `retryAfterMs`, delete any X passkey, and retry with current credentials.        |
+| `429`  | `rate_limit_exceeded`, `login_cooldown` | Wait `Retry-After` seconds before sending one fresh attempt.                          |
+| `503`  | `service_unavailable`                   | Poll `connection_attempt_id` first, then retry after a short delay.                   |
 
 </section>
 
