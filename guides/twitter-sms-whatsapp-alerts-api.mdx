@@ -102,94 +102,141 @@ Review [Webhooks overview](/webhooks/overview) for all 16 delivery payload field
 
 <section>
 
-## Step 1. Create monitors and register a signed webhook
+## Step 1. Register and test the webhook before starting monitors
 
-Create a focused keyword monitor for high-priority alerts, then register your HTTPS relay and send a test event.
+Register your HTTPS relay webhook first and verify a non-blank signing `secret`.
+Save that secret in a mode `0600` file, then pass `POST /api/v1/webhooks/{id}/test` before starting paid 30-credit-per-hour monitors.
+Verify `test.success === true` and a `2xx` `statusCode`, because `/test` returns HTTP `200` even when your relay rejects the probe.
 
 <CodeGroup>
 
 ```bash cURL
-curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
-  -H "x-api-key: $XQUIK_API_KEY" \
+set -euo pipefail
+umask 077
+
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+RELAY_URL="${MOBILE_RELAY_URL:-https://alerts.example.com/mobile-relay}"
+SECRET_FILE="${XQUIK_MOBILE_SECRET_FILE:-./mobile-webhook.secret}"
+
+WEBHOOK=$(curl -fsS -X POST "$API_BASE/webhooks" \
+  -H "x-api-key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"url\": \"$RELAY_URL\",
+    \"eventTypes\": [\"tweet.new\", \"tweet.quote\", \"tweet.mention\"]
+  }")
+WEBHOOK_ID=$(printf '%s' "$WEBHOOK" | jq -er '.id')
+SECRET=$(printf '%s' "$WEBHOOK" | jq -r '.secret // empty')
+if [ -z "$(printf '%s' "$SECRET" | tr -d '[:space:]')" ]; then
+  printf 'Webhook creation returned a blank secret\n' >&2
+  exit 1
+fi
+printf '%s\n' "$SECRET" > "$SECRET_FILE"
+chmod 600 "$SECRET_FILE"
+
+TEST_RES=$(curl -fsS -X POST "$API_BASE/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $API_KEY")
+TEST_OK=$(printf '%s' "$TEST_RES" | jq -r '.success')
+TEST_CODE=$(printf '%s' "$TEST_RES" | jq -r '.statusCode')
+if [ "$TEST_OK" != "true" ] || [ "$TEST_CODE" -lt 200 ] || [ "$TEST_CODE" -ge 300 ]; then
+  printf 'Webhook test failed (statusCode=%s); skipping monitor creation\n' "$TEST_CODE" >&2
+  exit 1
+fi
+
+curl -fsS -X POST "$API_BASE/monitors/keywords" \
+  -H "x-api-key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "query": "(\"Acme Cloud\" (down OR outage OR broken)) lang:en -is:retweet",
     "name": "sms-p1-outages",
     "eventTypes": ["tweet.new", "tweet.quote", "tweet.mention"]
   }' | jq '{id, query, name, isActive}'
-
-WEBHOOK=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
-  -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"url\": \"$MOBILE_RELAY_URL\",
-    \"eventTypes\": [\"tweet.new\", \"tweet.quote\", \"tweet.mention\"]
-  }")
-WEBHOOK_ID=$(printf '%s' "$WEBHOOK" | jq -er '.id')
-printf '%s\n' "$WEBHOOK" | jq '{id, url, secret}'
-
-curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/test" \
-  -H "x-api-key: $XQUIK_API_KEY" | jq
 ```
 
 ```typescript TypeScript
-const BASE_URL = "https://xquik.com/api/v1";
+import { chmod, writeFile } from "node:fs/promises";
+
+const BASE_URL = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
 
-async function postJson<T>(path: string, body?: unknown): Promise<T> {
+async function requestJson<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T | undefined> {
+  const headers: Record<string, string> = { "x-api-key": API_KEY };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch(`${BASE_URL}${path}`, {
-    method: "POST",
-    headers: { "x-api-key": API_KEY, "Content-Type": "application/json" },
+    method,
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(20_000),
   });
-  const data = (await res.json()) as T & { message?: string };
-  if (!res.ok) throw new Error(`${path} failed (${res.status}): ${data.message ?? "unknown"}`);
+  if (res.status === 204) return undefined;
+  const data = (await res.json()) as T & { error?: string; message?: string };
+  if (!res.ok)
+    throw new Error(
+      `${path} failed (${String(res.status)}): ${data.message ?? data.error ?? "unknown"}`,
+    );
   return data;
 }
 
 export async function setupMobileAlerts(
   relayUrl: string,
-): Promise<{ webhookId: string; secret: string }> {
-  await postJson("/monitors/keywords", {
+  secretFile = "./mobile-webhook.secret",
+): Promise<{ webhookId: string; testStatusCode: number }> {
+  const webhook = await requestJson<{ id: string; secret: string }>("POST", "/webhooks", {
+    url: relayUrl,
+    eventTypes: ["tweet.new", "tweet.quote", "tweet.mention"],
+  });
+  if (!webhook || typeof webhook.secret !== "string" || webhook.secret.trim() === "") {
+    throw new Error("Webhook creation returned a blank signing secret.");
+  }
+  await writeFile(secretFile, `${webhook.secret}\n`, { encoding: "utf8", mode: 0o600 });
+  await chmod(secretFile, 0o600);
+
+  const probe = await requestJson<{ success: boolean; statusCode: number; error?: string }>(
+    "POST",
+    `/webhooks/${encodeURIComponent(webhook.id)}/test`,
+  );
+  if (!probe || !probe.success || probe.statusCode < 200 || probe.statusCode >= 300) {
+    throw new Error(
+      `Webhook test failed (${String(probe?.statusCode ?? 0)}): ${probe?.error ?? "rejected"}`,
+    );
+  }
+
+  const wallet = await requestJson<{ balance: string }>("GET", "/credits");
+  if (wallet && BigInt(wallet.balance) < 30n) {
+    throw new Error(`Balance ${wallet.balance} is below 30 credits for 1 active monitor-hour.`);
+  }
+
+  await requestJson("POST", "/monitors/keywords", {
     query: '("Acme Cloud" (down OR outage OR broken)) lang:en -is:retweet',
     name: "sms-p1-outages",
     eventTypes: ["tweet.new", "tweet.quote", "tweet.mention"],
   });
 
-  const webhook = await postJson<{ id: string; secret: string }>("/webhooks", {
-    url: relayUrl,
-    eventTypes: ["tweet.new", "tweet.quote", "tweet.mention"],
-  });
-
-  await postJson(`/webhooks/${encodeURIComponent(webhook.id)}/test`);
-  return { webhookId: webhook.id, secret: webhook.secret };
+  return { webhookId: webhook.id, testStatusCode: probe.statusCode };
 }
 ```
 
 ```python Python
 import os
+from pathlib import Path
 import requests
 
-BASE_URL = "https://xquik.com/api/v1"
+BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 HEADERS = {
     "x-api-key": os.environ["XQUIK_API_KEY"],
     "Content-Type": "application/json",
 }
 
 
-def setup_mobile_alerts(relay_url: str) -> dict[str, str]:
-    mon = requests.post(
-        f"{BASE_URL}/monitors/keywords",
-        headers=HEADERS,
-        json={
-            "query": '("Acme Cloud" (down OR outage OR broken)) lang:en -is:retweet',
-            "name": "sms-p1-outages",
-            "eventTypes": ["tweet.new", "tweet.quote", "tweet.mention"],
-        },
-        timeout=20,
-    )
-    mon.raise_for_status()
-
+def setup_mobile_alerts(
+    relay_url: str,
+    secret_path: Path = Path("./mobile-webhook.secret"),
+) -> dict[str, object]:
     wh = requests.post(
         f"{BASE_URL}/webhooks",
         headers=HEADERS,
@@ -201,17 +248,52 @@ def setup_mobile_alerts(relay_url: str) -> dict[str, str]:
     )
     wh.raise_for_status()
     created = wh.json()
+    secret = str(created.get("secret", "")).strip()
+    if not secret:
+        raise RuntimeError("Webhook creation returned a blank signing secret.")
 
-    test = requests.post(f"{BASE_URL}/webhooks/{created['id']}/test", headers=HEADERS, timeout=20)
-    test.raise_for_status()
-    return {"webhook_id": str(created["id"]), "secret": str(created["secret"])}
+    fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{secret}\n")
+    os.chmod(secret_path, 0o600)
+
+    probe = requests.post(
+        f"{BASE_URL}/webhooks/{created['id']}/test",
+        headers={"x-api-key": os.environ["XQUIK_API_KEY"]},
+        timeout=20,
+    )
+    probe.raise_for_status()
+    probe_body = probe.json()
+    if not probe_body.get("success") or not (200 <= int(probe_body.get("statusCode", 0)) < 300):
+        raise RuntimeError(f"Webhook test failed: {probe_body}")
+
+    bal_res = requests.get(
+        f"{BASE_URL}/credits",
+        headers={"x-api-key": os.environ["XQUIK_API_KEY"]},
+        timeout=15,
+    )
+    if bal_res.ok and int(bal_res.json()["balance"]) < 30:
+        raise RuntimeError("Balance is below 30 credits for 1 active monitor-hour.")
+
+    mon = requests.post(
+        f"{BASE_URL}/monitors/keywords",
+        headers=HEADERS,
+        json={
+            "query": '("Acme Cloud" (down OR outage OR broken)) lang:en -is:retweet',
+            "name": "sms-p1-outages",
+            "eventTypes": ["tweet.new", "tweet.quote", "tweet.mention"],
+        },
+        timeout=20,
+    )
+    mon.raise_for_status()
+    return {"webhook_id": str(created["id"]), "test_status_code": int(probe_body["statusCode"])}
 ```
 
 </CodeGroup>
 
 {"\n"}
 
-Store the returned `secret` in your secret manager immediately.
+Store the returned `secret` in your secret manager without printing it.
 Xquik returns the webhook secret only once on creation.
 
 </section>
@@ -221,7 +303,7 @@ Xquik returns the webhook secret only once on creation.
 ## Step 2. Verify HMAC signatures and filter alert noise
 
 Verify the raw body bytes against `X-Xquik-Signature` before parsing JSON or calling Twilio or WhatsApp.
-Claim `X-Xquik-Nonce` only after constant-time HMAC verification succeeds, then deduplicate on `streamEventId`.
+Fail closed whenever `secret` is blank, claim `X-Xquik-Nonce` only after constant-time HMAC verification succeeds, and deduplicate on `streamEventId`.
 
 <CodeGroup>
 
@@ -250,10 +332,11 @@ export function verifyXquikSignature(
   headers: Record<string, string | undefined>,
   secret: string,
 ): boolean {
+  if (secret.trim() === "") return false;
   const timestamp = headers["x-xquik-timestamp"] ?? "";
   const nonce = headers["x-xquik-nonce"] ?? "";
   const signature = headers["x-xquik-signature"] ?? "";
-  if (!timestamp || !nonce || !signature) return false;
+  if (!timestamp || !nonce || !signature || !/^\d+$/u.test(timestamp)) return false;
 
   const ts = Number(timestamp);
   const now = Date.now();
@@ -278,7 +361,8 @@ export function verifyXquikSignature(
 }
 
 export async function isUrgentAlert(tweetId: string): Promise<boolean> {
-  const res = await fetch("https://xquik.com/api/v1/x/analysis/classify", {
+  const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+  const res = await fetch(`${apiBase}/x/analysis/classify`, {
     method: "POST",
     headers: {
       "x-api-key": process.env.XQUIK_API_KEY ?? "",
@@ -328,6 +412,8 @@ SEEN_EVENTS: set[str] = set()
 
 
 def verify_xquik_signature(raw_body: bytes, headers: dict[str, str], secret: str) -> bool:
+    if not secret or not secret.strip():
+        return False
     lowered = {k.lower(): v for k, v in headers.items()}
     timestamp = lowered.get("x-xquik-timestamp", "")
     nonce = lowered.get("x-xquik-nonce", "")
@@ -356,8 +442,9 @@ def verify_xquik_signature(raw_body: bytes, headers: dict[str, str], secret: str
 
 
 def is_urgent_alert(tweet_id: str) -> bool:
+    api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
     res = requests.post(
-        "https://xquik.com/api/v1/x/analysis/classify",
+        f"{api_base}/x/analysis/classify",
         headers={"x-api-key": os.environ["XQUIK_API_KEY"], "Content-Type": "application/json"},
         json={
             "tweetIds": [tweet_id],
@@ -570,17 +657,32 @@ If your relay fails with a `5xx` status or times out, Xquik retries the delivery
 
 ## Replay missed alerts and audit webhook deliveries
 
+Monitor and webhook endpoints require the `monitors` or `full` scope.
+`POST /api/v1/x/analysis/classify` works with any `read`, `full`, or guest `paid_reads` key.
+`DELETE /api/v1/webhooks/{id}` returns HTTP `200`, and `DELETE /api/v1/monitors/{id}` returns HTTP `202`.
 Inspect failed deliveries, resume a paused webhook after maintenance, and replay exhausted events inside the 30-day retention window.
 
+| Status | Error code             | Recovery action                                                            |
+| ------ | ---------------------- | -------------------------------------------------------------------------- |
+| `400`  | `invalid_input`        | Verify public HTTPS webhook URLs and supported `eventTypes`.               |
+| `402`  | `insufficient_credits` | Top up credits before starting monitors or calling `/x/analysis/classify`. |
+| `403`  | `insufficient_scope`   | Enable `monitors` (and `billing` for `/credits`) on your API key.          |
+| `429`  | `rate_limit_exceeded`  | Wait `Retry-After` seconds before retrying setup or replay calls.          |
+
 ```bash
-curl -fsS "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/deliveries?limit=25" \
-  -H "x-api-key: $XQUIK_API_KEY" | jq '.deliveries[] | {id, streamEventId, status, attempts, lastError}'
+set -euo pipefail
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+WEBHOOK_ID="${WEBHOOK_ID:-15}"
 
-curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/resume" \
-  -H "x-api-key: $XQUIK_API_KEY" | jq '{success, statusCode, deliveryStatus: .webhook.deliveryStatus}'
+curl -fsS "$API_BASE/webhooks/$WEBHOOK_ID/deliveries?limit=25" \
+  -H "x-api-key: $API_KEY" | jq '.deliveries[] | {id, streamEventId, status, attempts, lastError}'
 
-curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/replay" \
-  -H "x-api-key: $XQUIK_API_KEY" \
+curl -fsS -X POST "$API_BASE/webhooks/$WEBHOOK_ID/resume" \
+  -H "x-api-key: $API_KEY" | jq '{success, statusCode, deliveryStatus: .webhook.deliveryStatus}'
+
+curl -fsS -X POST "$API_BASE/webhooks/$WEBHOOK_ID/replay" \
+  -H "x-api-key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "from": "2026-12-21T00:00:00Z",

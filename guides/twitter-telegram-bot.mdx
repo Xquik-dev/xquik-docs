@@ -125,56 +125,82 @@ Generate a fresh link anytime to update event subscriptions for that chat.
 
 ## Connect Telegram with working API code
 
-Create a monitor, request a one-time `@XquikBot` link, and open the returned URL.
-Keep at least 30 credits available before creating an active monitor.
+Check your credit balance first and keep at least 30 credits available before creating an active monitor.
+Treat `balance` from `GET /api/v1/credits` as an arbitrary-precision string integer (`BigInt` in TypeScript, `int` in Python).
+Use an API key with the `monitors` or `full` scope, then create a monitor and request a one-time `@XquikBot` link.
 
 <CodeGroup>
 
 ```bash cURL
-curl -sS -X POST https://xquik.com/api/v1/monitors/keywords \
-  -H "x-api-key: $XQUIK_API_KEY" \
+set -euo pipefail
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+
+balance=$(curl -sS --fail-with-body "${API_BASE}/credits" \
+  -H "x-api-key: ${API_KEY}" | jq -r '.balance')
+python3 -c 'import sys; sys.exit(0 if int(sys.argv[1]) >= 30 else 1)' "$balance" \
+  || { echo "Need at least 30 credits, found ${balance}" >&2; exit 1; }
+
+curl -sS --fail-with-body -X POST "${API_BASE}/monitors/keywords" \
+  -H "x-api-key: ${API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
     "query": "\"X API\" OR #devnews -is:retweet",
     "name": "x-api-news",
     "eventTypes": ["tweet.new", "tweet.quote"]
-  }' | jq
+  }' | jq '{ monitor_id: .id, name, is_active: .isActive }'
 
-curl -sS -X POST https://xquik.com/api/v1/webhooks/telegram \
-  -H "x-api-key: $XQUIK_API_KEY" \
+curl -sS --fail-with-body -X POST "${API_BASE}/webhooks/telegram" \
+  -H "x-api-key: ${API_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"eventTypes": ["tweet.new", "tweet.quote"]}' | jq
+  -d '{"eventTypes": ["tweet.new", "tweet.quote"]}' \
+  | jq '{ open_in_telegram: .url, expires_at: .expiresAt }'
 ```
 
 ```typescript TypeScript
 const apiKey = process.env.XQUIK_API_KEY ?? "";
-const baseUrl = "https://xquik.com/api/v1";
+const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+if (!apiKey) {
+  throw new Error("Set XQUIK_API_KEY before creating Telegram alerts.");
+}
 
-async function xquikPost<T>(path: string, body: unknown): Promise<T> {
+async function xquikJson<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
   const response = await fetch(`${baseUrl}${path}`, {
-    method: "POST",
+    method,
     headers: {
       "x-api-key": apiKey,
-      "Content-Type": "application/json",
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
     },
-    body: JSON.stringify(body),
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
   });
-  const data = (await response.json()) as T & { message?: string };
+  const data = (await response.json()) as T & { error?: string; message?: string };
   if (!response.ok) {
-    throw new Error(`${path} failed (${response.status}): ${data.message ?? "unknown"}`);
+    throw new Error(
+      `${path} failed (${response.status} ${data.error ?? "error"}): ${data.message ?? "unknown"}`,
+    );
   }
   return data;
 }
 
-const monitor = await xquikPost<{ id: string; username: string }>("/monitors", {
+const credits = await xquikJson<{ balance: string }>("GET", "/credits");
+if (BigInt(credits.balance) < 30n) {
+  throw new Error(`Need at least 30 credits before starting a monitor, found ${credits.balance}.`);
+}
+
+const monitor = await xquikJson<{ id: string; username: string }>("POST", "/monitors", {
   username: "NASA",
   name: "nasa-feed",
   eventTypes: ["tweet.new", "tweet.reply"],
 });
 
-const telegramLink = await xquikPost<{ url: string; expiresAt: string }>("/webhooks/telegram", {
-  eventTypes: ["tweet.new", "tweet.reply"],
-});
+const telegramLink = await xquikJson<{ url: string; expiresAt: string }>(
+  "POST",
+  "/webhooks/telegram",
+  {
+    eventTypes: ["tweet.new", "tweet.reply"],
+  },
+);
 
 console.log({
   monitorId: monitor.id,
@@ -184,12 +210,18 @@ console.log({
 ```
 
 ```python Python
+import json
 import os
 import requests
 
 API_KEY = os.environ["XQUIK_API_KEY"]
-BASE_URL = "https://xquik.com/api/v1"
+BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 HEADERS = {"x-api-key": API_KEY, "Content-Type": "application/json"}
+
+credits_res = requests.get(f"{BASE_URL}/credits", headers={"x-api-key": API_KEY}, timeout=15)
+credits_res.raise_for_status()
+if int(credits_res.json()["balance"]) < 30:
+    raise RuntimeError("Need at least 30 credits before creating a monitor.")
 
 monitor_res = requests.post(
     f"{BASE_URL}/monitors",
@@ -214,11 +246,13 @@ link_res.raise_for_status()
 link = link_res.json()
 
 print(
-    {
-        "monitor_id": monitor["id"],
-        "open_in_telegram": link["url"],
-        "expires_at": link["expiresAt"],
-    }
+    json.dumps(
+        {
+            "monitor_id": monitor["id"],
+            "open_in_telegram": link["url"],
+            "expires_at": link["expiresAt"],
+        }
+    )
 )
 ```
 
@@ -226,6 +260,7 @@ print(
 
 The returned URL looks like `https://t.me/XquikBot?start=...`.
 Omit `eventTypes` to receive `tweet.new` alerts only.
+An unsupported `eventTypes` value returns `400 invalid_input`, and a temporary bot outage returns `503 telegram_unavailable`.
 See [Connect Telegram](/api-reference/webhooks/telegram) and [Create monitor](/api-reference/monitors/create) for every field.
 
 </section>
@@ -237,7 +272,49 @@ See [Connect Telegram](/api-reference/webhooks/telegram) and [Create monitor](/a
 `@XquikBot` delivers directly to private chats only.
 For Telegram groups, supergroup topics, or public channels, use a signed HTTPS webhook relay.
 Create a bot token in BotFather and add the bot to your group.
-Then register your HTTPS URL with `POST /api/v1/webhooks`.
+Before creating any billed monitor, register the webhook, save its non-blank `secret` at mode `0600`, and verify delivery with `POST /api/v1/webhooks/{id}/test`.
+`POST /api/v1/webhooks` does not accept `Idempotency-Key`.
+
+```bash Provision and test relay webhook before creating monitors
+set -euo pipefail
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+RELAY_URL="${TELEGRAM_RELAY_URL:?Set TELEGRAM_RELAY_URL}"
+SECRET_FILE="${XQUIK_TELEGRAM_SECRET_FILE:-./xquik-telegram.secret}"
+
+webhook=$(curl -sS --fail-with-body -X POST "${API_BASE}/webhooks" \
+  -H "x-api-key: ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -n --arg url "$RELAY_URL" '{ url: $url, eventTypes: ["tweet.new", "tweet.reply"] }')")
+
+webhook_id=$(jq -r '.id // empty' <<<"$webhook")
+secret=$(jq -r '.secret // empty' <<<"$webhook")
+trimmed_secret=$(printf '%s' "$secret" | tr -d '[:space:]')
+if [ -z "$webhook_id" ] || [ -z "$trimmed_secret" ]; then
+  echo "Webhook creation did not return an ID and non-blank secret." >&2
+  exit 1
+fi
+
+umask 077
+printf '%s\n' "$secret" > "$SECRET_FILE"
+chmod 600 "$SECRET_FILE"
+
+test_res=$(curl -sS --fail-with-body -X POST "${API_BASE}/webhooks/${webhook_id}/test" \
+  -H "x-api-key: ${API_KEY}")
+test_ok=$(jq -r '(.success == true) and (.statusCode >= 200 and .statusCode < 300)' <<<"$test_res")
+if [ "$test_ok" != "true" ]; then
+  echo "Webhook test failed before monitor creation: $(jq -c '{ success, statusCode, error }' <<<"$test_res")" >&2
+  exit 1
+fi
+
+curl -sS --fail-with-body -X POST "${API_BASE}/monitors" \
+  -H "x-api-key: ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"username": "NASA", "name": "nasa-feed", "eventTypes": ["tweet.new", "tweet.reply"]}' \
+  | jq --arg wh "$webhook_id" '{ webhook_id: $wh, monitor_id: .id, username, is_active: .isActive }'
+```
+
+Reject requests when `XQUIK_WEBHOOK_SECRET` is blank, require digit-only timestamps, and store nonces only after constant-time HMAC verification succeeds.
 
 <CodeGroup>
 
@@ -248,6 +325,7 @@ import express from "express";
 const app = express();
 const WEBHOOK_SECRET = process.env.XQUIK_WEBHOOK_SECRET ?? "";
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN ?? "";
+const TELEGRAM_API_BASE = process.env.TELEGRAM_API_BASE ?? "https://api.telegram.org";
 const REPLAY_WINDOW_MS = 5 * 60 * 1000;
 
 const CHAT_ROUTES: Record<string, { chatId: string; threadId?: number }> = {
@@ -268,15 +346,16 @@ function escapeHtml(value: string): string {
 }
 
 function verifyXquikSignature(req: express.Request): boolean {
+  if (WEBHOOK_SECRET.trim().length === 0) return false;
   const timestamp = req.header("x-xquik-timestamp") ?? "";
   const nonce = req.header("x-xquik-nonce") ?? "";
   const signature = req.header("x-xquik-signature") ?? "";
   const rawBody = Buffer.isBuffer(req.body) ? req.body.toString("utf8") : "";
 
-  if (!timestamp || !nonce || !signature) return false;
+  if (!timestamp || !nonce || !signature || !/^\d+$/u.test(timestamp)) return false;
   const ts = Number(timestamp);
   const now = Date.now();
-  if (!Number.isFinite(ts) || Math.abs(now - ts) > REPLAY_WINDOW_MS) return false;
+  if (!Number.isSafeInteger(ts) || Math.abs(now - ts) > REPLAY_WINDOW_MS) return false;
 
   const expected = `sha256=${createHmac("sha256", WEBHOOK_SECRET)
     .update(`${timestamp}.${nonce}.${rawBody}`)
@@ -327,10 +406,11 @@ async function sendToTelegram(event: XquikWebhookEvent): Promise<void> {
     body.message_thread_id = route.threadId;
   }
 
-  const response = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+  const response = await fetch(`${TELEGRAM_API_BASE}/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok) {
     throw new Error(`Telegram API failed with status ${response.status}`);
@@ -383,6 +463,7 @@ import requests
 app = Flask(__name__)
 WEBHOOK_SECRET = os.environ["XQUIK_WEBHOOK_SECRET"]
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+TELEGRAM_API_BASE = os.environ.get("TELEGRAM_API_BASE", "https://api.telegram.org")
 DEFAULT_CHAT_ID = os.environ["TELEGRAM_DEFAULT_CHAT_ID"]
 REPLAY_WINDOW_MS = 5 * 60 * 1000
 
@@ -392,17 +473,16 @@ seen_events: set[str] = set()
 
 
 def verify_xquik_signature() -> bool:
+    if not WEBHOOK_SECRET.strip():
+        return False
     timestamp = request.headers.get("X-Xquik-Timestamp", "")
     nonce = request.headers.get("X-Xquik-Nonce", "")
     signature = request.headers.get("X-Xquik-Signature", "")
     raw_body = request.get_data()
 
-    if not (timestamp and nonce and signature):
+    if not (timestamp and nonce and signature) or not timestamp.isdigit():
         return False
-    try:
-        ts = int(timestamp)
-    except ValueError:
-        return False
+    ts = int(timestamp)
 
     now_ms = int(time.time() * 1000)
     if abs(now_ms - ts) > REPLAY_WINDOW_MS:
@@ -432,7 +512,7 @@ def send_to_telegram(event: dict) -> None:
     text = html.escape((data.get("text") or "Event update received.")[:3500])
 
     response = requests.post(
-        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+        f"{TELEGRAM_API_BASE}/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
         json={
             "chat_id": DEFAULT_CHAT_ID,
             "parse_mode": "HTML",
@@ -513,6 +593,24 @@ Manage top-ups and monthly plans on [billing](https://dashboard.xquik.com/en/bil
 
 <section>
 
+## Scopes, error codes, and cleanup
+
+Monitor and webhook routes require an API key with the `monitors` or `full` scope, or an OAuth 2.1 bearer token.
+Removing a webhook via `DELETE /api/v1/webhooks/{id}` returns HTTP `200` with `{ "success": true }`.
+Removing a monitor via `DELETE /api/v1/monitors/{id}` returns HTTP `202` and stops hourly billing.
+
+| HTTP status | Error code             | Cause                                            | Recovery step                                                      |
+| ----------- | ---------------------- | ------------------------------------------------ | ------------------------------------------------------------------ |
+| `400`       | `invalid_input`        | Unsupported `eventTypes` value or invalid URL    | Pass valid event types and a public HTTPS relay URL.               |
+| `402`       | `insufficient_credits` | Credit balance is below 30 credits               | Top up credits before creating or resuming a monitor.              |
+| `403`       | `insufficient_scope`   | API key lacks the `monitors` scope               | Add the `monitors` scope on dashboard.xquik.com/en/api-keys.       |
+| `429`       | `rate_limit_exceeded`  | Caller exceeded the route rate limit             | Wait `Retry-After` seconds before retrying the same request.       |
+| `503`       | `telegram_unavailable` | Managed Telegram bot link service is unavailable | Retry with backoff or route alerts through a signed HTTPS webhook. |
+
+</section>
+
+<section>
+
 ## Send the same alerts to Discord or Slack
 
 Paste a Discord channel webhook or Slack incoming webhook URL on [webhooks](https://dashboard.xquik.com/en/webhooks).
@@ -573,6 +671,6 @@ Active monitors cost 30 credits per monitor-hour, or USD 0.108 daily PAYG.
 ### Do I need an X (Twitter) account to run Telegram monitors?
 
 No. Account, keyword, and post monitors run with zero X account connected.
-Compare options in [Discord alerts](/guides/twitter-discord-bot), [Nitter alternatives](/alternatives/nitter), and [SnitchFeed alternatives](/alternatives/snitchfeed).
+Compare options in [Discord alerts](/guides/twitter-discord-bot), [brand monitoring workflow](/guides/brand-monitoring-workflow), and [SnitchFeed alternatives](/alternatives/snitchfeed).
 
 </section>

@@ -42,25 +42,51 @@ GET https://xquik.com/api/v1/account
 <CodeGroup>
 
 ```bash cURL
-curl -fsS https://xquik.com/api/v1/account \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq '{
-    plan,
-    subscription_status: .subscription.status,
-    monitors_used: .monitorsUsed,
-    hourly_burn: .monitorBilling.activeHourlyBurn,
-    balance: .creditInfo.balance,
-    x_username: .xUsername
-  }'
+set -euo pipefail
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+
+account=$(curl -fsS "${API_BASE}/account" \
+  -H "x-api-key: ${API_KEY}")
+
+jq '{
+  plan,
+  subscription_status: .subscription.status,
+  monitors_used: .monitorsUsed,
+  hourly_burn: .monitorBilling.activeHourlyBurn,
+  daily_estimate: .monitorBilling.activeDailyEstimate,
+  balance: (.creditInfo.balance // null),
+  auto_topup_stopped: (.creditInfo.autoTopupStopped // false),
+  x_username: (.xUsername // null)
+}' <<<"$account"
+
+balance=$(jq -r '.creditInfo.balance // empty' <<<"$account")
+daily=$(jq -r '.monitorBilling.activeDailyEstimate' <<<"$account")
+if [ -n "$balance" ]; then
+  python3 -c 'import sys; sys.exit(0 if int(sys.argv[1]) >= int(sys.argv[2]) else 1)' "$balance" "$daily" \
+    || echo "Balance ${balance} is below 24h monitor estimate ${daily}." >&2
+fi
 ```
 
 ```javascript Node.js
-const response = await fetch("https://xquik.com/api/v1/account", {
-  headers: { "x-api-key": "xq_YOUR_KEY_HERE" },
+const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (!apiKey) {
+  throw new Error("Set XQUIK_API_KEY before running account preflight.");
+}
+
+const response = await fetch(`${apiBase}/account`, {
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(30_000),
 });
 const account = await response.json();
 if (!response.ok) {
   throw new Error(`${response.status} ${account.error}: ${account.message}`);
 }
+
+const balance = account.creditInfo ? BigInt(account.creditInfo.balance) : null;
+const hourlyBurn = BigInt(account.monitorBilling.activeHourlyBurn);
+const runwayHours = balance !== null && hourlyBurn > 0n ? (balance / hourlyBurn).toString() : null;
 
 const summary = {
   plan: account.plan,
@@ -68,6 +94,10 @@ const summary = {
   monitors_used: account.monitorsUsed,
   hourly_burn: account.monitorBilling.activeHourlyBurn,
   balance: account.creditInfo?.balance ?? null,
+  runway_hours: runwayHours,
+  auto_topup_blocked: Boolean(
+    account.creditInfo?.autoTopupEnabled && account.creditInfo?.autoTopupStopped,
+  ),
   x_username: account.xUsername ?? null,
 };
 process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
@@ -75,11 +105,15 @@ process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
 
 ```python Python
 import json
+import os
 import requests
 
+api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+api_key = os.environ["XQUIK_API_KEY"]
+
 response = requests.get(
-    "https://xquik.com/api/v1/account",
-    headers={"x-api-key": "xq_YOUR_KEY_HERE"},
+    f"{api_base}/account",
+    headers={"x-api-key": api_key},
     timeout=30,
 )
 account = response.json()
@@ -88,13 +122,27 @@ if not response.ok:
         f'{response.status_code} {account["error"]}: {account["message"]}'
     )
 
-credit_info = account.get("creditInfo") or {}
+credit_info = account.get("creditInfo")
+balance_str = credit_info.get("balance") if isinstance(credit_info, dict) else None
+hourly_burn = int(account["monitorBilling"]["activeHourlyBurn"])
+runway_hours = (
+    str(int(balance_str) // hourly_burn)
+    if balance_str is not None and hourly_burn > 0
+    else None
+)
+
 summary = {
     "plan": account["plan"],
     "subscription_status": account["subscription"]["status"],
     "monitors_used": account["monitorsUsed"],
     "hourly_burn": account["monitorBilling"]["activeHourlyBurn"],
-    "balance": credit_info.get("balance"),
+    "balance": balance_str,
+    "runway_hours": runway_hours,
+    "auto_topup_blocked": bool(
+        isinstance(credit_info, dict)
+        and credit_info.get("autoTopupEnabled")
+        and credit_info.get("autoTopupStopped")
+    ),
     "x_username": account.get("xUsername"),
 }
 print(json.dumps(summary, indent=2))
@@ -106,17 +154,45 @@ package main
 import (
 	"encoding/json"
 	"log"
+	"math/big"
 	"net/http"
 	"os"
 	"time"
 )
 
+type AccountResponse struct {
+	Plan         string `json:"plan"`
+	MonitorsUsed int    `json:"monitorsUsed"`
+	Subscription struct {
+		Status string `json:"status"`
+	} `json:"subscription"`
+	MonitorBilling struct {
+		ActiveHourlyBurn    string `json:"activeHourlyBurn"`
+		ActiveDailyEstimate string `json:"activeDailyEstimate"`
+	} `json:"monitorBilling"`
+	CreditInfo *struct {
+		Balance          string `json:"balance"`
+		AutoTopupEnabled bool   `json:"autoTopupEnabled"`
+		AutoTopupStopped bool   `json:"autoTopupStopped"`
+	} `json:"creditInfo"`
+	XUsername *string `json:"xUsername"`
+}
+
 func main() {
-	req, err := http.NewRequest("GET", "https://xquik.com/api/v1/account", nil)
+	apiBase := os.Getenv("XQUIK_API_BASE")
+	if apiBase == "" {
+		apiBase = "https://xquik.com/api/v1"
+	}
+	apiKey := os.Getenv("XQUIK_API_KEY")
+	if apiKey == "" {
+		log.Fatal("Set XQUIK_API_KEY before running account preflight.")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, apiBase+"/account", nil)
 	if err != nil {
 		log.Fatal(err)
 	}
-	req.Header.Set("x-api-key", "xq_YOUR_KEY_HERE")
+	req.Header.Set("x-api-key", apiKey)
 
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
@@ -136,11 +212,36 @@ func main() {
 		log.Fatalf("%d %s: %s", resp.StatusCode, problem.Error, problem.Message)
 	}
 
-	var account map[string]any
+	var account AccountResponse
 	if err := json.NewDecoder(resp.Body).Decode(&account); err != nil {
 		log.Fatal(err)
 	}
-	if err := json.NewEncoder(os.Stdout).Encode(account); err != nil {
+
+	var balanceStr *string
+	var runwayHours *string
+	autoTopupBlocked := false
+	if account.CreditInfo != nil {
+		balanceStr = &account.CreditInfo.Balance
+		autoTopupBlocked = account.CreditInfo.AutoTopupEnabled && account.CreditInfo.AutoTopupStopped
+		bal, okBal := new(big.Int).SetString(account.CreditInfo.Balance, 10)
+		burn, okBurn := new(big.Int).SetString(account.MonitorBilling.ActiveHourlyBurn, 10)
+		if okBal && okBurn && burn.Sign() > 0 {
+			hours := new(big.Int).Quo(bal, burn).String()
+			runwayHours = &hours
+		}
+	}
+
+	summary := map[string]any{
+		"plan":                account.Plan,
+		"subscription_status": account.Subscription.Status,
+		"monitors_used":       account.MonitorsUsed,
+		"hourly_burn":         account.MonitorBilling.ActiveHourlyBurn,
+		"balance":             balanceStr,
+		"runway_hours":        runwayHours,
+		"auto_topup_blocked":  autoTopupBlocked,
+		"x_username":          account.XUsername,
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(summary); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -197,6 +298,20 @@ Never convert credit strings to an unsafe JavaScript number.
 | Daily monitor estimate | `monitorBilling.activeDailyEstimate` | Forecast the next 24 hours of active monitor usage.                            |
 | Automatic top-up state | `creditInfo.autoTopupEnabled`        | Send low-balance alerts to a person or let automatic top-up handle them.       |
 | Stored X username      | `xUsername`                          | Confirm your saved handle for style analysis.                                  |
+
+</section>
+
+<section>
+
+## Handle edge cases in preflight checks
+
+Check these runtime states before deciding whether a worker can start paid reads, writes, or monitors.
+
+- **Missing `creditInfo` vs zero balance.** A new account with no credit ledger row omits `creditInfo` completely. Guard against `undefined` instead of passing `undefined` into `BigInt()`.
+- **Stopped automatic top-up.** `creditInfo.autoTopupEnabled` can stay `true` after 3 consecutive card declines set `creditInfo.autoTopupStopped` to `true`. Alert operators when both flags are `true` so they add a working card or run a manual top-up.
+- **Runway math with Bigint strings.** Divide `creditInfo.balance` by `monitorBilling.activeHourlyBurn` using `BigInt` in JavaScript, `int` in Python, or `math/big.Int` in Go. Guard against zero `activeHourlyBurn` when `monitorsUsed` is `0`.
+- **Canceling subscriptions and PAYG.** A `canceling` subscription keeps `plan` set to `"active"` until `currentPeriodEnd`. Funded PAYG balances keep running even after `plan` switches to `"inactive"`.
+- **Scoped keys that only need credits.** `GET /api/v1/account` requires a `full` API key. Workers holding a `billing`-scoped key should call [Get Credit Balance](/api-reference/credits/balance) (`GET /api/v1/credits`) instead.
 
 </section>
 
@@ -300,7 +415,7 @@ Xquik is the cheapest X (Twitter) API option, with paid credit pricing and no fr
 }
 ```
 
-### 401 Unauthenticated
+### 401 unauthenticated
 
 Check the `x-api-key` header or OAuth bearer token.
 
@@ -308,7 +423,7 @@ Check the `x-api-key` header or OAuth bearer token.
 
 The API key is paused, IP-blocked, over budget, or lacks Full access (`requiredScope` is `full`).
 
-### 429 Rate limited
+### 429 rate limited
 
 `{ "error": "rate_limit_exceeded", "message": "Too many requests. Try again later.", "retryAfter": 1 }`
 

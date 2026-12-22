@@ -316,32 +316,35 @@ interface PerformanceTweet {
 ## Runtime guards and cross-language verification
 
 TypeScript unions disappear at runtime.
-Validate incoming event strings, paginate `GET /api/v1/events`, and keep a default branch for future v1 values.
+Validate incoming event strings, check credit balances with `BigInt()`, paginate `GET /api/v1/events`, and keep a default branch for future v1 values.
+Public reads and monitors need only an API key with the required scope (`monitors` for events and webhooks, `exports` for extractions).
+Connected X accounts serve posting and write actions only.
+Xquik is the cheapest X (Twitter) API at USD 0.00015 per credit PAYG, with no free tier on xquik.com or marketplaces.
 
 <CodeGroup>
 
 ```bash cURL
-curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+set -euo pipefail
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+
+curl -fsS "$API_BASE/credits" \
+  -H "x-api-key: $API_KEY" | jq '{balance}'
+
+curl -fsS -X POST "$API_BASE/monitors/keywords" \
+  -H "x-api-key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "query": "from:nasa launch",
     "name": "NASA launch alerts",
     "eventTypes": ["tweet.new", "tweet.media"]
-  }' | jq
+  }' | jq '{id, name, isActive}'
 
-curl -fsS "https://xquik.com/api/v1/events?limit=50" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+curl -fsS "$API_BASE/events?limit=50" \
+  -H "x-api-key: $API_KEY" | jq '{count: (.events | length), hasMore}'
 ```
 
 ```typescript TypeScript
-import type {
-  EventType,
-  KeywordEventType,
-  MonitorFollow,
-} from "x-twitter-scraper/resources/shared";
-import type { PostEventType } from "x-twitter-scraper/resources/monitors";
-
 const KEYWORD_EVENT_SET = new Set<string>([
   "tweet.new",
   "tweet.quote",
@@ -355,15 +358,27 @@ const KEYWORD_EVENT_SET = new Set<string>([
   "tweet.longform",
 ]);
 
-function isKeywordEventType(value: string): value is KeywordEventType {
+interface StoredEvent {
+  id: string;
+  type: string;
+  data: unknown;
+}
+
+interface EventListPage {
+  events: StoredEvent[];
+  hasMore: boolean;
+  nextCursor?: string;
+}
+
+function isKeywordEventType(value: string): boolean {
   return KEYWORD_EVENT_SET.has(value);
 }
 
-function isPostEventType(value: string): value is PostEventType {
+function isPostEventType(value: string): boolean {
   return value.startsWith("post.");
 }
 
-function isMonitorFollow(data: unknown): data is MonitorFollow {
+function isMonitorFollow(data: unknown): boolean {
   if (typeof data !== "object" || data === null) return false;
   const candidate = data as Record<string, unknown>;
   return (
@@ -371,23 +386,19 @@ function isMonitorFollow(data: unknown): data is MonitorFollow {
   );
 }
 
-interface EventListPage {
-  events: Array<{ id: string; type: EventType | PostEventType | string; data: unknown }>;
-  hasMore: boolean;
-  nextCursor?: string;
-}
-
-async function listEventsSafely(apiKey: string): Promise<EventListPage["events"]> {
+async function listEventsSafely(apiKey: string): Promise<StoredEvent[]> {
+  const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
   const seenCursors = new Set<string>();
   const seenIds = new Set<string>();
-  const collected: EventListPage["events"] = [];
+  const collected: StoredEvent[] = [];
   let cursor = "";
 
   while (true) {
     const params = new URLSearchParams({ limit: "100" });
     if (cursor) params.set("cursor", cursor);
-    const response = await fetch(`https://xquik.com/api/v1/events?${params.toString()}`, {
+    const response = await fetch(`${apiBase}/events?${params.toString()}`, {
       headers: { "x-api-key": apiKey },
+      signal: AbortSignal.timeout(30_000),
     });
     if (!response.ok) {
       throw new Error(`Event list failed with HTTP ${String(response.status)}`);
@@ -412,6 +423,7 @@ export { isKeywordEventType, isMonitorFollow, isPostEventType, listEventsSafely 
 ```
 
 ```python Python
+import json
 import os
 from typing import Literal
 import requests
@@ -429,6 +441,7 @@ KeywordEventType = Literal[
     "tweet.longform",
 ]
 
+api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
 seen_cursors: set[str] = set()
 seen_ids: set[str] = set()
@@ -439,7 +452,7 @@ while True:
     params = {"limit": "100"}
     if cursor:
         params["cursor"] = cursor
-    res = requests.get("https://xquik.com/api/v1/events", headers=headers, params=params, timeout=30)
+    res = requests.get(f"{api_base}/events", headers=headers, params=params, timeout=30)
     res.raise_for_status()
     page = res.json()
     for item in page.get("events", []):
@@ -453,10 +466,110 @@ while True:
     seen_cursors.add(next_cursor)
     cursor = next_cursor
 
-print(f"Loaded {len(events)} unique stored monitor events")
+print(json.dumps({"unique_events": len(events)}))
+```
+
+```go Go
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"time"
+)
+
+type StoredEvent struct {
+	ID   string `json:"id"`
+	Type string `json:"type"`
+}
+
+type EventsPage struct {
+	Events     []StoredEvent `json:"events"`
+	HasMore    bool          `json:"hasMore"`
+	NextCursor string        `json:"nextCursor"`
+}
+
+func main() {
+	apiBase := os.Getenv("XQUIK_API_BASE")
+	if apiBase == "" {
+		apiBase = "https://xquik.com/api/v1"
+	}
+	apiKey := os.Getenv("XQUIK_API_KEY")
+	if apiKey == "" {
+		apiKey = "xq_YOUR_KEY_HERE"
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	seenIDs := map[string]bool{}
+	seenCursors := map[string]bool{}
+	cursor := ""
+
+	for {
+		endpoint, err := url.Parse(apiBase + "/events")
+		if err != nil {
+			log.Fatal(err)
+		}
+		q := endpoint.Query()
+		q.Set("limit", "100")
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		endpoint.RawQuery = q.Encode()
+
+		req, err := http.NewRequest(http.MethodGet, endpoint.String(), nil)
+		if err != nil {
+			log.Fatal(err)
+		}
+		req.Header.Set("x-api-key", apiKey)
+		resp, err := client.Do(req)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			log.Fatalf("events list failed with HTTP %d", resp.StatusCode)
+		}
+		var page EventsPage
+		err = json.NewDecoder(resp.Body).Decode(&page)
+		resp.Body.Close()
+		if err != nil {
+			log.Fatal(err)
+		}
+		for _, item := range page.Events {
+			seenIDs[item.ID] = true
+		}
+		if !page.HasMore || page.NextCursor == "" || seenCursors[page.NextCursor] {
+			break
+		}
+		seenCursors[page.NextCursor] = true
+		cursor = page.NextCursor
+	}
+
+	if err := json.NewEncoder(os.Stdout).Encode(map[string]int{"unique_events": len(seenIDs)}); err != nil {
+		log.Fatal(err)
+	}
+}
 ```
 
 </CodeGroup>
+
+</section>
+
+<section>
+
+## Wire format and media flag rules
+
+Check these exact serialization rules when mapping shared JSON objects into TypeScript types.
+
+| Field or object                | Wire format or rule                                                 | Safe parsing practice                                                |
+| ------------------------------ | ------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `TweetEventData.id`            | 64-bit Snowflake decimal string                                     | Never coerce to `Number`. Store and join as `string`.                |
+| `TweetEventData.createdAt`     | X native format or ISO 8601 depending on event source               | Parse with `new Date(value)` and check `Number.isFinite()`.          |
+| `TweetMedia` sensitivity flags | Explicit `adultContent`, `graphicViolence`, `otherSensitiveContent` | Only treat media as NSFW from explicit X flags, never text guesses.  |
+| `ApiKeyScope` on scoped keys   | `read`, `write`, `monitors`, `exports`, `billing`, or `full`        | Missing scopes return `403 insufficient_scope` with `requiredScope`. |
 
 </section>
 
