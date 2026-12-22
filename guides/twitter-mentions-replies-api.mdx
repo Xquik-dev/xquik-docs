@@ -117,72 +117,126 @@ Start a saved `mention_extractor` job with a stable UUID v4 `Idempotency-Key` wh
 <CodeGroup>
 
 ```bash cURL
-curl -s -G "https://xquik.com/api/v1/x/users/nasa/mentions" \
+set -euo pipefail
+
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:-xq_your_api_key_here}"
+KEY_FILE="${XQUIK_MENTION_KEY_FILE:-./mention-extraction.idempotency-key}"
+
+curl --fail-with-body -sS -G "${BASE_URL}/api/v1/x/users/nasa/mentions" \
   --data-urlencode "sinceTime=1777392000" \
   --data-urlencode "untilTime=1777478400" \
   --data-urlencode "pageSize=50" \
-  -H "x-api-key: xq_your_api_key_here" \
+  -H "x-api-key: ${API_KEY}" \
   | jq '{count: (.tweets | length), has_next_page, sample: (.tweets[:2] | map({id, author: .author.username, conversationId, text}))}'
 
-curl -s -G "https://xquik.com/api/v1/x/users/nasa/replies" \
+curl --fail-with-body -sS -G "${BASE_URL}/api/v1/x/users/nasa/replies" \
   --data-urlencode "includeParentTweet=true" \
   --data-urlencode "pageSize=20" \
-  -H "x-api-key: xq_your_api_key_here" \
+  -H "x-api-key: ${API_KEY}" \
   | jq '{count: (.tweets | length), replies: (.tweets[:2] | map({id, inReplyToId, parentText: .parentTweet.text, text}))}'
 
-curl -s "https://xquik.com/api/v1/x/tweets/2102882545427714266/thread" \
-  -H "x-api-key: xq_your_api_key_here" \
+curl --fail-with-body -sS "${BASE_URL}/api/v1/x/tweets/2102882545427714266/thread" \
+  -H "x-api-key: ${API_KEY}" \
   | jq '{threadLength: (.tweets | length), has_next_page}'
 
-curl -s -G "https://xquik.com/api/v1/x/notifications" \
+curl --fail-with-body -sS -G "${BASE_URL}/api/v1/x/notifications" \
   --data-urlencode "type=Mentions" \
-  -H "x-api-key: xq_your_api_key_here" \
+  -H "x-api-key: ${API_KEY}" \
   | jq '{count: (.notifications | length), has_next_page, items: (.notifications[:3])}'
 
-IDEMPOTENCY_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
-# Persist $IDEMPOTENCY_KEY and reuse that exact UUID v4 if this create request needs a repeat attempt.
-curl -s -X POST "https://xquik.com/api/v1/extractions" \
-  -H "x-api-key: xq_your_api_key_here" \
+umask 077
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+else
+  IDEMPOTENCY_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+  chmod 600 "$KEY_FILE"
+fi
+
+JOB=$(curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/extractions" \
+  -H "x-api-key: ${API_KEY}" \
   -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "toolType": "mention_extractor",
     "targetUsername": "NASA",
     "resultsLimit": 500
-  }' | jq '{id, toolType, status}'
+  }')
+
+JOB_ID=$(jq -r '.id' <<<"$JOB")
+STATUS=$(jq -r '.status' <<<"$JOB")
+
+for _ in $(seq 1 30); do
+  if [ "$STATUS" = "completed" ] || [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then
+    break
+  fi
+  sleep "${XQUIK_POLL_SLEEP_SECONDS:-1}"
+  STATUS=$(curl --fail-with-body -sS "${BASE_URL}/api/v1/extractions/${JOB_ID}" \
+    -H "x-api-key: ${API_KEY}" | jq -r '.job.status')
+done
+
+if [ "$STATUS" != "completed" ]; then
+  printf 'Extraction %s ended with status %s\n' "$JOB_ID" "$STATUS" >&2
+  exit 1
+fi
+
+rm -f "$KEY_FILE"
+curl --fail-with-body -sS "${BASE_URL}/api/v1/extractions/${JOB_ID}/export?format=csv" \
+  -H "x-api-key: ${API_KEY}" \
+  -o mentions-export.csv
+jq -n --arg id "$JOB_ID" --arg status "$STATUS" '{id: $id, status: $status}'
 ```
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 
+const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+const keyFile = process.env.XQUIK_MENTION_KEY_FILE ?? "./mention-extraction.idempotency-key";
 const headers = {
-  "x-api-key": process.env.XQUIK_API_KEY ?? "",
+  "x-api-key": apiKey,
   "Content-Type": "application/json",
 };
 
+async function loadOrCreateKey(path: string): Promise<string> {
+  try {
+    const saved = (await readFile(path, "utf8")).trim();
+    if (saved) return saved;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const fresh = randomUUID();
+  await writeFile(path, `${fresh}\n`, { mode: 0o600 });
+  await chmod(path, 0o600);
+  return fresh;
+}
+
 const mentionsRes = await fetch(
-  "https://xquik.com/api/v1/x/users/nasa/mentions?pageSize=50&replies=exclude&ownThreads=exclude",
+  `${baseUrl}/api/v1/x/users/nasa/mentions?pageSize=50&replies=exclude&ownThreads=exclude`,
   { headers },
 );
 const mentions = await mentionsRes.json();
 if (!mentionsRes.ok) throw new Error(JSON.stringify(mentions));
 
 const userRepliesRes = await fetch(
-  "https://xquik.com/api/v1/x/users/nasa/replies?includeParentTweet=true&pageSize=20",
+  `${baseUrl}/api/v1/x/users/nasa/replies?includeParentTweet=true&pageSize=20`,
   { headers },
 );
 const userReplies = await userRepliesRes.json();
 if (!userRepliesRes.ok) throw new Error(JSON.stringify(userReplies));
 
 const firstConversation = mentions.tweets?.[0]?.id ?? "2102882545427714266";
-const threadRes = await fetch(`https://xquik.com/api/v1/x/tweets/${firstConversation}/thread`, {
-  headers,
-});
+const threadRes = await fetch(
+  `${baseUrl}/api/v1/x/tweets/${encodeURIComponent(firstConversation)}/thread`,
+  { headers },
+);
 const thread = await threadRes.json();
 if (!threadRes.ok) throw new Error(JSON.stringify(thread));
 
-const idempotencyKey = randomUUID();
-const jobRes = await fetch("https://xquik.com/api/v1/extractions", {
+const idempotencyKey = await loadOrCreateKey(keyFile);
+const jobRes = await fetch(`${baseUrl}/api/v1/extractions`, {
   method: "POST",
   headers: { ...headers, "Idempotency-Key": idempotencyKey },
   body: JSON.stringify({
@@ -191,8 +245,36 @@ const jobRes = await fetch("https://xquik.com/api/v1/extractions", {
     resultsLimit: 500,
   }),
 });
-const job = await jobRes.json();
+const job = (await jobRes.json()) as { id: string; status: string };
 if (!jobRes.ok) throw new Error(JSON.stringify(job));
+
+const terminal = new Set(["completed", "failed", "canceled"]);
+const deadline = Date.now() + Number(process.env.XQUIK_POLL_TIMEOUT_MS ?? "30000");
+let jobStatus = job.status;
+while (!terminal.has(jobStatus)) {
+  if (Date.now() >= deadline) {
+    throw new Error(`Extraction ${job.id} timed out`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, Number(process.env.XQUIK_POLL_MS ?? "500")));
+  const pollRes = await fetch(`${baseUrl}/api/v1/extractions/${encodeURIComponent(job.id)}`, {
+    headers: { "x-api-key": apiKey },
+  });
+  if (pollRes.status === 429 || pollRes.status === 503) continue;
+  const polled = (await pollRes.json()) as { job: { status: string } };
+  if (!pollRes.ok) throw new Error(JSON.stringify(polled));
+  jobStatus = polled.job.status;
+}
+
+if (jobStatus !== "completed") {
+  throw new Error(`Extraction ${job.id} ended with status ${jobStatus}`);
+}
+await rm(keyFile, { force: true });
+
+const exportRes = await fetch(
+  `${baseUrl}/api/v1/extractions/${encodeURIComponent(job.id)}/export?format=csv`,
+  { headers: { "x-api-key": apiKey } },
+);
+if (!exportRes.ok) throw new Error(await exportRes.text());
 
 process.stdout.write(
   `${JSON.stringify({
@@ -200,19 +282,24 @@ process.stdout.write(
     authoredReplies: (userReplies.tweets ?? []).length,
     threadPosts: (thread.tweets ?? []).length,
     extractionId: job.id,
+    exportBytes: (await exportRes.text()).length,
   })}\n`,
 );
 ```
 
 ```python Python
 import os
+import time
 import uuid
+from pathlib import Path
 import requests
 
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
 headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+key_path = Path(os.environ.get("XQUIK_MENTION_KEY_FILE", "./mention-extraction.idempotency-key"))
 
 mentions_res = requests.get(
-    "https://xquik.com/api/v1/x/users/nasa/mentions",
+    f"{base_url}/api/v1/x/users/nasa/mentions",
     params={"pageSize": 50, "replies": "exclude", "ownThreads": "exclude"},
     headers=headers,
     timeout=30,
@@ -221,7 +308,7 @@ mentions_res.raise_for_status()
 mentions = mentions_res.json()
 
 user_replies_res = requests.get(
-    "https://xquik.com/api/v1/x/users/nasa/replies",
+    f"{base_url}/api/v1/x/users/nasa/replies",
     params={"includeParentTweet": "true", "pageSize": 20},
     headers=headers,
     timeout=30,
@@ -230,7 +317,7 @@ user_replies_res.raise_for_status()
 user_replies = user_replies_res.json()
 
 notif_res = requests.get(
-    "https://xquik.com/api/v1/x/notifications",
+    f"{base_url}/api/v1/x/notifications",
     params={"type": "Mentions"},
     headers=headers,
     timeout=30,
@@ -238,9 +325,17 @@ notif_res = requests.get(
 notif_res.raise_for_status()
 notifications = notif_res.json()
 
-idempotency_key = str(uuid.uuid4())
+if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+    idempotency_key = key_path.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid.uuid4())
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{idempotency_key}\n")
+    os.chmod(key_path, 0o600)
+
 job_res = requests.post(
-    "https://xquik.com/api/v1/extractions",
+    f"{base_url}/api/v1/extractions",
     headers={**headers, "Idempotency-Key": idempotency_key},
     json={"toolType": "mention_extractor", "targetUsername": "NASA", "resultsLimit": 500},
     timeout=30,
@@ -248,11 +343,36 @@ job_res = requests.post(
 job_res.raise_for_status()
 job = job_res.json()
 
+status = job["status"]
+deadline = time.monotonic() + float(os.environ.get("XQUIK_POLL_TIMEOUT_SEC", "30"))
+while status not in ("completed", "failed", "canceled"):
+    if time.monotonic() >= deadline:
+        raise TimeoutError(f"Extraction {job['id']} timed out")
+    time.sleep(float(os.environ.get("XQUIK_POLL_SLEEP_SECONDS", "0.5")))
+    poll = requests.get(f"{base_url}/api/v1/extractions/{job['id']}", headers=headers, timeout=15)
+    if poll.status_code in (429, 503):
+        continue
+    poll.raise_for_status()
+    status = poll.json()["job"]["status"]
+
+if status != "completed":
+    raise RuntimeError(f"Extraction {job['id']} ended with status {status}")
+
+key_path.unlink(missing_ok=True)
+export_res = requests.get(
+    f"{base_url}/api/v1/extractions/{job['id']}/export",
+    params={"format": "csv"},
+    headers=headers,
+    timeout=30,
+)
+export_res.raise_for_status()
+
 print(
     len(mentions["tweets"]),
     len(user_replies["tweets"]),
     len(notifications["notifications"]),
     job["id"],
+    len(export_res.content),
 )
 ```
 
@@ -275,18 +395,47 @@ Use a prepaid guest wallet for accountless public mention, user-reply, hidden-re
 Call `POST /api/v1/guest-wallets` after explicit user confirmation with a saved UUID v4 `Idempotency-Key`.
 
 ```bash
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-# Save $idempotency_key first and reuse the exact same UUID v4 if this create request needs a retry.
-response=$(curl -sS -X POST https://xquik.com/api/v1/guest-wallets \
+set -euo pipefail
+
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+KEY_FILE="${XQUIK_WALLET_KEY_FILE:-./guest-wallet-mentions.idempotency-key}"
+
+umask 077
+if [ -s "$KEY_FILE" ]; then
+  idempotency_key=$(cat "$KEY_FILE")
+else
+  idempotency_key=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$idempotency_key" > "$KEY_FILE"
+  chmod 600 "$KEY_FILE"
+fi
+
+response=$(curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}')
-api_key=$(jq -r '.api_key' <<<"$response")
-checkout_url=$(jq -r '.checkout_url' <<<"$response")
-# Store $api_key and $idempotency_key as secrets. Give only $checkout_url to the user.
+api_key=$(jq -r '.api_key // empty' <<<"$response")
+checkout_url=$(jq -r '.checkout_url // empty' <<<"$response")
+test -n "$api_key" && test -n "$checkout_url"
 
-curl -s "https://xquik.com/api/v1/x/users/nasa/mentions?pageSize=20" \
-  -H "Authorization: Bearer xq_your_guest_key_here" \
+for _ in $(seq 1 30); do
+  status_json=$(curl --fail-with-body -sS "${BASE_URL}/api/v1/guest-wallets/status" \
+    -H "Authorization: Bearer $api_key")
+  usable=$(jq -r '.usable' <<<"$status_json")
+  latest_status=$(jq -r '.latest_purchase.status // "unknown"' <<<"$status_json")
+  if [ "$usable" = "true" ]; then
+    break
+  fi
+  if [ "$latest_status" = "failed" ] || [ "$latest_status" = "expired" ]; then
+    printf 'Guest wallet purchase ended with %s\n' "$latest_status" >&2
+    exit 1
+  fi
+  sleep "${XQUIK_POLL_SLEEP_SECONDS:-2}"
+done
+
+test "${usable:-false}" = "true"
+
+curl --fail-with-body -sS "${BASE_URL}/api/v1/x/users/nasa/mentions?pageSize=20" \
+  -H "Authorization: Bearer $api_key" \
   | jq '{count: (.tweets | length), has_next_page}'
 ```
 
@@ -299,6 +448,29 @@ For 1-second mention alerts instead of polling, create a keyword monitor via `PO
 Active keyword monitors cost 30 credits per active monitor-hour.
 Attach a signed webhook via `POST /api/v1/webhooks` or read the [brand monitoring workflow](/guides/brand-monitoring-workflow).
 Connect Claude, ChatGPT, Cursor, or Codex to `https://xquik.com/mcp` to triage mentions and threads interactively.
+
+</section>
+
+<section>
+
+## Handle mention, reply, and inbox errors
+
+Separate public read errors from account-scoped inbox errors so background pollers recover cleanly.
+Retry only idempotent `GET` calls on `429` or `503` after waiting `Retry-After` seconds.
+Restart pagination without `cursor` after `410` cursor expiration errors.
+
+| HTTP status | Common error code             | Route                                   | Recovery action                                                                  |
+| ----------- | ----------------------------- | --------------------------------------- | -------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`               | Any mention, reply, or extraction route | Verify Unix `sinceTime`/`untilTime` bounds and `pageSize`.                       |
+| `401`       | `unauthenticated`             | Any mention, reply, or inbox route      | Supply a valid `x-api-key`, OAuth bearer token, or funded guest key.             |
+| `402`       | `insufficient_credits`        | Any paid read or extraction route       | Top up credits before resuming paginated polling or extractions.                 |
+| `403`       | `insufficient_scope`          | `/x/notifications` or `/x/timeline`     | Read `requiredScope` and switch from a guest key to an account key.              |
+| `409`       | `coverage_cursor_unavailable` | `/x/users/{id}/replies`                 | Wait `Retry-After` seconds, then retry the same coverage cursor.                 |
+| `410`       | `coverage_cursor_gone`        | `/x/users/{id}/replies`                 | Drop the expired cursor and start a fresh paginated pass.                        |
+| `410`       | `cursor_account_unavailable`  | `/x/timeline`                           | Drop the expired timeline cursor and re-request from page 1.                     |
+| `424`       | `account_required`            | `/x/notifications` or `/x/timeline`     | Connect an X account in [X accounts](https://dashboard.xquik.com/en/x-accounts). |
+| `429`       | `rate_limit_exceeded`         | Any mention, reply, or inbox route      | Wait `Retry-After` seconds before sending the next `GET` call.                   |
+| `502`/`503` | `x_api_unavailable`           | Any mention, reply, or inbox route      | Retry idempotent `GET` requests with bounded exponential backoff.                |
 
 </section>
 
