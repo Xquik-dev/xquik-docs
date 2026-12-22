@@ -274,6 +274,7 @@ interface FeedPage {
 
 export function TweetSearchFeed({ initialQuery }: { initialQuery: string }) {
   const [query, setQuery] = useState(initialQuery);
+  const [activeQuery, setActiveQuery] = useState(initialQuery);
   const [tweets, setTweets] = useState<FeedTweet[]>([]);
   const [cursor, setCursor] = useState("");
   const [hasNextPage, setHasNextPage] = useState(false);
@@ -284,7 +285,8 @@ export function TweetSearchFeed({ initialQuery }: { initialQuery: string }) {
     setLoading(true);
     setError(null);
     try {
-      const params = new URLSearchParams({ q: query });
+      const searchQuery = reset ? query : activeQuery;
+      const params = new URLSearchParams({ q: searchQuery });
       if (!reset && cursor) {
         params.set("cursor", cursor);
       }
@@ -297,6 +299,9 @@ export function TweetSearchFeed({ initialQuery }: { initialQuery: string }) {
       }
 
       const page = (await resp.json()) as FeedPage;
+      if (reset) {
+        setActiveQuery(searchQuery);
+      }
       setTweets((prev) => {
         const base = reset ? [] : prev;
         const seen = new Set(base.map((item) => item.id));
@@ -355,6 +360,7 @@ Start `POST /api/v1/extractions`, poll `GET /api/v1/extractions/{id}` until `job
 Download `GET /api/v1/extractions/{id}/export` only after `completed` at 0 extra credits.
 
 ```ts src/xquik-extraction.ts
+import crypto from "node:crypto";
 import { xquikFetchJson } from "./xquik-client";
 
 interface EstimateResponse {
@@ -393,7 +399,10 @@ export async function runExtractionAndExportCsv(
 
   const started = await xquikFetchJson<StartResponse>("/extractions", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": crypto.randomUUID().toLowerCase(),
+    },
     body: JSON.stringify({
       toolType: "tweet_search_extractor",
       searchQuery,
@@ -448,15 +457,13 @@ Reject empty or whitespace-only `XQUIK_WEBHOOK_SECRET` values before calling `cr
 Verify `X-Xquik-Signature` in constant time over `<timestamp>.<nonce>.<rawBody>`, enforce a 5-minute timestamp window, and deduplicate nonces, `deliveryId`, and `streamEventId`.
 Return `2xx` within 10 seconds because Xquik retries failed deliveries for up to 30 days.
 
-```ts app/hooks/xquik/route.ts
-import crypto from "node:crypto";
+Keep the signature helper in `src/xquik-webhook.ts` so `app/hooks/xquik/route.ts` exports only `runtime` and `POST` for Next.js route builds.
 
-export const runtime = "nodejs";
+```ts src/xquik-webhook.ts
+import crypto from "node:crypto";
 
 const WINDOW_MS = 5 * 60 * 1000;
 const seenNonces = new Map<string, number>();
-const seenDeliveries = new Set<string>();
-const seenEvents = new Set<string>();
 
 export function verifyXquikWebhook(
   rawBody: Buffer,
@@ -496,6 +503,15 @@ export function verifyXquikWebhook(
   seenNonces.set(nonce, nowMs + WINDOW_MS);
   return true;
 }
+```
+
+```ts app/hooks/xquik/route.ts
+import { verifyXquikWebhook } from "@/src/xquik-webhook";
+
+export const runtime = "nodejs";
+
+const seenDeliveries = new Set<string>();
+const seenEvents = new Set<string>();
 
 export async function POST(request: Request) {
   const secret = process.env.XQUIK_WEBHOOK_SECRET ?? "";
@@ -539,14 +555,22 @@ WEBHOOK=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks" \
   -d '{
     "url": "https://app.example.com/hooks/xquik",
     "eventTypes": ["tweet.new", "tweet.reply"]
-  }')
-WEBHOOK_ID=$(echo "$WEBHOOK" | jq -r '.id')
+  }') || exit 1
+export WEBHOOK_ID=$(echo "$WEBHOOK" | jq -r '.id')
+echo "$WEBHOOK" | jq '{id, url, secret}'
+```
 
-# Deploy the one-time .secret to XQUIK_WEBHOOK_SECRET before testing.
+Deploy the one-time `secret` to `XQUIK_WEBHOOK_SECRET` on your server, then run the test before creating monitors.
+
+```bash
+WEBHOOK_ID="${WEBHOOK_ID:?Set WEBHOOK_ID from webhook registration before testing}"
 PROBE=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks/$WEBHOOK_ID/test" \
-  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY")
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY") || exit 1
 echo "$PROBE" | jq '{success, statusCode, error}'
-echo "$PROBE" | jq -e '.success == true' > /dev/null
+echo "$PROBE" | jq -e '.success == true' > /dev/null || {
+  echo "Webhook test failed. Fix your receiver before creating monitors." >&2
+  exit 1
+}
 
 curl -fsS -X POST "$XQUIK_BASE_URL/monitors/keywords" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
