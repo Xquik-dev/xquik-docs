@@ -101,6 +101,12 @@ Parse `balance` and `latest_purchase.credits` as decimal strings or big integers
 Refunds and disputes reconcile only affected-purchase credits.
 Unrelated paid credits remain usable unless unresolved settlement risk or unrecovered liability pauses the wallet.
 
+{"\n"}
+
+Generate and persist each UUID v4 `Idempotency-Key` before calling create or top-up, then pass it explicitly.
+Reuse the exact same saved key across `429`, `503`, or timeout retries.
+Keep the creation key permanently for recovery, and clear or rotate a pending top-up key only after that operation finishes.
+
 <CodeGroup>
 
 ```typescript TypeScript
@@ -114,6 +120,13 @@ interface GuestWalletCreateResult {
   readonly credits: string;
   readonly poll_after_seconds: number;
   readonly status_url: string;
+}
+
+interface GuestWalletTopupResult {
+  readonly purchase_id: string;
+  readonly checkout_url: string;
+  readonly credits: string;
+  readonly expires_at: string;
 }
 
 interface GuestWalletStatus {
@@ -136,15 +149,38 @@ interface GuestWalletStatus {
   } | null;
 }
 
+interface SecretVault {
+  get(slot: string): string | undefined;
+  set(slot: string, value: string): void;
+  delete(slot: string): void;
+}
+
 const API_BASE = "https://xquik.com";
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function fingerprint(secret: string): string {
   return createHash("sha256").update(secret).digest("hex").slice(0, 12);
 }
 
+function requireUuidV4(key: string): string {
+  const trimmed = key.trim();
+  if (!UUID_V4.test(trimmed)) {
+    throw new Error("Idempotency-Key must be a valid UUID v4.");
+  }
+  return trimmed;
+}
+
+function getOrPersistKey(vault: SecretVault, slot: string): string {
+  const existing = vault.get(slot);
+  if (existing) return requireUuidV4(existing);
+  const fresh = randomUUID();
+  vault.set(slot, fresh);
+  return fresh;
+}
+
 async function createOrRecoverWallet(
   confirmedAmountMinor: number,
-  savedCreationKey?: string,
+  creationKey: string,
 ): Promise<{
   readonly idempotencyKey: string;
   readonly replayed: boolean;
@@ -153,7 +189,7 @@ async function createOrRecoverWallet(
   if (confirmedAmountMinor < 1000 || confirmedAmountMinor > 25_000) {
     throw new Error("Confirmed amount_minor must stay between 1000 and 25000.");
   }
-  const idempotencyKey = savedCreationKey ?? randomUUID();
+  const idempotencyKey = requireUuidV4(creationKey);
 
   const res = await fetch(`${API_BASE}/api/v1/guest-wallets`, {
     method: "POST",
@@ -182,6 +218,50 @@ async function createOrRecoverWallet(
     })}\n`,
   );
   return { idempotencyKey, replayed, wallet };
+}
+
+async function createTopup(
+  apiKey: string,
+  confirmedAmountMinor: number,
+  topupKey: string,
+): Promise<{
+  readonly idempotencyKey: string;
+  readonly replayed: boolean;
+  readonly topup: GuestWalletTopupResult;
+}> {
+  if (confirmedAmountMinor < 1000 || confirmedAmountMinor > 25_000) {
+    throw new Error("Confirmed amount_minor must stay between 1000 and 25000.");
+  }
+  const idempotencyKey = requireUuidV4(topupKey);
+
+  const res = await fetch(`${API_BASE}/api/v1/guest-wallets/topups`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: JSON.stringify({ amount_minor: confirmedAmountMinor, currency: "usd" }),
+    signal: AbortSignal.timeout(15_000),
+  });
+
+  if (!res.ok) {
+    const err = (await res.json()) as { error?: string; message?: string };
+    throw new Error(`HTTP ${String(res.status)} ${err.error ?? "error"}: ${err.message ?? ""}`);
+  }
+
+  const topup = (await res.json()) as GuestWalletTopupResult;
+  const replayed = res.headers.get("idempotent-replayed") === "true";
+
+  process.stdout.write(
+    `${JSON.stringify({
+      purchaseId: topup.purchase_id,
+      replayed,
+      topupKeyFingerprint: fingerprint(idempotencyKey),
+      checkoutUrl: topup.checkout_url,
+    })}\n`,
+  );
+  return { idempotencyKey, replayed, topup };
 }
 
 async function waitForActivation(apiKey: string, maxPolls = 180): Promise<GuestWalletStatus> {
@@ -231,28 +311,57 @@ async function searchWithGuestKey(apiKey: string, query: string): Promise<void> 
   );
 }
 
-export { createOrRecoverWallet, searchWithGuestKey, waitForActivation };
+// Vault creation_key permanently before calling createOrRecoverWallet.
+// Clear pending_topup_key via vault.delete() only after that confirmed top-up settles.
+export {
+  createOrRecoverWallet,
+  createTopup,
+  getOrPersistKey,
+  searchWithGuestKey,
+  waitForActivation,
+};
 ```
 
 ```python Python
 import hashlib
 import json
+import re
 import time
 from uuid import uuid4
 import requests
 
 API_BASE = "https://xquik.com"
+UUID_V4_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
 
 
 def key_fingerprint(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:12]
 
 
-def create_or_recover_wallet(confirmed_amount_minor: int, saved_creation_key: str | None = None) -> dict:
+def require_uuid_v4(key: str) -> str:
+    trimmed = key.strip()
+    if not UUID_V4_RE.match(trimmed):
+        raise ValueError("Idempotency-Key must be a valid UUID v4.")
+    return trimmed
+
+
+def get_or_persist_key(vault: dict[str, str], slot: str) -> str:
+    existing = vault.get(slot)
+    if existing:
+        return require_uuid_v4(existing)
+    fresh = str(uuid4())
+    vault[slot] = fresh
+    return fresh
+
+
+def create_or_recover_wallet(confirmed_amount_minor: int, creation_key: str) -> dict:
     if not 1000 <= confirmed_amount_minor <= 25000:
         raise ValueError("Confirmed amount_minor must stay between 1000 and 25000.")
 
-    idem_key = saved_creation_key or str(uuid4())
+    idem_key = require_uuid_v4(creation_key)
     resp = requests.post(
         f"{API_BASE}/api/v1/guest-wallets",
         headers={"Content-Type": "application/json", "Idempotency-Key": idem_key},
@@ -295,35 +404,63 @@ def wait_for_activation(api_key: str, max_polls: int = 180) -> dict:
     raise TimeoutError("Timed out waiting for guest wallet checkout.")
 
 
-def create_topup(api_key: str, confirmed_amount_minor: int) -> dict:
-    topup_key = str(uuid4())
+def create_topup(api_key: str, confirmed_amount_minor: int, topup_key: str) -> dict:
+    if not 1000 <= confirmed_amount_minor <= 25000:
+        raise ValueError("Confirmed amount_minor must stay between 1000 and 25000.")
+
+    idem_key = require_uuid_v4(topup_key)
     resp = requests.post(
         f"{API_BASE}/api/v1/guest-wallets/topups",
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
-            "Idempotency-Key": topup_key,
+            "Idempotency-Key": idem_key,
         },
         json={"amount_minor": confirmed_amount_minor, "currency": "usd"},
         timeout=15,
     )
     resp.raise_for_status()
     topup = resp.json()
+    replayed = resp.headers.get("Idempotent-Replayed") == "true"
     return {
-        "topup_key_fingerprint": key_fingerprint(topup_key),
+        "topup_key_fingerprint": key_fingerprint(idem_key),
+        "replayed": replayed,
         "purchase_id": topup["purchase_id"],
         "checkout_url": topup["checkout_url"],
     }
+
+
+# Example: keep vault["creation_key"] permanently; pop vault["pending_topup_key"]
+# only after the confirmed top-up settles or a new confirmed amount is requested.
 ```
 
 ```bash cURL
-creation_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+umask 077
+vault_dir="${XQUIK_VAULT_DIR:-$HOME/.config/xquik-guest}"
+mkdir -p "$vault_dir"
+
+new_uuid() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid
+  else
+    uuidgen | tr '[:upper:]' '[:lower:]'
+  fi
+}
+
+# Generate and persist the creation UUID v4 before POST so failed calls can replay it.
+creation_key_file="$vault_dir/creation.key"
+if [ ! -s "$creation_key_file" ]; then
+  fresh_key=$(new_uuid)
+  printf '%s\n' "$fresh_key" > "$creation_key_file"
+fi
+creation_key=$(cat "$creation_key_file")
+
 created=$(curl -fsS -X POST "https://xquik.com/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $creation_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}')
 
-# Store both api_key and creation_key in your secret vault before sharing checkout_url.
+# Vault api_key alongside creation_key before sharing checkout_url.
 jq '{wallet_id, purchase_id, credits, checkout_url, status_url}' <<<"$created"
 
 curl -fsS "https://xquik.com/api/v1/guest-wallets/status" \
@@ -336,7 +473,15 @@ curl -fsS -G "https://xquik.com/api/v1/x/tweets/search" \
   -H "Authorization: Bearer xq_your_guest_key_here" \
   | jq '{rows: (.tweets | length), next_cursor}'
 
-topup_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+# Persist the top-up UUID v4 before POST so retries reuse the exact same key.
+# Delete pending-topup.key only after the confirmed top-up settles.
+topup_key_file="$vault_dir/pending-topup.key"
+if [ ! -s "$topup_key_file" ]; then
+  fresh_key=$(new_uuid)
+  printf '%s\n' "$fresh_key" > "$topup_key_file"
+fi
+topup_key=$(cat "$topup_key_file")
+
 curl -fsS -X POST "https://xquik.com/api/v1/guest-wallets/topups" \
   -H "Authorization: Bearer xq_your_guest_key_here" \
   -H "Content-Type: application/json" \

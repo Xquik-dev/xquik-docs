@@ -64,8 +64,8 @@ Use this table to pick the right payment rail for each call type.
 {"\n"}
 
 Xquik's MPP server uses pull mode on Tempo USDC (`0x20c000000000000000000000b9537d11c60e8b50`) with the `charge` intent and realm `xquik.com`.
-In pull mode, Xquik validates the `Authorization: Payment` credential before broadcasting settlement.
-That avoids pre-broadcast push transfers that cannot be unwound when a request fails validation.
+In pull mode, Xquik validates `Authorization: Payment` first and broadcasts settlement only after a read returns a billed result.
+That avoids pre-broadcast push transfers that cannot be unwound when a target is missing or a request fails validation.
 Official X API pay-per-usage bills USD 5.00 per 1,000 post reads and offers neither HTTP `402` payments nor guest wallets.
 
 </section>
@@ -210,7 +210,7 @@ async function main(): Promise<void> {
       receipt,
     });
 
-    if (res.status === 404 && settled) return null;
+    if (res.status === 404) return null;
     if (!res.ok) {
       throw new Error(`HTTP ${String(res.status)} on ${concretePath} (settled=${String(settled)})`);
     }
@@ -264,6 +264,9 @@ def inspect_or_pay(path: str) -> dict:
     url = f"{BASE_URL}{path}"
     probe = requests.get(url, timeout=15)
 
+    if probe.status_code == 404:
+        return {"status": 404, "missing": True, "settled": False, "receipt": None, "body": None}
+
     if probe.status_code != 402:
         probe.raise_for_status()
         return {"status": probe.status_code, "settled": False, "body": probe.json()}
@@ -302,8 +305,14 @@ def inspect_or_pay(path: str) -> dict:
     receipt_raw = paid.headers.get("Payment-Receipt")
     receipt = decode_b64url_json(receipt_raw) if receipt_raw else None
 
-    if paid.status_code == 404 and receipt is not None:
-        return {"status": 404, "settled": True, "receipt": receipt, "body": None}
+    if paid.status_code == 404:
+        return {
+            "status": 404,
+            "missing": True,
+            "settled": receipt is not None,
+            "receipt": receipt,
+            "body": None,
+        }
 
     paid.raise_for_status()
     return {"status": paid.status_code, "settled": receipt is not None, "receipt": receipt, "body": paid.json()}
@@ -325,19 +334,20 @@ Never open a guest wallet checkout automatically after a `402` response.
 
 <section>
 
-## Handle settled non-2xx responses and hybrid search routing
+## Handle non-2xx MPP responses and hybrid search routing
 
-Always check `Payment-Receipt` before retrying any paid HTTP call.
-Once Tempo settles a charge, Xquik includes `Payment-Receipt` even on `404` or transient error responses.
+In pull mode, Xquik settles Tempo USDC only after a read returns a billed result.
+Unbilled `404`, `424`, and `502` responses carry no `Payment-Receipt` and take no payment.
+Always inspect `Payment-Receipt` before logging spend or retrying any paid call.
 
 | HTTP status | `Payment-Receipt` present | Meaning                                         | Safe automation action                                          |
 | ----------- | ------------------------- | ----------------------------------------------- | --------------------------------------------------------------- |
 | `200`       | Yes                       | Paid lookup succeeded                           | Record receipt and process JSON response body.                  |
-| `400`       | Usually no                | Invalid tweet ID, handle, or query parameter    | Fix input parameters before retrying.                           |
+| `400`       | No                        | Invalid tweet ID, handle, or query parameter    | Fix input parameters before retrying.                           |
 | `401`       | No                        | Bad `x-api-key` or Bearer header sent with call | Strip invalid auth headers on anonymous MPP requests.           |
 | `402`       | No                        | Challenge issued or credential refused          | Verify hot-wallet USDC balance, currency, and challenge expiry. |
-| `404`       | Yes if settled            | Target tweet, profile, Space, or article absent | Log settlement, mark target missing, and never retry.           |
-| `424`/`502` | Yes if settled            | Temporary X retrieval error                     | Log settlement and wait with exponential backoff before retry.  |
+| `404`       | No                        | Target tweet, profile, Space, or article absent | Return missing, log USD 0 spent, and never retry.               |
+| `424`/`502` | No                        | Temporary X retrieval error (unbilled)          | Log USD 0 spent and retry with exponential backoff.             |
 | `429`       | No                        | Read rate limit exceeded                        | Sleep for `Retry-After` seconds before sending again.           |
 
 {"\n"}
@@ -362,10 +372,11 @@ Each of the 21 supported routes advertises its exact `charge` offer in `x-paymen
 No. Direct MPP covers only the 21 fixed-price GET routes that carry `x-payment-info`.
 Use a prepaid accountless [guest wallet](/guides/guest-wallets) or an Xquik account API key for `GET /api/v1/x/tweets/search` and paginated timelines.
 
-### What happens if a settled MPP request returns HTTP 404?
+### Am I charged if an MPP request returns HTTP 404?
 
-Xquik attaches `Payment-Receipt` to every response after accepted settlement, including `404` responses for missing tweets or profiles.
-Record the receipt and mark the ID missing instead of retrying the same request.
+No. In pull mode, Xquik settles Tempo USDC only after a read delivers a billed result.
+A `404` response for a missing tweet or profile carries no `Payment-Receipt` and costs USD 0.
+Treat `404` as a normal missing result and skip retries.
 
 ### How can I bound maximum USDC spend in an autonomous agent?
 
