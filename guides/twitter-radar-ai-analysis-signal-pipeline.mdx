@@ -38,8 +38,8 @@ Xquik charges 1 credit (USD 0.00015 PAYG, USD 0.000119 Business) per unique, del
 Active 1-second keyword monitors cost 30 credits per active monitor-hour (USD 0.108 per day PAYG) with signed webhooks included.
 `GET /api/v1/radar`, `GET /api/v1/account`, empty searches, failed reads, `baseline` drift diffs, up to 4 images per post, and unanalyzed posts all cost 0 credits.
 No free tier exists on xquik.com or any marketplace, including Apify and RapidAPI.
-Public reads and monitors need only an API key.
-Connected X accounts serve only posting, write actions, and account-scoped routes.
+Public reads and monitors run on Xquik's own infrastructure and need only an API key.
+Connected X accounts serve only posting and write actions.
 
 <Info>
 
@@ -62,7 +62,7 @@ Stage 0 (0 credits)      GET /api/v1/radar (reddit, github, hacker_news, google_
 Stage 1 (1 cr / tweet)   GET /api/v1/x/tweets/search (limit, minLikes, -is:retweet)
                              |
                              v  Check creditInfo.balance BigInt string before AI passes
-Stage 2A (2 cr / post)   POST /api/v1/x/analysis/classify OR /viral-score (cheap triage filter)
+Stage 2A (2 cr/post ea.) POST /api/v1/x/analysis/classify and/or /viral-score (triage filter)
                              |
                              v  Keep only top-scoring tweetIds (typically 15% to 25% of Pass 2A)
 Stage 2B (2 cr / post)   POST /api/v1/x/analysis/sentiment + /brand (with 0-credit baseline diff)
@@ -96,17 +96,21 @@ Note that `GET /api/v1/radar`, `POST /api/v1/monitors/keywords`, and `POST /api/
 ## Two-pass cost budgeting math
 
 Running all 4 AI analysis endpoints blindly on 200 raw search tweets spends 1,600 AI credits per topic cycle (`200 * 4 * 2`).
-A two-pass funnel filters 200 search hits with `classify` or `viral-score` first, then sends only the top 30 surviving `tweetIds` to `sentiment` and `brand`.
+A two-pass funnel triages hits with `classify` or `viral-score` first, or both at 4 credits per post.
+Only surviving `tweetIds` move to `sentiment` and `brand`.
 
-| Strategy for 200 search hits                     | Search credits | Pass 2A credits | Pass 2B credits | Total credits | PAYG cost  |
-| ------------------------------------------------ | -------------- | --------------- | --------------- | ------------- | ---------- |
-| Blind 4-endpoint run on all 200 posts            | 200            | 1,600           | 0               | 1,800         | USD 0.2700 |
-| Two-pass funnel (200 triage, 30 deep)            | 200            | 400             | 120             | 720           | USD 0.1080 |
-| Two-pass with `minLikes=10` (60 triage, 15 deep) | 60             | 120             | 60              | 240           | USD 0.0360 |
+| Strategy for 200 search hits                                      | Search credits | Pass 2A credits | Pass 2B credits | Total credits | PAYG cost  |
+| ----------------------------------------------------------------- | -------------- | --------------- | --------------- | ------------- | ---------- |
+| Blind 4-endpoint run on all 200 posts                             | 200            | 1,600           | 0               | 1,800         | USD 0.2700 |
+| Two-pass funnel, 1 Pass 2A endpoint (200 triage, 30 deep)         | 200            | 400             | 120             | 720           | USD 0.1080 |
+| Two-pass with `minLikes=10`, 1 Pass 2A endpoint (60 triage, 15)   | 60             | 120             | 60              | 240           | USD 0.0360 |
+| Two-pass with `minLikes=10`, both Pass 2A endpoints (60, 15 deep) | 60             | 240             | 60              | 360           | USD 0.0540 |
 
 {"\n"}
 
-Filtering on `minLikes` during `GET /api/v1/x/tweets/search` and gating deep analysis behind Pass 2A cuts total pipeline cost by 86.7% without dropping high-signal posts.
+Combining `minLikes` with 1 Pass 2A endpoint cuts pipeline cost by 86.7% to 240 credits.
+Running both `classify` and `viral-score` in Pass 2A spends 4 credits per triaged post and cuts total cost by 80.0% to 360 credits.
+Note that `minLikes` excludes brand-new posts that have not gained likes yet, so omit or lower it when early recall matters most.
 Always pass surviving `tweetIds` into Pass 2B rather than repeating a `query` search so you pay 0 extra search credits during deep scoring.
 Each AI route inspects up to 4 images per post and computes `baseline` drift diffs at 0 additional credits.
 
@@ -440,12 +444,14 @@ Pass the previous run's `results` array into `baseline` on `sentiment` or `brand
 ## Promote breakouts to 1-second monitors and signed webhooks
 
 When Pass 2B confirms an active breakout, register a 1-second keyword monitor and a signed HTTPS webhook.
-Store the returned webhook `secret` once, verify `X-Xquik-Signature` over `<timestamp>.<nonce>.<rawBody>` before parsing JSON, and claim the nonce only after signature verification passes.
+Save the one-time webhook `secret` to a mode `0600` file or secret store before running any test delivery.
+Reject blank secrets, verify `X-Xquik-Signature` over `<timestamp>.<nonce>.<rawBody>` before parsing JSON, and claim each nonce only after verification passes.
 
 <CodeGroup>
 
 ```ts TypeScript
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { writeFileSync } from "node:fs";
 
 const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = process.env.XQUIK_API_KEY ?? "";
@@ -457,7 +463,6 @@ const monitorRes = await fetch(`${apiBase}/monitors/keywords`, {
   headers: {
     "x-api-key": apiKey,
     "Content-Type": "application/json",
-    "Idempotency-Key": crypto.randomUUID(),
   },
   body: JSON.stringify({
     name: "Radar breakout watch",
@@ -473,7 +478,6 @@ const webhookRes = await fetch(`${apiBase}/webhooks`, {
   headers: {
     "x-api-key": apiKey,
     "Content-Type": "application/json",
-    "Idempotency-Key": crypto.randomUUID(),
   },
   body: JSON.stringify({
     url: "https://signals.example.com/webhooks/xquik",
@@ -482,6 +486,10 @@ const webhookRes = await fetch(`${apiBase}/webhooks`, {
 });
 const webhook = (await webhookRes.json()) as { id: string; secret: string };
 if (!webhookRes.ok) throw new Error(JSON.stringify(webhook));
+if (!webhook.secret) throw new Error("Webhook response omitted secret");
+
+const secretPath = process.env.XQUIK_WEBHOOK_SECRET_FILE ?? ".xquik-webhook-secret";
+writeFileSync(secretPath, `${webhook.secret}\n`, { mode: 0o600 });
 
 function verifySignedWebhook(
   rawBody: Buffer,
@@ -490,6 +498,9 @@ function verifySignedWebhook(
   signature: string,
   secret: string,
 ): boolean {
+  if (!secret || !nonce || !signature) {
+    return false;
+  }
   const ts = Number(timestamp);
   if (!Number.isSafeInteger(ts) || Math.abs(Date.now() - ts) > FIVE_MINUTES_MS) {
     return false;
@@ -528,6 +539,7 @@ process.stdout.write(
   `${JSON.stringify({
     monitorId: monitor.id,
     webhookId: webhook.id,
+    secretFile: secretPath,
     verified: verifySignedWebhook(sampleBody, sampleTs, sampleNonce, sampleSig, webhook.secret),
     replayBlocked: !verifySignedWebhook(
       sampleBody,
@@ -559,7 +571,6 @@ monitor_res = requests.post(
     headers={
         "x-api-key": API_KEY,
         "Content-Type": "application/json",
-        "Idempotency-Key": str(uuid.uuid4()),
     },
     json={
         "name": "Radar breakout watch",
@@ -576,7 +587,6 @@ webhook_res = requests.post(
     headers={
         "x-api-key": API_KEY,
         "Content-Type": "application/json",
-        "Idempotency-Key": str(uuid.uuid4()),
     },
     json={
         "url": "https://signals.example.com/webhooks/xquik",
@@ -586,9 +596,18 @@ webhook_res = requests.post(
 )
 webhook_res.raise_for_status()
 webhook = webhook_res.json()
+if not webhook.get("secret"):
+    raise RuntimeError("Webhook response omitted secret")
+
+secret_path = os.environ.get("XQUIK_WEBHOOK_SECRET_FILE", ".xquik-webhook-secret")
+secret_fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(secret_fd, "w", encoding="utf-8") as handle:
+    handle.write(f"{webhook['secret']}\n")
 
 
 def verify_signed_webhook(raw_body: bytes, timestamp: str, nonce: str, signature: str, secret: str) -> bool:
+    if not secret or not nonce or not signature:
+        return False
     try:
         ts_ms = int(timestamp)
     except ValueError:
@@ -628,6 +647,7 @@ print(
         {
             "monitor_id": monitor["id"],
             "webhook_id": webhook["id"],
+            "secret_file": secret_path,
             "verified": verify_signed_webhook(
                 sample_body, sample_ts, sample_nonce, sample_sig, webhook["secret"]
             ),
@@ -643,7 +663,8 @@ print(
 
 {"\n"}
 
-Generate each write `Idempotency-Key` dynamically, save it before sending, and reuse that exact UUID v4 if the create request times out.
+Neither `POST /api/v1/monitors/keywords` nor `POST /api/v1/webhooks` accepts an `Idempotency-Key` header.
+After a timeout, call `GET /api/v1/monitors/keywords` or `GET /api/v1/webhooks` to check existing resources before retrying so you avoid duplicates.
 Deduplicate delivered webhook payloads on both `deliveryId` and `streamEventId` in your database so replays never trigger duplicate AI passes.
 Delete or pause temporary breakout monitors once topic velocity cools.
 Active monitors bill 30 credits per monitor-hour only while enabled.
