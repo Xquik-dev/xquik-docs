@@ -35,10 +35,10 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 Xquik is the cheapest X (Twitter) media API.
 A Twitter media viewer lists the photos, videos, and GIFs of a public account.
 Enter a username in the [X (Twitter) Media Viewer](https://xquik.com/en/twitter-media-viewer) to browse and download them.
-Public reads need only an API key.
-Write actions and account-scoped routes need a connected X account.
+Public reads run on Xquik's own infrastructure using an API key or prepaid guest key.
+Connected X accounts serve only posting and write actions.
 Automate the same feed with `GET /api/v1/x/users/{id}/media`, `POST /api/v1/x/media/download`, or Remote MCP at `https://xquik.com/mcp`.
-Reads cost 1 credit per media post (USD 0.15 per 1,000 PAYG, down to USD 0.119 on Business).
+Reads cost 1 credit per media post, or USD 0.15 per 1,000 PAYG and down to USD 0.119 on Business.
 No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
 Create API keys on the [API Keys page](https://dashboard.xquik.com/en/api-keys).
 
@@ -107,7 +107,7 @@ It adds the engagement counts and author details.
 | `url`                           | `string`   | Canonical `https://x.com/{username}/status/{id}` permalink.                        |
 | `text`                          | `string`   | Full tweet caption, including long Note Tweets.                                    |
 | `createdAt`                     | `string`   | X's native publication timestamp string, such as `Wed Oct 10 20:19:24 +0000 2018`. |
-| `media[].type`                  | `string`   | Attachment type (`photo`, `video`, or `animated_gif`).                             |
+| `media[].type`                  | `string`   | Attachment type, `photo`, `video`, or `animated_gif`.                              |
 | `media[].mediaUrl`              | `string`   | Direct image or preview URL returned for the attachment.                           |
 | `media[].videoVariants`         | `object[]` | Video renditions with bitrate, content type, and MP4 URL.                          |
 | `likeCount` / `viewCount`       | `number`   | Visible likes and views captured when Xquik read the post.                         |
@@ -121,21 +121,58 @@ It adds the engagement counts and author details.
 
 Call [Get User Media](/api-reference/x/user-media) to page media posts from any public account.
 Pass a username, `@handle`, user ID, or profile URL as `{id}`.
-Filter with `mediaType` (`images`, `videos`, `gifs`) or `imageShows` (`charts`, `screenshots`, `product_photos`, `memes`, `people`).
+Filter with `mediaType` set to `images`, `videos`, or `gifs`, or filter with `imageShows` set to `charts`, `screenshots`, `product_photos`, `memes`, or `people`.
+Check `GET /api/v1/credits` with arbitrary-precision integers before paging, and convert X native `createdAt` strings into UTC ISO 8601 values.
 
 <CodeGroup>
 
 ```bash cURL
-curl -G "https://xquik.com/api/v1/x/users/NASA/media" \
+curl -fsS -G "https://xquik.com/api/v1/x/users/NASA/media" \
   -H "x-api-key: $XQUIK_API_KEY" \
   --data-urlencode "mediaType=videos" \
-  --data-urlencode "pageSize=20" | jq
+  --data-urlencode "pageSize=20" | jq '{count: (.tweets | length), has_next_page, next_cursor}'
 ```
 
-```javascript Node.js
-const apiKey = process.env.XQUIK_API_KEY;
+```typescript TypeScript
+interface MediaItem {
+  type: string;
+  mediaUrl: string;
+  videoVariants?: Array<{ bitrate?: number; contentType?: string; url?: string }>;
+}
+
+interface MediaTweet {
+  id: string;
+  url?: string;
+  createdAt?: string;
+  media?: MediaItem[];
+}
+
+interface UserMediaPage {
+  tweets?: MediaTweet[];
+  has_next_page?: boolean;
+  next_cursor?: string;
+}
+
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before calling GET /api/v1/x/users/{id}/media.");
+}
+
+const creditRes = await fetch("https://xquik.com/api/v1/credits", {
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(15_000),
+});
+if (!creditRes.ok) {
+  throw new Error(`Credit check failed with HTTP ${String(creditRes.status)}`);
+}
+const { balance } = (await creditRes.json()) as { balance: string };
+if (BigInt(balance) < 20n) {
+  throw new Error(`Need at least 20 credits, have ${balance}`);
+}
+
 let cursor = "";
-const mediaRows = [];
+const seenCursors = new Set<string>();
+const mediaRows: Array<Record<string, unknown>> = [];
 
 for (let pageIndex = 0; pageIndex < 3; pageIndex += 1) {
   const params = new URLSearchParams({ mediaType: "media", pageSize: "20" });
@@ -143,14 +180,16 @@ for (let pageIndex = 0; pageIndex < 3; pageIndex += 1) {
 
   const response = await fetch(`https://xquik.com/api/v1/x/users/NASA/media?${params}`, {
     headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(30_000),
   });
-  const page = await response.json();
+  const page = (await response.json()) as UserMediaPage;
   if (!response.ok) throw new Error(JSON.stringify(page));
 
   for (const tweet of page.tweets ?? []) {
     mediaRows.push({
       tweetId: tweet.id,
       url: tweet.url ?? null,
+      createdAtIso: tweet.createdAt ? new Date(tweet.createdAt).toISOString() : null,
       media: (tweet.media ?? []).map((item) => ({
         type: item.type,
         mediaUrl: item.mediaUrl,
@@ -159,19 +198,31 @@ for (let pageIndex = 0; pageIndex < 3; pageIndex += 1) {
     });
   }
 
-  if (!page.has_next_page || !page.next_cursor) break;
-  cursor = page.next_cursor;
+  const next = page.next_cursor ?? "";
+  if (!page.has_next_page || next === "" || seenCursors.has(next)) break;
+  seenCursors.add(next);
+  cursor = next;
 }
 
-console.log({ fetchedPosts: mediaRows.length });
+process.stdout.write(`${JSON.stringify({ fetchedPosts: mediaRows.length })}\n`);
 ```
 
 ```python Python
+from datetime import datetime, timezone
+import json
 import os
 import requests
 
 api_key = os.environ["XQUIK_API_KEY"]
+headers = {"x-api-key": api_key}
+
+credit_res = requests.get("https://xquik.com/api/v1/credits", headers=headers, timeout=15)
+credit_res.raise_for_status()
+if int(credit_res.json()["balance"]) < 20:
+    raise RuntimeError("Need at least 20 credits before paging user media.")
+
 cursor = ""
+seen_cursors: set[str] = set()
 media_rows = []
 
 for _ in range(3):
@@ -180,7 +231,7 @@ for _ in range(3):
         params["cursor"] = cursor
     response = requests.get(
         "https://xquik.com/api/v1/x/users/NASA/media",
-        headers={"x-api-key": api_key},
+        headers=headers,
         params=params,
         timeout=30,
     )
@@ -188,19 +239,30 @@ for _ in range(3):
     page = response.json()
 
     for tweet in page.get("tweets", []):
+        raw_ts = tweet.get("createdAt")
+        iso_ts = (
+            datetime.strptime(raw_ts, "%a %b %d %H:%M:%S %z %Y")
+            .astimezone(timezone.utc)
+            .isoformat()
+            if raw_ts
+            else None
+        )
         media_rows.append(
             {
                 "tweet_id": tweet["id"],
                 "url": tweet.get("url"),
+                "created_at_iso": iso_ts,
                 "media": tweet.get("media", []),
             }
         )
 
-    if not page.get("has_next_page") or not page.get("next_cursor"):
+    next_cursor = page.get("next_cursor") or ""
+    if not page.get("has_next_page") or not next_cursor or next_cursor in seen_cursors:
         break
-    cursor = page["next_cursor"]
+    seen_cursors.add(next_cursor)
+    cursor = next_cursor
 
-print({"fetched_posts": len(media_rows)})
+print(json.dumps({"fetched_posts": len(media_rows)}))
 ```
 
 </CodeGroup>
@@ -210,52 +272,94 @@ print({"fetched_posts": len(media_rows)})
 Call [Download Media](/api-reference/x/download-media) to save photos, GIFs, and videos into a hosted gallery.
 Pass `tweetInput` for 1 tweet or `tweetIds` for bulk saves.
 Use [Create Extraction](/api-reference/extractions/create) with `toolType` set to `user_media` for spreadsheet exports.
+Persist a mode-0600 UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions`, then long-poll `waitUrl`.
+Exit non-zero on `failed` or `canceled`, and delete the key file only after the final step completes.
 
 <CodeGroup>
 
-```bash cURL
-curl -X POST "https://xquik.com/api/v1/x/media/download" \
+```bash cURL gallery download
+curl -fsS -X POST "https://xquik.com/api/v1/x/media/download" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "tweetIds": ["2102882545427714266", "2098439298617856319"]
-  }' | jq
-
-curl -X POST "https://xquik.com/api/v1/extractions" \
-  -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Idempotency-Key: $(uuidgen)" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "toolType": "user_media",
-    "targetUsername": "NASA",
-    "resultsLimit": 200
-  }' | jq
+  }' | jq '{galleryUrl, totalTweets, totalMedia}'
 ```
 
-```javascript Node.js
-const apiKey = process.env.XQUIK_API_KEY;
-const response = await fetch("https://xquik.com/api/v1/x/media/download", {
+```typescript TypeScript bulk extraction job
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before running user_media extraction.");
+}
+
+const keyFile = "user-media-export.idem.key";
+const idempotencyKey = existsSync(keyFile)
+  ? readFileSync(keyFile, "utf8").trim()
+  : (() => {
+      const fresh = randomUUID();
+      writeFileSync(keyFile, `${fresh}\n`, { encoding: "utf8", mode: 0o600 });
+      return fresh;
+    })();
+
+const createRes = await fetch("https://xquik.com/api/v1/extractions", {
   method: "POST",
   headers: {
     "x-api-key": apiKey,
+    "Idempotency-Key": idempotencyKey,
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
-    tweetIds: ["2102882545427714266", "2098439298617856319"],
+    toolType: "user_media",
+    targetUsername: "NASA",
+    resultsLimit: 200,
   }),
+  signal: AbortSignal.timeout(30_000),
 });
-const gallery = await response.json();
-if (!response.ok) throw new Error(JSON.stringify(gallery));
+if (createRes.status >= 500 || createRes.status === 429) {
+  throw new Error(`Retryable error HTTP ${String(createRes.status)}; key kept at ${keyFile}`);
+}
+if (!createRes.ok) {
+  unlinkSync(keyFile);
+  throw new Error(`Extraction refused HTTP ${String(createRes.status)}`);
+}
 
-console.log({
-  galleryUrl: gallery.galleryUrl,
-  totalTweets: gallery.totalTweets,
-  totalMedia: gallery.totalMedia,
-  unprocessedTweetIds: gallery.unprocessedTweetIds ?? [],
-});
+const started = (await createRes.json()) as { id: string; waitUrl?: string };
+let waitPath =
+  started.waitUrl ?? `/api/v1/extractions/${started.id}?wait=10&limit=1&outputMode=compact`;
+
+while (true) {
+  const pollRes = await fetch(`https://xquik.com${waitPath}`, {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!pollRes.ok) {
+    throw new Error(`Poll failed HTTP ${String(pollRes.status)}`);
+  }
+  const state = (await pollRes.json()) as {
+    job: { id: string; status: string; errorMessage?: string | null };
+    waitUrl?: string;
+    pollAfterMs?: number;
+  };
+  if (state.job.status === "completed") {
+    unlinkSync(keyFile);
+    process.stdout.write(`${JSON.stringify({ jobId: state.job.id, status: "completed" })}\n`);
+    break;
+  }
+  if (state.job.status === "failed" || state.job.status === "canceled") {
+    unlinkSync(keyFile);
+    process.stderr.write(`Extraction ${state.job.id} ended ${state.job.status}\n`);
+    process.exit(1);
+  }
+  if (state.waitUrl) waitPath = state.waitUrl;
+  await new Promise((resolve) => setTimeout(resolve, Math.max(state.pollAfterMs ?? 500, 10)));
+}
 ```
 
-```python Python
+```python Python gallery download
+import json
 import os
 import requests
 
@@ -268,7 +372,15 @@ response = requests.post(
 )
 response.raise_for_status()
 gallery = response.json()
-print(gallery["galleryUrl"], gallery["totalTweets"], gallery["totalMedia"])
+print(
+    json.dumps(
+        {
+            "gallery_url": gallery["galleryUrl"],
+            "total_tweets": gallery["totalTweets"],
+            "total_media": gallery["totalMedia"],
+        }
+    )
+)
 ```
 
 </CodeGroup>
@@ -277,21 +389,31 @@ print(gallery["galleryUrl"], gallery["totalTweets"], gallery["totalMedia"])
 
 <section>
 
-## Media viewer pricing and limits
+## Media viewer pricing, scopes, and error codes
 
 Xquik charges only for delivered, unique, filter-matching media posts.
-PAYG top-ups start at USD 10 for 66,666 credits (USD 0.00015 per credit, USD 0.15 per 1,000 posts).
+PAYG top-ups start at USD 10 for 66,666 credits, or USD 0.00015 per credit and USD 0.15 per 1,000 posts.
 Starter lowers that to USD 0.143 per 1,000, Pro to USD 0.129, and Business to USD 0.119 per 1,000 posts.
 Check balances and plans on [Xquik billing](https://dashboard.xquik.com/en/billing).
 
-| Operation                          | Credit cost                   | Free cases                                                          |
-| ---------------------------------- | ----------------------------- | ------------------------------------------------------------------- |
-| `GET /x/users/{id}/media`          | 1 credit per returned post    | Protected (`403`) or missing (`404`) accounts cost 0 credits.       |
-| `imageShows` photo content filter  | 2 credits per kept post       | Dropped posts, videos, and sensitive-flagged photos cost 0 credits. |
-| `POST /x/media/download`           | 1 credit per fresh media post | Single `cacheHit: true`, `noMediaTweetIds`, and failed IDs cost 0.  |
-| `POST /extractions` (`user_media`) | 1 credit per extracted post   | `dry_run=true` estimates and all file exports cost 0 credits.       |
+| Operation                         | Credit cost                   | Free cases                                                        |
+| --------------------------------- | ----------------------------- | ----------------------------------------------------------------- |
+| `GET /x/users/{id}/media`         | 1 credit per returned post    | Protected `403` or missing `404` accounts cost 0 credits.         |
+| `imageShows` photo content filter | 2 credits per kept post       | Dropped posts, videos, and sensitive-flagged photos cost 0.       |
+| `POST /x/media/download`          | 1 credit per fresh media post | Single `cacheHit` true, `noMediaTweetIds`, and failed IDs cost 0. |
+| `POST /extractions` `user_media`  | 1 credit per extracted post   | `dry_run=true` estimates and all file exports cost 0 credits.     |
 
-`GET /x/users/{id}/media` also supports prepaid [guest wallets](/guides/guest-wallets) covering 93 eligible paid-read routes via `POST /api/v1/guest-wallets` with a UUID v4 `Idempotency-Key`.
+| HTTP status | Error code               | Credits | Recovery action                                                       |
+| ----------- | ------------------------ | ------- | --------------------------------------------------------------------- |
+| `401`       | `unauthenticated`        | 0       | Supply a valid `x-api-key`, OAuth token, or guest `paid_reads` token. |
+| `402`       | `insufficient_credits`   | 0       | Top up credits or reduce `pageSize` and `resultsLimit`.               |
+| `403`       | `x_account_protected`    | 0       | Switch to a public handle. Protected media is not accessible.         |
+| `403`       | `insufficient_scope`     | 0       | Grant `read` for media feeds or `exports` for extraction jobs.        |
+| `403`       | `api_key_budget_reached` | 0       | Raise or clear the key's monthly credit budget in the dashboard.      |
+| `404`       | `user_not_found`         | 0       | Confirm the handle or numeric user ID exists on X.                    |
+| `429`       | `rate_limit_exceeded`    | 0       | Wait `Retry-After` seconds before sending the next page or poll.      |
+
+`GET /x/users/{id}/media` also supports prepaid [guest wallets](/guides/guest-wallets) covering 93 eligible paid-read routes via `POST /api/v1/guest-wallets` with a persisted UUID v4 `Idempotency-Key`.
 Direct MPP HTTP `402` covers 21 fixed-price GET routes, not including search, timelines, or `/users/{id}/media`.
 
 </section>
@@ -302,9 +424,8 @@ Direct MPP HTTP `402` covers 21 fixed-price GET routes, not including search, ti
 
 ### Can I view Twitter media without an X account?
 
-Yes. You only sign in to Xquik.
-Public profiles need no connected X account.
-API callers can also use [guest wallets](/guides/guest-wallets) on `GET /x/users/{id}/media`.
+Yes. Sign in to Xquik to browse public galleries in the web viewer.
+API callers can use an Xquik API key or prepaid [guest wallets](/guides/guest-wallets) on `GET /x/users/{id}/media`.
 
 ### Does it work on private accounts?
 
