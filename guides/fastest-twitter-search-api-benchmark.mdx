@@ -121,9 +121,14 @@ Measure useful tweets per second and exact credit spend with cURL, TypeScript, o
 <CodeGroup>
 
 ```bash cURL
-curl -fsS -D - -w "\ntime_total=%{time_total}s\n" \
-  -G "https://xquik.com/api/v1/x/tweets/search" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+set -euo pipefail
+
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+
+curl --fail-with-body -sS -D - -w "\ntime_total=%{time_total}s\n" \
+  -G "${BASE_URL}/api/v1/x/tweets/search" \
+  -H "x-api-key: ${API_KEY}" \
   --data-urlencode "q=((SpaceX Starship) OR (Starship launch) OR #Starship) lang:en -filter:replies -filter:nativeretweets min_faves:10" \
   --data-urlencode "limit=100" | tail -n 10
 ```
@@ -137,31 +142,49 @@ interface BenchmarkPage {
 }
 
 async function runSearchBenchmark(apiKey: string, targetCount: number): Promise<void> {
+  const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
+  const creditsRes = await fetch(`${baseUrl}/api/v1/credits`, {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(15_000),
+  });
+  const credits = (await creditsRes.json()) as { balance?: string };
+  if (!creditsRes.ok || BigInt(credits.balance ?? "0") < BigInt(targetCount)) {
+    throw new Error(
+      `Balance ${credits.balance ?? "0"} is below benchmark target ${String(targetCount)}`,
+    );
+  }
+
   const query =
     "((SpaceX Starship) OR (Starship launch) OR #Starship) lang:en -filter:replies -filter:nativeretweets min_faves:10";
   const seenIds = new Set<string>();
   const seenCursors = new Set<string>();
   const startedAt = performance.now();
   let cursor = "";
-  let creditsCharged = 0;
+  let creditsCharged = 0n;
+  let transientRetries = 0;
 
   while (seenIds.size < targetCount) {
     const params = new URLSearchParams({ q: query, limit: "100" });
     if (cursor) params.set("cursor", cursor);
 
-    const response = await fetch(`https://xquik.com/api/v1/x/tweets/search?${params.toString()}`, {
+    const response = await fetch(`${baseUrl}/api/v1/x/tweets/search?${params.toString()}`, {
       headers: { "x-api-key": apiKey },
+      signal: AbortSignal.timeout(30_000),
     });
-    if (response.status === 409 || response.status === 429 || response.status === 503) {
-      const waitSeconds = Number(response.headers.get("retry-after") ?? "2");
-      await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+    if (
+      (response.status === 409 || response.status === 429 || response.status === 503) &&
+      transientRetries < 5
+    ) {
+      transientRetries += 1;
+      const waitSeconds = Math.max(1, Number(response.headers.get("retry-after") ?? "2") || 2);
+      await new Promise((resolve) => setTimeout(resolve, Math.min(waitSeconds, 5) * 1000));
       continue;
     }
     if (!response.ok) {
       throw new Error(`Benchmark failed with HTTP ${String(response.status)}`);
     }
 
-    creditsCharged += Number(response.headers.get("x-xquik-credits-charged") ?? "0");
+    creditsCharged += BigInt(response.headers.get("x-xquik-credits-charged") ?? "0");
     const page = (await response.json()) as BenchmarkPage;
     for (const tweet of page.tweets) {
       seenIds.add(tweet.id);
@@ -179,7 +202,7 @@ async function runSearchBenchmark(apiKey: string, targetCount: number): Promise<
       uniqueTweets: seenIds.size,
       seconds: Number(seconds.toFixed(2)),
       tweetsPerSecond: Number((seenIds.size / Math.max(seconds, 0.001)).toFixed(2)),
-      creditsCharged,
+      creditsCharged: creditsCharged.toString(),
     })}\n`,
   );
 }
@@ -193,6 +216,7 @@ import os
 import time
 import requests
 
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
 query = (
     "((SpaceX Starship) OR (Starship launch) OR #Starship) "
     "lang:en -filter:replies -filter:nativeretweets min_faves:10"
@@ -202,6 +226,7 @@ seen_ids: set[str] = set()
 seen_cursors: set[str] = set()
 cursor = ""
 credits_charged = 0
+transient_retries = 0
 started = time.perf_counter()
 
 while len(seen_ids) < 1000:
@@ -209,13 +234,14 @@ while len(seen_ids) < 1000:
     if cursor:
         params["cursor"] = cursor
     res = requests.get(
-        "https://xquik.com/api/v1/x/tweets/search",
+        f"{base_url}/api/v1/x/tweets/search",
         headers=headers,
         params=params,
         timeout=30,
     )
-    if res.status_code in (409, 429, 503):
-        time.sleep(int(res.headers.get("Retry-After", "2")))
+    if res.status_code in (409, 429, 503) and transient_retries < 5:
+        transient_retries += 1
+        time.sleep(min(int(res.headers.get("Retry-After", "2")), 5))
         continue
     res.raise_for_status()
     credits_charged += int(res.headers.get("X-Xquik-Credits-Charged", "0"))
@@ -261,6 +287,94 @@ Use these rules so every local benchmark produces clean, reproducible numbers wi
 - **Deduplicate on string `tweet.id`.** Count unique matching rows rather than raw HTTP items so rival comparisons stay fair.
 - **Reuse cursors within 10 minutes.** Re-sending a cursor within 10 minutes returns the same page at 0 credits. Cursors expire 7 days after last use.
 - **Use idempotent jobs for bulk suites.** For async benchmark exports via `POST /api/v1/extractions`, save one UUID v4 `Idempotency-Key` before calling and reuse it on retries.
+
+### Benchmark an idempotent bulk extraction job
+
+Persist a mode `0600` UUID v4 `Idempotency-Key` before submitting `POST /api/v1/extractions`.
+Poll `GET /api/v1/extractions/{id}` until `completed`, `failed`, or `canceled`.
+Remove the key file only on confirmed `completed`, and never call `/export` after `failed`, `canceled`, or timeout.
+
+```ts TypeScript
+import { randomUUID } from "node:crypto";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
+
+const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+const keyFile = process.env.XQUIK_BENCH_KEY_FILE ?? "./benchmark-extraction.idempotency-key";
+
+async function loadOrCreateKey(path: string): Promise<string> {
+  try {
+    const saved = (await readFile(path, "utf8")).trim();
+    if (saved) return saved;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const fresh = randomUUID();
+  await writeFile(path, `${fresh}\n`, { mode: 0o600 });
+  await chmod(path, 0o600);
+  return fresh;
+}
+
+const startedAt = performance.now();
+const idempotencyKey = await loadOrCreateKey(keyFile);
+const createRes = await fetch(`${baseUrl}/api/v1/extractions`, {
+  method: "POST",
+  headers: {
+    "x-api-key": apiKey,
+    "Idempotency-Key": idempotencyKey,
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    toolType: "tweet_search_extractor",
+    searchQuery: "((SpaceX Starship) OR #Starship) lang:en -filter:replies -filter:nativeretweets",
+    minFaves: 10,
+    resultsLimit: 1000,
+  }),
+  signal: AbortSignal.timeout(30_000),
+});
+const created = (await createRes.json()) as { id?: string; status?: string; error?: string };
+if (!createRes.ok || !created.id) {
+  throw new Error(
+    `Create extraction failed with HTTP ${String(createRes.status)} ${created.error ?? ""}`,
+  );
+}
+
+const terminal = new Set(["completed", "failed", "canceled"]);
+const deadline = Date.now() + Number(process.env.XQUIK_POLL_TIMEOUT_MS ?? "30000");
+let status = created.status ?? "pending";
+let totalResults = 0;
+
+while (!terminal.has(status)) {
+  if (Date.now() >= deadline) {
+    throw new Error(`Extraction ${created.id} timed out`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, Number(process.env.XQUIK_POLL_MS ?? "500")));
+  const pollRes = await fetch(`${baseUrl}/api/v1/extractions/${encodeURIComponent(created.id)}`, {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (pollRes.status === 429 || pollRes.status === 503) continue;
+  const polled = (await pollRes.json()) as { job?: { status?: string; totalResults?: number } };
+  if (!pollRes.ok) throw new Error(`Poll failed with HTTP ${String(pollRes.status)}`);
+  status = polled.job?.status ?? "failed";
+  totalResults = polled.job?.totalResults ?? totalResults;
+}
+
+if (status !== "completed") {
+  throw new Error(`Extraction ${created.id} ended with terminal status ${status}`);
+}
+await rm(keyFile, { force: true });
+
+const exportRes = await fetch(
+  `${baseUrl}/api/v1/extractions/${encodeURIComponent(created.id)}/export?format=json`,
+  { headers: { "x-api-key": apiKey }, signal: AbortSignal.timeout(30_000) },
+);
+if (!exportRes.ok) throw new Error(`Export failed with HTTP ${String(exportRes.status)}`);
+const seconds = Number(((performance.now() - startedAt) / 1000).toFixed(2));
+process.stdout.write(
+  `${JSON.stringify({ jobId: created.id, totalResults, seconds, exportBytes: (await exportRes.text()).length })}\n`,
+);
+```
 
 </section>
 

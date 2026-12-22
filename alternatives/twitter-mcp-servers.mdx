@@ -88,8 +88,8 @@ The DataWhisker x-mcp-server can also send tweet searches to Xquik.
 
 {"\n"}
 
-Public reads, searches, exports, and monitors run on Xquik's infrastructure without any X account.
-Connected X accounts serve only posting and write actions (25 X write actions).
+Public reads, searches, exports, and monitors run on Xquik's own infrastructure without any X account.
+Write actions and account-scoped routes need a connected X account.
 
 </section>
 
@@ -134,7 +134,7 @@ Inspect every public run on the [benchmark page](https://xquik.com/en/benchmarks
 
 {"\n"}
 
-**It needs no X developer app.** Sign in with OAuth 2.1, pass an API key, or use a [guest wallet](/guides/guest-wallets) key for paid reads. Public reads run on Xquik's infrastructure.
+**It needs no X developer app.** Sign in with OAuth 2.1, pass an API key, or use a [guest wallet](/guides/guest-wallets) key for paid reads. Public reads run on Xquik's own infrastructure.
 
 {"\n"}
 
@@ -164,7 +164,9 @@ Inspect every public run on the [benchmark page](https://xquik.com/en/benchmarks
 
 {"\n"}
 
-Add the URL to your MCP client, or mint an accountless guest wallet key for read-only agent workflows.
+Add the URL to your MCP client, or mint an accountless guest wallet key after explicit user confirmation.
+Persist a mode `0600` UUID v4 `Idempotency-Key` file before calling `POST /api/v1/guest-wallets`.
+Save `api_key` to a mode `0600` file, print only `checkout_url`, and wait for `usable: true` on `GET /api/v1/guest-wallets/status`.
 
 <CodeGroup>
 
@@ -186,22 +188,154 @@ bearer_token_env_var = "XQUIK_API_KEY"
 ```
 
 ```bash Create accountless guest wallet for MCP reads (cURL)
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -s -X POST "https://xquik.com/api/v1/guest-wallets" \
+set -euo pipefail
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+KEY_FILE="${XQUIK_GUEST_KEY_FILE:-guest-wallet-mcp.key}"
+SECRET_FILE="${XQUIK_GUEST_SECRET_FILE:-guest-wallet-mcp.secret}"
+
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(tr -d '\r\n' < "$KEY_FILE")
+else
+  IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  (umask 077 && printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE")
+fi
+
+RESPONSE=$(curl -sS --fail-with-body -X POST "${BASE_URL}/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $idempotency_key" \
-  -d '{"amount_minor": 1000, "currency": "usd"}' | jq
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -d '{"amount_minor": 1000, "currency": "usd"}')
+
+API_KEY=$(printf '%s' "$RESPONSE" | jq -r '.api_key // empty')
+CHECKOUT_URL=$(printf '%s' "$RESPONSE" | jq -r '.checkout_url // empty')
+if [ -z "$API_KEY" ] || [ -z "$CHECKOUT_URL" ]; then
+  printf 'Guest wallet response missing api_key or checkout_url\n' >&2
+  exit 1
+fi
+(umask 077 && printf '%s\n' "$API_KEY" > "${SECRET_FILE}.tmp")
+mv -f "${SECRET_FILE}.tmp" "$SECRET_FILE"
+printf 'Open checkout URL: %s\n' "$CHECKOUT_URL"
+
+GUEST_KEY=$(tr -d '\r\n' < "$SECRET_FILE")
+READY=0
+for _ in $(seq 1 30); do
+  STATUS_BODY=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/guest-wallets/status" \
+    -H "Authorization: Bearer $GUEST_KEY")
+  USABLE=$(printf '%s' "$STATUS_BODY" | jq -r '.usable')
+  STATE=$(printf '%s' "$STATUS_BODY" | jq -r '.status')
+  if [ "$USABLE" = "true" ]; then
+    READY=1
+    printf '%s\n' "$STATUS_BODY" | jq -c '{status, usable, balance}'
+    break
+  fi
+  if [ "$STATE" = "expired" ] || [ "$STATE" = "failed" ] || [ "$STATE" = "frozen" ] || [ "$STATE" = "closed" ]; then
+    printf 'Guest wallet ended in terminal state %s\n' "$STATE" >&2
+    exit 1
+  fi
+  sleep 2
+done
+if [ "$READY" -ne 1 ]; then
+  printf 'Guest wallet did not become usable within 30 polls\n' >&2
+  exit 1
+fi
 ```
 
-```bash Direct MPP HTTP 402 read (cURL)
-curl -i "https://xquik.com/api/v1/x/tweets/1895432178065391234"
+```ts TypeScript guest wallet status and search
+const guestKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!guestKey) throw new Error("Set XQUIK_API_KEY to your funded key.");
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+const headers = { Authorization: `Bearer ${guestKey}` };
+
+const statusRes = await fetch(`${baseUrl}/api/v1/guest-wallets/status`, { headers });
+const statusBody = await statusRes.json();
+if (!statusRes.ok) throw new Error(`${statusRes.status} ${JSON.stringify(statusBody)}`);
+if (!statusBody.usable || BigInt(statusBody.balance ?? "0") < 10n) {
+  throw new Error(`Wallet not ready (usable=${statusBody.usable}, balance=${statusBody.balance}).`);
+}
+
+const searchRes = await fetch(
+  `${baseUrl}/api/v1/x/tweets/search?q=${encodeURIComponent("from:NASA")}&limit=10`,
+  { headers },
+);
+const search = await searchRes.json();
+if (!searchRes.ok) throw new Error(`${searchRes.status} ${JSON.stringify(search)}`);
+
+process.stdout.write(
+  `${JSON.stringify({ balance: statusBody.balance, tweets: (search.tweets ?? []).length })}\n`,
+);
+```
+
+```python Python guest wallet status and search
+import json
+import os
+import requests
+
+guest_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not guest_key:
+    raise SystemExit("Set XQUIK_API_KEY to your funded key.")
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+headers = {"Authorization": f"Bearer {guest_key}"}
+
+status_res = requests.get(f"{base_url}/api/v1/guest-wallets/status", headers=headers, timeout=30)
+status_res.raise_for_status()
+status_body = status_res.json()
+if not status_body.get("usable") or int(status_body.get("balance", "0")) < 10:
+    raise SystemExit(f"Wallet not ready: {status_body.get('status')}")
+
+search_res = requests.get(
+    f"{base_url}/api/v1/x/tweets/search",
+    params={"q": "from:NASA", "limit": 10},
+    headers=headers,
+    timeout=30,
+)
+search_res.raise_for_status()
+print(json.dumps({"balance": status_body.get("balance"), "tweets": len(search_res.json().get("tweets", []))}))
 ```
 
 </CodeGroup>
 
 The [MCP overview](/mcp/overview) covers OAuth 2.1 sign-in, API keys, and guest key tool scopes.
 [Coding agents](/mcp/coding-agents) covers Claude Code, Codex, Cursor, and Zed.
-Create scoped API keys in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and connect X accounts for posting on the [X accounts page](https://dashboard.xquik.com/en/x-accounts).
+Create scoped API keys in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+Connect X accounts for write actions and account-scoped routes on the [X accounts page](https://dashboard.xquik.com/en/x-accounts).
+
+</section>
+
+<section>
+
+## Migrate from self-hosted MCP servers and handle errors
+
+Switch from local `xmcp` or community GitHub servers in three steps without changing agent prompts.
+
+<Steps>
+
+  <Step title="Replace the local stdio command with Streamable HTTP">
+
+    Remove the local Node.js or Docker command and point the client at `https://xquik.com/mcp`.
+
+  </Step>
+  <Step title="Choose OAuth 2.1, scoped API key, or guest key">
+
+    Sign in via OAuth 2.1 in Claude, Cursor, or Windsurf, or set `XQUIK_API_KEY` with a monthly credit cap in Codex.
+
+  </Step>
+  <Step title="Verify account identity and route contracts at 0 credits">
+
+    Run `whoami` and `search` inside Code Mode before invoking metered routes in `execute`.
+
+  </Step>
+</Steps>
+
+### Common MCP and REST errors
+
+| HTTP status | Error code               | Credit cost | Meaning                                                | Recovery action                                         |
+| ----------- | ------------------------ | ----------- | ------------------------------------------------------ | ------------------------------------------------------- |
+| `401`       | `unauthenticated`        | 0 credits   | Missing, revoked, or expired API key or OAuth token    | Re-run OAuth login or check `XQUIK_API_KEY`             |
+| `402`       | `insufficient_credits`   | 0 credits   | Balance cannot cover requested read or write operation | Ask user to confirm a top-up or settle direct MPP `402` |
+| `403`       | `insufficient_scope`     | 0 credits   | Guest key called a write, monitor, or account route    | Switch to a full account API key or OAuth 2.1 token     |
+| `403`       | `api_key_budget_reached` | 0 credits   | API key reached its UTC `monthlyBudgetCredits` cap     | Raise `monthlyBudgetCredits` on the API keys page       |
+| `404`       | `account_not_found`      | 0 credits   | Write action named an X account not connected on Xquik | Connect the handle on the X accounts dashboard first    |
+| `429`       | `rate_limit_exceeded`    | 0 credits   | Exceeded read, change, or X action fixed-window limit  | Wait `Retry-After` seconds before retrying `GET` calls  |
+| `502`/`503` | `x_api_unavailable`      | 0 credits   | Read or write service is temporarily busy              | Wait `Retry-After` seconds and inspect `safeToRetry`    |
 
 </section>
 
@@ -223,7 +357,7 @@ Xquik, xmcp on GitHub, x-twitter-mcp-server, x-mcp-server, and twitter-mcp all s
 
 ### Do I need an X developer account or connected X account for an X MCP server?
 
-You need an X developer app for xmcp and every community server on this page because they call the X API with your app's keys. Xquik needs no X developer app. Public reads and monitors run on Xquik's infrastructure without an X account, and connected X accounts serve only posting and write actions.
+You need an X developer app for xmcp and every community server on this page because they call the X API with your app's keys. Xquik needs no X developer app. Public reads and monitors run on Xquik's own infrastructure without an X account. Write actions and account-scoped routes need a connected X account.
 
 ### Are MCP servers free, and how much does an X (Twitter) MCP server cost?
 
