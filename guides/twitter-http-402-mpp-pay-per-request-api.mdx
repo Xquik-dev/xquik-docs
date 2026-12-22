@@ -101,16 +101,152 @@ Second, `GET /api/v1/x/tweets/search`, timelines, followers, replies, and AI ana
 
 ## Build a spend-capped MPP client and receipt ledger
 
-Inspect the `WWW-Authenticate: Payment` challenge, verify Tempo USDC `currency` and minor `amount` against your run budget cap, and send `Authorization: Payment` only for approved routes.
-Count spend strictly when a charged `2xx` response attaches a `Payment-Receipt` header.
-Use `polyfill: false` when integrating `mppx/client` so only budget-checked requests sign payments from a low-balance hot wallet.
+Wrap `mppx/client` with `polyfill: false`, OpenAPI `x-payment-info` discovery, a minor-unit spend cap, and a `Payment-Receipt` ledger.
+Only budget-checked calls sign Tempo payments from your low-balance hot wallet.
+Install `mppx` and `viem`, then load `TEMPO_PRIVATE_KEY` from an environment variable.
+The cURL, Python, and Go examples show the raw HTTP `402` flow and verify Tempo USDC `currency` and `amount` before sending `MPP_PAYMENT_CREDENTIAL`.
 
 <CodeGroup>
+
+```typescript TypeScript (mppx + budget cap)
+import { Mppx, tempo } from "mppx/client";
+import { privateKeyToAccount } from "viem/accounts";
+
+interface PaymentOffer {
+  readonly amount: string;
+  readonly currency: string;
+  readonly intent: string;
+  readonly method: string;
+}
+
+interface OpenApiPaymentInfo {
+  readonly offers?: readonly PaymentOffer[];
+}
+
+interface OpenApiDoc {
+  readonly paths?: Readonly<
+    Record<string, Readonly<Record<string, { readonly "x-payment-info"?: OpenApiPaymentInfo }>>>
+  >;
+}
+
+interface LedgerEntry {
+  readonly path: string;
+  readonly httpStatus: number;
+  readonly settled: boolean;
+  readonly spentMinor: string;
+  readonly receipt: unknown;
+}
+
+const BASE_URL = process.env["XQUIK_BASE_URL"] ?? "https://xquik.com";
+const TEMPO_USDC = "0x20c000000000000000000000b9537d11c60e8b50";
+const MAX_RUN_MINOR = 50_000n;
+
+function loadTempoAccount() {
+  const raw = process.env["TEMPO_PRIVATE_KEY"]?.trim();
+  if (!raw || !/^0x[0-9a-fA-F]{64}$/u.test(raw)) {
+    throw new Error("Set TEMPO_PRIVATE_KEY to a 32-byte 0x hex key.");
+  }
+  return privateKeyToAccount(raw as `0x${string}`);
+}
+
+async function discoverMppRoutes(): Promise<Map<string, bigint>> {
+  const res = await fetch(`${BASE_URL}/openapi.json`, {
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`OpenAPI fetch failed with HTTP ${String(res.status)}`);
+  const doc = (await res.json()) as OpenApiDoc;
+  const routes = new Map<string, bigint>();
+
+  for (const [path, item] of Object.entries(doc.paths ?? {})) {
+    const offer = item["get"]?.["x-payment-info"]?.offers?.find(
+      (candidate) =>
+        candidate.method === "tempo" &&
+        candidate.intent === "charge" &&
+        candidate.currency.toLowerCase() === TEMPO_USDC,
+    );
+    if (offer) {
+      const fullPath = path.startsWith("/api/v1") ? path : `/api/v1${path}`;
+      routes.set(fullPath, BigInt(offer.amount));
+    }
+  }
+  return routes;
+}
+
+function decodeReceipt(header: string | null): unknown {
+  if (!header) return null;
+  return JSON.parse(Buffer.from(header, "base64url").toString("utf8"));
+}
+
+async function main(): Promise<void> {
+  const mppRoutes = await discoverMppRoutes();
+  const mpp = Mppx.create({
+    polyfill: false,
+    methods: [tempo({ account: loadTempoAccount() })],
+  });
+
+  let spentMinor = 0n;
+  const ledger: LedgerEntry[] = [];
+
+  async function callMpp<T>(templatePath: string, concretePath: string): Promise<T | null> {
+    const unitMinor = mppRoutes.get(templatePath);
+    if (unitMinor === undefined) {
+      throw new Error(`Route ${templatePath} is not a direct MPP endpoint. Use a guest wallet.`);
+    }
+    if (spentMinor + unitMinor > MAX_RUN_MINOR) {
+      throw new Error(`Run cap ${MAX_RUN_MINOR.toString()} minor reached before ${concretePath}.`);
+    }
+
+    const res = await mpp.fetch(`${BASE_URL}${concretePath}`, {
+      signal: AbortSignal.timeout(15_000),
+    });
+    const receipt = res.ok ? decodeReceipt(res.headers.get("payment-receipt")) : null;
+    const settled = receipt !== null;
+    if (settled) spentMinor += unitMinor;
+
+    ledger.push({
+      path: concretePath,
+      httpStatus: res.status,
+      settled,
+      spentMinor: settled ? unitMinor.toString() : "0",
+      receipt,
+    });
+
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      throw new Error(`HTTP ${String(res.status)} on ${concretePath} (settled=${String(settled)})`);
+    }
+    return (await res.json()) as T;
+  }
+
+  const tweet = await callMpp<{ tweet?: { id?: string; text?: string } }>(
+    "/api/v1/x/tweets/{id}",
+    "/api/v1/x/tweets/2102882545427714266",
+  );
+  const profile = await callMpp<{ id?: string; username?: string }>(
+    "/api/v1/x/users/{id}",
+    "/api/v1/x/users/NASA",
+  );
+
+  process.stdout.write(
+    `${JSON.stringify({
+      discoveredMppRoutes: mppRoutes.size,
+      spentMinor: spentMinor.toString(),
+      tweetId: tweet?.tweet?.id ? String(tweet.tweet.id) : null,
+      username: profile?.username ?? null,
+      ledgerCount: ledger.length,
+    })}\n`,
+  );
+}
+
+await main();
+```
 
 ```bash cURL
 set -euo pipefail
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 TARGET_PATH="/api/v1/x/tweets/2102882545427714266"
+TEMPO_USDC="0x20c000000000000000000000b9537d11c60e8b50"
+MAX_RUN_MINOR=50000
 
 HDR_FILE=$(mktemp)
 BODY_FILE=$(mktemp)
@@ -123,6 +259,19 @@ if [ "$CODE" -eq 402 ]; then
     *Payment*) ;;
     *) echo "Missing Payment challenge header" >&2; exit 1 ;;
   esac
+  python3 - "$WWW_AUTH" "$TEMPO_USDC" "$MAX_RUN_MINOR" <<'PY'
+import base64, json, re, sys
+params = dict(re.findall(r'([A-Za-z0-9_-]+)="([^"]*)"', sys.argv[1]))
+raw = params.get("request", "")
+if not raw:
+    raise SystemExit("Missing request payload in WWW-Authenticate header.")
+decoded = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8"))
+if str(decoded.get("currency", "")).lower() != sys.argv[2]:
+    raise SystemExit(f"Unexpected MPP currency: {decoded.get('currency')}")
+amount = int(str(decoded.get("amount", "0")))
+if amount <= 0 or amount > int(sys.argv[3]):
+    raise SystemExit(f"MPP amount {amount} outside cap {sys.argv[3]}.")
+PY
   jq '{status: 402, challengeId: (.challengeId // null), detail: (.detail // null), guest_offer: (.payment_options.guest_wallet.create_checkout.path // null)}' "$BODY_FILE"
   if [ -n "${MPP_PAYMENT_CREDENTIAL:-}" ]; then
     PAID_CODE=$(curl -sS -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' \
@@ -146,117 +295,6 @@ else
 fi
 ```
 
-```typescript TypeScript
-const BASE_URL = process.env["XQUIK_BASE_URL"] ?? "https://xquik.com";
-const TEMPO_USDC = "0x20c000000000000000000000b9537d11c60e8b50";
-const MAX_RUN_MINOR = 50_000n;
-
-interface ChallengeRequest {
-  amount?: string;
-  currency?: string;
-}
-
-interface Problem402 {
-  challengeId?: string;
-  detail?: string;
-  payment_options?: { guest_wallet?: { create_checkout?: { path?: string } } };
-}
-
-function decodeBase64UrlJson<T>(raw: string): T {
-  const json = Buffer.from(raw, "base64url").toString("utf8");
-  return JSON.parse(json) as T;
-}
-
-function parsePaymentHeader(value: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const match of value.matchAll(/([A-Za-z0-9_-]+)="([^"]*)"/gu)) {
-    const key = match[1];
-    const val = match[2];
-    if (key !== undefined && val !== undefined) out[key] = val;
-  }
-  return out;
-}
-
-let spentMinor = 0n;
-
-export async function inspectOrPayMpp(concretePath: string): Promise<{
-  status: number;
-  settled: boolean;
-  receipt: unknown;
-  tweetId: string | null;
-}> {
-  const url = `${BASE_URL}${concretePath}`;
-  const probe = await fetch(url, { signal: AbortSignal.timeout(15_000) });
-
-  if (probe.status === 404) {
-    return { status: 404, settled: false, receipt: null, tweetId: null };
-  }
-  if (probe.status !== 402) {
-    if (!probe.ok) throw new Error(`Unexpected HTTP ${String(probe.status)} on ${concretePath}`);
-    const body = (await probe.json()) as { tweet?: { id?: string } };
-    return {
-      status: probe.status,
-      settled: false,
-      receipt: null,
-      tweetId: body.tweet?.id ? String(body.tweet.id) : null,
-    };
-  }
-
-  const challenge = parsePaymentHeader(probe.headers.get("www-authenticate") ?? "");
-  const decoded = challenge["request"]
-    ? decodeBase64UrlJson<ChallengeRequest>(challenge["request"])
-    : {};
-  const problem = (await probe.json()) as Problem402;
-  const currency = (decoded.currency ?? "").toLowerCase();
-  if (currency !== TEMPO_USDC) {
-    throw new Error(`Unexpected MPP currency: ${currency}`);
-  }
-  const amountMinor = BigInt(decoded.amount ?? "0");
-  if (spentMinor + amountMinor > MAX_RUN_MINOR) {
-    throw new Error(`Budget cap ${MAX_RUN_MINOR.toString()} exceeded before ${concretePath}`);
-  }
-
-  const credential = process.env["MPP_PAYMENT_CREDENTIAL"]?.trim() ?? "";
-  if (!credential) {
-    return {
-      status: 402,
-      settled: false,
-      receipt: {
-        challengeId: problem.challengeId ?? null,
-        amountMinor: amountMinor.toString(),
-        guestWalletOffer: problem.payment_options?.guest_wallet?.create_checkout?.path ?? null,
-      },
-      tweetId: null,
-    };
-  }
-
-  const paid = await fetch(url, {
-    headers: { Authorization: `Payment ${credential}` },
-    signal: AbortSignal.timeout(15_000),
-  });
-  const receiptHeader = paid.headers.get("payment-receipt");
-  const receipt = paid.ok && receiptHeader ? decodeBase64UrlJson<unknown>(receiptHeader) : null;
-  if (receipt !== null) spentMinor += amountMinor;
-
-  if (paid.status === 404) {
-    return { status: 404, settled: false, receipt: null, tweetId: null };
-  }
-  if (!paid.ok) {
-    throw new Error(`Paid MPP call failed (${String(paid.status)}) on ${concretePath}`);
-  }
-  const data = (await paid.json()) as { tweet?: { id?: string } };
-  return {
-    status: paid.status,
-    settled: receipt !== null,
-    receipt,
-    tweetId: data.tweet?.id ? String(data.tweet.id) : null,
-  };
-}
-
-const outcome = await inspectOrPayMpp("/api/v1/x/tweets/2102882545427714266");
-process.stdout.write(`${JSON.stringify(outcome)}\n`);
-```
-
 ```python Python
 import base64
 import json
@@ -266,6 +304,7 @@ import requests
 
 BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
 TEMPO_USDC = "0x20c000000000000000000000b9537d11c60e8b50"
+MAX_RUN_MINOR = 50_000
 
 
 def decode_b64url_json(value: str) -> dict:
@@ -295,8 +334,11 @@ def inspect_or_pay(path: str) -> dict:
     )
     problem = probe.json()
 
-    if decoded_request.get("currency", "").lower() != TEMPO_USDC:
+    if str(decoded_request.get("currency", "")).lower() != TEMPO_USDC:
         raise RuntimeError("Unexpected payment currency in 402 challenge.")
+    amount_minor = int(str(decoded_request.get("amount", "0")))
+    if amount_minor <= 0 or amount_minor > MAX_RUN_MINOR:
+        raise RuntimeError(f"Challenge amount {amount_minor} exceeds cap {MAX_RUN_MINOR}.")
 
     credential = os.environ.get("MPP_PAYMENT_CREDENTIAL", "").strip()
     if not credential:
@@ -310,7 +352,7 @@ def inspect_or_pay(path: str) -> dict:
             "challengeId": problem.get("challengeId"),
             "intent": challenge.get("intent"),
             "realm": challenge.get("realm"),
-            "amountMinor": decoded_request.get("amount"),
+            "amountMinor": str(amount_minor),
             "guestWalletOfferPath": guest_offer.get("path") if guest_offer else None,
         }
 
@@ -344,11 +386,15 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
-const tempoUSDC = "0x20c000000000000000000000b9537d11c60e8b50"
+const (
+	tempoUSDC   = "0x20c000000000000000000000b9537d11c60e8b50"
+	maxRunMinor = int64(50000)
+)
 
 var headerParamRe = regexp.MustCompile(`([A-Za-z0-9_-]+)="([^"]*)"`)
 
@@ -396,6 +442,10 @@ func main() {
 	}
 	if !strings.EqualFold(decoded.Currency, tempoUSDC) {
 		log.Fatalf("unexpected currency %s", decoded.Currency)
+	}
+	amountMinor, err := strconv.ParseInt(decoded.Amount, 10, 64)
+	if err != nil || amountMinor <= 0 || amountMinor > maxRunMinor {
+		log.Fatalf("amount %q outside cap %d", decoded.Amount, maxRunMinor)
 	}
 
 	cred := strings.TrimSpace(os.Getenv("MPP_PAYMENT_CREDENTIAL"))
