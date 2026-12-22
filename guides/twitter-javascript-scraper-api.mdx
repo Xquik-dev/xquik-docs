@@ -114,8 +114,34 @@ Read the [field selection guide](/guides/choose-response-fields) for every suppo
 <CodeGroup>
 
 ```javascript Node.js native fetch
-const apiKey = process.env.XQUIK_API_KEY;
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (!apiKey.trim()) throw new Error("Set XQUIK_API_KEY before scraping.");
 const query = "from:NASA -filter:nativeretweets lang:en";
+
+async function fetchPageWithRetry(url) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const response = await fetch(url, {
+      headers: { "x-api-key": apiKey },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (
+      (response.status === 429 || response.status === 502 || response.status === 503) &&
+      attempt < 2
+    ) {
+      const retryAfter = Number(response.headers.get("retry-after"));
+      const delayMs =
+        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 1000 * 2 ** attempt;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      continue;
+    }
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${await response.text()}`);
+    }
+    return response.json();
+  }
+  throw new Error("Search request exhausted retries.");
+}
 
 async function scrapeTweets(maxRows) {
   const seen = new Set();
@@ -123,23 +149,15 @@ async function scrapeTweets(maxRows) {
   let cursor;
 
   while (rows.length < maxRows) {
-    const url = new URL("https://xquik.com/api/v1/x/tweets/search");
+    const url = new URL(`${baseUrl}/x/tweets/search`);
     url.searchParams.set("q", query);
     url.searchParams.set("queryType", "Latest");
     url.searchParams.set("limit", String(Math.min(100, maxRows - rows.length)));
     url.searchParams.set("fields", "id,text,createdAt,likeCount,author.username");
     if (cursor) url.searchParams.set("cursor", cursor);
 
-    const response = await fetch(url, {
-      headers: { "x-api-key": apiKey },
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-    }
-
-    const page = await response.json();
-    for (const tweet of page.tweets) {
+    const page = await fetchPageWithRetry(url);
+    for (const tweet of page.tweets ?? []) {
       if (seen.has(tweet.id)) continue;
       seen.add(tweet.id);
       rows.push(tweet);
@@ -153,7 +171,9 @@ async function scrapeTweets(maxRows) {
 }
 
 const tweets = await scrapeTweets(250);
-process.stdout.write(`${JSON.stringify({ collected: tweets.length, sample: tweets[0] })}\n`);
+process.stdout.write(
+  `${JSON.stringify({ collected: tweets.length, sample: tweets[0] ?? null })}\n`,
+);
 ```
 
 ```typescript TypeScript SDK
@@ -195,8 +215,10 @@ process.stdout.write(`${JSON.stringify({ total: results.length })}\n`);
 ```
 
 ```bash cURL
-curl -sS -G "https://xquik.com/api/v1/x/tweets/search" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+
+curl -sS --fail --retry 3 --retry-all-errors -G "${BASE_URL}/x/tweets/search" \
+  -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" \
   --data-urlencode "q=from:NASA -filter:nativeretweets" \
   --data-urlencode "queryType=Latest" \
   --data-urlencode "limit=100" \
@@ -246,71 +268,109 @@ For multi-thousand-row exports to CSV, JSON, or XLSX, submit an asynchronous ext
 
 ```typescript TypeScript bulk extraction with idempotency
 import { randomUUID } from "node:crypto";
+import { chmod, readFile, rename, unlink, writeFile } from "node:fs/promises";
 
+const baseUrl = process.env["XQUIK_BASE_URL"] ?? "https://xquik.com/api/v1";
 const apiKey = process.env["XQUIK_API_KEY"] ?? "";
-const idempotencyKey = randomUUID();
+if (!apiKey.trim()) throw new Error("Set XQUIK_API_KEY before starting an extraction.");
 
-const estimate = await fetch("https://xquik.com/api/v1/extractions/estimate", {
+const payload = {
+  toolType: "tweet_search_extractor",
+  searchQuery: "javascript scraper OR nodejs api lang:en",
+  resultsLimit: 1000,
+};
+
+const estimate = await fetch(`${baseUrl}/extractions/estimate`, {
   method: "POST",
   headers: {
     "x-api-key": apiKey,
     "Content-Type": "application/json",
   },
-  body: JSON.stringify({
-    toolType: "tweet_search_extractor",
-    searchQuery: "javascript scraper OR nodejs api lang:en",
-    resultsLimit: 1000,
-  }),
+  body: JSON.stringify(payload),
+  signal: AbortSignal.timeout(30_000),
 });
-if (!estimate.ok) throw new Error(`Estimate failed: ${estimate.status}`);
-const quote = await estimate.json();
-if (!quote.allowed) {
-  throw new Error(`Need ${quote.creditsRequired} credits, available ${quote.creditsAvailable}`);
+if (!estimate.ok) throw new Error(`Estimate failed HTTP ${estimate.status}`);
+const quote = (await estimate.json()) as {
+  allowed: boolean;
+  creditsRequired: string;
+  creditsAvailable: string;
+};
+const required = BigInt(quote.creditsRequired);
+const available = BigInt(quote.creditsAvailable);
+if (!quote.allowed || available < required) {
+  throw new Error(`Need ${required.toString()} credits, available ${available.toString()}`);
 }
 
-const create = await fetch("https://xquik.com/api/v1/extractions", {
+const keyFile = "js-scraper-extraction.idempotency-key";
+let idempotencyKey = "";
+try {
+  idempotencyKey = (await readFile(keyFile, "utf8")).trim();
+  if (!idempotencyKey) throw new Error(`Empty key file ${keyFile}.`);
+} catch (err) {
+  if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  idempotencyKey = randomUUID();
+  const tmpFile = `${keyFile}.${process.pid}.tmp`;
+  await writeFile(tmpFile, `${idempotencyKey}\n`, { encoding: "utf8", mode: 0o600 });
+  await chmod(tmpFile, 0o600);
+  await rename(tmpFile, keyFile);
+}
+
+const create = await fetch(`${baseUrl}/extractions`, {
   method: "POST",
   headers: {
     "x-api-key": apiKey,
     "Content-Type": "application/json",
     "Idempotency-Key": idempotencyKey,
   },
-  body: JSON.stringify({
-    toolType: "tweet_search_extractor",
-    searchQuery: "javascript scraper OR nodejs api lang:en",
-    resultsLimit: 1000,
-  }),
+  body: JSON.stringify(payload),
+  signal: AbortSignal.timeout(45_000),
 });
-if (!create.ok) throw new Error(`Create failed: ${create.status}`);
-const { id: jobId } = await create.json();
+if (!create.ok) throw new Error(`Create failed HTTP ${create.status} ${await create.text()}`);
+const { id: jobId } = (await create.json()) as { id: string };
 
-while (true) {
-  const poll = await fetch(`https://xquik.com/api/v1/extractions/${jobId}?wait=10&limit=1`, {
-    headers: { "x-api-key": apiKey },
-  });
-  if (poll.status === 429) {
-    const parsed = Number(poll.headers.get("Retry-After"));
+const maxPolls = Number(process.env["XQUIK_MAX_POLLS"] ?? "60");
+let status = "";
+for (let poll = 0; poll < maxPolls; poll += 1) {
+  const pollRes = await fetch(
+    `${baseUrl}/extractions/${encodeURIComponent(jobId)}?wait=10&limit=1&outputMode=compact`,
+    { headers: { "x-api-key": apiKey }, signal: AbortSignal.timeout(30_000) },
+  );
+  if (pollRes.status === 429 || pollRes.status === 502 || pollRes.status === 503) {
+    const parsed = Number(pollRes.headers.get("Retry-After"));
     const waitSeconds = Number.isFinite(parsed) && parsed > 0 ? parsed : 5;
     await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
     continue;
   }
-  if (!poll.ok) {
-    throw new Error(`Poll failed: ${poll.status}`);
+  if (!pollRes.ok) {
+    throw new Error(`Poll failed HTTP ${pollRes.status}`);
   }
-  const body = await poll.json();
-  if (body.job.status === "completed") break;
-  if (body.job.status === "failed" || body.job.status === "canceled") {
-    throw new Error(`Extraction ended as ${body.job.status}`);
+  const body = (await pollRes.json()) as { job: { status: string }; pollAfterMs?: number };
+  status = body.job.status;
+  if (status === "completed") {
+    break;
   }
+  if (status === "failed" || status === "canceled") {
+    await unlink(keyFile).catch(() => undefined);
+    throw new Error(`Extraction ${jobId} ended as ${status}; skipping export.`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, body.pollAfterMs ?? 2000));
+}
+if (status !== "completed") {
+  throw new Error(`Extraction ${jobId} timed out before completion.`);
 }
 
-const exportRes = await fetch(`https://xquik.com/api/v1/extractions/${jobId}/export?format=json`, {
-  headers: { "x-api-key": apiKey },
-});
+const exportRes = await fetch(
+  `${baseUrl}/extractions/${encodeURIComponent(jobId)}/export?format=json`,
+  {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(120_000),
+  },
+);
 if (!exportRes.ok) {
-  throw new Error(`Export failed: ${exportRes.status}`);
+  throw new Error(`Export failed HTTP ${exportRes.status}`);
 }
 const exportedJson = await exportRes.text();
+await unlink(keyFile).catch(() => undefined);
 process.stdout.write(`${exportedJson.length}\n`);
 ```
 
@@ -331,24 +391,44 @@ Confirm an amount between USD 10 and USD 250 with the user first, then call `POS
 Wait until `GET /api/v1/guest-wallets/status` returns `usable: true` before sending search requests with `Authorization: Bearer <guest_key>`.
 
 ```javascript Node.js guest wallet status check
-const guestKey = process.env.XQUIK_GUEST_KEY;
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const guestKey = process.env.XQUIK_GUEST_KEY ?? "";
+if (!guestKey.trim()) throw new Error("Set XQUIK_GUEST_KEY before polling wallet status.");
 
-const statusRes = await fetch("https://xquik.com/api/v1/guest-wallets/status", {
-  headers: { Authorization: `Bearer ${guestKey}` },
-});
-if (!statusRes.ok) throw new Error(`Status failed: ${statusRes.status}`);
-const status = await statusRes.json();
-if (!status.usable) {
-  throw new Error(`Wallet status is ${status.status}`);
+const maxPolls = Number(process.env.XQUIK_MAX_POLLS ?? "60");
+let status;
+for (let poll = 0; poll < maxPolls; poll += 1) {
+  const statusRes = await fetch(`${baseUrl}/guest-wallets/status`, {
+    headers: { Authorization: `Bearer ${guestKey}` },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!statusRes.ok) throw new Error(`Status failed HTTP ${statusRes.status}`);
+  status = await statusRes.json();
+  if (status.usable) break;
+  if (["expired", "failed", "frozen", "closed"].includes(status.status)) {
+    throw new Error(`Guest wallet ended as ${status.status}`);
+  }
+  const delaySec = typeof status.poll_after_seconds === "number" ? status.poll_after_seconds : 2;
+  await new Promise((resolve) => setTimeout(resolve, delaySec * 1000));
+}
+if (!status?.usable) {
+  throw new Error("Timed out waiting for guest wallet activation.");
 }
 
-const searchRes = await fetch(
-  "https://xquik.com/api/v1/x/tweets/search?q=nodejs+scraper&limit=50",
-  { headers: { Authorization: `Bearer ${guestKey}` } },
-);
-if (!searchRes.ok) throw new Error(`Search failed: ${searchRes.status}`);
+const balance = BigInt(String(status.balance ?? "0"));
+if (balance < 50n) {
+  throw new Error(`Guest balance ${balance.toString()} is below requested 50 tweets.`);
+}
+
+const searchRes = await fetch(`${baseUrl}/x/tweets/search?q=nodejs+scraper&limit=50`, {
+  headers: { Authorization: `Bearer ${guestKey}` },
+  signal: AbortSignal.timeout(30_000),
+});
+if (!searchRes.ok) throw new Error(`Search failed HTTP ${searchRes.status}`);
 const page = await searchRes.json();
-process.stdout.write(`${page.tweets.length}\n`);
+process.stdout.write(
+  `${JSON.stringify({ balance: balance.toString(), tweets: page.tweets.length })}\n`,
+);
 ```
 
 {"\n"}
