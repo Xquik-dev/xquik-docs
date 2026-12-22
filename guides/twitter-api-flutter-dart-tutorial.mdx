@@ -22,12 +22,13 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 <LlmsDirective />
 
 Build cross-platform Flutter apps for iOS, Android, and web against `https://xquik.com/api/v1` using a server-side Dart Frog backend proxy.
-Public reads need only an API key on your backend server.
+Public reads run on Xquik's own infrastructure and need only an API key on your backend server.
 Connected X accounts serve only posting and write actions.
 
 Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result.
-PAYG top-ups start at USD 10 for 66,666 credits that never expire (USD 0.00015 per standard read).
-Starter costs USD 20 per month (USD 0.000143 per result), Pro costs USD 99 (USD 0.000129), and Business costs USD 199 (USD 0.000119).
+PAYG top-ups start at USD 10 for 66,666 credits that never expire, or USD 0.00015 per standard read.
+Starter costs USD 20 per month at USD 0.000143 per result.
+Pro costs USD 99 at USD 0.000129, and Business costs USD 199 at USD 0.000119.
 Active 1-second monitors cost 30 credits per active monitor hour, and unused subscription credits carry over.
 Failed or empty calls cost 0 credits, and no free tier exists on xquik.com or on any marketplace, including Apify and RapidAPI.
 Create an API key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
@@ -37,7 +38,7 @@ Create an API key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 ## Backend proxy architecture for Flutter apps
 
 Never embed `X_TWITTER_SCRAPER_API_KEY` inside a Flutter APK, IPA, desktop binary, or `--dart-define` build flag.
-Attackers can extract compile-time constants from compiled Dart AOT snapshots (`libapp.so` or `App.framework`).
+Attackers can extract compile-time constants from compiled Dart AOT snapshots such as `libapp.so` or `App.framework`.
 Run a Dart Frog server that holds your Xquik API key and enforces per-user rate limits.
 That server also caches feed responses and verifies signed webhooks.
 
@@ -106,7 +107,7 @@ Connect coding agents to Xquik remote MCP at `https://xquik.com/mcp`.
 
 Parse `creditInfo.balance` with `BigInt.parse` before comparing credit thresholds numerically.
 String comparison fails when `"9000"` compares greater than `"66666"`.
-Use `limit` on `GET /api/v1/x/tweets/search` and `pageSize` (`1` to `10,000`) on `GET /api/v1/x/users/{id}/tweets`.
+Use `limit` on `GET /api/v1/x/tweets/search` and `pageSize` from `1` to `10,000` on `GET /api/v1/x/users/{id}/tweets`.
 Pass `mediaType=videos` when filtering video posts, and keep `q` and `limit` unchanged on every cursor page.
 Never stop a search loop on an empty filtered page while `has_next_page` is `true` and `next_cursor` is non-empty.
 
@@ -213,19 +214,43 @@ class XquikProxyClient {
 }
 ```
 
-### Expose a rate-limited `Dart Frog` route to Flutter
+### Expose an authenticated, rate-limited `Dart Frog` route
 
-Place a per-user sliding-window rate limiter on every proxy route before forwarding to Xquik.
-Return only normalized fields to Flutter widgets so client payloads stay compact and cacheable.
+Verify each bearer session token with `APP_SESSION_SECRET` before forwarding to Xquik.
+Reject blank secrets, expired timestamps, or invalid signatures fail-closed, then enforce the per-minute limit by verified user ID.
 
 ```dart routes/api/x/search.dart
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:dart_frog/dart_frog.dart';
 import 'package:xquik_proxy/xquik_client.dart';
 
 final _windowStarts = <String, DateTime>{};
 final _windowCounts = <String, int>{};
+
+bool _equalBytes(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff == 0;
+}
+
+String? _verifySessionToken(String token, String secret) {
+  final key = secret.trim();
+  if (key.isEmpty) return null;
+  final parts = token.split('.');
+  if (parts.length != 3) return null;
+  final userId = parts[0].trim();
+  final expSec = int.tryParse(parts[1]);
+  final sig = parts[2].trim();
+  if (userId.isEmpty || expSec == null || sig.isEmpty) return null;
+  final nowSec = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+  if (expSec <= nowSec) return null;
+  final expected = Hmac(sha256, utf8.encode(key)).convert(utf8.encode('$userId.$expSec')).toString();
+  return _equalBytes(utf8.encode(expected), utf8.encode(sig)) ? userId : null;
+}
 
 bool _allowRequest(String userId, {int maxPerMinute = 30}) {
   final now = DateTime.now().toUtc();
@@ -243,10 +268,15 @@ bool _allowRequest(String userId, {int maxPerMinute = 30}) {
 Future<Response> onRequest(RequestContext context) async {
   if (context.request.method != HttpMethod.get) return Response(statusCode: HttpStatus.methodNotAllowed);
   final auth = context.request.headers[HttpHeaders.authorizationHeader] ?? '';
-  if (!auth.startsWith('Bearer ') || auth.length <= 7) {
+  if (!auth.startsWith('Bearer ')) {
     return Response.json(statusCode: HttpStatus.unauthorized, body: {'error': 'missing_user_session'});
   }
-  if (!_allowRequest(auth.substring(7).trim())) {
+  final secret = Platform.environment['APP_SESSION_SECRET'] ?? '';
+  final userId = _verifySessionToken(auth.substring(7).trim(), secret);
+  if (userId == null) {
+    return Response.json(statusCode: HttpStatus.unauthorized, body: {'error': 'invalid_user_session'});
+  }
+  if (!_allowRequest(userId)) {
     return Response.json(statusCode: HttpStatus.tooManyRequests, body: {'error': 'proxy_rate_limited'});
   }
   final query = (context.request.uri.queryParameters['q'] ?? '').trim();
@@ -311,9 +341,10 @@ For large reply, follower, or search exports, run an asynchronous extraction job
 Call `POST /api/v1/extractions/estimate` first at 0 credits.
 Generate a dynamic lowercase UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions` and reuse that key on identical retries.
 Poll `GET /api/v1/extractions/{id}` with `limit=1` until `job.status` equals `"completed"`.
-Abort immediately on `"failed"` or `"canceled"` (one `l`), and download `GET /api/v1/extractions/{id}/export` only after `completed`.
+Abort immediately on `"failed"` or `"canceled"` with one `l`, and download `GET /api/v1/extractions/{id}/export` only after `completed`.
 
 ```bash
+set -euo pipefail
 IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
 PAYLOAD='{"toolType":"tweet_search_extractor","searchQuery":"#FlutterDev lang:en -is:retweet","mediaType":"videos","resultsLimit":200}'
 
@@ -323,19 +354,26 @@ curl -fsS -X POST "$XQUIK_BASE_URL/extractions/estimate" \
 
 JOB_ID=$(curl -fsS -X POST "$XQUIK_BASE_URL/extractions" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
-  -H "Content-Type: application/json" -d "$PAYLOAD" | jq -r '.id')
+  -H "Content-Type: application/json" -d "$PAYLOAD" | jq -r '.id // empty')
+test -n "$JOB_ID" || { echo "Missing extraction job ID." >&2; exit 1; }
 
+STATUS=""
 for _ in $(seq 1 30); do
-  POLL=$(curl -fsS "$XQUIK_BASE_URL/extractions/$JOB_ID?limit=1" -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY")
-  STATUS=$(echo "$POLL" | jq -r '.job.status')
+  POLL=$(curl -fsS "$XQUIK_BASE_URL/extractions/$JOB_ID?limit=1&wait=10" -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY")
+  STATUS=$(printf '%s' "$POLL" | jq -r '.job.status // empty')
   [ "$STATUS" = "completed" ] && break
   if [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then
     echo "Extraction ended with status $STATUS" >&2
     exit 1
   fi
-  WAIT_MS=$(echo "$POLL" | jq -r '.pollAfterMs // 3000')
-  sleep $(( (WAIT_MS + 999) / 1000 ))
+  WAIT_MS=$(printf '%s' "$POLL" | jq -r '.pollAfterMs // 3000')
+  if [ "$WAIT_MS" -gt 0 ]; then sleep $(( (WAIT_MS + 999) / 1000 )); fi
 done
+
+if [ "$STATUS" != "completed" ]; then
+  echo "Extraction $JOB_ID did not complete. Last status was ${STATUS:-unknown}." >&2
+  exit 1
+fi
 
 curl -fsS "$XQUIK_BASE_URL/extractions/$JOB_ID/export?format=json" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" -o flutter-dev-videos.json
@@ -350,21 +388,36 @@ Read [Export extraction results](/api-reference/extractions/export) for every ex
 
 ## Verify signed webhooks in `Dart Frog`
 
-Register your HTTPS webhook via `POST /api/v1/webhooks` and store the one-time `secret` in your backend vault before testing delivery.
-Verify `POST /api/v1/webhooks/{id}/test` returns HTTP `200` with `success` equal to `true` before starting paid 1-second monitors.
+Register your HTTPS webhook via `POST /api/v1/webhooks` and write the one-time `secret` to a mode `0600` file without printing it.
+Stop if `id` or `secret` is missing.
+Load the secret into Dart Frog, then verify `POST /api/v1/webhooks/{id}/test` returns `success` equal to `true`.
 
 ```bash
+set -euo pipefail
 WEBHOOK=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" -H "Content-Type: application/json" \
   -d '{"url":"https://api.example.com/hooks/xquik","eventTypes":["tweet.new","tweet.media","post.reply.new"]}')
-export WEBHOOK_ID=$(echo "$WEBHOOK" | jq -r '.id')
-echo "$WEBHOOK" | jq '{id, url, secret}'
+WEBHOOK_ID=$(printf '%s' "$WEBHOOK" | jq -r '.id // empty')
+WEBHOOK_SECRET=$(printf '%s' "$WEBHOOK" | jq -r '.secret // empty')
+if [ -z "$WEBHOOK_ID" ] || [ -z "$WEBHOOK_SECRET" ]; then
+  echo "Webhook creation did not return id and secret." >&2
+  exit 1
+fi
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-webhook.secret}"
+umask 077
+printf '%s\n' "$WEBHOOK_SECRET" > "$SECRET_FILE"
+chmod 600 "$SECRET_FILE"
+export WEBHOOK_ID
+printf '%s\n' "$WEBHOOK" | jq '{id, url, eventTypes}'
 ```
 
-Save `secret` into `XQUIK_WEBHOOK_SECRET` on your Dart Frog host, then run `POST /api/v1/webhooks/{id}/test` and create monitors.
-Send `post` (not `tweetId`) when creating a post monitor via `POST /api/v1/monitors/posts`.
+Load the saved file into `XQUIK_WEBHOOK_SECRET` on Dart Frog, then run `POST /api/v1/webhooks/{id}/test` and create monitors.
+Send `post` instead of `tweetId` when creating a post monitor via `POST /api/v1/monitors/posts`.
 
 ```bash
+set -euo pipefail
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-webhook.secret}"
+test -s "$SECRET_FILE" || { echo "Save the webhook secret before testing." >&2; exit 1; }
 WEBHOOK_ID="${WEBHOOK_ID:?Set WEBHOOK_ID from webhook creation before testing}"
 curl -fsS -X POST "$XQUIK_BASE_URL/webhooks/$WEBHOOK_ID/test" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" | jq -e '.success == true' > /dev/null
@@ -578,7 +631,7 @@ Lexicographic string comparisons fail across digit lengths, so always parse with
 ### When should I use `limit` versus `pageSize` on Xquik routes?
 
 Pass `limit` on `GET /api/v1/x/tweets/search` and `GET /api/v1/extractions/{id}`.
-Pass `pageSize` (`1` to `10,000`) on `GET /api/v1/x/users/{id}/tweets` and other user timeline routes.
+Pass `pageSize` from `1` to `10,000` on `GET /api/v1/x/users/{id}/tweets` and other user timeline routes.
 
 ### Why must I save the webhook secret before calling the test endpoint?
 

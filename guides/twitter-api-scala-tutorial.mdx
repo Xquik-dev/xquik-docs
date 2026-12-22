@@ -22,21 +22,21 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 <LlmsDirective />
 
 Build typed Scala 3 integrations against `https://xquik.com/api/v1` with standard JVM `java.net.http.HttpClient`, `BigInt` credit guards, async extraction polling, and `javax.crypto.Mac` webhook verification.
-Public reads need only an API key.
+Public reads run on Xquik's own infrastructure and need only an API key.
 Connected X accounts serve only posting and write actions.
 
 Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result.
-Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits that never expire.
+Pay-as-you-go top-ups start at USD 10 for 66,666 credits that never expire.
 One PAYG credit costs USD 0.00015, or USD 0.15 per 1,000 standard reads.
-Analyzed posts cost 2 credits (USD 0.0003 PAYG), and X Articles cost 5 credits (USD 0.00075 PAYG).
-Standard write actions cost 10 credits (USD 0.0015 PAYG).
-Text-only tweets and replies cost 30 credits (USD 0.0045 PAYG), plus 2 credits per started MB for attached media.
-Active 1-second monitors cost 30 credits per active monitor hour (720 credits, or USD 0.108 per day PAYG).
+Analyzed posts cost 2 credits, or USD 0.0003 on PAYG, and X Articles cost 5 credits, or USD 0.00075 on PAYG.
+Standard write actions cost 10 credits, or USD 0.0015 on PAYG.
+Text-only tweets and replies cost 30 credits, or USD 0.0045 on PAYG, plus 2 credits per started MB for attached media.
+Active 1-second monitors cost 30 credits per active monitor hour, which is 720 credits or USD 0.108 per day on PAYG.
 Compose planning and checks cost 0 credits.
 Draft generation via `POST /api/v1/compose` costs 1 credit when verified drafts return and 0 credits when none return.
-Starter costs USD 20 per month for 140,000 credits (USD 0.000143 per result).
-Pro costs USD 99 per month for 770,000 credits (USD 0.000129 per result).
-Business costs USD 199 per month for 1,670,000 credits (USD 0.000119 per result).
+Starter costs USD 20 per month for 140,000 credits, or USD 0.000143 per result.
+Pro costs USD 99 per month for 770,000 credits, or USD 0.000129 per result.
+Business costs USD 199 per month for 1,670,000 credits, or USD 0.000119 per result.
 Unused subscription credits carry over between billing periods, and failed or empty calls cost 0 credits.
 Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
 Create an API key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
@@ -45,7 +45,8 @@ Create an API key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 
 ## Architecture and JVM dependency choices
 
-Scala 3 services can call `https://xquik.com/api/v1` directly with `java.net.http.HttpClient` and `ujson` (`com.lihaoyi::upickle`) or import the official [Java SDK](/sdks/java) (`com.xquik.api:x-twitter-scraper-java:0.10.3`) on Maven Central with `jackson-bom` `2.22.3`.
+Scala 3 services can call `https://xquik.com/api/v1` directly with `java.net.http.HttpClient` and `ujson` from `com.lihaoyi::upickle`.
+You can also import the official [Java SDK](/sdks/java) `com.xquik.api:x-twitter-scraper-java:0.10.3` on Maven Central with `jackson-bom` `2.22.3`.
 Using standard `HttpClient` avoids extra runtime overhead in sbt, Mill, Scala CLI, Pekko, and Http4s services.
 
 | Scala workflow task           | Xquik REST endpoint                   | JVM or Scala component               | Cost per unit (PAYG)        |
@@ -109,7 +110,7 @@ Connect coding agents to Xquik remote MCP at `https://xquik.com/mcp`.
 ## Build a `Scala` 3 client with `BigInt` guards and cursor pagination
 
 Parse `creditInfo.balance` as `BigInt` before comparing against a credit floor.
-Pass `limit` on `GET /api/v1/x/tweets/search` and `pageSize` (`1` to `10,000`) on `GET /api/v1/x/users/{id}/tweets`.
+Pass `limit` on `GET /api/v1/x/tweets/search` and `pageSize` from `1` to `10,000` on `GET /api/v1/x/users/{id}/tweets`.
 Use `mediaType=videos` for video-only posts and honor `Retry-After` on `429`, `502`, and `503`.
 Continue pagination whenever `has_next_page` is `true` and `next_cursor` is non-empty.
 
@@ -212,9 +213,10 @@ extension [A](opt: java.util.Optional[A])
 ## Run async extraction jobs and export files in `Scala`
 
 Call `POST /api/v1/extractions/estimate` first at 0 credits to verify `allowed` is `true`.
-Persist a dynamic lowercase UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions` so retries never spawn duplicate jobs.
-Poll `GET /api/v1/extractions/{id}` with `limit=1` until `job.status` equals `"completed"`.
-Stop immediately on `"failed"` or `"canceled"` (one `l`), and stream `GET /api/v1/extractions/{id}/export?format=json` to disk only after `completed`.
+Save the lowercase UUID v4 `Idempotency-Key` and returned `jobId` in one state file until export finishes.
+That keeps retries from starting a second paid job.
+Poll `GET /api/v1/extractions/{id}` with `limit=1` and `wait=10`, retrying `429`, `502`, and `503` responses until `job.status` equals `"completed"`.
+Stop immediately on `"failed"` or `"canceled"` with one `l`, and stream `GET /api/v1/extractions/{id}/export?format=json` to disk only after `completed`.
 
 ```scala src/main/scala/xquik/ExtractionRunner.scala
 package xquik
@@ -228,80 +230,124 @@ import java.util.UUID
 object ExtractionRunner:
   private val http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build()
 
-  private def loadOrPersistKey(keyFile: Path): String =
-    if Files.exists(keyFile) then
-      val existing = Files.readString(keyFile).trim.toLowerCase
-      if existing.nonEmpty then return existing
-    val created = UUID.randomUUID().toString.toLowerCase
-    Files.writeString(keyFile, created)
-    created
+  private final case class JobState(idempotencyKey: String, jobId: Option[String])
+
+  private def loadState(stateFile: Path): JobState =
+    if Files.exists(stateFile) then
+      val raw = Files.readString(stateFile).trim
+      if raw.startsWith("{") then
+        val obj = ujson.read(raw).obj
+        val key = obj.get("idempotencyKey").map(_.str).filter(_.nonEmpty)
+          .getOrElse(UUID.randomUUID().toString.toLowerCase)
+        val jobId = obj.get("jobId").map(_.str).filter(_.nonEmpty)
+        return JobState(key, jobId)
+      else if raw.nonEmpty then
+        return JobState(raw.toLowerCase, None)
+    val fresh = JobState(UUID.randomUUID().toString.toLowerCase, None)
+    saveState(stateFile, fresh)
+    fresh
+
+  private def saveState(stateFile: Path, state: JobState): Unit =
+    val obj = ujson.Obj("idempotencyKey" -> state.idempotencyKey)
+    state.jobId.foreach(id => obj("jobId") = id)
+    Files.writeString(stateFile, obj.render())
+
+  private def retryDelayMs(resp: HttpResponse[?], attempt: Int): Long =
+    val headerSec = resp.headers().firstValue("Retry-After")
+    val sec =
+      if headerSec.isPresent then headerSec.get().trim.toLongOption.getOrElse(attempt.toLong * 2L)
+      else attempt.toLong * 2L
+    math.max(1L, sec) * 1000L
+
+  private def sendWithRetry[T](req: HttpRequest, handler: HttpResponse.BodyHandler[T], maxAttempts: Int = 4): HttpResponse[T] =
+    var attempt = 1
+    while attempt <= maxAttempts do
+      val resp = http.send(req, handler)
+      val status = resp.statusCode()
+      if (status == 429 || status == 502 || status == 503) && attempt < maxAttempts then
+        Thread.sleep(retryDelayMs(resp, attempt))
+        attempt += 1
+      else
+        return resp
+    throw new RuntimeException("Exhausted retry attempts.")
 
   def runSearchExport(
       baseUrl: String,
       apiKey: String,
       searchQuery: String,
       resultsLimit: Int,
-      keyFile: Path,
+      stateFile: Path,
       destination: Path,
   ): Unit =
     val root = baseUrl.stripSuffix("/")
-    val body = ujson.Obj(
-      "toolType" -> "tweet_search_extractor",
-      "searchQuery" -> searchQuery,
-      "mediaType" -> "videos",
-      "resultsLimit" -> resultsLimit,
-    ).render()
+    val initialState = loadState(stateFile)
 
-    val estReq = HttpRequest.newBuilder(URI.create(s"$root/extractions/estimate"))
-      .timeout(Duration.ofSeconds(30))
-      .header("x-api-key", apiKey)
-      .header("Content-Type", "application/json")
-      .POST(HttpRequest.BodyPublishers.ofString(body))
-      .build()
-    val estResp = http.send(estReq, HttpResponse.BodyHandlers.ofString())
-    require(estResp.statusCode() >= 200 && estResp.statusCode() < 300, s"Estimate HTTP ${estResp.statusCode()}")
-    val estJson = ujson.read(estResp.body())
-    require(estJson("allowed").bool, "Insufficient credits for extraction.")
+    val jobId = initialState.jobId.getOrElse {
+      val body = ujson.Obj(
+        "toolType" -> "tweet_search_extractor",
+        "searchQuery" -> searchQuery,
+        "mediaType" -> "videos",
+        "resultsLimit" -> resultsLimit,
+      ).render()
 
-    val idemKey = loadOrPersistKey(keyFile)
-    val startReq = HttpRequest.newBuilder(URI.create(s"$root/extractions"))
-      .timeout(Duration.ofSeconds(30))
-      .header("x-api-key", apiKey)
-      .header("Idempotency-Key", idemKey)
-      .header("Content-Type", "application/json")
-      .POST(HttpRequest.BodyPublishers.ofString(body))
-      .build()
-    val startResp = http.send(startReq, HttpResponse.BodyHandlers.ofString())
-    require(startResp.statusCode() >= 200 && startResp.statusCode() < 300, s"Start HTTP ${startResp.statusCode()}")
-    val jobId = ujson.read(startResp.body())("id").str
-    Files.deleteIfExists(keyFile)
+      val estReq = HttpRequest.newBuilder(URI.create(s"$root/extractions/estimate"))
+        .timeout(Duration.ofSeconds(30))
+        .header("x-api-key", apiKey)
+        .header("Content-Type", "application/json")
+        .POST(HttpRequest.BodyPublishers.ofString(body))
+        .build()
+      val estResp = sendWithRetry(estReq, HttpResponse.BodyHandlers.ofString())
+      require(estResp.statusCode() >= 200 && estResp.statusCode() < 300, s"Estimate HTTP ${estResp.statusCode()}")
+      require(ujson.read(estResp.body())("allowed").bool, "Insufficient credits for extraction.")
+
+      saveState(stateFile, initialState)
+      val startReq = HttpRequest.newBuilder(URI.create(s"$root/extractions"))
+        .timeout(Duration.ofSeconds(30))
+        .header("x-api-key", apiKey)
+        .header("Idempotency-Key", initialState.idempotencyKey)
+        .header("Content-Type", "application/json")
+        .POST(HttpRequest.BodyPublishers.ofString(body))
+        .build()
+      val startResp = sendWithRetry(startReq, HttpResponse.BodyHandlers.ofString())
+      require(startResp.statusCode() >= 200 && startResp.statusCode() < 300, s"Start HTTP ${startResp.statusCode()}")
+      val createdId = ujson.read(startResp.body())("id").str
+      saveState(stateFile, initialState.copy(jobId = Some(createdId)))
+      createdId
+    }
 
     var completed = false
-    while !completed do
-      val pollReq = HttpRequest.newBuilder(URI.create(s"$root/extractions/$jobId?limit=1"))
+    var polls = 0
+    while !completed && polls < 60 do
+      val pollReq = HttpRequest.newBuilder(URI.create(s"$root/extractions/$jobId?limit=1&wait=10"))
         .timeout(Duration.ofSeconds(30))
         .header("x-api-key", apiKey)
         .GET()
         .build()
-      val pollResp = http.send(pollReq, HttpResponse.BodyHandlers.ofString())
+      val pollResp = sendWithRetry(pollReq, HttpResponse.BodyHandlers.ofString())
       require(pollResp.statusCode() >= 200 && pollResp.statusCode() < 300, s"Poll HTTP ${pollResp.statusCode()}")
       val pollJson = ujson.read(pollResp.body())
       val status = pollJson("job")("status").str
       status match
         case "completed" => completed = true
         case "failed" | "canceled" =>
+          Files.deleteIfExists(stateFile)
           throw new RuntimeException(s"Extraction $jobId ended with status $status")
         case _ =>
-          val waitMs = math.max(2000L, pollJson.obj.get("pollAfterMs").map(_.num.toLong).getOrElse(3000L))
-          Thread.sleep(waitMs)
+          val waitMs = pollJson.obj.get("pollAfterMs").map(_.num.toLong).getOrElse(3000L)
+          if waitMs > 0L then Thread.sleep(waitMs)
+          polls += 1
+
+    if !completed then
+      throw new RuntimeException(s"Extraction $jobId did not finish within 60 polls")
 
     val exportReq = HttpRequest.newBuilder(URI.create(s"$root/extractions/$jobId/export?format=json"))
       .timeout(Duration.ofSeconds(120))
       .header("x-api-key", apiKey)
       .GET()
       .build()
-    val exportResp = http.send(exportReq, HttpResponse.BodyHandlers.ofFile(destination))
+    val exportResp = sendWithRetry(exportReq, HttpResponse.BodyHandlers.ofFile(destination))
     require(exportResp.statusCode() >= 200 && exportResp.statusCode() < 300, s"Export HTTP ${exportResp.statusCode()}")
+    Files.deleteIfExists(stateFile)
 ```
 
 </section>
@@ -310,30 +356,51 @@ object ExtractionRunner:
 
 ## Verify signed webhooks and run 1-second monitors
 
-Create your webhook via `POST /api/v1/webhooks` and store the one-time `secret` in `XQUIK_WEBHOOK_SECRET` before testing.
-Run `POST /api/v1/webhooks/{id}/test` and confirm HTTP `200` with `success` equal to `true` before starting paid monitors.
+Create your webhook via `POST /api/v1/webhooks` and write the one-time `secret` to a mode `0600` file without printing it.
+Stop if `id` or `secret` is missing.
+Load the secret into your Scala service, then run `POST /api/v1/webhooks/{id}/test` before starting paid monitors.
 
 ```bash
+set -euo pipefail
 WEBHOOK=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://api.example.com/hooks/xquik",
     "eventTypes": ["tweet.new", "tweet.quote", "post.reply.new"]
-  }') || exit 1
+  }')
 
-export WEBHOOK_ID=$(echo "$WEBHOOK" | jq -r '.id')
-echo "$WEBHOOK" | jq '{id, url, secret}'
+WEBHOOK_ID=$(printf '%s' "$WEBHOOK" | jq -r '.id // empty')
+WEBHOOK_SECRET=$(printf '%s' "$WEBHOOK" | jq -r '.secret // empty')
+if [ -z "$WEBHOOK_ID" ] || [ -z "$WEBHOOK_SECRET" ]; then
+  echo "Webhook creation did not return id and secret." >&2
+  exit 1
+fi
+
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-webhook.secret}"
+umask 077
+printf '%s\n' "$WEBHOOK_SECRET" > "$SECRET_FILE"
+chmod 600 "$SECRET_FILE"
+export WEBHOOK_ID
+printf '%s\n' "$WEBHOOK" | jq '{id, url, eventTypes}'
 ```
 
-After your Scala service loads `XQUIK_WEBHOOK_SECRET`, run the webhook test and create a keyword or post monitor (`post`, never `tweetId`).
+After your Scala service loads `XQUIK_WEBHOOK_SECRET`, run the webhook test.
+Then create a keyword or post monitor using `post` instead of `tweetId`.
 
 ```bash
+set -euo pipefail
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-webhook.secret}"
+test -s "$SECRET_FILE" || {
+  echo "Save the webhook secret to $SECRET_FILE before testing." >&2
+  exit 1
+}
+
 WEBHOOK_ID="${WEBHOOK_ID:?Set WEBHOOK_ID from webhook creation before testing}"
 TEST_RESULT=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks/$WEBHOOK_ID/test" \
-  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY") || exit 1
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY")
 
-echo "$TEST_RESULT" | jq -e '.success == true' > /dev/null || {
+printf '%s\n' "$TEST_RESULT" | jq -e '.success == true' > /dev/null || {
   echo "Webhook test failed. Verify raw-body bytes and XQUIK_WEBHOOK_SECRET." >&2
   exit 1
 }
@@ -393,7 +460,9 @@ final class WebhookVerifier:
     if timestamp.isEmpty || nonce.isEmpty || signature.isEmpty then
       return false
 
-    val tsMs = timestamp.toLongOption.getOrElse(return false)
+    val tsMs = timestamp.toLongOption match
+      case Some(value) => value
+      case None        => return false
     val nowMs = Instant.now().toEpochMilli
     if math.abs(nowMs - tsMs) > windowMs then
       return false
@@ -565,7 +634,7 @@ Parsing it with `BigInt(balanceStr)` prevents precision loss and broken lexicogr
 
 ### Which terminal extraction status values stop the Scala polling loop?
 
-Stop when `job.status` equals `"completed"`, `"failed"`, or `"canceled"` (one `l`).
+Stop when `job.status` equals `"completed"`, `"failed"`, or `"canceled"` with one `l`.
 Call `GET /api/v1/extractions/{id}/export` only after `job.status` reaches `"completed"`.
 
 ### How does the Scala webhook verifier prevent timing attacks and replays?
