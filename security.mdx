@@ -47,7 +47,7 @@ Enterprise security reviewers can audit these documented platform controls direc
 | Key expiration     | Set `expiresInDays` from 1 to 365, pause temporarily, or revoke up to 10,000 keys immediately.                                             | [Xquik API keys](https://dashboard.xquik.com/en/api-keys)                 |
 | Session isolation  | Key CRUD, saved-card top-ups, and X sign-in require `__Host-xquik_session`, never API keys.                                                | [Authentication](/api-reference/authentication#auth-methods-by-endpoint)  |
 | OAuth 2.1 for MCP  | Authorization Code with mandatory `S256` PKCE for Remote MCP at `https://xquik.com/mcp`, CIMD or DCR, 1-hour tokens, and rotating refresh. | [OAuth 2.1](/oauth/overview)                                              |
-| Connected accounts | Public reads run on Xquik's own infrastructure with an API key alone. Connected X accounts serve only posting and write actions.           | [Connect users' accounts](/guides/connect-x-accounts-for-your-users)      |
+| Connected accounts | Public reads run on Xquik's own infrastructure with an API key alone. Write actions and account-scoped routes need a connected X account.  | [Connect users' accounts](/guides/connect-x-accounts-for-your-users)      |
 | Guest wallets      | `POST /api/v1/guest-wallets` recovers keys from a persisted dynamic UUID v4 `Idempotency-Key` stored with mode 0600 permissions.           | [Guest wallets](/guides/guest-wallets)                                    |
 | Direct MPP scope   | HTTP 402 MPP covers only the 21 fixed-price GET lookup routes in `openapi.yaml`, never search or writes.                                   | [MPP](/mpp/machine-payments-protocol)                                     |
 | Account isolation  | Every resource belongs to 1 account. Cross-account ID lookups return `404 Not Found`.                                                      | [Platform architecture](/guides/architecture#data-isolation)              |
@@ -76,7 +76,7 @@ Empty, filtered, or failed calls cost 0 credits, with no free tier on xquik.com 
 Every Xquik webhook delivery carries `X-Xquik-Signature`, `X-Xquik-Timestamp`, and `X-Xquik-Nonce`.
 Compute HMAC-SHA256 over the exact string `${timestamp}.${nonce}.${rawBody}` using your one-time webhook secret.
 Persist that one-time secret in a mode-0600 file under `XQUIK_STATE_DIR` or `~/.xquik` and never delete it on process exit.
-Reject blank or whitespace-only secrets, enforce a 300-second timestamp window, and reject replayed nonces before processing events.
+Reject blank or whitespace-only secrets, enforce a 300,000 ms timestamp window on `X-Xquik-Timestamp`, and reject replayed nonces before processing events.
 
 <CodeGroup>
 
@@ -86,7 +86,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const MAX_DRIFT_SECONDS = 300;
+const MAX_DRIFT_MS = 300_000;
+const ASCII_DIGITS = /^[0-9]+$/u;
 const seenNonces = new Map<string, number>();
 
 function resolveStateDir(): string {
@@ -118,56 +119,60 @@ function verifyWebhookDelivery(
   rawBody: string,
   headers: { signature: string; timestamp: string; nonce: string },
   secret: string,
-  nowSeconds = Math.floor(Date.now() / 1000),
+  nowMs = Date.now(),
 ): boolean {
-  if (secret.trim() === "") {
+  const trimmedSecret = secret.trim();
+  if (trimmedSecret === "") {
     throw new Error("Webhook signing secret cannot be blank or whitespace-only.");
   }
-  const ts = Number.parseInt(headers.timestamp, 10);
-  if (!Number.isFinite(ts) || Math.abs(nowSeconds - ts) > MAX_DRIFT_SECONDS) {
+  if (!ASCII_DIGITS.test(headers.timestamp)) {
+    return false;
+  }
+  const tsMs = Number(headers.timestamp);
+  if (!Number.isSafeInteger(tsMs) || Math.abs(nowMs - tsMs) > MAX_DRIFT_MS) {
     return false;
   }
   if (headers.nonce.trim() === "") {
     return false;
   }
-  for (const [nonce, recordedAt] of seenNonces.entries()) {
-    if (nowSeconds - recordedAt > MAX_DRIFT_SECONDS) {
+  for (const [nonce, recordedAtMs] of seenNonces.entries()) {
+    if (nowMs - recordedAtMs > MAX_DRIFT_MS) {
       seenNonces.delete(nonce);
     }
   }
   if (seenNonces.has(headers.nonce)) {
     return false;
   }
-  const expected = `sha256=${createHmac("sha256", secret).update(`${headers.timestamp}.${headers.nonce}.${rawBody}`, "utf8").digest("hex")}`;
+  const expected = `sha256=${createHmac("sha256", trimmedSecret).update(`${headers.timestamp}.${headers.nonce}.${rawBody}`, "utf8").digest("hex")}`;
   const providedBuf = Buffer.from(headers.signature, "utf8");
   const expectedBuf = Buffer.from(expected, "utf8");
   if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
     return false;
   }
-  seenNonces.set(headers.nonce, nowSeconds);
+  seenNonces.set(headers.nonce, nowMs);
   return true;
 }
 
 const secretPath = join(resolveStateDir(), "webhook.secret");
 const secret = loadWebhookSecret(secretPath, process.env.XQUIK_WEBHOOK_SECRET);
-const now = Math.floor(Date.now() / 1000);
+const nowMs = Date.now();
 const nonce = "nonce-demo-0001";
-const rawBody = JSON.stringify({ eventType: "tweet.new", tweetId: "2102882545427714266" });
+const rawBody = JSON.stringify({ eventType: "tweet.new", data: { id: "2102882545427714266" } });
 const signature = `sha256=${createHmac("sha256", secret)
-  .update(`${String(now)}.${nonce}.${rawBody}`, "utf8")
+  .update(`${String(nowMs)}.${nonce}.${rawBody}`, "utf8")
   .digest("hex")}`;
 
 const acceptedFirst = verifyWebhookDelivery(
   rawBody,
-  { signature, timestamp: String(now), nonce },
+  { signature, timestamp: String(nowMs), nonce },
   secret,
-  now,
+  nowMs,
 );
 const rejectedReplay = !verifyWebhookDelivery(
   rawBody,
-  { signature, timestamp: String(now), nonce },
+  { signature, timestamp: String(nowMs), nonce },
   secret,
-  now,
+  nowMs,
 );
 if (!acceptedFirst || !rejectedReplay) {
   throw new Error("Webhook verification self-check failed.");
@@ -181,9 +186,11 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import time
 
-MAX_DRIFT_SECONDS = 300
+MAX_DRIFT_MS = 300_000
+ASCII_DIGITS = re.compile(r"^[0-9]+$")
 seen_nonces: dict[str, int] = {}
 
 
@@ -216,24 +223,24 @@ def verify_webhook_delivery(
     timestamp: str,
     nonce: str,
     secret: str,
-    now_seconds: int | None = None,
+    now_ms: int | None = None,
 ) -> bool:
-    if not secret.strip():
+    trimmed_secret = secret.strip()
+    if not trimmed_secret:
         raise ValueError("Webhook signing secret cannot be blank or whitespace-only.")
-    now = int(time.time()) if now_seconds is None else now_seconds
-    try:
-        ts = int(timestamp)
-    except ValueError:
+    if ASCII_DIGITS.fullmatch(timestamp) is None:
         return False
-    if abs(now - ts) > MAX_DRIFT_SECONDS or not nonce.strip():
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    ts_ms = int(timestamp)
+    if abs(now - ts_ms) > MAX_DRIFT_MS or not nonce.strip():
         return False
-    for cached_nonce, recorded_at in list(seen_nonces.items()):
-        if now - recorded_at > MAX_DRIFT_SECONDS:
+    for cached_nonce, recorded_at_ms in list(seen_nonces.items()):
+        if now - recorded_at_ms > MAX_DRIFT_MS:
             del seen_nonces[cached_nonce]
     if nonce in seen_nonces:
         return False
     payload = f"{timestamp}.{nonce}.{raw_body}".encode("utf-8")
-    expected = "sha256=" + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    expected = "sha256=" + hmac.new(trimmed_secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(signature, expected):
         return False
     seen_nonces[nonce] = now
@@ -242,15 +249,15 @@ def verify_webhook_delivery(
 
 secret_path = resolve_state_dir() / "webhook-py.secret"
 secret = load_webhook_secret(secret_path, os.environ.get("XQUIK_WEBHOOK_SECRET"))
-now = int(time.time())
+now_ms = int(time.time() * 1000)
 nonce = "nonce-py-0001"
-raw_body = json.dumps({"eventType": "tweet.new", "tweetId": "2102882545427714266"})
+raw_body = json.dumps({"eventType": "tweet.new", "data": {"id": "2102882545427714266"}})
 sig = "sha256=" + hmac.new(
-    secret.encode("utf-8"), f"{now}.{nonce}.{raw_body}".encode("utf-8"), hashlib.sha256
+    secret.encode("utf-8"), f"{now_ms}.{nonce}.{raw_body}".encode("utf-8"), hashlib.sha256
 ).hexdigest()
 
-accepted_first = verify_webhook_delivery(raw_body, sig, str(now), nonce, secret, now)
-rejected_replay = not verify_webhook_delivery(raw_body, sig, str(now), nonce, secret, now)
+accepted_first = verify_webhook_delivery(raw_body, sig, str(now_ms), nonce, secret, now_ms)
+rejected_replay = not verify_webhook_delivery(raw_body, sig, str(now_ms), nonce, secret, now_ms)
 if not accepted_first or not rejected_replay:
     raise RuntimeError("Webhook verification self-check failed.")
 print(json.dumps({"accepted_first": accepted_first, "rejected_replay": rejected_replay}))

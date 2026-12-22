@@ -42,14 +42,15 @@ POST https://xquik.com/api/v1/x/users/{id}/mute
 Each request mutes 1 user by ID, username, or profile URL through 1 connected X account.
 X does not notify the muted user, and existing follows stay intact.
 Public reads run on Xquik's own infrastructure with an API key alone.
-Connected X accounts serve only posting and write actions.
+Write actions and account-scoped routes need a connected X account.
 
 {"\n"}
 
 Check `creditInfo.balance` with `BigInt()` or `int()` on `GET /api/v1/account` before muting.
 Persist a dynamic UUID v4 `Idempotency-Key` in a mode-0600 file under `XQUIK_STATE_DIR` or `~/.xquik`.
-Reuse that saved key across identical network retries, poll `statusUrl` while `terminal` is `false`, and delete the key file only after reaching a terminal state.
-Exit non-zero whenever `status` ends in `failed`, `canceled`, `expired`, or exceeds your poll deadline.
+Reuse that saved key across identical network retries and poll `statusUrl` while `terminal` is `false`.
+Delete the key file after `success`, `nextAction.requiresNewIdempotencyKey: true`, or a `failed` response with `safeToRetry: true`.
+Keep the key file on `expired` or network errors, and exit non-zero unless `status` is `success`.
 
 <CodeGroup>
 
@@ -90,12 +91,22 @@ else
   chmod 600 "$KEY_FILE"
 fi
 
-RESPONSE="$(curl --fail-with-body -sS --max-time 45 -X POST "$BASE_URL/x/users/$TARGET_USER_ID/mute" \
+RAW="$(curl -sS --max-time 45 -w '\n%{http_code}' -X POST "$BASE_URL/x/users/$TARGET_USER_ID/mute" \
   -H "x-api-key: $API_KEY" \
   -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Prefer: wait=30" \
   -H "Content-Type: application/json" \
   -d '{"account":"myxaccount"}')"
+HTTP_CODE="${RAW##*$'\n'}"
+RESPONSE="${RAW%$'\n'*}"
+
+if [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "202" ]; then
+  if printf '%s' "$RESPONSE" | jq -e '(.nextAction.requiresNewIdempotencyKey == true) or (.status == "failed" and .safeToRetry == true)' >/dev/null 2>&1; then
+    rm -f "$KEY_FILE"
+  fi
+  printf '%s\n' "$RESPONSE" >&2
+  exit 1
+fi
 
 ACTION_ID="$(printf '%s' "$RESPONSE" | jq -r '.id')"
 TERMINAL="$(printf '%s' "$RESPONSE" | jq -r '.terminal')"
@@ -115,11 +126,15 @@ while [ "$TERMINAL" != "true" ]; do
   STATUS="$(printf '%s' "$RESPONSE" | jq -r '.status')"
 done
 
-rm -f "$KEY_FILE"
 if [ "$STATUS" != "success" ]; then
+  if [ "$STATUS" = "failed" ] && printf '%s' "$RESPONSE" | jq -e '(.safeToRetry == true) or (.nextAction.requiresNewIdempotencyKey == true)' >/dev/null 2>&1; then
+    rm -f "$KEY_FILE"
+  fi
   echo "Mute write action $ACTION_ID ended in status $STATUS." >&2
   exit 1
 fi
+
+rm -f "$KEY_FILE"
 
 printf '%s\n' "$RESPONSE" | jq '{
   write_action_id: .id,
@@ -149,6 +164,7 @@ interface WriteActionReceipt {
   statusUrl: string;
   pollAfterMs: number | null;
   chargedCredits?: string;
+  nextAction?: { requiresNewIdempotencyKey?: boolean; type?: string } | null;
 }
 
 const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1").replace(/\/+$/, "");
@@ -199,6 +215,14 @@ const initial = (await response.json()) as WriteActionReceipt & {
   message?: string;
 };
 if (!response.ok) {
+  if (
+    initial.nextAction?.requiresNewIdempotencyKey === true ||
+    (initial.status === "failed" && initial.safeToRetry === true)
+  ) {
+    if (existsSync(keyFile)) {
+      unlinkSync(keyFile);
+    }
+  }
   throw new Error(
     `${String(response.status)} ${initial.error ?? "error"} ${initial.message ?? ""}`,
   );
@@ -221,13 +245,21 @@ for (let attempt = 0; attempt < 60 && !action.terminal; attempt += 1) {
 if (!action.terminal) {
   throw new Error(`Mute action ${action.id} timed out before reaching terminal state.`);
 }
-if (existsSync(keyFile)) {
-  unlinkSync(keyFile);
-}
 if (action.status !== "success") {
+  if (
+    action.status === "failed" &&
+    (action.safeToRetry === true || action.nextAction?.requiresNewIdempotencyKey === true)
+  ) {
+    if (existsSync(keyFile)) {
+      unlinkSync(keyFile);
+    }
+  }
   throw new Error(
     `Mute action ${action.id} ended in ${action.status} (safeToRetry=${String(action.safeToRetry)}).`,
   );
+}
+if (existsSync(keyFile)) {
+  unlinkSync(keyFile);
 }
 
 process.stdout.write(
@@ -288,6 +320,11 @@ response = requests.post(
 )
 body = response.json()
 if not response.ok:
+    next_action = body.get("nextAction") or {}
+    if next_action.get("requiresNewIdempotencyKey") is True or (
+        body.get("status") == "failed" and body.get("safeToRetry") is True
+    ):
+        key_file.unlink(missing_ok=True)
     raise RuntimeError(f"{response.status_code} {body.get('error')} {body.get('message')}")
 
 action = body
@@ -306,11 +343,17 @@ for _ in range(60):
 
 if not action.get("terminal"):
     raise TimeoutError(f"Mute action {action['id']} timed out before reaching terminal state.")
-key_file.unlink(missing_ok=True)
 if action.get("status") != "success":
+    next_action = action.get("nextAction") or {}
+    if action.get("status") == "failed" and (
+        action.get("safeToRetry") is True
+        or next_action.get("requiresNewIdempotencyKey") is True
+    ):
+        key_file.unlink(missing_ok=True)
     raise RuntimeError(
         f"Mute action {action['id']} ended in {action.get('status')} (safeToRetry={action.get('safeToRetry')})."
     )
+key_file.unlink(missing_ok=True)
 
 print(
     json.dumps(
@@ -370,7 +413,7 @@ Save the returned action record before updating your local moderation list.
 
 Authenticate with a `write` or `full` API key or an OAuth 2.1 bearer token.
 Guest `paid_reads` keys and direct MPP cannot call X write endpoints.
-Connected X accounts serve only posting and write actions.
+Write actions and account-scoped routes need a connected X account.
 
 {"\n"}
 
