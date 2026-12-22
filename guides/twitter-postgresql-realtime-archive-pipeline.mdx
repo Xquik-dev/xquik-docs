@@ -316,116 +316,48 @@ def backfill_archive(pipeline_name: str, search_query: str, since_date: str, unt
             cursor = next_cursor
 ```
 
-```typescript TypeScript pg Backfill
-import { randomUUID } from "node:crypto";
+```typescript TypeScript pg Page Loader
 import type { Pool } from "pg";
 
 const API_BASE = "https://xquik.com/api/v1";
 const API_KEY = process.env["XQUIK_API_KEY"] ?? "";
 
-const UPSERT_SQL = `
+const UPSERT_TWEET_SQL = `
 INSERT INTO x_archive_tweets (
-  tweet_id, x_user_id, x_username, x_display_name, x_followers_count,
-  x_verified, tweet_text, tweet_url, tweet_created_at, like_count,
-  retweet_count, reply_count, quote_count, view_count, bookmark_count,
-  source_lane, extraction_id, is_deleted
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'extraction',$16,$17)
+  tweet_id, x_user_id, x_username, tweet_text, tweet_url, tweet_created_at,
+  like_count, retweet_count, reply_count, view_count, source_lane, extraction_id
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'extraction',$11)
 ON CONFLICT (tweet_id) DO UPDATE SET
   x_username = COALESCE(NULLIF(EXCLUDED.x_username, ''), x_archive_tweets.x_username),
   like_count = COALESCE(EXCLUDED.like_count, x_archive_tweets.like_count),
   retweet_count = COALESCE(EXCLUDED.retweet_count, x_archive_tweets.retweet_count),
   reply_count = COALESCE(EXCLUDED.reply_count, x_archive_tweets.reply_count),
-  quote_count = COALESCE(EXCLUDED.quote_count, x_archive_tweets.quote_count),
   view_count = COALESCE(EXCLUDED.view_count, x_archive_tweets.view_count),
-  bookmark_count = COALESCE(EXCLUDED.bookmark_count, x_archive_tweets.bookmark_count),
   updated_at = now()`;
 
-export async function backfillPostgresArchive(
+export async function loadCompletedExtraction(
   pool: Pool,
   pipelineName: string,
-  searchQuery: string,
-  sinceDate: string,
-  untilDate: string,
+  jobId: string,
+  startCursor?: string,
 ): Promise<number> {
-  const headers = { "x-api-key": API_KEY, "Content-Type": "application/json" };
-  const payload = {
-    toolType: "tweet_search_extractor",
-    searchQuery,
-    sinceDate,
-    untilDate,
-    retweets: "exclude",
-    resultsLimit: 50000,
-  };
-
-  const prev = await pool.query<{
-    idempotency_key: string | null;
-    extraction_id: string | null;
-    next_cursor: string | null;
-    rows_ingested: string;
-  }>(
-    "SELECT idempotency_key, extraction_id, next_cursor, rows_ingested FROM x_sync_checkpoints WHERE pipeline_name = $1",
-    [pipelineName],
-  );
-  let jobId = prev.rows[0]?.extraction_id ?? undefined;
-  let cursor = prev.rows[0]?.next_cursor ?? undefined;
-  let totalRows = Number(prev.rows[0]?.rows_ingested ?? 0);
-
-  if (!jobId) {
-    const estRes = await fetch(`${API_BASE}/extractions/estimate`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    });
-    if (!estRes.ok || !((await estRes.json()) as { allowed?: boolean }).allowed) {
-      throw new Error("Extraction estimate failed or credits are insufficient.");
-    }
-    const idemKey = prev.rows[0]?.idempotency_key ?? randomUUID();
-    await pool.query(
-      "INSERT INTO x_sync_checkpoints (pipeline_name, idempotency_key) VALUES ($1, $2) ON CONFLICT (pipeline_name) DO UPDATE SET idempotency_key = EXCLUDED.idempotency_key, updated_at = now()",
-      [pipelineName, idemKey],
-    );
-    const createRes = await fetch(`${API_BASE}/extractions`, {
-      method: "POST",
-      headers: { ...headers, "Idempotency-Key": idemKey },
-      body: JSON.stringify(payload),
-    });
-    if (!createRes.ok) throw new Error(`Create extraction failed with HTTP ${createRes.status}`);
-    jobId = ((await createRes.json()) as { id: string }).id;
-    await pool.query(
-      "UPDATE x_sync_checkpoints SET extraction_id = $1, updated_at = now() WHERE pipeline_name = $2",
-      [jobId, pipelineName],
-    );
-  }
-
-  while (true) {
-    const pollRes = await fetch(
-      `${API_BASE}/extractions/${jobId}?wait=10&limit=1&outputMode=compact`,
-      { headers: { "x-api-key": API_KEY } },
-    );
-    if (!pollRes.ok) throw new Error(`Poll failed with HTTP ${pollRes.status}`);
-    const poll = (await pollRes.json()) as { job: { status: string }; pollAfterMs?: number };
-    if (poll.job.status === "completed") break;
-    if (poll.job.status === "failed" || poll.job.status === "canceled") {
-      throw new Error(`Extraction ended with status=${poll.job.status}`);
-    }
-    await new Promise((r) => setTimeout(r, Math.max(poll.pollAfterMs ?? 1000, 1000)));
-  }
+  let cursor = startCursor;
+  let totalRows = 0;
 
   while (true) {
     const qs = new URLSearchParams({ limit: "10000", fieldStyle: "snake_case" });
     if (cursor) qs.set("cursor", cursor);
-    const pageRes = await fetch(`${API_BASE}/extractions/${jobId}?${qs}`, {
+    const res = await fetch(`${API_BASE}/extractions/${jobId}?${qs}`, {
       headers: { "x-api-key": API_KEY },
     });
-    if (!pageRes.ok) throw new Error(`Page read failed with HTTP ${pageRes.status}`);
-    const page = (await pageRes.json()) as {
+    if (!res.ok) throw new Error(`Page read failed with HTTP ${res.status}`);
+    const page = (await res.json()) as {
       results?: Array<Record<string, unknown>>;
       hasMore?: boolean;
       nextCursor?: string;
     };
     const rows = page.results ?? [];
-    const hasNext = Boolean(page.hasMore && page.nextCursor);
-    const nextCursor = hasNext ? (page.nextCursor ?? null) : null;
+    const nextCursor = page.hasMore && page.nextCursor ? page.nextCursor : null;
 
     const client = await pool.connect();
     try {
@@ -433,30 +365,24 @@ export async function backfillPostgresArchive(
       for (const item of rows) {
         const tweetId = String(item["tweet_id"] ?? "");
         if (!tweetId) continue;
-        await client.query(UPSERT_SQL, [
+        await client.query(UPSERT_TWEET_SQL, [
           tweetId,
           String(item["x_user_id"] ?? ""),
           String(item["x_username"] ?? ""),
-          String(item["x_display_name"] ?? ""),
-          item["x_followers_count"] ?? null,
-          Boolean(item["x_verified"]),
           String(item["tweet_text"] ?? ""),
           String(item["tweet_url"] ?? ""),
           item["tweet_created_at"] ?? null,
           item["like_count"] ?? null,
           item["retweet_count"] ?? null,
           item["reply_count"] ?? null,
-          item["quote_count"] ?? null,
           item["view_count"] ?? null,
-          item["bookmark_count"] ?? null,
           jobId,
-          Boolean(item["is_deleted"]),
         ]);
       }
       totalRows += rows.length;
       await client.query(
-        "UPDATE x_sync_checkpoints SET next_cursor = $1, rows_ingested = $2, updated_at = now() WHERE pipeline_name = $3",
-        [nextCursor, totalRows, pipelineName],
+        "UPDATE x_sync_checkpoints SET next_cursor = $1, rows_ingested = rows_ingested + $2, updated_at = now() WHERE pipeline_name = $3",
+        [nextCursor, rows.length, pipelineName],
       );
       await client.query("COMMIT");
     } catch (error) {
@@ -465,8 +391,8 @@ export async function backfillPostgresArchive(
     } finally {
       client.release();
     }
-    if (!hasNext) return totalRows;
-    cursor = nextCursor ?? undefined;
+    if (!nextCursor) return totalRows;
+    cursor = nextCursor;
   }
 }
 ```
