@@ -119,6 +119,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -183,8 +184,14 @@ func main() {
 	})
 	if err != nil {
 		var apiErr *xtwitterscraper.Error
-		if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != 408 && apiErr.StatusCode != 429 {
-			_ = os.Remove(keyPath)
+		if errors.As(err, &apiErr) {
+			var errBody struct {
+				Terminal bool `json:"terminal"`
+			}
+			_ = json.Unmarshal([]byte(apiErr.RawJSON()), &errBody)
+			if errBody.Terminal || (apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != 408 && apiErr.StatusCode != 429) {
+				_ = os.Remove(keyPath)
+			}
 		}
 		panic(err)
 	}
@@ -251,7 +258,7 @@ func run() error {
 	}
 	apiKey := os.Getenv("X_TWITTER_SCRAPER_API_KEY")
 	hc := &http.Client{Timeout: 30 * time.Second}
-	call := func(method, u string, body []byte, idem string, out any) (int, error) {
+	call := func(method, u string, body []byte, idem string, out any) (int, bool, error) {
 		req, _ := http.NewRequest(method, u, bytes.NewReader(body))
 		req.Header.Set("x-api-key", apiKey)
 		if body != nil {
@@ -262,17 +269,21 @@ func run() error {
 		}
 		res, err := hc.Do(req)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		defer res.Body.Close()
 		if res.StatusCode == 200 || res.StatusCode == 202 {
-			return res.StatusCode, json.NewDecoder(res.Body).Decode(out)
+			return res.StatusCode, false, json.NewDecoder(res.Body).Decode(out)
 		}
-		return res.StatusCode, fmt.Errorf("HTTP %d", res.StatusCode)
+		var errBody struct {
+			Terminal bool `json:"terminal"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&errBody)
+		return res.StatusCode, errBody.Terminal, fmt.Errorf("HTTP %d", res.StatusCode)
 	}
 
 	var acct struct{ CreditInfo struct{ Balance string `json:"balance"` } `json:"creditInfo"` }
-	if _, err := call("GET", base+"/account", nil, "", &acct); err != nil {
+	if _, _, err := call("GET", base+"/account", nil, "", &acct); err != nil {
 		return fmt.Errorf("account: %w", err)
 	}
 	balance, err := strconv.ParseInt(acct.CreditInfo.Balance, 10, 64)
@@ -292,7 +303,7 @@ func run() error {
 			HasNextPage bool                              `json:"has_next_page"`
 			NextCursor  string                            `json:"next_cursor"`
 		}
-		if _, err := call("GET", base+"/x/tweets/search?"+q.Encode(), nil, "", &page); err != nil {
+		if _, _, err := call("GET", base+"/x/tweets/search?"+q.Encode(), nil, "", &page); err != nil {
 			return fmt.Errorf("search: %w", err)
 		}
 		total += len(page.Tweets)
@@ -312,13 +323,13 @@ func run() error {
 	var lastErr error
 	accepted := false
 	for i := 0; i < 2; i++ {
-		code, err := call("POST", base+"/x/tweets", payload, writeKey, &wr)
+		code, terminal, err := call("POST", base+"/x/tweets", payload, writeKey, &wr)
 		if err == nil {
 			accepted = true
 			break
 		}
 		lastErr = err
-		if code >= 400 && code < 500 && code != 408 && code != 429 {
+		if terminal || (code >= 400 && code < 500 && code != 408 && code != 429) {
 			_ = os.Remove(keyPath)
 			return fmt.Errorf("write: %w", err)
 		}
@@ -333,7 +344,7 @@ func run() error {
 			waitMs = *wr.PollAfterMs
 		}
 		time.Sleep(time.Duration(waitMs) * time.Millisecond)
-		if _, err := call("GET", base+"/x/write-actions/"+url.PathEscape(wr.WriteActionID), nil, "", &wr); err != nil {
+		if _, _, err := call("GET", base+"/x/write-actions/"+url.PathEscape(wr.WriteActionID), nil, "", &wr); err != nil {
 			return fmt.Errorf("poll: %w", err)
 		}
 	}
@@ -434,6 +445,12 @@ fn load_or_create_key(path: &Path) -> Result<String, Box<dyn Error>> {
   }
   let key = Uuid::new_v4().to_string();
   let tmp = path.with_extension("tmp");
+  #[cfg(unix)]
+  {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?.write_all(format!("{key}\n").as_bytes())?;
+  }
+  #[cfg(not(unix))]
   fs::write(&tmp, format!("{key}\n"))?;
   fs::rename(&tmp, path)?;
   Ok(key)
@@ -472,14 +489,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
       Ok(r) => r,
       Err(_) => { tokio::time::sleep(Duration::from_secs(1)).await; continue; }
     };
-    if resp.status().is_success() { action = Some(resp.json().await?); break; }
-    let code = resp.status().as_u16();
-    if matches!(code, 408 | 429) || resp.status().is_server_error() {
+    let status = resp.status();
+    if status.is_success() { action = Some(resp.json().await?); break; }
+    let err_text = resp.text().await.unwrap_or_default();
+    let terminal = serde_json::from_str::<serde_json::Value>(&err_text)
+      .ok()
+      .and_then(|v| v.get("terminal").and_then(|t| t.as_bool()))
+      .unwrap_or(false);
+    let code = status.as_u16();
+    if !terminal && (matches!(code, 408 | 429) || status.is_server_error()) {
       tokio::time::sleep(Duration::from_secs(1)).await;
       continue;
     }
     let _ = fs::remove_file(key_path);
-    resp.error_for_status()?;
+    return Err(format!("write failed: HTTP {code} {err_text}").into());
   }
 
   let mut cur = action.ok_or("write request did not complete")?;
@@ -522,6 +545,7 @@ dependencies {
 ```java Java SDK
 import com.x_twitter_scraper.api.client.XTwitterScraperClient;
 import com.x_twitter_scraper.api.client.okhttp.XTwitterScraperOkHttpClient;
+import com.x_twitter_scraper.api.core.JsonField;
 import com.x_twitter_scraper.api.errors.XTwitterScraperServiceException;
 import com.x_twitter_scraper.api.models.x.tweets.*;
 import java.nio.file.*;
@@ -532,6 +556,11 @@ public final class TwitterApiMigration {
     if (Files.exists(p) && !Files.readString(p).isBlank()) return Files.readString(p).trim();
     String key = UUID.randomUUID().toString();
     Path tmp = p.resolveSibling(p.getFileName() + ".tmp");
+    Files.deleteIfExists(tmp);
+    Files.createFile(tmp);
+    var f = tmp.toFile();
+    f.setReadable(false, false); f.setWritable(false, false);
+    f.setReadable(true, true); f.setWritable(true, true);
     Files.writeString(tmp, key + "\n");
     Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING);
     return key;
@@ -562,8 +591,12 @@ public final class TwitterApiMigration {
           .account("@your_connected_handle").text("Migrated Java worker to Xquik.")
           .idempotencyKey(loadOrCreateKey(keyPath)).build());
       } catch (XTwitterScraperServiceException e) {
+        boolean terminal = ((JsonField<?>) e.body()).asObject()
+          .map(m -> m.get("terminal"))
+          .flatMap(v -> ((JsonField<?>) v).asBoolean())
+          .orElse(false);
         int code = e.statusCode();
-        if (code >= 400 && code < 500 && code != 408 && code != 429) Files.deleteIfExists(keyPath);
+        if (terminal || (code >= 400 && code < 500 && code != 408 && code != 429)) Files.deleteIfExists(keyPath);
         throw e;
       }
       String actionId = created.writeActionId();
@@ -598,7 +631,13 @@ import java.util.UUID
 private fun loadOrCreateKey(file: File): String {
   if (file.exists() && file.readText().isNotBlank()) return file.readText().trim()
   val key = UUID.randomUUID().toString()
-  File("${file.path}.tmp").apply { writeText("$key\n") }.renameTo(file)
+  val tmp = File("${file.path}.tmp")
+  tmp.delete()
+  tmp.createNewFile()
+  tmp.setReadable(false, false); tmp.setWritable(false, false)
+  tmp.setReadable(true, true); tmp.setWritable(true, true)
+  tmp.writeText("$key\n")
+  tmp.renameTo(file)
   return key
 }
 
@@ -625,7 +664,8 @@ fun main() {
         .account("@your_connected_handle").text("Migrated Kotlin worker to Xquik.")
         .idempotencyKey(loadOrCreateKey(keyFile)).build())
     } catch (e: XTwitterScraperServiceException) {
-      if (e.statusCode() in 400..499 && e.statusCode() != 408 && e.statusCode() != 429) keyFile.delete()
+      val terminal = e.body().asObject()?.get("terminal")?.asBoolean() == true
+      if (terminal || (e.statusCode() in 400..499 && e.statusCode() != 408 && e.statusCode() != 429)) keyFile.delete()
       throw e
     }
     var terminal = created.terminal()
@@ -666,6 +706,11 @@ public final class XquikMigrationHttp {
     if (Files.exists(p) && !Files.readString(p).isBlank()) return Files.readString(p).trim();
     String key = UUID.randomUUID().toString();
     Path tmp = p.resolveSibling(p.getFileName() + ".tmp");
+    Files.deleteIfExists(tmp);
+    Files.createFile(tmp);
+    var f = tmp.toFile();
+    f.setReadable(false, false); f.setWritable(false, false);
+    f.setReadable(true, true); f.setWritable(true, true);
     Files.writeString(tmp, key + "\n");
     Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING);
     return key;
@@ -698,7 +743,8 @@ public final class XquikMigrationHttp {
           .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
         int code = r.statusCode();
         if (code == 200 || code == 202) { state = r.body(); break; }
-        if (code != 408 && code != 429 && code < 500) {
+        boolean terminal = "true".equals(find(r.body(), "\"terminal\"\\s*:\\s*(true|false)"));
+        if (terminal || (code != 408 && code != 429 && code < 500)) {
           Files.deleteIfExists(keyPath);
           throw new IllegalStateException("write: " + code);
         }
@@ -747,15 +793,6 @@ Run the cURL sequence below to recreate one keyword monitor and one signed webho
 set -euo pipefail
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
 
-curl -fsS -X POST "${BASE_URL}/monitors/keywords" \
-  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "query": "from:nasa OR \"artemis\" lang:en",
-    "name": "NASA launch alerts",
-    "eventTypes": ["tweet.new", "tweet.quote"]
-  }' | jq '{id, query, isActive, nextBillingAt}'
-
 SECRET_FILE="xquik-webhook.secret"
 WEBHOOK_JSON=$(curl -fsS -X POST "${BASE_URL}/webhooks" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
@@ -764,6 +801,7 @@ WEBHOOK_JSON=$(curl -fsS -X POST "${BASE_URL}/webhooks" \
     "url": "https://your-service.example.com/webhooks/xquik",
     "eventTypes": ["tweet.new", "tweet.quote"]
   }')
+WEBHOOK_ID=$(printf '%s' "$WEBHOOK_JSON" | jq -er '.id | select(type == "string" and length > 0)')
 
 (
   umask 077
@@ -772,7 +810,20 @@ WEBHOOK_JSON=$(curl -fsS -X POST "${BASE_URL}/webhooks" \
     && mv "${SECRET_FILE}.tmp" "$SECRET_FILE"
 ) || { echo "Missing webhook secret" >&2; exit 1; }
 
+curl -fsS -X POST "${BASE_URL}/webhooks/${WEBHOOK_ID}/test" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  | jq -e '.success == true' > /dev/null
+
 printf '%s\n' "$WEBHOOK_JSON" | jq '{id, url, eventTypes, createdAt}'
+
+curl -fsS -X POST "${BASE_URL}/monitors/keywords" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "from:nasa OR \"artemis\" lang:en",
+    "name": "NASA launch alerts",
+    "eventTypes": ["tweet.new", "tweet.quote"]
+  }' | jq '{id, query, isActive, nextBillingAt}'
 ```
 
 {"\n"}
@@ -794,7 +845,7 @@ Complete these 5 checks before retiring your legacy `api.twitterapi.io` client c
 1. Confirm every `GET /api/v1/account` decoder parses `creditInfo.balance` as a string into a 64-bit integer.
 2. Verify all search calls send `q` and `limit`, and all timeline or follower calls send `pageSize` (`1` to `10,000`).
 3. Persist a fresh UUID v4 `Idempotency-Key` before each write, reuse it on retries, and delete it once terminal.
-4. Retry only network errors, `408`, `429` (honoring `Retry-After`), and `5xx`, never `400`, `401`, `402`, `409`, or `422`.
+4. Retry network errors, `408`, `429` (honoring `Retry-After`), and `5xx` only when the error body has no `terminal: true`. Delete the key when `terminal` is `true`, and never retry `400`, `401`, `402`, `409`, or `422`.
 5. Connect an X account in [X accounts](https://dashboard.xquik.com/en/x-accounts) only if your service posts tweets or sends DMs.
 
 {"\n"}
