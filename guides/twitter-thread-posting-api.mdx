@@ -303,39 +303,51 @@ async function publishThread(account: string, initialSlots: ThreadSlot[]): Promi
       await saveState(slots);
     }
 
-    const body: Record<string, unknown> = { account, text: slot.text };
-    if (parentTweetId) body["reply_to_tweet_id"] = parentTweetId;
-    if (slot.media && slot.media.length > 0) body["media"] = slot.media;
+    let action: WriteActionResponse;
+    if (slot.writeActionId) {
+      action = await pollWriteAction(slot.writeActionId);
+    } else {
+      const body: Record<string, unknown> = { account, text: slot.text };
+      if (parentTweetId) body["reply_to_tweet_id"] = parentTweetId;
+      if (slot.media && slot.media.length > 0) body["media"] = slot.media;
 
-    const res = await fetch(`${BASE_URL}/api/v1/x/tweets`, {
-      method: "POST",
-      headers: {
-        "x-api-key": API_KEY,
-        "Idempotency-Key": slot.idempotencyKey,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
-    });
-    let action = (await res.json()) as WriteActionResponse;
-    if (!res.ok && res.status !== 202) {
-      if (action.terminal && action.safeToRetry) {
-        delete slot.idempotencyKey;
-        await saveState(slots);
+      const res = await fetch(`${BASE_URL}/api/v1/x/tweets`, {
+        method: "POST",
+        headers: {
+          "x-api-key": API_KEY,
+          "Idempotency-Key": slot.idempotencyKey,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(30_000),
+      });
+      const rawText = await res.text();
+      let parsed: Partial<WriteActionResponse> = {};
+      try {
+        parsed = JSON.parse(rawText) as Partial<WriteActionResponse>;
+      } catch {
+        // Non-JSON error body; keep saved idempotencyKey for retry.
       }
-      throw new Error(`Create tweet failed (${String(res.status)}): ${JSON.stringify(action)}`);
-    }
+      if (!res.ok && res.status !== 202) {
+        if (parsed.terminal && parsed.safeToRetry) {
+          delete slot.idempotencyKey;
+          await saveState(slots);
+        }
+        throw new Error(`Create tweet failed (${String(res.status)}): ${rawText}`);
+      }
+      action = parsed as WriteActionResponse;
+      slot.writeActionId = action.id;
+      await saveState(slots);
 
-    slot.writeActionId = action.id;
-    await saveState(slots);
-
-    if (!action.terminal) {
-      action = await pollWriteAction(action.id);
+      if (!action.terminal) {
+        action = await pollWriteAction(action.id);
+      }
     }
 
     if (action.status !== "success") {
       if (action.terminal && action.safeToRetry) {
         delete slot.idempotencyKey;
+        delete slot.writeActionId;
         await saveState(slots);
       }
       throw new Error(
@@ -450,39 +462,46 @@ def publish_thread(account: str, initial_slots: list[dict[str, object]]) -> list
             slot["idempotency_key"] = str(uuid.uuid4())
             save_state(slots)
 
-        payload: dict[str, object] = {"account": account, "text": slot["text"]}
-        if parent_id:
-            payload["reply_to_tweet_id"] = parent_id
-        if slot.get("media"):
-            payload["media"] = slot["media"]
+        if slot.get("write_action_id"):
+            action = poll_action(str(slot["write_action_id"]))
+        else:
+            payload: dict[str, object] = {"account": account, "text": slot["text"]}
+            if parent_id:
+                payload["reply_to_tweet_id"] = parent_id
+            if slot.get("media"):
+                payload["media"] = slot["media"]
 
-        resp = requests.post(
-            f"{BASE}/api/v1/x/tweets",
-            headers={
-                "x-api-key": API_KEY,
-                "Idempotency-Key": str(slot["idempotency_key"]),
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=30,
-        )
-        action = resp.json()
-        if not resp.ok and resp.status_code != 202:
+            resp = requests.post(
+                f"{BASE}/api/v1/x/tweets",
+                headers={
+                    "x-api-key": API_KEY,
+                    "Idempotency-Key": str(slot["idempotency_key"]),
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=30,
+            )
+            try:
+                action = resp.json()
+            except ValueError:
+                action = {}
+            if not resp.ok and resp.status_code != 202:
+                if action.get("terminal") and action.get("safeToRetry"):
+                    slot.pop("idempotency_key", None)
+                    save_state(slots)
+                resp.raise_for_status()
+
+            slot["write_action_id"] = action["id"]
+            save_state(slots)
+            if not action.get("terminal"):
+                action = poll_action(str(action["id"]))
+
+        if action.get("status") != "success":
             if action.get("terminal") and action.get("safeToRetry"):
                 slot.pop("idempotency_key", None)
+                slot.pop("write_action_id", None)
                 save_state(slots)
-            resp.raise_for_status()
-
-        slot["write_action_id"] = action["id"]
-        save_state(slots)
-
-        if not action["terminal"]:
-            action = poll_action(str(action["id"]))
-        if action["status"] != "success":
-            if action.get("terminal") and action.get("safeToRetry"):
-                slot.pop("idempotency_key", None)
-                save_state(slots)
-            raise RuntimeError(f"Write failed with status={action['status']}")
+            raise RuntimeError(f"Write failed with status={action.get('status')}")
 
         confirmed_id = (action.get("result") or {}).get("id") or action.get("tweetId")
         if not confirmed_id:
@@ -511,164 +530,6 @@ if __name__ == "__main__":
         ],
     )
     print(json.dumps(ids))
-```
-
-```go Go
-package main
-
-import (
-	"bytes"
-	"crypto/rand"
-	"encoding/json"
-	"fmt"
-	"io"
-	"log"
-	"math/big"
-	"net/http"
-	"os"
-	"strings"
-	"time"
-)
-
-type acctInfo struct {
-	CreditInfo struct {
-		Balance string `json:"balance"`
-	} `json:"creditInfo"`
-}
-
-type writeResp struct {
-	ID          string `json:"id"`
-	Status      string `json:"status"`
-	Terminal    bool   `json:"terminal"`
-	SafeToRetry bool   `json:"safeToRetry"`
-	TweetID     string `json:"tweetId"`
-	Result      *struct {
-		ID string `json:"id"`
-	} `json:"result"`
-}
-
-func uuidV4() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		log.Fatal(err)
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-}
-
-func loadOrCreateKey(path string) string {
-	if raw, err := os.ReadFile(path); err == nil {
-		if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
-			return trimmed
-		}
-	}
-	fresh := uuidV4()
-	if err := os.WriteFile(path, []byte(fresh+"\n"), 0o600); err != nil {
-		log.Fatal(err)
-	}
-	return fresh
-}
-
-func main() {
-	baseURL := os.Getenv("XQUIK_BASE_URL")
-	if baseURL == "" {
-		baseURL = "https://xquik.com"
-	}
-	apiKey := os.Getenv("XQUIK_API_KEY")
-	if apiKey == "" {
-		log.Fatal("Set XQUIK_API_KEY")
-	}
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	acctReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/account", nil)
-	acctReq.Header.Set("x-api-key", apiKey)
-	acctRes, err := client.Do(acctReq)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer acctRes.Body.Close()
-	if acctRes.StatusCode < 200 || acctRes.StatusCode >= 300 {
-		body, _ := io.ReadAll(acctRes.Body)
-		log.Fatalf("account check failed (%d): %s", acctRes.StatusCode, string(body))
-	}
-	var acct acctInfo
-	if err := json.NewDecoder(acctRes.Body).Decode(&acct); err != nil {
-		log.Fatal(err)
-	}
-	balance, ok := new(big.Int).SetString(acct.CreditInfo.Balance, 10)
-	if !ok || balance.Cmp(big.NewInt(60)) < 0 {
-		log.Fatalf("insufficient credits: %s", acct.CreditInfo.Balance)
-	}
-
-	posts := []string{
-		"1/ How to run crash-safe Twitter data backfills without missing rows.",
-		"2/ Save next_cursor and unique tweet IDs atomically after each page.",
-	}
-	parentID := ""
-	ids := make([]string, 0, len(posts))
-	for i, text := range posts {
-		keyPath := fmt.Sprintf(".xquik-thread-slot-%d.key", i)
-		idemKey := loadOrCreateKey(keyPath)
-		payload := map[string]any{"account": "myhandle", "text": text}
-		if parentID != "" {
-			payload["reply_to_tweet_id"] = parentID
-		}
-		raw, _ := json.Marshal(payload)
-		req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/x/tweets", bytes.NewReader(raw))
-		req.Header.Set("x-api-key", apiKey)
-		req.Header.Set("Idempotency-Key", idemKey)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			log.Fatal(err)
-		}
-		var action writeResp
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err := json.Unmarshal(bodyBytes, &action); err != nil {
-			log.Fatalf("invalid json (%d): %s", resp.StatusCode, string(bodyBytes))
-		}
-		if resp.StatusCode != 200 && resp.StatusCode != 202 {
-			if action.Terminal && action.SafeToRetry {
-				_ = os.Remove(keyPath)
-			}
-			log.Fatalf("slot %d failed (%d): %s", i, resp.StatusCode, string(bodyBytes))
-		}
-		for !action.Terminal {
-			time.Sleep(time.Second)
-			pollReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/x/write-actions/"+action.ID, nil)
-			pollReq.Header.Set("x-api-key", apiKey)
-			pollResp, err := client.Do(pollReq)
-			if err != nil {
-				log.Fatal(err)
-			}
-			pollBytes, _ := io.ReadAll(pollResp.Body)
-			pollResp.Body.Close()
-			if pollResp.StatusCode < 200 || pollResp.StatusCode >= 300 {
-				log.Fatalf("poll failed (%d): %s", pollResp.StatusCode, string(pollBytes))
-			}
-			if err := json.Unmarshal(pollBytes, &action); err != nil {
-				log.Fatal(err)
-			}
-		}
-		if action.Status != "success" {
-			if action.Terminal && action.SafeToRetry {
-				_ = os.Remove(keyPath)
-			}
-			log.Fatalf("slot %d ended with status %s", i, action.Status)
-		}
-		_ = os.Remove(keyPath)
-		confirmedID := action.TweetID
-		if action.Result != nil && action.Result.ID != "" {
-			confirmedID = action.Result.ID
-		}
-		parentID = confirmedID
-		ids = append(ids, confirmedID)
-	}
-	out, _ := json.Marshal(ids)
-	fmt.Println(string(out))
-}
 ```
 
 </CodeGroup>

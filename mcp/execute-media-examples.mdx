@@ -83,7 +83,7 @@ A post can take 1 minute while `execute` ends at 55 seconds, so send 1 post per 
 
 ### Post a tweet or reply with public media URLs
 
-> Post an X (Twitter) tweet or reply with public media URLs.
+> Post an X (Twitter) tweet or reply with public media URLs (credits required)
 
 Hosted MCP injects the required `Idempotency-Key`.
 Direct REST callers must persist a mode-0600 UUID v4 `Idempotency-Key` themselves.
@@ -198,7 +198,7 @@ Status checks never charge credits or trigger duplicate writes.
 
 ### Upload media and send a direct message
 
-> Upload media and attach it to one direct message.
+> Upload media for a DM (credits required)
 
 DMs accept one uploaded `media_id` per message.
 Media IDs expire 24 hours after upload.
@@ -243,7 +243,7 @@ async () => {
 ```
 
 Store `message_id` with the uploaded `media_id`.
-Keep full DM bodies out of shared MCP outputs and return IDs, status, media references, and source filenames instead.
+Keep full DM bodies out of shared MCP outputs. Return IDs, status, media references, and source filenames instead.
 Leave `reply_to_message_id` unset because the DM send endpoint rejects reply threading.
 
 {"\n"}
@@ -269,7 +269,7 @@ Total cost is 20 credits.
 
 ### Download a single tweet media gallery
 
-> Download media and return the saved gallery link.
+> Download media and get gallery link (credits required)
 
 Pass a plain Tweet ID or X status URL in `tweetInput`.
 Use this route for Twitter video, GIF, and photo gallery links.
@@ -316,7 +316,7 @@ Repeat lookups return `cache_hit` as `true` and cost 0 credits.
 
 ### Search videos and bulk download a gallery
 
-> Chain tweet search with bulk media gallery download.
+> Bulk download combines search and download.
 
 Chain tweet search with `POST /api/v1/x/media/download` inside one sandbox call.
 Return skipped IDs so callers see which posts had no media.
@@ -451,6 +451,21 @@ next_uuid_v4() {
   fi
 }
 
+poll_action() {
+  local action_id="$1" res terminal
+  for _ in $(seq 1 30); do
+    res=$(curl -fsS "$BASE_URL/api/v1/x/write-actions/$action_id" -H "x-api-key: $XQUIK_API_KEY")
+    terminal=$(printf '%s' "$res" | jq -r '.terminal // false')
+    if [ "$terminal" = "true" ]; then
+      printf '%s' "$res"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "Write action $action_id timed out" >&2
+  return 1
+}
+
 BALANCE=$(curl -fsS "$BASE_URL/api/v1/account" \
   -H "x-api-key: $XQUIK_API_KEY" | jq -r '.creditInfo.balance // "0"')
 python3 - "$BALANCE" <<'PY'
@@ -472,6 +487,9 @@ MEDIA_RES=$(curl -fsS -X POST "$BASE_URL/api/v1/x/media" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $UPLOAD_KEY" \
   -d '{"account":"myxhandle","url":"https://example.com/image.png"}')
+if [ "$(printf '%s' "$MEDIA_RES" | jq -r 'if .terminal == false then "false" else "true" end')" = "false" ]; then
+  MEDIA_RES=$(poll_action "$(printf '%s' "$MEDIA_RES" | jq -r '.id')")
+fi
 MEDIA_ID=$(printf '%s' "$MEDIA_RES" | jq -r '.mediaId // .result.mediaId // empty')
 [ -n "$MEDIA_ID" ] || { echo "Missing mediaId" >&2; exit 1; }
 rm -f "$UPLOAD_KEY_FILE"
@@ -484,13 +502,17 @@ else
   (umask 077 && printf '%s\n' "$DM_KEY" > "$DM_KEY_FILE")
 fi
 
-curl -fsS -X POST "$BASE_URL/api/v1/x/dm/44196397" \
+DM_RES=$(curl -fsS -X POST "$BASE_URL/api/v1/x/dm/44196397" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $DM_KEY" \
-  -d "{\"account\":\"myxhandle\",\"text\":\"Here is the asset\",\"media_ids\":[\"$MEDIA_ID\"]}" \
-  | jq '{id, status, messageId, chargedCredits: .billing.chargedCredits}'
+  -d "{\"account\":\"myxhandle\",\"text\":\"Here is the asset\",\"media_ids\":[\"$MEDIA_ID\"]}")
+if [ "$(printf '%s' "$DM_RES" | jq -r 'if .terminal == false then "false" else "true" end')" = "false" ]; then
+  DM_RES=$(poll_action "$(printf '%s' "$DM_RES" | jq -r '.id')")
+fi
+[ "$(printf '%s' "$DM_RES" | jq -r '.status // empty')" = "success" ] || { echo "DM write failed" >&2; exit 1; }
 rm -f "$DM_KEY_FILE"
+printf '%s' "$DM_RES" | jq '{id, status, messageId, chargedCredits: .billing.chargedCredits}'
 ```
 
 ```typescript TypeScript
@@ -500,6 +522,17 @@ import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 const BASE_URL = process.env["XQUIK_BASE_URL"] ?? "https://xquik.com";
 const API_KEY = process.env["XQUIK_API_KEY"] ?? "";
 if (!API_KEY) throw new Error("Set XQUIK_API_KEY before running.");
+
+interface WriteAction {
+  id: string;
+  status: string;
+  terminal?: boolean;
+  safeToRetry?: boolean;
+  pollAfterMs?: number | null;
+  mediaId?: string;
+  messageId?: string;
+  result?: { mediaId?: string; messageId?: string };
+}
 
 async function loadKey(path: string): Promise<string> {
   try {
@@ -514,6 +547,24 @@ async function loadKey(path: string): Promise<string> {
   return fresh;
 }
 
+async function settleWrite(action: WriteAction): Promise<WriteAction> {
+  let current = action;
+  for (let poll = 0; poll < 30 && current.terminal === false; poll += 1) {
+    await new Promise((r) => setTimeout(r, Math.max(current.pollAfterMs ?? 1000, 250)));
+    const res = await fetch(
+      `${BASE_URL}/api/v1/x/write-actions/${encodeURIComponent(current.id)}`,
+      {
+        headers: { "x-api-key": API_KEY },
+        signal: AbortSignal.timeout(30_000),
+      },
+    );
+    if (!res.ok) throw new Error(`Poll failed (${String(res.status)})`);
+    current = (await res.json()) as WriteAction;
+  }
+  if (current.terminal === false) throw new Error(`Write action ${current.id} stayed pending.`);
+  return current;
+}
+
 const acctRes = await fetch(`${BASE_URL}/api/v1/account`, {
   headers: { "x-api-key": API_KEY },
   signal: AbortSignal.timeout(30_000),
@@ -525,41 +576,46 @@ if (BigInt(acct.creditInfo?.balance ?? "0") < 20n) {
 }
 
 const uploadKeyFile = ".xquik-ts-upload.key";
-const uploadKey = await loadKey(uploadKeyFile);
 const mediaRes = await fetch(`${BASE_URL}/api/v1/x/media`, {
   method: "POST",
   headers: {
     "x-api-key": API_KEY,
-    "Idempotency-Key": uploadKey,
+    "Idempotency-Key": await loadKey(uploadKeyFile),
     "Content-Type": "application/json",
   },
   body: JSON.stringify({ account: "myxhandle", url: "https://example.com/image.png" }),
   signal: AbortSignal.timeout(30_000),
 });
 if (!mediaRes.ok) throw new Error(`Upload failed (${String(mediaRes.status)})`);
-const media = (await mediaRes.json()) as { mediaId?: string; result?: { mediaId?: string } };
+const media = await settleWrite((await mediaRes.json()) as WriteAction);
 const mediaId = media.mediaId ?? media.result?.mediaId;
-if (!mediaId) throw new Error("Upload response missing mediaId.");
+if (media.status !== "success" || !mediaId) {
+  if (media.safeToRetry) await rm(uploadKeyFile, { force: true });
+  throw new Error(`Upload did not succeed (${media.status}).`);
+}
 await rm(uploadKeyFile, { force: true });
 
 const dmKeyFile = ".xquik-ts-dm.key";
-const dmKey = await loadKey(dmKeyFile);
 const dmRes = await fetch(`${BASE_URL}/api/v1/x/dm/44196397`, {
   method: "POST",
   headers: {
     "x-api-key": API_KEY,
-    "Idempotency-Key": dmKey,
+    "Idempotency-Key": await loadKey(dmKeyFile),
     "Content-Type": "application/json",
   },
   body: JSON.stringify({ account: "myxhandle", text: "Here is the asset", media_ids: [mediaId] }),
   signal: AbortSignal.timeout(30_000),
 });
 if (!dmRes.ok) throw new Error(`DM send failed (${String(dmRes.status)})`);
-const dm = (await dmRes.json()) as { messageId?: string; status?: string };
+const dm = await settleWrite((await dmRes.json()) as WriteAction);
+if (dm.status !== "success") {
+  if (dm.safeToRetry) await rm(dmKeyFile, { force: true });
+  throw new Error(`DM failed (${dm.status}).`);
+}
 await rm(dmKeyFile, { force: true });
 
 process.stdout.write(
-  `${JSON.stringify({ mediaId, messageId: dm.messageId ?? null, status: dm.status ?? null })}\n`,
+  `${JSON.stringify({ mediaId, messageId: dm.messageId ?? dm.result?.messageId ?? null, status: dm.status })}\n`,
 );
 ```
 
@@ -567,6 +623,7 @@ process.stdout.write(
 import json
 import os
 from pathlib import Path
+import time
 import uuid
 import requests
 
@@ -586,6 +643,18 @@ def load_key(path: Path) -> str:
     return fresh
 
 
+def settle_write(action: dict) -> dict:
+    current = action
+    for _ in range(30):
+        if current.get("terminal", True):
+            return current
+        time.sleep(max((current.get("pollAfterMs") or 1000) / 1000.0, 0.25))
+        poll = requests.get(f"{BASE_URL}/api/v1/x/write-actions/{current['id']}", headers=HEADERS, timeout=30)
+        poll.raise_for_status()
+        current = poll.json()
+    raise RuntimeError(f"Write action {current['id']} stayed pending.")
+
+
 acct = requests.get(f"{BASE_URL}/api/v1/account", headers=HEADERS, timeout=30)
 acct.raise_for_status()
 if int(str((acct.json().get("creditInfo") or {}).get("balance", "0"))) < 20:
@@ -599,10 +668,12 @@ media_res = requests.post(
     timeout=30,
 )
 media_res.raise_for_status()
-media_body = media_res.json()
+media_body = settle_write(media_res.json())
 media_id = media_body.get("mediaId") or (media_body.get("result") or {}).get("mediaId")
-if not media_id:
-    raise RuntimeError("Missing mediaId in response.")
+if media_body.get("status") != "success" or not media_id:
+    if media_body.get("safeToRetry"):
+        upload_key_file.unlink(missing_ok=True)
+    raise RuntimeError("Media upload did not succeed.")
 upload_key_file.unlink(missing_ok=True)
 
 dm_key_file = Path(".xquik-py-dm.key")
@@ -613,60 +684,13 @@ dm_res = requests.post(
     timeout=30,
 )
 dm_res.raise_for_status()
+dm_body = settle_write(dm_res.json())
+if dm_body.get("status") != "success":
+    if dm_body.get("safeToRetry"):
+        dm_key_file.unlink(missing_ok=True)
+    raise RuntimeError(f"DM send failed: {dm_body.get('status')}")
 dm_key_file.unlink(missing_ok=True)
-print(json.dumps({"media_id": media_id, "message_id": dm_res.json().get("messageId")}))
-```
-
-```go Go
-package main
-
-import (
-	"bytes"
-	"encoding/json"
-	"fmt"
-	"io"
-	"log"
-	"net/http"
-	"os"
-	"time"
-)
-
-type downloadResp struct {
-	TweetID    string `json:"tweetId"`
-	GalleryURL string `json:"galleryUrl"`
-	CacheHit   bool   `json:"cacheHit"`
-}
-
-func main() {
-	baseURL := os.Getenv("XQUIK_BASE_URL")
-	if baseURL == "" {
-		baseURL = "https://xquik.com"
-	}
-	apiKey := os.Getenv("XQUIK_API_KEY")
-	if apiKey == "" {
-		log.Fatal("Set XQUIK_API_KEY")
-	}
-
-	rawBody, _ := json.Marshal(map[string]string{"tweetInput": "2102882545427714266"})
-	req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/x/media/download", bytes.NewReader(rawBody))
-	req.Header.Set("x-api-key", apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		log.Fatalf("media download failed (%d): %s", resp.StatusCode, string(body))
-	}
-	var out downloadResp
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		log.Fatal(err)
-	}
-	fmt.Printf("{\"tweet_id\":%q,\"gallery_url\":%q,\"cache_hit\":%t}\n", out.TweetID, out.GalleryURL, out.CacheHit)
-}
+print(json.dumps({"media_id": media_id, "message_id": dm_body.get("messageId") or (dm_body.get("result") or {}).get("messageId")}))
 ```
 
 </CodeGroup>

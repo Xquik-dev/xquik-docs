@@ -148,43 +148,46 @@ curl -fsS "$BASE_URL/api/v1/x/tweets/2102882545427714266/hidden-replies" \
   -H "x-api-key: $XQUIK_API_KEY" \
   | jq '{hiddenCount: (.tweets | length), replies: (.tweets[:3] | map({id: (.id | tostring), inReplyToId, author: .author.username, text}))}'
 
-KEY_FILE=".xquik-quote-extract-2102882545427714266.key"
-if [ -s "$KEY_FILE" ]; then
-  IDEM_KEY=$(tr -d '[:space:]' < "$KEY_FILE")
+STATE_FILE=".xquik-quote-extract-2102882545427714266.json"
+if [ -s "$STATE_FILE" ]; then
+  IDEM_KEY=$(jq -r '.idempotencyKey // empty' "$STATE_FILE")
+  JOB_ID=$(jq -r '.jobId // empty' "$STATE_FILE")
 else
-  if [ -r /proc/sys/kernel/random/uuid ]; then
-    IDEM_KEY=$(cat /proc/sys/kernel/random/uuid)
-  else
-    IDEM_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  fi
-  (umask 077 && printf '%s\n' "$IDEM_KEY" > "$KEY_FILE")
+  IDEM_KEY=$([ -r /proc/sys/kernel/random/uuid ] && cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())')
+  JOB_ID=""
+  (umask 077 && jq -n --arg k "$IDEM_KEY" '{idempotencyKey: $k}' > "$STATE_FILE")
 fi
 
-JOB_ID=$(curl -fsS -X POST "$BASE_URL/api/v1/extractions" \
-  -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Idempotency-Key: $IDEM_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "toolType": "quote_extractor",
-    "targetTweetId": "2102882545427714266",
-    "resultsLimit": 500
-  }' | jq -r '.id // empty')
-[ -n "$JOB_ID" ] || { echo "Missing extraction job ID" >&2; exit 1; }
+if [ -z "$JOB_ID" ]; then
+  JOB_ID=$(curl -fsS -X POST "$BASE_URL/api/v1/extractions" \
+    -H "x-api-key: $XQUIK_API_KEY" \
+    -H "Idempotency-Key: $IDEM_KEY" \
+    -H "Content-Type: application/json" \
+    -d '{"toolType":"quote_extractor","targetTweetId":"2102882545427714266","resultsLimit":500}' | jq -r '.id // empty')
+  [ -n "$JOB_ID" ] || { echo "Missing extraction job ID" >&2; exit 1; }
+  (umask 077 && jq -n --arg k "$IDEM_KEY" --arg j "$JOB_ID" '{idempotencyKey: $k, jobId: $j}' > "$STATE_FILE")
+fi
 
-while true; do
+COMPLETED=0
+for _ in $(seq 1 120); do
   STATE=$(curl -fsS "$BASE_URL/api/v1/extractions/$JOB_ID?wait=10&limit=1" \
     -H "x-api-key: $XQUIK_API_KEY")
   STATUS=$(printf '%s' "$STATE" | jq -r '.job.status // empty')
   case "$STATUS" in
-    completed) rm -f "$KEY_FILE"; break ;;
+    completed) COMPLETED=1; break ;;
     pending|running) ;;
-    *) rm -f "$KEY_FILE"; echo "Quote extraction ended with status ${STATUS:-unknown}" >&2; exit 1 ;;
+    *) rm -f "$STATE_FILE"; echo "Quote extraction ended with status ${STATUS:-unknown}" >&2; exit 1 ;;
   esac
+  POLL_MS=$(printf '%s' "$STATE" | jq -r '.pollAfterMs // 1000')
+  case "$POLL_MS" in ''|*[!0-9]*) POLL_MS=1000 ;; esac
+  sleep "$(( (POLL_MS + 999) / 1000 ))"
 done
+[ "$COMPLETED" -eq 1 ] || { echo "Quote extraction $JOB_ID did not finish within 120 polls" >&2; exit 1; }
 
 curl -fsS "$BASE_URL/api/v1/extractions/$JOB_ID/export?format=csv" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -o quotes-2102882545427714266.csv
+rm -f "$STATE_FILE"
 ```
 
 ```typescript TypeScript
@@ -459,8 +462,9 @@ response=$(curl -fsS -X POST "$BASE_URL/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
   -d '{"amount_minor": 1000, "currency": "usd"}')
-api_key=$(printf '%s' "$response" | jq -r '.api_key')
-checkout_url=$(printf '%s' "$response" | jq -r '.checkout_url')
+api_key=$(printf '%s' "$response" | jq -r '.api_key // empty')
+checkout_url=$(printf '%s' "$response" | jq -r '.checkout_url // empty')
+[ -n "$api_key" ] && [ -n "$checkout_url" ] || { echo "Missing api_key or checkout_url" >&2; exit 1; }
 
 (umask 077 && jq -n \
   --arg api_key "$api_key" \

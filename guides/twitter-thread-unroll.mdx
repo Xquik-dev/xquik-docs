@@ -189,6 +189,7 @@ async function unrollThread(tweetId: string): Promise<ThreadTweet[]> {
   const seenCursors = new Set<string>();
   const thread: ThreadTweet[] = [];
   let cursor = "";
+  let transientRetries = 0;
 
   while (true) {
     const params = new URLSearchParams({
@@ -202,13 +203,19 @@ async function unrollThread(tweetId: string): Promise<ThreadTweet[]> {
       { headers: { "x-api-key": API_KEY }, signal: AbortSignal.timeout(30_000) },
     );
     if (response.status === 429 || response.status === 503) {
-      const waitSeconds = Number(response.headers.get("retry-after") ?? "2");
+      if (transientRetries >= 5) {
+        throw new Error(`Thread request failed after retries (${String(response.status)})`);
+      }
+      transientRetries += 1;
+      const parsedWait = Number(response.headers.get("retry-after") ?? "2");
+      const waitSeconds = Number.isFinite(parsedWait) && parsedWait > 0 ? parsedWait : 2;
       await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
       continue;
     }
     if (!response.ok) {
       throw new Error(`Thread request failed with HTTP ${String(response.status)}`);
     }
+    transientRetries = 0;
 
     const page = (await response.json()) as ThreadPage;
     for (const tweet of page.tweets) {
@@ -242,11 +249,24 @@ process.stdout.write(`${JSON.stringify({ count: posts.length })}\n`);
 import json
 import os
 from pathlib import Path
+import time
 from uuid import uuid4
 import requests
 
 BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
 headers = {"x-api-key": os.environ["XQUIK_API_KEY"], "Content-Type": "application/json"}
+TRANSIENT = {429, 502, 503, 504}
+state_file = Path("thread-2102882545427714266.state.json")
+
+
+def save_state(state: dict[str, str]) -> None:
+    tmp = state_file.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(state))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, state_file)
+
 
 acct = requests.get(f"{BASE_URL}/api/v1/account", headers=headers, timeout=30)
 acct.raise_for_status()
@@ -254,53 +274,48 @@ balance = int(str((acct.json().get("creditInfo") or {}).get("balance", "0")))
 if balance < 50:
     raise RuntimeError(f"Need at least 50 credits, have {balance}.")
 
-key_file = Path("thread-2102882545427714266.idempotency-key")
-if key_file.exists() and key_file.read_text(encoding="utf-8").strip():
-    idempotency_key = key_file.read_text(encoding="utf-8").strip()
-else:
-    idempotency_key = str(uuid4())
-    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(f"{idempotency_key}\n")
-    os.chmod(key_file, 0o600)
+state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {"idempotencyKey": str(uuid4())}
+save_state(state)
 
-create = requests.post(
-    f"{BASE_URL}/api/v1/extractions",
-    headers={**headers, "Idempotency-Key": idempotency_key},
-    json={
-        "toolType": "thread_extractor",
-        "targetTweetId": "2102882545427714266",
-        "resultsLimit": 500,
-    },
-    timeout=30,
-)
-create.raise_for_status()
-job_id = create.json()["id"]
-
-while True:
-    poll = requests.get(
-        f"{BASE_URL}/api/v1/extractions/{job_id}",
-        params={"wait": "10", "limit": "1"},
-        headers=headers,
+if not state.get("jobId"):
+    create = requests.post(
+        f"{BASE_URL}/api/v1/extractions",
+        headers={**headers, "Idempotency-Key": state["idempotencyKey"]},
+        json={"toolType": "thread_extractor", "targetTweetId": "2102882545427714266", "resultsLimit": 500},
         timeout=30,
     )
-    poll.raise_for_status()
-    status = poll.json()["job"]["status"]
+    create.raise_for_status()
+    state["jobId"] = create.json()["id"]
+    save_state(state)
+job_id = state["jobId"]
+
+transient_failures = 0
+completed = False
+for _ in range(120):
+    poll = requests.get(f"{BASE_URL}/api/v1/extractions/{job_id}", params={"wait": "10", "limit": "1"}, headers=headers, timeout=30)
+    if not poll.ok:
+        if poll.status_code in TRANSIENT and transient_failures < 3:
+            transient_failures += 1
+            time.sleep(float(transient_failures))
+            continue
+        poll.raise_for_status()
+    transient_failures = 0
+    body = poll.json()
+    status = body["job"]["status"]
     if status == "completed":
-        key_file.unlink(missing_ok=True)
+        completed = True
         break
     if status in ("failed", "canceled"):
-        key_file.unlink(missing_ok=True)
+        state_file.unlink(missing_ok=True)
         raise RuntimeError(f"Thread extraction ended with status {status}")
+    time.sleep(max(body.get("pollAfterMs", 1000) / 1000.0, 0.25))
+if not completed:
+    raise RuntimeError(f"Thread extraction {job_id} did not finish within 120 polls.")
 
-pdf = requests.get(
-    f"{BASE_URL}/api/v1/extractions/{job_id}/export",
-    params={"format": "pdf"},
-    headers=headers,
-    timeout=60,
-)
+pdf = requests.get(f"{BASE_URL}/api/v1/extractions/{job_id}/export", params={"format": "pdf"}, headers=headers, timeout=60)
 pdf.raise_for_status()
 Path("thread.pdf").write_bytes(pdf.content)
+state_file.unlink(missing_ok=True)
 print(json.dumps({"job_id": job_id, "bytes": len(pdf.content)}))
 ```
 
@@ -387,16 +402,16 @@ func main() {
 
 ```javascript MCP execute
 async () => {
-  const { result } = await xquik.request({
+  const page = await xquik.request({
     path: "/api/v1/x/tweets/2102882545427714266/thread",
     query: { pageSize: 100 },
   });
 
   return {
-    count: result.tweets.length,
-    has_next_page: result.has_next_page,
-    next_cursor: result.next_cursor,
-    posts: result.tweets.map((tweet) => ({
+    count: page.tweets.length,
+    has_more: page.has_more ?? page.has_next_page,
+    next_cursor: page.next_cursor,
+    posts: page.tweets.map((tweet) => ({
       id: tweet.id,
       author: tweet.author?.username ?? null,
       text: tweet.text,

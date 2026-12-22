@@ -44,7 +44,7 @@ Official X API pay-per-usage charges USD 5.00 per 1,000 post reads and USD 10.00
 Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
 Public tweet searches, profile lookups, and AI analysis work with an Xquik API key or a prepaid guest wallet.
 Radar feeds and bulk extractions require an Xquik account API key.
-Connected X accounts serve only posting and write actions.
+Write actions and account-scoped routes need a connected X account.
 
 <Info>
 
@@ -158,37 +158,12 @@ const BASE_URL = process.env["XQUIK_BASE_URL"] ?? "https://xquik.com";
 const API_KEY = process.env["XQUIK_API_KEY"] ?? "";
 if (!API_KEY) throw new Error("Set XQUIK_API_KEY before running.");
 
-interface AccountResponse {
-  creditInfo?: { balance?: string };
-}
-
-interface SearchTweet {
-  id: string;
-  text?: string;
-  createdAt?: string;
-  likeCount?: number;
-  url?: string;
-  author?: { id?: string; username?: string; followers?: number };
-}
-
-interface BrandAnalysisResponse {
-  results: Array<{
-    tweet: SearchTweet;
-    answers?: Record<string, unknown>;
-    analysis?: { status?: string };
-  }>;
-  unanalyzed: Array<{ id: string; status: string; reason: string }>;
-  unprocessed_ids: string[];
-  has_next_page: boolean;
-  next_cursor: string;
-}
-
 const acctRes = await fetch(`${BASE_URL}/api/v1/account`, {
   headers: { "x-api-key": API_KEY },
   signal: AbortSignal.timeout(30_000),
 });
 if (!acctRes.ok) throw new Error(`Account check failed (${String(acctRes.status)})`);
-const acct = (await acctRes.json()) as AccountResponse;
+const acct = (await acctRes.json()) as { creditInfo?: { balance?: string } };
 const balance = BigInt(acct.creditInfo?.balance ?? "0");
 if (balance < 100n) throw new Error(`Need at least 100 credits, have ${balance.toString()}.`);
 
@@ -201,14 +176,19 @@ const brandRes = await fetch(`${BASE_URL}/api/v1/x/analysis/brand`, {
     analysis: {
       preset: "competitors",
       targets: [{ name: "Neon" }, { name: "Supabase" }],
-      context: "Developer switching signals across managed PostgreSQL providers.",
+      context: "Managed PostgreSQL switching signals.",
     },
   }),
   signal: AbortSignal.timeout(120_000),
 });
 if (!brandRes.ok) throw new Error(`Brand analysis failed (${String(brandRes.status)})`);
-const report = (await brandRes.json()) as BrandAnalysisResponse;
-
+const report = (await brandRes.json()) as {
+  results: Array<{
+    tweet: { id: string; author?: { username?: string }; createdAt?: string };
+    answers?: Record<string, unknown>;
+  }>;
+  unanalyzed: Array<{ id: string }>;
+};
 const rows = report.results.map((row) => ({
   tweet_id: String(row.tweet.id),
   author_username: row.tweet.author?.username ?? null,
@@ -254,27 +234,19 @@ def assert_balance(minimum_credits: int) -> int:
 
 
 def search_competitor_tweets(query: str, max_pages: int = 2, limit: int = 25) -> dict:
-    capped_pages = max(1, min(max_pages, 5))
-    capped_limit = max(1, min(limit, 50))
     seen_ids: dict[str, dict] = {}
     seen_cursors: set[str] = set()
     cursor = ""
-
-    for _ in range(capped_pages):
+    for _ in range(max(1, min(max_pages, 5))):
         params: dict[str, str | int] = {
             "q": query,
             "queryType": "Latest",
             "retweets": "exclude",
-            "limit": capped_limit,
+            "limit": max(1, min(limit, 50)),
         }
         if cursor:
             params["cursor"] = cursor
-        resp = requests.get(
-            f"{XQUIK_BASE}/api/v1/x/tweets/search",
-            headers=_headers(),
-            params=params,
-            timeout=45,
-        )
+        resp = requests.get(f"{XQUIK_BASE}/api/v1/x/tweets/search", headers=_headers(), params=params, timeout=45)
         resp.raise_for_status()
         page = resp.json()
         for tweet in page.get("tweets", []):
@@ -284,7 +256,6 @@ def search_competitor_tweets(query: str, max_pages: int = 2, limit: int = 25) ->
                 seen_ids[tid] = {
                     "tweet_id": tid,
                     "author_username": author.get("username"),
-                    "author_followers": author.get("followers"),
                     "like_count": tweet.get("likeCount"),
                     "created_at": _parse_created_at(tweet.get("createdAt")),
                     "url": tweet.get("url") or f"https://x.com/i/status/{tid}",
@@ -296,37 +267,19 @@ def search_competitor_tweets(query: str, max_pages: int = 2, limit: int = 25) ->
             break
         seen_cursors.add(next_cursor)
         cursor = next_cursor
-
-    return {
-        "query": query,
-        "count": len(seen_ids),
-        "next_cursor": cursor or None,
-        "tweets": list(seen_ids.values()),
-    }
+    return {"query": query, "count": len(seen_ids), "next_cursor": cursor or None, "tweets": list(seen_ids.values())}
 
 
 def score_buying_intent_and_competitors(
-    query: str,
-    brand_name: str,
-    competitors: list[str],
-    preset: str = "competitors",
-    limit: int = 30,
+    query: str, brand_name: str, competitors: list[str], preset: str = "competitors", limit: int = 30
 ) -> dict:
     if preset not in {"competitors", "purchase_intent", "brand", "product_feedback"}:
         raise ValueError(f"Unsupported preset: {preset}")
-    targets = [{"name": brand_name}, *[{"name": comp} for comp in competitors]]
+    targets = [{"name": brand_name}, *[{"name": c} for c in competitors]]
     resp = requests.post(
         f"{XQUIK_BASE}/api/v1/x/analysis/brand",
         headers=_headers(),
-        json={
-            "query": query,
-            "limit": max(1, min(limit, 50)),
-            "analysis": {
-                "preset": preset,
-                "targets": targets,
-                "context": f"Market research comparing {brand_name} against {', '.join(competitors)}.",
-            },
-        },
+        json={"query": query, "limit": max(1, min(limit, 50)), "analysis": {"preset": preset, "targets": targets}},
         timeout=120,
     )
     resp.raise_for_status()
@@ -335,14 +288,8 @@ def score_buying_intent_and_competitors(
         "analyzed": len(data.get("results", [])),
         "unanalyzed": len(data.get("unanalyzed", [])),
         "unprocessed_ids": data.get("unprocessed_ids", []),
-        "summary": data.get("analysisSummary"),
         "rows": [
-            {
-                "tweet_id": str(row["tweet"]["id"]),
-                "author_username": (row["tweet"].get("author") or {}).get("username"),
-                "text": row["tweet"].get("text"),
-                "answers": row.get("answers"),
-            }
+            {"tweet_id": str(row["tweet"]["id"]), "author_username": (row["tweet"].get("author") or {}).get("username"), "answers": row.get("answers")}
             for row in data.get("results", [])
         ],
     }
@@ -351,100 +298,8 @@ def score_buying_intent_and_competitors(
 if __name__ == "__main__":
     assert_balance(100)
     search_res = search_competitor_tweets("postgres managed switching", max_pages=1, limit=10)
-    brand_res = score_buying_intent_and_competitors(
-        "postgres managed switching",
-        "Neon",
-        ["Supabase"],
-        preset="competitors",
-        limit=10,
-    )
+    brand_res = score_buying_intent_and_competitors("postgres managed switching", "Neon", ["Supabase"], limit=10)
     print(json.dumps({"search_count": search_res["count"], "analyzed": brand_res["analyzed"]}))
-```
-
-```go Go
-package main
-
-import (
-	"bytes"
-	"encoding/json"
-	"fmt"
-	"io"
-	"log"
-	"math/big"
-	"net/http"
-	"os"
-	"time"
-)
-
-type accountCheck struct {
-	CreditInfo struct {
-		Balance string `json:"balance"`
-	} `json:"creditInfo"`
-}
-
-type brandReport struct {
-	Results    []map[string]any `json:"results"`
-	Unanalyzed []map[string]any `json:"unanalyzed"`
-}
-
-func main() {
-	baseURL := os.Getenv("XQUIK_BASE_URL")
-	if baseURL == "" {
-		baseURL = "https://xquik.com"
-	}
-	apiKey := os.Getenv("XQUIK_API_KEY")
-	if apiKey == "" {
-		log.Fatal("Set XQUIK_API_KEY")
-	}
-
-	client := &http.Client{Timeout: 60 * time.Second}
-	acctReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/account", nil)
-	acctReq.Header.Set("x-api-key", apiKey)
-	acctResp, err := client.Do(acctReq)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer acctResp.Body.Close()
-	if acctResp.StatusCode < 200 || acctResp.StatusCode >= 300 {
-		body, _ := io.ReadAll(acctResp.Body)
-		log.Fatalf("account check failed (%d): %s", acctResp.StatusCode, string(body))
-	}
-	var acct accountCheck
-	if err := json.NewDecoder(acctResp.Body).Decode(&acct); err != nil {
-		log.Fatal(err)
-	}
-	balance, ok := new(big.Int).SetString(acct.CreditInfo.Balance, 10)
-	if !ok || balance.Cmp(big.NewInt(100)) < 0 {
-		log.Fatalf("insufficient balance: %s", acct.CreditInfo.Balance)
-	}
-
-	payload := map[string]any{
-		"query": "postgres managed switching -is:retweet",
-		"limit": 20,
-		"analysis": map[string]any{
-			"preset":  "competitors",
-			"targets": []map[string]string{{"name": "Neon"}, {"name": "Supabase"}},
-		},
-	}
-	rawBody, _ := json.Marshal(payload)
-	req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/x/analysis/brand", bytes.NewReader(rawBody))
-	req.Header.Set("x-api-key", apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		log.Fatalf("brand analysis failed (%d): %s", resp.StatusCode, string(body))
-	}
-	var report brandReport
-	if err := json.NewDecoder(resp.Body).Decode(&report); err != nil {
-		log.Fatal(err)
-	}
-	fmt.Printf("{\"analyzed\":%d,\"unanalyzed\":%d}\n", len(report.Results), len(report.Unanalyzed))
-}
 ```
 
 </CodeGroup>
@@ -478,29 +333,20 @@ from pydantic import BaseModel
 class CompetitorMention(BaseModel):
     tweet_id: str
     author_username: str | None
-    sentiment_or_signal: str
+    signal: str
     quote: str
 
 
 class ResearchCollection(BaseModel):
     category: str
-    competitor_handles: list[str]
     mentions: list[CompetitorMention]
     next_cursor: str | None
-
-
-class VerifiedEvidence(BaseModel):
-    category: str
-    verified_tweet_ids: list[str]
-    rejected_claim_count: int
-    verified_mentions: list[CompetitorMention]
 
 
 class VerifiedMarketBrief(BaseModel):
     category: str
     verified_tweet_ids: list[str]
     rejected_claim_count: int
-    share_of_voice_notes: list[str]
     switching_signals: list[str]
     executive_summary: str
 
@@ -515,13 +361,7 @@ def collect_competitor_posts(query: str, max_pages: int = 2) -> dict:
 def score_competitor_signals(query: str, brand_name: str, competitors_csv: str) -> dict:
     """Run Xquik AI competitor analysis at 2 credits per analyzed post."""
     competitors = [item.strip() for item in competitors_csv.split(",") if item.strip()]
-    return score_buying_intent_and_competitors(
-        query=query,
-        brand_name=brand_name,
-        competitors=competitors,
-        preset="competitors",
-        limit=30,
-    )
+    return score_buying_intent_and_competitors(query, brand_name, competitors, "competitors", 30)
 
 
 xquik_mcp = MCPServerHTTP(
@@ -531,94 +371,22 @@ xquik_mcp = MCPServerHTTP(
     cache_tools_list=True,
 )
 
-scout = Agent(
-    role="Market Discovery Scout",
-    goal="Identify competitor X profiles and free Radar category trends",
-    backstory="You use Xquik MCP search and execute to locate official competitor handles and user IDs.",
-    llm="openai/gpt-5",
-    mcps=[xquik_mcp],
-    allow_delegation=False,
-)
+scout = Agent(role="Discovery Scout", goal="Find competitor handles via Radar and user search", backstory="Uses Xquik MCP.", llm="openai/gpt-5", mcps=[xquik_mcp], allow_delegation=False)
+collector = Agent(role="Signal Collector", goal="Collect capped posts and competitor scores", backstory="Preserves exact tweet IDs.", llm="openai/gpt-5", tools=[collect_competitor_posts, score_competitor_signals], allow_delegation=False)
+verifier = Agent(role="Citation Verifier", goal="Drop claims lacking exact tweet_id", backstory="Audits supplied JSON only.", llm="openai/gpt-5", tools=[], allow_delegation=False)
+synthesizer = Agent(role="Executive Synthesizer", goal="Write share-of-voice brief", backstory="Uses verified records only.", llm="openai/gpt-5", tools=[], allow_delegation=False)
 
-collector = Agent(
-    role="Competitor Signal Collector",
-    goal="Gather deduplicated tweets and AI competitor classifications within strict credit caps",
-    backstory="You preserve exact tweet IDs, usernames, and next_cursor values without inventing rows.",
-    llm="openai/gpt-5",
-    tools=[collect_competitor_posts, score_competitor_signals],
-    allow_delegation=False,
-)
+discover_task = Task(description="Call GET /api/v1/radar and GET /api/v1/x/users/search for top 3 competitor handles.", expected_output="Handles and user IDs.", agent=scout)
+collect_task = Task(description="Collect switching intent and competitor scores with exact tweet_id and next_cursor.", expected_output="Deduplicated mentions.", agent=collector, context=[discover_task], output_pydantic=ResearchCollection)
+verify_task = Task(description="Keep only claims backed by an exact collected tweet_id.", expected_output="Audited mentions.", agent=verifier, context=[collect_task], output_pydantic=ResearchCollection)
+synthesize_task = Task(description="Write an executive brief citing verified tweet_id values.", expected_output="Verified brief.", agent=synthesizer, context=[verify_task], output_pydantic=VerifiedMarketBrief)
 
-verifier = Agent(
-    role="Citation and Fact Verifier",
-    goal="Verify every insight references an exact collected tweet_id and discard unsupported claims",
-    backstory="You inspect only supplied data and never call external tools.",
-    llm="openai/gpt-5",
-    tools=[],
-    allow_delegation=False,
-)
-
-synthesizer = Agent(
-    role="Executive Brief Synthesizer",
-    goal="Synthesize verified mentions into a share-of-voice and switching-signal executive brief",
-    backstory="You write solely from verified tweet records and never call external tools.",
-    llm="openai/gpt-5",
-    tools=[],
-    allow_delegation=False,
-)
-
-discover_task = Task(
-    description=(
-        "Call GET /api/v1/radar for recent tech discussions and GET /api/v1/x/users/search "
-        "to list top 3 vector database competitor handles with exact user IDs."
-    ),
-    expected_output="Competitor handles, user IDs, and top category themes.",
-    agent=scout,
-)
-
-collect_task = Task(
-    description=(
-        "Use collect_competitor_posts and score_competitor_signals to gather switching intent "
-        "and pricing feedback across the discovered competitors. Preserve every tweet_id and next_cursor."
-    ),
-    expected_output="Structured collection of deduplicated competitor mentions.",
-    agent=collector,
-    context=[discover_task],
-    output_pydantic=ResearchCollection,
-)
-
-verify_task = Task(
-    description=(
-        "Audit the collected mentions, drop any statement lacking an exact tweet_id from context, "
-        "and return only verified tweet records."
-    ),
-    expected_output="Audited list of verified competitor mentions with exact tweet IDs.",
-    agent=verifier,
-    context=[collect_task],
-    output_pydantic=VerifiedEvidence,
-)
-
-synthesize_task = Task(
-    description=(
-        "Turn the verified tweet records into an executive brief with share-of-voice notes "
-        "and buyer switching signals citing exact tweet_id values."
-    ),
-    expected_output="Verified market research brief backed strictly by collected tweet IDs.",
-    agent=synthesizer,
-    context=[verify_task],
-    output_pydantic=VerifiedMarketBrief,
-)
-
-crew = Crew(
-    agents=[scout, collector, verifier, synthesizer],
-    tasks=[discover_task, collect_task, verify_task, synthesize_task],
-    process=Process.sequential,
-)
+crew = Crew(agents=[scout, collector, verifier, synthesizer], tasks=[discover_task, collect_task, verify_task, synthesize_task], process=Process.sequential)
 
 if __name__ == "__main__":
     result = crew.kickoff()
     if result.has_tool_failures:
-        raise RuntimeError("Market research crew hit tool failures. Inspect result.tool_failures.")
+        raise RuntimeError("Market research crew hit tool failures.")
     brief = VerifiedMarketBrief.model_validate(result.to_dict())
     Path("market-research-brief.json").write_text(brief.model_dump_json(indent=2), encoding="utf-8")
 ```
@@ -656,21 +424,11 @@ async def fetch_competitor_mentions(query: str, max_pages: int = 2) -> dict:
 
 
 async def run_purchase_intent_analysis(query: str, brand_name: str, competitors: list[str]) -> dict:
-    return await asyncio.to_thread(
-        score_buying_intent_and_competitors,
-        query,
-        brand_name,
-        competitors,
-        "purchase_intent",
-        30,
-    )
+    return await asyncio.to_thread(score_buying_intent_and_competitors, query, brand_name, competitors, "purchase_intent", 30)
 
 
 async def run_autogen_research(topic_prompt: str) -> str:
-    model_client = OpenAIChatCompletionClient(
-        model="gpt-5",
-        api_key=os.environ["OPENAI_API_KEY"],
-    )
+    model_client = OpenAIChatCompletionClient(model="gpt-5", api_key=os.environ["OPENAI_API_KEY"])
     mcp_params = StreamableHttpServerParams(
         url="https://xquik.com/mcp",
         headers={"x-api-key": os.environ["XQUIK_API_KEY"]},
@@ -678,16 +436,7 @@ async def run_autogen_research(topic_prompt: str) -> str:
     )
     xquik_mcp_tools = await mcp_server_tools(mcp_params)
 
-    scout = AssistantAgent(
-        name="discovery_scout",
-        model_client=model_client,
-        tools=xquik_mcp_tools,
-        system_message=(
-            "Use Xquik MCP search before execute. Locate competitor X accounts, "
-            "free Radar signals, and exact user IDs. Keep responses compact."
-        ),
-    )
-
+    scout = AssistantAgent(name="discovery_scout", model_client=model_client, tools=xquik_mcp_tools, system_message="Use Xquik MCP search before execute to find competitor handles and Radar signals.")
     analyst = AssistantAgent(
         name="signal_analyst",
         model_client=model_client,
@@ -695,36 +444,18 @@ async def run_autogen_research(topic_prompt: str) -> str:
             FunctionTool(fetch_competitor_mentions, description="Search capped pages of competitor X posts."),
             FunctionTool(run_purchase_intent_analysis, description="Score purchase intent and competitor mentions."),
         ],
-        system_message=(
-            "Collect deduplicated posts and purchase-intent scores for the discovered competitors. "
-            "Report exact tweet_id, username, and next_cursor fields."
-        ),
+        system_message="Collect deduplicated posts and purchase-intent scores with exact tweet_id and next_cursor.",
     )
+    verifier = AssistantAgent(name="brief_verifier", model_client=model_client, tools=[], system_message="Cite exact tweet_id values only, then end with BRIEF_APPROVED.")
 
-    verifier = AssistantAgent(
-        name="brief_verifier",
-        model_client=model_client,
-        tools=[],
-        system_message=(
-            "Verify every claim matches an exact tweet_id returned by signal_analyst. "
-            "Write a concise Markdown market brief with cited tweet IDs, then end with BRIEF_APPROVED."
-        ),
-    )
-
-    termination = TextMentionTermination("BRIEF_APPROVED") | MaxMessageTermination(9)
-    team = RoundRobinGroupChat([scout, analyst, verifier], termination_condition=termination)
+    team = RoundRobinGroupChat([scout, analyst, verifier], termination_condition=TextMentionTermination("BRIEF_APPROVED") | MaxMessageTermination(9))
     result = await team.run(task=topic_prompt)
     await model_client.close()
     return str(result.messages[-1].content)
 
 
 if __name__ == "__main__":
-    output = asyncio.run(
-        run_autogen_research(
-            "Research developer sentiment and switching intent across managed PostgreSQL providers on X this week."
-        )
-    )
-    print(output)
+    print(asyncio.run(run_autogen_research("Research managed PostgreSQL switching intent on X this week.")))
 ```
 
 Teams running the AG2 fork instead of Microsoft AutoGen can pair `XquikSearchToolkit` with `MCPToolkit` following the [AG2 X (Twitter) API guide](/guides/ag2).
@@ -771,27 +502,25 @@ Read [MCP tools reference](/mcp/tools) and [Agent MCP handoff](/mcp/agent-handof
 
 ### When should agents use Xquik Remote MCP versus direct REST tools?
 
-Use Remote MCP at `https://xquik.com/mcp` for exploratory discovery.
-The scout selects routes dynamically in 4 tools and about 2,000 tokens.
-Use direct REST wrappers inside `collector` or `analyst` agents to enforce hard page limits, fixed AI presets, and deterministic retries.
+Use Remote MCP at `https://xquik.com/mcp` for exploratory discovery in 4 tools and about 2,000 tokens.
+Use direct REST tools in `collector` or `analyst` agents for fixed page limits and deterministic retries.
 
 ### How much does a multi-agent X market research run cost?
 
-Searching 1,000 unique matching tweets costs USD 0.15 pay-as-you-go or USD 0.119 on Business, compared with USD 5.00 on official X API pay-per-usage.
-AI competitor and purchase-intent scoring costs 2 credits per analyzed post, or USD 0.00030 pay-as-you-go.
-Radar calls, MCP discovery, `result_id` projections, and empty searches cost 0 credits.
+Searching 1,000 unique tweets costs USD 0.15 PAYG or USD 0.119 on Business, versus USD 5.00 on official X API.
+AI competitor and purchase-intent scoring costs 2 credits per post, and Radar, MCP discovery, and `result_id` projections cost 0 credits.
 
 ### How do I cap credit spend for autonomous CrewAI or AutoGen teams?
 
-Create 1 dedicated read-only API key per research crew on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and set `monthlyBudgetCredits`.
-Calls past the budget return HTTP `403 api_key_budget_reached` at 0 credits.
-Accountless read workflows can also use prepaid [guest wallets](/guides/guest-wallets) funded with USD 10 to 250.
+Create 1 read-only key per crew on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) with `monthlyBudgetCredits`.
+Calls past the cap return `403 api_key_budget_reached` at 0 credits.
+Accountless read crews can use prepaid [guest wallets](/guides/guest-wallets) from USD 10 to 250.
 
 ### Does a market research crew need a connected X account?
 
 No.
-Public tweet searches, profile lookups, Radar feeds, AI competitor and market-signal scoring, and extractions need only an Xquik API key.
-Connected X accounts serve only posting and write actions.
+Public searches, profiles, Radar, AI scoring, and extractions need only an Xquik API key.
+Write actions and account-scoped routes need a connected X account.
 
 </section>
 

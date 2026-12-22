@@ -54,7 +54,7 @@ This guide belongs to the [Zapier Twitter integration](/guides/zapier) build.
 ## Result handoff
 
 Use Zapier samples and `outputFields` so later Zap steps map stable values.
-Use `snake_case` storage keys when direct API responses use camelCase.
+Use snake_case storage keys when direct API responses use camelCase.
 Return compact objects from actions and arrays from triggers.
 
 <CardGroup cols={2}>
@@ -81,7 +81,7 @@ Return compact objects from actions and arrays from triggers.
   </Card>
   <Card title="Tweet or reply write" icon="send">
 
-    Send a persisted UUID v4 `Idempotency-Key`. Store `id`, `status`, `billing`, `result`, and `statusUrl`. Poll while `terminal` is false. Retry only when `safeToRetry` is true, using a new key.
+    Send a unique `Idempotency-Key`. Store `id`, `status`, `billing`, `result`, and `statusUrl`. Poll while `terminal` is false. Retry only when `safeToRetry` is true, using a new key.
 
   </Card>
   <Card title="Media attachments" icon="image">
@@ -91,7 +91,7 @@ Return compact objects from actions and arrays from triggers.
   </Card>
   <Card title="Monitor and webhook setup" icon="radio">
 
-    Return monitor `id`, `username`, `xUserId`, `eventTypes`, `isActive`, and `nextBillingAt`. Return webhook `id`, `url`, `eventTypes`, and one-time `secret` in a secret store. Map `deliveryId` to `delivery_id` and `streamEventId` to `stream_event_id`.
+    Return monitor `id`, `username`, `xUserId`, `eventTypes`, `isActive`, and `nextBillingAt`. Return webhook `id`, `url`, `eventTypes`, and one-time `secret`. Map production `deliveryId` to `delivery_id` for receiver retry deduplication. Map `streamEventId` to `stream_event_id` for event deduplication across webhook changes.
 
   </Card>
   <Card title="REST hook trigger" icon="fingerprint">
@@ -101,7 +101,7 @@ Return compact objects from actions and arrays from triggers.
   </Card>
   <Card title="Stored event replay" icon="activity">
 
-    Call `GET /events` with `cursor` when a Zap needs replay. Map event and monitor IDs first. Then map `occurredAt`, `hasMore`, and `nextCursor` to `snake_case` fields.
+    Call `GET /events` with `cursor` when a Zap needs replay. Map event and monitor IDs first. Then map `occurredAt`, `hasMore`, and `nextCursor` to snake_case fields.
 
   </Card>
   <Card title="Receiver acceptance" icon="copy-check">
@@ -111,7 +111,7 @@ Return compact objects from actions and arrays from triggers.
   </Card>
   <Card title="Extraction polling trigger" icon="database">
 
-    Return completed job `id`, `toolType`, and `status`. Fail on `failed` or `canceled`. Store normalized IDs, status, `has_more`, and `next_cursor`, then fetch detail rows.
+    Return completed job `id`, `toolType`, and `status`. Fail on `failed` or `canceled`. Store normalized IDs, status, `has_more`, and `next_cursor`. Then fetch detail rows.
 
   </Card>
 </CardGroup>
@@ -384,11 +384,26 @@ curl -fsS -G "$BASE_URL/api/v1/x/tweets/search" \
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
-import { chmod, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, readFile, rename, rm, writeFile } from "node:fs/promises";
 
 const BASE_URL = process.env["XQUIK_BASE_URL"] ?? "https://xquik.com";
 const API_KEY = process.env["XQUIK_API_KEY"] ?? "";
 if (!API_KEY) throw new Error("Set XQUIK_API_KEY before running.");
+
+const STATE_FILE = ".xquik-zapier-handoff.json";
+const TRANSIENT = new Set([429, 502, 503, 504]);
+
+interface JobState {
+  idempotencyKey: string;
+  jobId?: string;
+}
+
+async function saveState(state: JobState): Promise<void> {
+  const tmp = `${STATE_FILE}.${String(process.pid)}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(state)}\n`, { encoding: "utf8", mode: 0o600 });
+  await chmod(tmp, 0o600);
+  await rename(tmp, STATE_FILE);
+}
 
 const acctRes = await fetch(`${BASE_URL}/api/v1/account`, {
   headers: { "x-api-key": API_KEY },
@@ -400,49 +415,58 @@ if (BigInt(acct.creditInfo?.balance ?? "0") < 30n) {
   throw new Error("Insufficient credits for Zapier handoff test.");
 }
 
-const keyFile = ".xquik-zapier-handoff.key";
-let idemKey = "";
+let state: JobState;
 try {
-  idemKey = (await readFile(keyFile, "utf8")).trim();
+  state = JSON.parse(await readFile(STATE_FILE, "utf8")) as JobState;
 } catch (error) {
   if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-}
-if (!idemKey) {
-  idemKey = randomUUID();
-  await writeFile(keyFile, `${idemKey}\n`, { encoding: "utf8", mode: 0o600 });
-  await chmod(keyFile, 0o600);
+  state = { idempotencyKey: randomUUID() };
+  await saveState(state);
 }
 
-const createRes = await fetch(`${BASE_URL}/api/v1/extractions`, {
-  method: "POST",
-  headers: {
-    "x-api-key": API_KEY,
-    "Idempotency-Key": idemKey,
-    "Content-Type": "application/json",
-  },
-  body: JSON.stringify({
-    toolType: "tweet_search_extractor",
-    searchQuery: "from:NASA -is:retweet",
-    resultsLimit: 25,
-  }),
-  signal: AbortSignal.timeout(30_000),
-});
-if (!createRes.ok) throw new Error(`Extraction create failed (${String(createRes.status)})`);
-const created = (await createRes.json()) as { id: string };
+if (!state.jobId) {
+  const createRes = await fetch(`${BASE_URL}/api/v1/extractions`, {
+    method: "POST",
+    headers: {
+      "x-api-key": API_KEY,
+      "Idempotency-Key": state.idempotencyKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      toolType: "tweet_search_extractor",
+      searchQuery: "from:NASA -is:retweet",
+      resultsLimit: 25,
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!createRes.ok) throw new Error(`Extraction create failed (${String(createRes.status)})`);
+  const created = (await createRes.json()) as { id: string };
+  state.jobId = created.id;
+  await saveState(state);
+}
 
-while (true) {
+let transientFailures = 0;
+let completed = false;
+for (let poll = 0; poll < 120; poll += 1) {
   const pollRes = await fetch(
-    `${BASE_URL}/api/v1/extractions/${encodeURIComponent(created.id)}?wait=10&limit=1&outputMode=compact`,
+    `${BASE_URL}/api/v1/extractions/${encodeURIComponent(state.jobId)}?wait=10&limit=1&outputMode=compact`,
     { headers: { "x-api-key": API_KEY }, signal: AbortSignal.timeout(30_000) },
   );
-  if (!pollRes.ok) throw new Error(`Extraction poll failed (${String(pollRes.status)})`);
+  if (!pollRes.ok) {
+    if (TRANSIENT.has(pollRes.status) && transientFailures < 3) {
+      transientFailures += 1;
+      await new Promise((r) => setTimeout(r, 1000 * transientFailures));
+      continue;
+    }
+    throw new Error(`Extraction poll failed (${String(pollRes.status)})`);
+  }
+  transientFailures = 0;
   const page = (await pollRes.json()) as {
     job: { id: string; status: string; totalResults?: number };
-    hasMore: boolean;
-    nextCursor?: string;
+    pollAfterMs?: number;
   };
   if (page.job.status === "completed") {
-    await rm(keyFile, { force: true });
+    await rm(STATE_FILE, { force: true });
     process.stdout.write(
       `${JSON.stringify({
         job_id: page.job.id,
@@ -451,13 +475,16 @@ while (true) {
         export_url: `${BASE_URL}/api/v1/extractions/${page.job.id}/export?format=csv`,
       })}\n`,
     );
+    completed = true;
     break;
   }
   if (page.job.status === "failed" || page.job.status === "canceled") {
-    await rm(keyFile, { force: true });
+    await rm(STATE_FILE, { force: true });
     throw new Error(`Extraction ${page.job.id} ended with status ${page.job.status}`);
   }
+  await new Promise((r) => setTimeout(r, Math.max(page.pollAfterMs ?? 1000, 250)));
 }
+if (!completed) throw new Error(`Extraction ${state.jobId} did not finish within 120 polls.`);
 ```
 
 ```python Python
