@@ -1,0 +1,681 @@
+---
+title: "MongoDB JSON ETL pipeline for X (Twitter) data"
+sidebarTitle: "MongoDB JSON ETL pipeline"
+description: "Build a MongoDB JSON ETL pipeline for X (Twitter) posts, profiles, HMAC webhooks, and time-series post metrics with string 64-bit IDs from USD 0.000119."
+keywords:
+  [
+    "MongoDB Twitter data pipeline",
+    "Twitter JSON ETL pipeline",
+    "etl pipeline",
+    "etl pipelines",
+    "data pipeline architecture",
+    "json parser",
+    "json.parse",
+    "python json parser",
+    "js json parser",
+    "twitter archive",
+    "twitter dataset",
+    "twitter json",
+    "find duplicates in sql",
+    "MongoDB time-series tweets",
+    "Xquik extractions",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a native MongoDB JSON ETL pipeline for X (Twitter) posts, user profiles, real-time webhook events, and hourly post engagement metrics.
+Store nested media, entities, quoted posts, and metadata directly as documents without brittle relational joins.
+Keep every 64-bit Snowflake ID as a string `_id` so JavaScript and Python JSON parsers never truncate precision.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+Pay-as-you-go top-ups start at USD 10 for 66,666 credits, or USD 0.00015 per standard result.
+Starter bills USD 20 a month for 140,000 credits, and Pro bills USD 99 for 770,000 credits.
+Business bills USD 199 a month for 1,670,000 credits, or USD 0.000119 per result.
+Unused subscription credits carry over between billing periods.
+Active 1-second account, keyword, and post monitors cost 30 credits per active monitor-hour, or 720 credits a day.
+Extraction estimates, stored result pages up to 10,000 rows per call, JSON exports, post metric reads, webhook setup, and failed calls cost 0 credits.
+Xquik offers no free tier on xquik.com, Apify, RapidAPI, or other marketplaces.
+Public reads need only an API key.
+Connected X accounts serve only posting and write actions.
+
+Manage keys at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and review plans at [Xquik billing](https://dashboard.xquik.com/en/billing).
+
+<Info>
+
+Official X API pay-per-usage rates were verified on 2026-12-22 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
+See [extraction data handoff](/guides/extraction-data-handoff) and [ClickHouse and BigQuery pipelines](/guides/twitter-data-pipeline-clickhouse-bigquery) for warehouse patterns.
+
+</Info>
+
+<section>
+
+## Collection architecture and December 2026 ETL cost math
+
+Combine historical bulk extractions, batch hydration, post monitor metrics, and signed webhooks into five MongoDB collections.
+Upsert every post on string `_id` equal to `tweet_id` so retries and replays stay idempotent.
+
+| MongoDB collection | Document `_id` or index key                   | Xquik source endpoint                              | Credit cost                 |
+| ------------------ | --------------------------------------------- | -------------------------------------------------- | --------------------------- |
+| `x_tweets`         | `_id` string equal to `tweet_id`              | `POST /api/v1/extractions`, `GET /api/v1/x/tweets` | 1 credit per unique row     |
+| `x_users`          | `_id` string equal to `user.id`               | `GET /api/v1/x/users/batch`                        | 1 credit per loaded user    |
+| `x_webhook_nonces` | Unique `{webhookId, nonce}` plus 300 s TTL    | Incoming signed webhook `POST`                     | 0 credits                   |
+| `x_webhook_inbox`  | Unique `{webhookId, deliveryId}` and event ID | Incoming signed webhook `POST`                     | 0 credits                   |
+| `x_post_metrics`   | Time-series `metaField: "postId"`             | `GET /api/v1/monitors/posts/{id}/metrics`          | 0 credits on active monitor |
+
+{"\n"}
+
+Compare December 2026 monthly ETL costs against Official X API pay-per-usage.
+Official X API bills USD 5.00 per 1,000 post reads and USD 10.00 per 1,000 user lookups.
+
+| Monthly MongoDB ETL workload       | Official X API pay-per-usage | Xquik PAYG | Xquik Business |
+| ---------------------------------- | ---------------------------- | ---------- | -------------- |
+| 250,000 backfilled tweets          | USD 1,250.00                 | USD 37.50  | USD 29.79      |
+| 100,000 hydrated user profiles     | USD 1,000.00                 | USD 15.00  | USD 11.92      |
+| 5 active post monitors for 30 days | Custom polling required      | USD 16.20  | USD 12.87      |
+
+</section>
+
+<section>
+
+## Step 1. Indexes, time-series collection, and duplicate audits
+
+Create TTL and unique indexes before ingesting webhooks or extractions.
+Keep `x_post_metrics` in a native MongoDB Time-Series collection with hourly granularity matching `GET /api/v1/monitors/posts/{id}/metrics`.
+
+<CodeGroup>
+
+```js MongoDB shell
+db.createCollection("x_post_metrics", {
+  timeseries: {
+    timeField: "bucketAt",
+    metaField: "meta",
+    granularity: "hours",
+  },
+});
+
+db.x_tweets.createIndex({ authorId: 1, createdAt: -1 });
+db.x_tweets.createIndex({ extractionId: 1 });
+db.x_users.createIndex({ username: 1 });
+
+db.x_webhook_nonces.createIndex({ webhookId: 1, nonce: 1 }, { unique: true });
+db.x_webhook_nonces.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+db.x_webhook_inbox.createIndex({ webhookId: 1, deliveryId: 1 }, { unique: true });
+db.x_webhook_inbox.createIndex({ streamEventId: 1 }, { unique: true });
+```
+
+```sql SQL duplicate check
+SELECT
+  tweet_id,
+  COUNT(*) AS duplicate_rows,
+  MAX(ingested_at) AS newest_ingested_at
+FROM x_tweets_staging
+GROUP BY tweet_id
+HAVING COUNT(*) > 1
+ORDER BY duplicate_rows DESC;
+```
+
+</CodeGroup>
+
+{"\n"}
+
+You can also stage JSON exports in a SQL warehouse alongside MongoDB.
+Run the SQL audit above before merging to confirm zero duplicate rows.
+
+</section>
+
+<section>
+
+## Step 2. Historical extraction ETL with mode-0600 idempotency
+
+Estimate credits first through `POST /api/v1/extractions/estimate` at 0 credits.
+Write a UUID v4 `Idempotency-Key` to disk with mode `0600` before calling `POST /api/v1/extractions`.
+Paginate `GET /api/v1/extractions/{id}` with `limit=10000` and `fieldStyle=snake_case`, and fail non-zero if `job.status` becomes `failed` or `canceled`.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+KEY_FILE="${XQUIK_KEY_FILE:-./mongo-etl-extraction.key}"
+
+if [ -s "$KEY_FILE" ]; then
+  chmod 600 "$KEY_FILE"
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+else
+  IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  (umask 077 && printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE")
+  chmod 600 "$KEY_FILE"
+fi
+
+curl -fsS -X POST "$BASE_URL/extractions/estimate" \
+  -H "x-api-key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"toolType":"tweet_search_extractor","searchQuery":"from:SpaceX lang:en","resultsLimit":200}' \
+  | jq '{allowed, creditsRequired, estimatedResults}'
+
+JOB_ID=$(curl -fsS -X POST "$BASE_URL/extractions" \
+  -H "x-api-key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -d '{"toolType":"tweet_search_extractor","searchQuery":"from:SpaceX lang:en","resultsLimit":200}' \
+  | jq -r '.id')
+
+while true; do
+  PAGE=$(curl -fsS "$BASE_URL/extractions/$JOB_ID?wait=10&limit=10000&fieldStyle=snake_case" \
+    -H "x-api-key: $API_KEY")
+  STATUS=$(printf '%s' "$PAGE" | jq -r '.job.status')
+  if [ "$STATUS" = "completed" ]; then
+    printf '%s' "$PAGE" | jq -c '.results[] | { _id: (.tweet_id // .id | tostring), authorId: (.x_user_id | tostring), username: .x_username, text: .tweet_text, createdAt: .tweet_created_at }' | head -n 5
+    break
+  fi
+  if [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then
+    echo "Extraction $JOB_ID failed with status $STATUS" >&2
+    exit 1
+  fi
+  sleep 2
+done
+```
+
+```ts TypeScript
+import { randomUUID } from "node:crypto";
+import { chmod, readFile, writeFile } from "node:fs/promises";
+
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+
+export interface MongoTweetDoc {
+  readonly _id: string;
+  readonly authorId: string;
+  readonly authorUsername: string | null;
+  readonly text: string | null;
+  readonly likeCount: number | null;
+  readonly retweetCount: number | null;
+  readonly extractionId: string;
+  readonly ingestedAt: string;
+}
+
+export interface BulkUpsertOp {
+  readonly updateOne: {
+    readonly filter: { readonly _id: string };
+    readonly update: { readonly $set: MongoTweetDoc };
+    readonly upsert: true;
+  };
+}
+
+export interface MongoCollectionLike {
+  bulkWrite(
+    ops: readonly BulkUpsertOp[],
+    options: { readonly ordered: false },
+  ): Promise<{ readonly upsertedCount: number }>;
+}
+
+interface SnakeExtractionRow {
+  readonly id: string;
+  readonly tweet_id?: string;
+  readonly x_user_id: string;
+  readonly x_username?: string;
+  readonly tweet_text?: string;
+  readonly like_count?: number;
+  readonly retweet_count?: number;
+}
+
+interface ExtractionPageResponse {
+  readonly job: {
+    readonly id: string;
+    readonly status: "pending" | "running" | "canceled" | "completed" | "failed";
+    readonly totalResults: number;
+  };
+  readonly results: readonly SnakeExtractionRow[];
+  readonly hasMore: boolean;
+  readonly nextCursor?: string;
+}
+
+export async function ensureKeyFile(keyFile: string): Promise<string> {
+  try {
+    const existing = (await readFile(keyFile, "utf8")).trim();
+    if (existing.length > 0) {
+      await chmod(keyFile, 0o600);
+      return existing;
+    }
+  } catch {}
+  const key = randomUUID();
+  await writeFile(keyFile, `${key}\n`, { mode: 0o600 });
+  await chmod(keyFile, 0o600);
+  return key;
+}
+
+export async function syncExtractionToMongo(
+  collection: MongoCollectionLike,
+  keyFile: string,
+  searchQuery: string,
+): Promise<number> {
+  if (!API_KEY) throw new Error("Set XQUIK_API_KEY before running ETL.");
+  const idempotencyKey = await ensureKeyFile(keyFile);
+  const payload = JSON.stringify({
+    toolType: "tweet_search_extractor",
+    searchQuery,
+    resultsLimit: 200,
+  });
+
+  const estRes = await fetch(`${BASE_URL}/extractions/estimate`, {
+    method: "POST",
+    headers: { "x-api-key": API_KEY, "Content-Type": "application/json" },
+    body: payload,
+  });
+  if (!estRes.ok) throw new Error(`Estimate failed with ${String(estRes.status)}`);
+  const est = (await estRes.json()) as { readonly allowed: boolean };
+  if (!est.allowed) throw new Error("Account credits below extraction estimate.");
+
+  const createRes = await fetch(`${BASE_URL}/extractions`, {
+    method: "POST",
+    headers: {
+      "x-api-key": API_KEY,
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: payload,
+  });
+  if (!createRes.ok) throw new Error(`Create failed with ${String(createRes.status)}`);
+  const created = (await createRes.json()) as { readonly id: string };
+
+  let cursor: string | undefined;
+  let totalUpserted = 0;
+  for (;;) {
+    const params = new URLSearchParams({ limit: "10000", wait: "10", fieldStyle: "snake_case" });
+    if (cursor) params.set("cursor", cursor);
+    const res = await fetch(
+      `${BASE_URL}/extractions/${encodeURIComponent(created.id)}?${params.toString()}`,
+      {
+        headers: { "x-api-key": API_KEY },
+      },
+    );
+    if (!res.ok) throw new Error(`Poll failed with ${String(res.status)}`);
+    const page = (await res.json()) as ExtractionPageResponse;
+    if (page.job.status === "failed" || page.job.status === "canceled") {
+      throw new Error(`Extraction ${page.job.id} ended as ${page.job.status}`);
+    }
+    if (page.job.status === "pending" || page.job.status === "running") {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      continue;
+    }
+
+    const nowIso = new Date().toISOString();
+    const ops: BulkUpsertOp[] = page.results.map((row) => {
+      const docId = String(row.tweet_id ?? row.id);
+      return {
+        updateOne: {
+          filter: { _id: docId },
+          update: {
+            $set: {
+              _id: docId,
+              authorId: String(row.x_user_id),
+              authorUsername: row.x_username ?? null,
+              text: row.tweet_text ?? null,
+              likeCount: typeof row.like_count === "number" ? row.like_count : null,
+              retweetCount: typeof row.retweet_count === "number" ? row.retweet_count : null,
+              extractionId: page.job.id,
+              ingestedAt: nowIso,
+            },
+          },
+          upsert: true,
+        },
+      };
+    });
+
+    if (ops.length > 0) {
+      const writeResult = await collection.bulkWrite(ops, { ordered: false });
+      totalUpserted += writeResult.upsertedCount;
+    }
+    if (!page.hasMore || !page.nextCursor) break;
+    cursor = page.nextCursor;
+  }
+  return totalUpserted;
+}
+```
+
+```python Python
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+import uuid
+
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+API_KEY = os.environ["XQUIK_API_KEY"]
+KEY_FILE = os.environ.get("XQUIK_KEY_FILE", "./mongo-python-extraction.key")
+
+
+def load_or_create_key(path: str) -> str:
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        os.chmod(path, 0o600)
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read().strip()
+    key = str(uuid.uuid4())
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{key}\n")
+    os.chmod(path, 0o600)
+    return key
+
+
+def api_json(method: str, path: str, body: dict | None = None, extra_headers: dict | None = None) -> dict:
+    headers = {"x-api-key": API_KEY}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(f"{BASE_URL}{path}", data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def run_etl() -> None:
+    idempotency_key = load_or_create_key(KEY_FILE)
+    payload = {
+        "toolType": "tweet_search_extractor",
+        "searchQuery": "from:NASA lang:en",
+        "resultsLimit": 50,
+    }
+    estimate = api_json("POST", "/extractions/estimate", payload)
+    if not estimate.get("allowed"):
+        print("Insufficient credits for extraction.", file=sys.stderr)
+        sys.exit(1)
+
+    job = api_json("POST", "/extractions", payload, {"Idempotency-Key": idempotency_key})
+    job_id = str(job["id"])
+    docs = []
+    cursor = None
+
+    while True:
+        params = {"limit": "10000", "wait": "10", "fieldStyle": "snake_case"}
+        if cursor:
+            params["cursor"] = cursor
+        page = api_json("GET", f"/extractions/{urllib.parse.quote(job_id)}?{urllib.parse.urlencode(params)}")
+        status = page["job"]["status"]
+        if status in ("failed", "canceled"):
+            print(f"Extraction {job_id} ended with status {status}", file=sys.stderr)
+            sys.exit(1)
+        if status in ("pending", "running"):
+            time.sleep(1)
+            continue
+        for row in page.get("results", []):
+            doc_id = str(row.get("tweet_id") or row["id"])
+            docs.append(
+                {
+                    "_id": doc_id,
+                    "authorId": str(row["x_user_id"]),
+                    "authorUsername": row.get("x_username"),
+                    "text": row.get("tweet_text"),
+                    "extractionId": job_id,
+                }
+            )
+        if not page.get("hasMore") or not page.get("nextCursor"):
+            break
+        cursor = str(page["nextCursor"])
+
+    print(json.dumps({"jobId": job_id, "documentsReady": len(docs)}))
+
+
+if __name__ == "__main__":
+    run_etl()
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 3. Batch hydration and time-series post metrics
+
+Hydrate tweet IDs through `GET /api/v1/x/tweets` with `ids` and profiles through `GET /api/v1/x/users/batch` with `usernames` or `ids`.
+Check `failed_ids` and `unprocessed_ids` on batch responses because skipped entries cost 0 credits and can be retried cleanly.
+Ingest hourly engagement buckets from `GET /api/v1/monitors/posts/{id}/metrics` into `x_post_metrics` for velocity charts.
+
+<CodeGroup>
+
+```ts TypeScript
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+
+interface BatchTweetsResponse {
+  readonly tweets: readonly {
+    readonly id: string;
+    readonly text: string;
+    readonly likeCount: number;
+  }[];
+  readonly failed_ids?: readonly string[];
+  readonly unprocessed_ids?: readonly string[];
+}
+
+interface BatchUsersResponse {
+  readonly users: readonly {
+    readonly id: string;
+    readonly username: string;
+    readonly followers: number;
+  }[];
+  readonly not_found_ids: readonly string[];
+  readonly suspended_ids: readonly string[];
+  readonly failed_ids: readonly string[];
+}
+
+interface PostMetricsResponse {
+  readonly hours: number;
+  readonly buckets: readonly {
+    readonly at: string;
+    readonly metrics: {
+      readonly views: { readonly value: number | null; readonly gain: number | null };
+      readonly likes: { readonly value: number | null; readonly gain: number | null };
+      readonly retweets: { readonly value: number | null; readonly gain: number | null };
+      readonly replies: { readonly value: number | null; readonly gain: number | null };
+      readonly quotes: { readonly value: number | null; readonly gain: number | null };
+      readonly bookmarks: { readonly value: number | null; readonly gain: number | null };
+    };
+  }[];
+}
+
+export async function hydrateBatchAndMetrics(
+  tweetIds: readonly string[],
+  usernames: readonly string[],
+  postMonitorId: string,
+) {
+  if (!API_KEY) throw new Error("Set XQUIK_API_KEY before calling hydration routes.");
+  const headers = { "x-api-key": API_KEY };
+
+  const tweetsParams = new URLSearchParams({ ids: tweetIds.join(",") });
+  const tweetsRes = await fetch(`${BASE_URL}/x/tweets?${tweetsParams.toString()}`, { headers });
+  if (!tweetsRes.ok) throw new Error(`Batch tweets failed with ${String(tweetsRes.status)}`);
+  const tweetsPayload = (await tweetsRes.json()) as BatchTweetsResponse;
+
+  const usersParams = new URLSearchParams({ usernames: usernames.join(",") });
+  const usersRes = await fetch(`${BASE_URL}/x/users/batch?${usersParams.toString()}`, { headers });
+  if (!usersRes.ok) throw new Error(`Batch users failed with ${String(usersRes.status)}`);
+  const usersPayload = (await usersRes.json()) as BatchUsersResponse;
+
+  const metricsRes = await fetch(
+    `${BASE_URL}/monitors/posts/${encodeURIComponent(postMonitorId)}/metrics?hours=24`,
+    { headers },
+  );
+  if (!metricsRes.ok) throw new Error(`Post metrics failed with ${String(metricsRes.status)}`);
+  const metricsPayload = (await metricsRes.json()) as PostMetricsResponse;
+
+  const timeSeriesDocs = metricsPayload.buckets.map((bucket) => ({
+    bucketAt: new Date(bucket.at),
+    meta: { postMonitorId },
+    views: bucket.metrics.views.value,
+    viewsGain: bucket.metrics.views.gain,
+    likes: bucket.metrics.likes.value,
+    likesGain: bucket.metrics.likes.gain,
+    retweets: bucket.metrics.retweets.value,
+    replies: bucket.metrics.replies.value,
+    quotes: bucket.metrics.quotes.value,
+    bookmarks: bucket.metrics.bookmarks.value,
+  }));
+
+  return {
+    loadedTweets: tweetsPayload.tweets.length,
+    retryTweetIds: [...(tweetsPayload.failed_ids ?? []), ...(tweetsPayload.unprocessed_ids ?? [])],
+    loadedUsers: usersPayload.users.length,
+    timeSeriesDocs,
+  };
+}
+```
+
+```bash cURL
+set -euo pipefail
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+
+curl -fsS "$BASE_URL/x/tweets?ids=2102882545427714266,2102761519985332442" \
+  -H "x-api-key: $API_KEY" \
+  | jq '{loaded: (.tweets | length), failed_ids, unprocessed_ids}'
+
+curl -fsS "$BASE_URL/x/users/batch?usernames=NASA,SpaceX" \
+  -H "x-api-key: $API_KEY" \
+  | jq '{returned_count, users: [.users[] | {_id: .id, username, followers}]}'
+
+curl -fsS "$BASE_URL/monitors/posts/42/metrics?hours=24" \
+  -H "x-api-key: $API_KEY" \
+  | jq '{hours, bucketCount: (.buckets | length)}'
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 4. Fail-closed webhook ingestion and aggregation dedupe
+
+Verify HMAC-SHA256 signatures over raw bytes before inserting nonces into `x_webhook_nonces` and events into `x_webhook_inbox`.
+Treat MongoDB duplicate-key error code `11000` on `x_webhook_nonces` as HTTP `401` and on `x_webhook_inbox` as HTTP `200`.
+
+<CodeGroup>
+
+```python Python
+import hashlib
+import hmac
+import json
+import time
+
+FIVE_MINUTES_MS = 5 * 60 * 1000
+
+
+def verify_xquik_webhook(
+    raw_body: bytes,
+    timestamp: str,
+    nonce: str,
+    signature: str,
+    secret: str,
+    now_ms: int | None = None,
+) -> bool:
+    if not secret or not secret.strip():
+        return False
+    if not timestamp.isdigit() or len(nonce) != 32 or not signature.startswith("sha256="):
+        return False
+    ts_ms = int(timestamp)
+    current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if abs(current_ms - ts_ms) > FIVE_MINUTES_MS:
+        return False
+
+    signing_input = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+
+
+def handle_mongo_webhook(
+    raw_body: bytes,
+    headers: dict[str, str],
+    secret: str,
+    webhook_id: str,
+    seen_nonces: set[tuple[str, str]],
+    seen_deliveries: set[tuple[str, str]],
+    seen_events: set[str],
+    tweets_out: dict[str, dict],
+) -> tuple[int, str]:
+    lower = {k.lower(): v for k, v in headers.items()}
+    timestamp = lower.get("x-xquik-timestamp", "")
+    nonce = lower.get("x-xquik-nonce", "")
+    signature = lower.get("x-xquik-signature", "")
+
+    if not verify_xquik_webhook(raw_body, timestamp, nonce, signature, secret):
+        return 401, "Invalid signature"
+
+    nonce_key = (webhook_id, nonce)
+    if nonce_key in seen_nonces:
+        return 401, "Replayed nonce"
+    seen_nonces.add(nonce_key)
+
+    event = json.loads(raw_body.decode("utf-8"))
+    if event.get("eventType") == "webhook.test":
+        return 200, "Test accepted"
+
+    delivery_id = str(event.get("deliveryId") or "")
+    stream_event_id = str(event.get("streamEventId") or "")
+    if not delivery_id or not stream_event_id:
+        return 400, "Missing deliveryId or streamEventId"
+
+    delivery_key = (webhook_id, delivery_id)
+    if delivery_key in seen_deliveries or stream_event_id in seen_events:
+        return 200, "Duplicate accepted"
+
+    seen_deliveries.add(delivery_key)
+    seen_events.add(stream_event_id)
+
+    data = event.get("data") or {}
+    tweet_id = str(data.get("id") or "")
+    if tweet_id:
+        tweets_out[tweet_id] = {
+            "_id": tweet_id,
+            "authorId": str(data.get("authorId") or ""),
+            "text": data.get("text"),
+            "streamEventId": stream_event_id,
+        }
+    return 202, "Accepted"
+```
+
+```js MongoDB aggregation
+db.x_tweets.aggregate([
+  {
+    $match: {
+      createdAt: { $gte: "2026-12-01T00:00:00Z" },
+    },
+  },
+  {
+    $group: {
+      _id: "$authorId",
+      postCount: { $sum: 1 },
+      totalLikes: { $sum: { $ifNull: ["$likeCount", 0] } },
+      totalRetweets: { $sum: { $ifNull: ["$retweetCount", 0] } },
+      latestTweetId: { $max: "$_id" },
+    },
+  },
+  { $sort: { totalLikes: -1 } },
+  {
+    $merge: {
+      into: "x_author_rollups",
+      on: "_id",
+      whenMatched: "replace",
+      whenNotMatched: "insert",
+    },
+  },
+]);
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Download an archived snapshot anytime through `GET /api/v1/extractions/{id}/export` with `format=json` at 0 credits to reconcile MongoDB counts against stored job totals.
+Review [extraction workflow](/guides/extraction-workflow) and [post monitor metrics](/api-reference/monitors/post-metrics) for full field definitions.
+
+</section>
