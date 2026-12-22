@@ -216,6 +216,46 @@ const UPPER_BOLD = 0x1d5d4; // Mathematical Sans-Serif Bold Capital A
 const LOWER_BOLD = 0x1d5ee; // Mathematical Sans-Serif Bold Small a
 const DIGIT_BOLD = 0x1d7ec; // Mathematical Sans-Serif Bold Digit 0
 
+const LINK_WEIGHT = 23;
+const EMOJI_WEIGHT = 2;
+const SINGLE_WEIGHT_RANGES: readonly (readonly [number, number])[] = [
+  [0x0000, 0x10ff],
+  [0x2000, 0x200d],
+  [0x2010, 0x201f],
+  [0x2032, 0x2037],
+];
+
+const URL_PATTERN =
+  /(?<![\p{L}\p{N}_@#./-])(?:https?:\/\/[^\s<>()./]+(?:\.[^\s<>()./]+)+(?:[:/?#](?:[^\s<>()]|\([^\s<>()]*\))*)?|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|io|co|ai|dev|app|edu|gov|gg|me|tv|xyz|uk|de|fr|jp|ly|to|sh|so|us|eu)(?![0-9a-zA-Z@+-])(?:\/(?:[^\s<>()]|\([^\s<>()]*\))*)?)/giu;
+const TRAILING_PUNCT = /[.,!?;:'"\u2019\u201d\]]+$/u;
+
+const EMOJI_MODIFIED = String.raw`\p{Emoji_Modifier_Base}\p{Emoji_Modifier}`;
+const EMOJI_PRESENTED = String.raw`(?:(?!\p{Emoji_Presentation})\p{Extended_Pictographic}|[\u231A\u231B\u25FD\u25FE\u2614\u2615\u2648-\u2653\u267F\u2693\u26A1\u26AA\u26AB\u26BD\u26BE\u26C4\u26C5\u26D4\u26EA\u26F2\u26F3\u26F5\u26FA\u26FD\u2757\u2B1B\u2B1C\u2B50\u2B55\u{1F004}\u{1F21A}\u{1F22F}])\uFE0F`;
+const ZWJ_PART = String.raw`(?:${EMOJI_MODIFIED}|${EMOJI_PRESENTED}|\p{Emoji_Presentation})`;
+const EMOJI_SEQUENCE = new RegExp(
+  [
+    String.raw`\u{1F3F4}\u{E0067}\u{E0062}(?:\u{E0065}\u{E006E}\u{E0067}|\u{E0073}\u{E0063}\u{E0074}|\u{E0077}\u{E006C}\u{E0073})\u{E007F}`,
+    String.raw`[#*0-9]\uFE0F?\u20E3`,
+    String.raw`\p{Regional_Indicator}{2}`,
+    String.raw`${ZWJ_PART}(?:\u200D${ZWJ_PART}){1,3}`,
+    EMOJI_MODIFIED,
+    EMOJI_PRESENTED,
+  ].join("|"),
+  "gu",
+);
+
+interface ApiErrorBody {
+  readonly error?: string;
+  readonly message?: string;
+}
+
+interface PublishActionResponse {
+  readonly id?: string;
+  readonly status?: string;
+  readonly tweetId?: string;
+  readonly result?: { readonly id?: string };
+}
+
 export function toSansBold(input: string): string {
   return Array.from(input, (ch) => {
     const code = ch.codePointAt(0) ?? 0;
@@ -226,12 +266,55 @@ export function toSansBold(input: string): string {
   }).join("");
 }
 
+function codePointWeight(codePoint: number): number {
+  return SINGLE_WEIGHT_RANGES.some(([first, last]) => codePoint >= first && codePoint <= last)
+    ? 1
+    : 2;
+}
+
 export function weightedLength(text: string): number {
+  const post = text.normalize("NFC");
+  const spans = new Map<number, { readonly end: number; readonly weight: number }>();
+
+  for (const match of post.matchAll(URL_PATTERN)) {
+    const raw = match[0].replace(TRAILING_PUNCT, "");
+    if (raw.length > 0) {
+      spans.set(match.index, { end: match.index + raw.length, weight: LINK_WEIGHT });
+    }
+  }
+  for (const match of post.matchAll(EMOJI_SEQUENCE)) {
+    const start = match.index;
+    const insideLink = [...spans].some(([linkStart, { end }]) => start >= linkStart && start < end);
+    if (!insideLink) {
+      spans.set(start, { end: start + match[0].length, weight: EMOJI_WEIGHT });
+    }
+  }
+
   let units = 0;
-  for (const ch of text) {
-    units += (ch.codePointAt(0) ?? 0) > 0x10ff ? 2 : 1;
+  let offset = 0;
+  let skipUntil = 0;
+  for (const ch of post) {
+    if (offset >= skipUntil) {
+      const span = spans.get(offset);
+      if (span) {
+        units += span.weight;
+        skipUntil = span.end;
+      } else {
+        units += codePointWeight(ch.codePointAt(0) ?? 0);
+      }
+    }
+    offset += ch.length;
   }
   return units;
+}
+
+async function readJson<T>(resp: Response, label: string): Promise<T> {
+  const body = (await resp.json().catch(() => ({}))) as ApiErrorBody & T;
+  if (!resp.ok) {
+    const detail = body.error ?? body.message ?? resp.statusText;
+    throw new Error(`${label} failed with HTTP ${String(resp.status)}: ${detail}`);
+  }
+  return body;
 }
 
 const apiKey = process.env.XQUIK_API_KEY ?? "";
@@ -243,18 +326,20 @@ if (weightedLength(postText) > 280) {
 }
 
 // 1. Score draft at 0 credits.
-await fetch("https://xquik.com/api/v1/compose", {
+const scoreResp = await fetch("https://xquik.com/api/v1/compose", {
   method: "POST",
   headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
   body: JSON.stringify({ step: "score", draft: postText }),
 });
+await readJson<Record<string, unknown>>(scoreResp, "Compose score");
 
 // 2. Save draft at 0 credits before publishing.
-await fetch("https://xquik.com/api/v1/drafts", {
+const draftResp = await fetch("https://xquik.com/api/v1/drafts", {
   method: "POST",
   headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
   body: JSON.stringify({ text: postText, topic: "release", goal: "authority" }),
 });
+await readJson<Record<string, unknown>>(draftResp, "Create draft");
 
 // 3. Publish through a connected X account with Idempotency-Key (30 credits text-only).
 const publishResp = await fetch("https://xquik.com/api/v1/x/tweets", {
@@ -270,7 +355,7 @@ const publishResp = await fetch("https://xquik.com/api/v1/x/tweets", {
     is_note_tweet: false,
   }),
 });
-const action = await publishResp.json();
+const action = await readJson<PublishActionResponse>(publishResp, "Publish tweet");
 console.log({ id: action.id, status: action.status, tweetId: action.result?.id ?? action.tweetId });
 ```
 
