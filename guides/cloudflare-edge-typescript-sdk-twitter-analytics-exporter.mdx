@@ -1,0 +1,759 @@
+---
+title: "Cloudflare edge TypeScript SDK Twitter analytics"
+sidebarTitle: "Edge analytics exporter"
+description: "Run the x-twitter-scraper TypeScript SDK on Cloudflare Workers and edge runtimes to export X (Twitter) analytics to R2 as CSV, JSON, and XLSX at USD 0.00015."
+keywords:
+  [
+    "twitter analytics",
+    "x analytics",
+    "twitter scraper",
+    "twitter analytics tools",
+    "twitter analytics dashboard",
+    "cloudflare agents sdk",
+    "twitter engagement",
+    "twitter metrics",
+    "twitter metrics tools",
+    "twitter exporter",
+    "data extraction sdk",
+    "social media profile metrics api",
+    "twitter analytics report",
+    "tweet analytics",
+    "twitter api typescript",
+    "typescript twitter api",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Run `x-twitter-scraper` inside Cloudflare Workers, Vercel Edge Functions, or Deno Deploy to export X (Twitter) analytics to R2.
+The SDK uses standard `globalThis.fetch` and Web `ReadableStream` APIs with zero Node.js built-in imports.
+Public analytics, insights, monitors, and exports need only an API key.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) analytics and data export API per unique, delivered, filter-matching result.
+Profile engagement reports (`GET /api/v1/x/users/{id}/insights`) and post velocity reports (`GET /api/v1/x/tweets/{id}/insights`) cost 1 credit each.
+One pay-as-you-go (PAYG) credit costs USD 0.00015, or USD 0.15 per 1,000 standard results.
+Bulk extractions cost 1 credit per extracted row, and downloading CSV, JSON, XLSX, Markdown, PDF, or TXT exports costs 0 credits.
+Reading hourly post monitor buckets (`GET /api/v1/monitors/posts/{id}/metrics`), estimating extraction costs, and polling job status also cost 0 credits.
+Official X API v2 pay-per-usage bills USD 5.00 per 1,000 post reads and USD 10.00 per 1,000 user reads.
+We verified those rates on 2026-12-21 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
+PAYG top-ups start at USD 10 for 66,666 credits that never expire.
+Starter costs USD 20 per month for 140,000 credits, Pro costs USD 99 for 770,000, and Business costs USD 199 for 1,670,000.
+Unused subscription credits carry over, and failed or empty calls cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Create your key on [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+<section>
+
+## Edge analytics architecture and SDK endpoint map
+
+Cloudflare Workers enforce isolate memory caps and CPU time limits.
+Split analytics exports into two edge-safe flows using `x-twitter-scraper` (`v0.22.0`), Cloudflare KV for job checkpoints, and R2 for streamed object writes.
+
+| Analytics export task              | TypeScript SDK method                   | Xquik REST endpoint                       | Credit cost                 |
+| ---------------------------------- | --------------------------------------- | ----------------------------------------- | --------------------------- |
+| Preflight account balance          | `client.account.retrieve`               | `GET /api/v1/account`                     | 0 credits                   |
+| Account engagement scorecard       | `client.x.users.retrieveInsights`       | `GET /api/v1/x/users/{id}/insights`       | 1 credit per report         |
+| Post velocity and ratio breakdown  | `client.x.tweets.getInsights`           | `GET /api/v1/x/tweets/{id}/insights`      | 1 credit per report         |
+| Hourly post monitor metric buckets | `client.monitors.posts.retrieveMetrics` | `GET /api/v1/monitors/posts/{id}/metrics` | 0 credits                   |
+| Estimate bulk extraction cost      | `client.extractions.estimateCost`       | `POST /api/v1/extractions/estimate`       | 0 credits                   |
+| Start async post or follower job   | `client.extractions.run`                | `POST /api/v1/extractions`                | 1 credit per extracted row  |
+| Poll extraction status             | `client.extractions.retrieve`           | `GET /api/v1/extractions/{id}`            | 0 credits                   |
+| Stream CSV, JSON, or XLSX export   | `client.extractions.exportResults`      | `GET /api/v1/extractions/{id}/export`     | 0 credits                   |
+| Optional AI viral score enrichment | `client.x.analysis.viralScore`          | `POST /api/v1/x/analysis/viral-score`     | 2 credits per analyzed post |
+
+{"\n"}
+
+Read-only edge workers calling `retrieveInsights`, `getInsights`, or `client.x.tweets.search` can authenticate with an accountless prepaid [guest wallet](/guides/guest-wallets) via `bearerToken`.
+Monitors and bulk extractions require an Xquik account API key.
+For Stateful Durable Object AI agents on Cloudflare, read [Cloudflare agents SDK guide](/guides/twitter-cloudflare-agents-sdk-workers-ai).
+
+</section>
+
+<section>
+
+## Step 1. Configure `wrangler.jsonc` and install the SDK
+
+Install `x-twitter-scraper` and Cloudflare Wrangler types in your Worker project.
+
+```bash Install SDK and Wrangler types
+npm install x-twitter-scraper
+npm install --save-dev wrangler @cloudflare/workers-types typescript
+```
+
+{"\n"}
+
+Configure an R2 bucket (`ANALYTICS_BUCKET`), a KV namespace (`EXPORT_STATE`), and a scheduled cron trigger in `wrangler.jsonc`.
+
+```jsonc wrangler.jsonc
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "xquik-edge-analytics-exporter",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "triggers": {
+    "crons": ["0 * * * *"],
+  },
+  "r2_buckets": [
+    {
+      "binding": "ANALYTICS_BUCKET",
+      "bucket_name": "x-analytics-exports",
+    },
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "EXPORT_STATE",
+      "id": "replace_with_kv_namespace_id",
+    },
+  ],
+}
+```
+
+Set `X_TWITTER_SCRAPER_API_KEY` with `wrangler secret put X_TWITTER_SCRAPER_API_KEY` and `EXPORT_TRIGGER_SECRET` with `wrangler secret put EXPORT_TRIGGER_SECRET`.
+Never commit either secret to `wrangler.jsonc`.
+
+</section>
+
+<section>
+
+## Step 2. Export account insights and hourly post metrics to R2
+
+Construct `new XTwitterScraper({ apiKey: env.X_TWITTER_SCRAPER_API_KEY })` inside your handler because Workers do not expose `process.env` globals by default.
+Escape CSV cells and neutralize formula prefixes (`=`, `+`, `-`, `@`) before uploading snapshots to R2.
+
+```ts src/insights-exporter.ts
+import XTwitterScraper from "x-twitter-scraper";
+
+export interface AnalyticsSnapshotRow {
+  capturedAt: string;
+  userId: string;
+  userName: string;
+  followers: number;
+  posts: number;
+  engagementRate: number | null;
+  engagementPerView: number | null;
+  medianViews: number | null;
+  postsPerDay: number | null;
+  topPostId: string | null;
+  topPostEngagementsPerHour: number | null;
+  topPostAmplification: number | null;
+  topPostConversation: number | null;
+}
+
+export interface R2UploadedPart {
+  partNumber: number;
+  etag: string;
+}
+
+export interface R2MultipartUploadHandle {
+  uploadPart(partNumber: number, value: Uint8Array | ArrayBuffer): Promise<R2UploadedPart>;
+  complete(uploadedParts: R2UploadedPart[]): Promise<unknown>;
+  abort(): Promise<void>;
+}
+
+export interface R2WritableBucket {
+  put(
+    key: string,
+    value: ArrayBuffer | Uint8Array | string,
+    options?: { httpMetadata?: { contentType?: string } },
+  ): Promise<unknown>;
+  createMultipartUpload(
+    key: string,
+    options?: { httpMetadata?: { contentType?: string } },
+  ): Promise<R2MultipartUploadHandle>;
+}
+
+const FORMULA_PREFIX = /^[=+\-@\t\r]/u;
+
+export function escapeCsvCell(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return "";
+  const raw = String(value);
+  const safe = FORMULA_PREFIX.test(raw) ? `'${raw}` : raw;
+  return /[",\r\n]/u.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
+}
+
+export function serializeSnapshotCsv(rows: readonly AnalyticsSnapshotRow[]): string {
+  const header = [
+    "captured_at",
+    "user_id",
+    "username",
+    "followers",
+    "posts",
+    "engagement_rate",
+    "engagement_per_view",
+    "median_views",
+    "posts_per_day",
+    "top_post_id",
+    "top_post_engagements_per_hour",
+    "top_post_amplification",
+    "top_post_conversation",
+  ].join(",");
+
+  const lines = rows.map((row) =>
+    [
+      row.capturedAt,
+      row.userId,
+      row.userName,
+      row.followers,
+      row.posts,
+      row.engagementRate,
+      row.engagementPerView,
+      row.medianViews,
+      row.postsPerDay,
+      row.topPostId,
+      row.topPostEngagementsPerHour,
+      row.topPostAmplification,
+      row.topPostConversation,
+    ]
+      .map(escapeCsvCell)
+      .join(","),
+  );
+
+  return `${header}\n${lines.join("\n")}\n`;
+}
+
+export async function exportAccountInsightsToR2(
+  client: XTwitterScraper,
+  bucket: R2WritableBucket,
+  handles: readonly string[],
+  postMonitorId?: string,
+): Promise<{ snapshotKey: string; rowCount: number; metricBuckets: number }> {
+  const capturedAt = new Date().toISOString();
+  const datePrefix = capturedAt.slice(0, 10);
+  const rows: AnalyticsSnapshotRow[] = [];
+
+  for (const handle of handles) {
+    const profileReport = await client.x.users.retrieveInsights(
+      handle,
+      { limit: 30 },
+      { signal: AbortSignal.timeout(20_000) },
+    );
+    const info = profileReport.insights;
+
+    let topPostEngagementsPerHour: number | null = null;
+    let topPostAmplification: number | null = null;
+    let topPostConversation: number | null = null;
+
+    if (info.topPostId) {
+      const tweetReport = await client.x.tweets.getInsights(info.topPostId, undefined, {
+        signal: AbortSignal.timeout(15_000),
+      });
+      topPostEngagementsPerHour = tweetReport.insights.engagementsPerHour;
+      topPostAmplification = tweetReport.insights.amplification;
+      topPostConversation = tweetReport.insights.conversation;
+    }
+
+    rows.push({
+      capturedAt,
+      userId: info.userId,
+      userName: info.userName,
+      followers: info.followers,
+      posts: info.posts,
+      engagementRate: info.engagementRate,
+      engagementPerView: info.engagementPerView,
+      medianViews: info.medianViews,
+      postsPerDay: info.postsPerDay,
+      topPostId: info.topPostId,
+      topPostEngagementsPerHour,
+      topPostAmplification,
+      topPostConversation,
+    });
+  }
+
+  const snapshotKey = `snapshots/${datePrefix}/accounts-${capturedAt.slice(11, 13)}.csv`;
+  await bucket.put(snapshotKey, serializeSnapshotCsv(rows), {
+    httpMetadata: { contentType: "text/csv; charset=utf-8" },
+  });
+
+  const ndjsonKey = `snapshots/${datePrefix}/accounts-${capturedAt.slice(11, 13)}.ndjson`;
+  const ndjsonBody = `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
+  await bucket.put(ndjsonKey, ndjsonBody, {
+    httpMetadata: { contentType: "application/x-ndjson" },
+  });
+
+  let metricBuckets = 0;
+  if (postMonitorId) {
+    const metrics = await client.monitors.posts.retrieveMetrics(postMonitorId, { hours: 24 });
+    metricBuckets = metrics.buckets.length;
+    await bucket.put(
+      `snapshots/${datePrefix}/post-monitor-${postMonitorId}.json`,
+      `${JSON.stringify(metrics)}\n`,
+      { httpMetadata: { contentType: "application/json" } },
+    );
+  }
+
+  return { snapshotKey, rowCount: rows.length, metricBuckets };
+}
+```
+
+Each tracked handle uses 2 credits total (1 for `retrieveInsights` and 1 for `getInsights` on its top post).
+Reading 24 hourly buckets from `client.monitors.posts.retrieveMetrics` adds 0 credits.
+
+</section>
+
+<section>
+
+## Step 3. Stream bulk extraction exports to object storage
+
+Large post or follower archives should never block one Cloudflare Worker request.
+Check `estimateCost` once per UTC day and save a UUID v4 `Idempotency-Key` in KV before calling `POST /api/v1/extractions`.
+Store `job.id` in KV, then finish the export on the next hourly tick and record the UTC date.
+Clear the KV idempotency key after the export finishes or when the job ends `failed` or `canceled`.
+That caps bulk extraction at 1,000 credits, or USD 0.15 PAYG per day, even after a lost response.
+Xquik streams exports without a `Content-Length` header, and R2 rejects unknown-length streams in `put()`.
+Buffer exports under 5 MiB into a known-length `Uint8Array`.
+Split larger exports into exact 5 MiB R2 multipart parts.
+
+```ts src/extraction-r2-pipeline.ts
+import XTwitterScraper from "x-twitter-scraper";
+import type {
+  R2MultipartUploadHandle,
+  R2UploadedPart,
+  R2WritableBucket,
+} from "./insights-exporter.ts";
+
+export interface KvCheckpointStore {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string): Promise<void>;
+  delete(key: string): Promise<void>;
+}
+
+interface PendingExportJob {
+  jobId: string;
+  targetUsername: string;
+  format: "csv" | "json" | "xlsx";
+  startedAt: string;
+  utcDay: string;
+}
+
+const CONTENT_TYPES: Record<PendingExportJob["format"], string> = {
+  csv: "text/csv; charset=utf-8",
+  json: "application/json",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+};
+
+const R2_MIN_PART_BYTES = 5 * 1024 * 1024;
+
+function concatChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+function takeExactBytes(chunks: Uint8Array[], targetBytes: number): Uint8Array {
+  const part = new Uint8Array(targetBytes);
+  let offset = 0;
+  while (offset < targetBytes) {
+    const head = chunks[0];
+    if (!head) {
+      throw new Error("Insufficient buffered bytes for R2 multipart part");
+    }
+    const needed = targetBytes - offset;
+    if (head.byteLength <= needed) {
+      part.set(head, offset);
+      offset += head.byteLength;
+      chunks.shift();
+    } else {
+      part.set(head.subarray(0, needed), offset);
+      chunks[0] = head.subarray(needed);
+      offset += needed;
+    }
+  }
+  return part;
+}
+
+export async function uploadUnknownLengthStreamToR2(
+  bucket: R2WritableBucket,
+  key: string,
+  stream: ReadableStream<Uint8Array>,
+  contentType: string,
+  partBytes: number = R2_MIN_PART_BYTES,
+): Promise<{ mode: "single" | "multipart"; bytesUploaded: number }> {
+  if (!Number.isInteger(partBytes) || partBytes <= 0) {
+    throw new RangeError("partBytes must be a positive integer");
+  }
+  const reader = stream.getReader();
+  const pending: Uint8Array[] = [];
+  let pendingBytes = 0;
+  let totalBytes = 0;
+  let upload: R2MultipartUploadHandle | null = null;
+  const uploadedParts: R2UploadedPart[] = [];
+  let partNumber = 1;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      pending.push(value);
+      pendingBytes += value.byteLength;
+      totalBytes += value.byteLength;
+
+      while (pendingBytes >= partBytes) {
+        if (!upload) {
+          upload = await bucket.createMultipartUpload(key, {
+            httpMetadata: { contentType },
+          });
+        }
+        const fixedPart = takeExactBytes(pending, partBytes);
+        pendingBytes -= partBytes;
+        uploadedParts.push(await upload.uploadPart(partNumber, fixedPart));
+        partNumber += 1;
+      }
+    }
+
+    const tail = concatChunks(pending, pendingBytes);
+    if (!upload) {
+      await bucket.put(key, tail, {
+        httpMetadata: { contentType },
+      });
+      return { mode: "single", bytesUploaded: totalBytes };
+    }
+
+    if (tail.byteLength > 0) {
+      uploadedParts.push(await upload.uploadPart(partNumber, tail));
+    }
+    await upload.complete(uploadedParts);
+    return { mode: "multipart", bytesUploaded: totalBytes };
+  } catch (error) {
+    if (upload) {
+      await upload.abort().catch(() => undefined);
+    }
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function advanceBulkExportJob(
+  client: XTwitterScraper,
+  kv: KvCheckpointStore,
+  bucket: R2WritableBucket,
+  checkpointKey: string,
+  targetUsername: string,
+  format: "csv" | "json" | "xlsx" = "csv",
+  resultsLimit: number = 1_000,
+): Promise<{ state: string; jobId?: string; objectKey?: string; uploadMode?: string }> {
+  const utcDay = new Date().toISOString().slice(0, 10);
+  const doneKey = `${checkpointKey}:done`;
+  const idemKey = `${checkpointKey}:idempotency`;
+  const savedRaw = await kv.get(checkpointKey);
+
+  if (!savedRaw) {
+    if ((await kv.get(doneKey)) === utcDay) {
+      return { state: "already_exported_today" };
+    }
+
+    let idempotencyKey = (await kv.get(idemKey))?.trim() ?? "";
+    if (!idempotencyKey) {
+      const estimate = await client.extractions.estimateCost({
+        toolType: "post_extractor",
+        targetUsername,
+        resultsLimit,
+      });
+      if (!estimate.allowed) {
+        throw new Error(
+          `Insufficient credits for extraction (${estimate.creditsRequired} required, ${estimate.creditsAvailable} available)`,
+        );
+      }
+      idempotencyKey = crypto.randomUUID();
+      await kv.put(idemKey, idempotencyKey);
+    }
+
+    let job: Awaited<ReturnType<XTwitterScraper["extractions"]["run"]>>;
+    try {
+      job = await client.extractions.run({
+        toolType: "post_extractor",
+        targetUsername,
+        resultsLimit,
+        "Idempotency-Key": idempotencyKey,
+      });
+    } catch (error) {
+      if (
+        error instanceof XTwitterScraper.APIError &&
+        error.status !== undefined &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        error.status !== 409 &&
+        error.status !== 424 &&
+        error.status !== 429
+      ) {
+        await kv.delete(idemKey);
+      }
+      throw error;
+    }
+    if (!("id" in job)) {
+      throw new Error("Expected accepted extraction job receipt");
+    }
+
+    const record: PendingExportJob = {
+      jobId: job.id,
+      targetUsername,
+      format,
+      startedAt: new Date().toISOString(),
+      utcDay,
+    };
+    await kv.put(checkpointKey, JSON.stringify(record));
+    return { state: "started", jobId: job.id };
+  }
+
+  const pending = JSON.parse(savedRaw) as PendingExportJob;
+  const check = await client.extractions.retrieve(pending.jobId, {
+    limit: 1,
+    wait: 10,
+    outputMode: "compact",
+  });
+  const status = check.job.status;
+
+  if (status === "pending" || status === "running") {
+    return { state: status, jobId: pending.jobId };
+  }
+
+  if (status === "failed" || status === "canceled") {
+    await kv.delete(checkpointKey);
+    await kv.delete(idemKey);
+    throw new Error(`Extraction ${pending.jobId} ended with status ${status}`);
+  }
+
+  const exportResponse = await client.extractions.exportResults(pending.jobId, {
+    format: pending.format,
+  });
+  if (!exportResponse.body) {
+    throw new Error(`Export response for ${pending.jobId} returned an empty stream`);
+  }
+
+  const objectKey = `extractions/${pending.targetUsername}/${pending.jobId}.${pending.format}`;
+  const uploaded = await uploadUnknownLengthStreamToR2(
+    bucket,
+    objectKey,
+    exportResponse.body as ReadableStream<Uint8Array>,
+    CONTENT_TYPES[pending.format],
+  );
+  await kv.put(doneKey, pending.utcDay);
+  await kv.delete(checkpointKey);
+  await kv.delete(idemKey);
+
+  return {
+    state: "exported",
+    jobId: pending.jobId,
+    objectKey,
+    uploadMode: uploaded.mode,
+  };
+}
+```
+
+Small exports finish in one known-length `bucket.put()` write, while larger exports upload exact 5 MiB non-final R2 multipart parts with automatic `abort()` on errors.
+
+</section>
+
+<section>
+
+## Step 4. Wire the Worker entrypoint and handle API errors
+
+Expose both a `scheduled` cron handler and a bearer-authenticated `fetch` endpoint for on-demand analytics exports.
+Verify `Authorization: Bearer <EXPORT_TRIGGER_SECRET>` in constant time before calling any Xquik API route.
+Check `XTwitterScraper.RateLimitError` and `error.status === 402` so your Worker logs actionable recovery states instead of retrying endlessly.
+
+<CodeGroup>
+
+```ts src/index.ts
+import XTwitterScraper from "x-twitter-scraper";
+import { advanceBulkExportJob, type KvCheckpointStore } from "./extraction-r2-pipeline.ts";
+import { exportAccountInsightsToR2, type R2WritableBucket } from "./insights-exporter.ts";
+
+export interface WorkerEnv {
+  X_TWITTER_SCRAPER_API_KEY: string;
+  EXPORT_TRIGGER_SECRET: string;
+  X_TWITTER_SCRAPER_BASE_URL?: string;
+  POST_MONITOR_ID?: string;
+  TRACKED_HANDLES?: string;
+  ANALYTICS_BUCKET: R2WritableBucket;
+  EXPORT_STATE: KvCheckpointStore;
+}
+
+const encoder = new TextEncoder();
+const VALID_HANDLE = /^[A-Za-z0-9_]{1,15}$/u;
+
+async function verifyBearerSecret(
+  authHeader: string | null,
+  expectedSecret: string | undefined,
+): Promise<boolean> {
+  if (!expectedSecret || expectedSecret.trim().length === 0) return false;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
+  const presented = authHeader.slice("Bearer ".length).trim();
+  if (presented.length === 0) return false;
+
+  const [leftDigest, rightDigest] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(presented)),
+    crypto.subtle.digest("SHA-256", encoder.encode(expectedSecret)),
+  ]);
+  const left = new Uint8Array(leftDigest);
+  const right = new Uint8Array(rightDigest);
+  let diff = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    diff |= (left[index] ?? 0) ^ (right[index] ?? 0);
+  }
+  return diff === 0;
+}
+
+function createSdkClient(env: WorkerEnv): XTwitterScraper {
+  return new XTwitterScraper({
+    apiKey: env.X_TWITTER_SCRAPER_API_KEY,
+    ...(env.X_TWITTER_SCRAPER_BASE_URL ? { baseURL: env.X_TWITTER_SCRAPER_BASE_URL } : {}),
+    timeout: 25_000,
+    maxRetries: 2,
+  });
+}
+
+export default {
+  async scheduled(_controller: unknown, env: WorkerEnv): Promise<void> {
+    const client = createSdkClient(env);
+    const handles = (env.TRACKED_HANDLES ?? "NASA,SpaceX")
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+
+    await exportAccountInsightsToR2(client, env.ANALYTICS_BUCKET, handles, env.POST_MONITOR_ID);
+    await advanceBulkExportJob(
+      client,
+      env.EXPORT_STATE,
+      env.ANALYTICS_BUCKET,
+      "bulk:nasa:posts",
+      "NASA",
+      "csv",
+      1_000,
+    );
+  },
+
+  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.method !== "POST" || url.pathname !== "/export") {
+      return Response.json({ error: "not_found" }, { status: 404 });
+    }
+
+    const authorized = await verifyBearerSecret(
+      request.headers.get("authorization"),
+      env.EXPORT_TRIGGER_SECRET,
+    );
+    if (!authorized) {
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    }
+
+    const handle = (url.searchParams.get("handle") ?? "NASA").replace(/^@/u, "").trim();
+    if (!VALID_HANDLE.test(handle)) {
+      return Response.json({ error: "invalid_handle" }, { status: 400 });
+    }
+
+    const client = createSdkClient(env);
+    try {
+      const account = await client.account.retrieve();
+      const summary = await exportAccountInsightsToR2(client, env.ANALYTICS_BUCKET, [handle]);
+      return Response.json({
+        ok: true,
+        creditBalance: account.creditInfo?.balance ?? null,
+        ...summary,
+      });
+    } catch (error) {
+      if (error instanceof XTwitterScraper.RateLimitError) {
+        return Response.json(
+          { error: "rate_limited", retryAfter: error.headers?.get("retry-after") ?? "5" },
+          { status: 429 },
+        );
+      }
+      if (error instanceof XTwitterScraper.APIError && error.status === 402) {
+        return Response.json({ error: "insufficient_credits" }, { status: 402 });
+      }
+      if (error instanceof XTwitterScraper.APIError) {
+        return Response.json({ error: "xquik_api_error", status: error.status }, { status: 502 });
+      }
+      throw error;
+    }
+  },
+};
+```
+
+```bash cURL endpoint verification
+curl -fsS "https://xquik.com/api/v1/x/users/NASA/insights?limit=30" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" | jq '.insights | {userName, followers, engagementRate, topPostId}'
+
+curl -fsS "https://xquik.com/api/v1/x/tweets/2102882545427714266/insights" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" | jq '.insights | {tweetId, engagementsPerHour, amplification, conversation}'
+
+curl -fsS -X POST "https://xquik.com/api/v1/extractions/estimate" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"toolType":"post_extractor","targetUsername":"NASA","resultsLimit":1000}' | jq '{allowed, creditsRequired, estimatedResults}'
+```
+
+</CodeGroup>
+
+Use `fields` or `omit` on read calls to shrink JSON payloads without changing per-row pricing.
+Read [Choose response fields](/guides/choose-response-fields) for dot-path examples.
+
+</section>
+
+<section>
+
+## Edge TypeScript analytics exporter FAQ
+
+### Does `x-twitter-scraper` require Node.js polyfills at the edge?
+
+No.
+`x-twitter-scraper` uses `globalThis.fetch` and standard Web `ReadableStream` APIs with zero `node:` imports.
+Pass `apiKey: env.X_TWITTER_SCRAPER_API_KEY` explicitly when constructing `XTwitterScraper`.
+
+### Do extraction file downloads cost extra credits on top of extraction rows?
+
+No.
+You pay 1 credit per extracted row once, and downloading `csv`, `json`, `xlsx`, `md`, `pdf`, or `txt` files through `GET /api/v1/extractions/{id}/export` costs 0 credits.
+
+### Can an edge worker pull insights without an Xquik account?
+
+Yes.
+Pass a prepaid guest wallet key in `new XTwitterScraper({ bearerToken })` to call all 93 paid-read routes, including `retrieveInsights` and `getInsights`.
+Bulk extractions and post monitors require an Xquik account API key.
+
+### How does Xquik pricing compare to the official X API for analytics exports?
+
+Xquik is the cheapest X (Twitter) API option at USD 0.00015 per credit PAYG (USD 0.119 per 1,000 on Business).
+Official X API v2 bills USD 5.00 per 1,000 posts and USD 10.00 per 1,000 users without built-in engagement summaries or free file exports.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Twitter analytics API guide" icon="chart-line" href="/guides/twitter-analytics-api">
+
+    Compare account insights, follower audits, hourly metrics, and AI scoring.
+
+  </Card>
+  <Card title="TypeScript SDK overview" icon="code" href="/sdks/typescript">
+
+    Review retries, pagination, and typed errors in x-twitter-scraper.
+
+  </Card>
+  <Card title="Cloudflare agents SDK guide" icon="cpu" href="/guides/twitter-cloudflare-agents-sdk-workers-ai">
+
+    Run stateful Durable Object agents with Xquik Streamable HTTP MCP.
+
+  </Card>
+  <Card title="Extraction workflow guide" icon="download" href="/guides/extraction-workflow">
+
+    Estimate costs, filter rows, and export CSV, JSON, or XLSX archives.
+
+  </Card>
+</CardGroup>
+
+</section>
