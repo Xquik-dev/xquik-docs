@@ -303,6 +303,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -331,6 +333,7 @@ type tweetCreatePayload struct {
 	Terminal    bool               `json:"terminal"`
 	SafeToRetry bool               `json:"safeToRetry"`
 	StatusURL   string             `json:"statusUrl"`
+	PollAfterMs int64              `json:"pollAfterMs"`
 	Request     writeActionRequest `json:"request"`
 	Billing     writeActionBilling `json:"billing"`
 	Result      *writeActionResult `json:"result"`
@@ -340,14 +343,30 @@ type tweetCreatePayload struct {
 func persistedIdempotencyKey(path string) string {
 	if raw, err := os.ReadFile(path); err == nil {
 		if existing := strings.TrimSpace(string(raw)); existing != "" {
+			_ = os.Chmod(path, 0o600)
 			return existing
 		}
 	}
 	key := uuid.NewString()
 	if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
+	_ = os.Chmod(path, 0o600)
 	return key
+}
+
+func clearKeyIfSafeToRetry(keyFile string, err error) {
+	var apiErr *xtwitterscraper.Error
+	if !errors.As(err, &apiErr) {
+		return
+	}
+	var body struct {
+		SafeToRetry bool `json:"safeToRetry"`
+		Terminal    bool `json:"terminal"`
+	}
+	if json.Unmarshal([]byte(apiErr.RawJSON()), &body) == nil && body.Terminal && body.SafeToRetry {
+		_ = os.Remove(keyFile)
+	}
 }
 
 func createTweetHandoff(action tweetCreatePayload, base map[string]any) map[string]any {
@@ -384,21 +403,61 @@ func pollUntilTerminal(
 	ctx context.Context,
 	client xtwitterscraper.Client,
 	actionID string,
+	initialDelayMs int64,
 ) *xtwitterscraper.XWriteActionGetResponse {
-	for {
+	delay := 2 * time.Second
+	if initialDelayMs > 0 {
+		delay = time.Duration(initialDelayMs) * time.Millisecond
+	}
+	for polls := 0; polls < 30; polls++ {
+		time.Sleep(delay)
 		status, err := client.X.WriteActions.Get(ctx, actionID)
 		if err != nil {
-			panic(err)
+			log.Fatalf("status poll for write action %s failed: %v", actionID, err)
 		}
 		if status.Terminal {
 			return status
 		}
-		delay := 2 * time.Second
+		delay = 2 * time.Second
 		if status.PollAfterMs > 0 {
 			delay = time.Duration(status.PollAfterMs) * time.Millisecond
 		}
-		time.Sleep(delay)
 	}
+	log.Fatalf("write action %s stayed non-terminal after 30 polls", actionID)
+	return nil
+}
+
+func finalizeTweetWrite(
+	ctx context.Context,
+	client xtwitterscraper.Client,
+	keyFile string,
+	payload tweetCreatePayload,
+) tweetCreatePayload {
+	if !payload.Terminal {
+		finalState := pollUntilTerminal(ctx, client, payload.ID, payload.PollAfterMs)
+		payload.Status = string(finalState.Status)
+		payload.Terminal = finalState.Terminal
+		payload.SafeToRetry = finalState.SafeToRetry
+		payload.TweetID = finalState.TweetID
+		payload.Billing = writeActionBilling{
+			Charged:        finalState.Billing.Charged,
+			ChargedCredits: finalState.Billing.ChargedCredits,
+		}
+		if finalState.Result.ID != "" {
+			payload.Result = &writeActionResult{ID: finalState.Result.ID}
+		}
+	}
+	if !payload.Terminal {
+		log.Fatalf("write action %s stayed non-terminal (%s)", payload.ID, payload.Status)
+	}
+	if payload.Status != "success" {
+		if payload.Status == "failed" && payload.SafeToRetry {
+			_ = os.Remove(keyFile)
+		}
+		log.Fatalf("write action %s ended with status %s", payload.ID, payload.Status)
+	}
+	_ = os.Remove(keyFile)
+	return payload
 }
 ```
 
@@ -422,24 +481,17 @@ func postMediaTweet(ctx context.Context, client xtwitterscraper.Client) {
 		Media:          []string{"https://example.com/product-demo.mp4"},
 	}, option.WithResponseBodyInto(&tweetPayload))
 	if err != nil {
-		panic(err)
+		clearKeyIfSafeToRetry(keyFile, err)
+		log.Fatalf("create tweet failed: %v", err)
 	}
-	_ = os.Remove(keyFile)
-
-	if !tweetPayload.Terminal {
-		finalState := pollUntilTerminal(ctx, client, tweetPayload.ID)
-		tweetPayload.Status = string(finalState.Status)
-		tweetPayload.Terminal = finalState.Terminal
-		tweetPayload.SafeToRetry = finalState.SafeToRetry
-		tweetPayload.TweetID = finalState.TweetID
-	}
+	tweetPayload = finalizeTweetWrite(ctx, client, keyFile, tweetPayload)
 
 	tweetHandoff := createTweetHandoff(tweetPayload, map[string]any{
 		"account": "@username",
 		"media":   []string{"https://example.com/product-demo.mp4"},
 	})
 	if err := json.NewEncoder(os.Stdout).Encode(tweetHandoff); err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
 }
 ```
@@ -460,9 +512,10 @@ func postImageReply(ctx context.Context, client xtwitterscraper.Client) {
 		Media:          []string{"https://example.com/export-preview.png"},
 	}, option.WithResponseBodyInto(&replyPayload))
 	if err != nil {
-		panic(err)
+		clearKeyIfSafeToRetry(keyFile, err)
+		log.Fatalf("create reply failed: %v", err)
 	}
-	_ = os.Remove(keyFile)
+	replyPayload = finalizeTweetWrite(ctx, client, keyFile, replyPayload)
 
 	replyHandoff := createTweetHandoff(replyPayload, map[string]any{
 		"account":           "@username",
@@ -470,7 +523,7 @@ func postImageReply(ctx context.Context, client xtwitterscraper.Client) {
 		"media":             []string{"https://example.com/export-preview.png"},
 	})
 	if err := json.NewEncoder(os.Stdout).Encode(replyHandoff); err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
 }
 ```
@@ -484,7 +537,7 @@ Then pass the returned `media.MediaID` as the only item in `MediaIDs`.
 func sendDmWithMedia(ctx context.Context, client xtwitterscraper.Client) {
 	file, err := os.Open("./handoff.png")
 	if err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
 	defer file.Close()
 
@@ -495,13 +548,30 @@ func sendDmWithMedia(ctx context.Context, client xtwitterscraper.Client) {
 		IdempotencyKey: persistedIdempotencyKey(uploadKeyFile),
 	})
 	if err != nil {
-		panic(err)
+		clearKeyIfSafeToRetry(uploadKeyFile, err)
+		log.Fatalf("media upload failed: %v", err)
 	}
-	if !media.Terminal {
-		finalUpload := pollUntilTerminal(ctx, client, media.ID)
-		media.MediaID = finalUpload.MediaID
+	uploadStatus := string(media.Status)
+	uploadTerminal := media.Terminal
+	uploadSafeToRetry := media.SafeToRetry
+	if !uploadTerminal {
+		finalUpload := pollUntilTerminal(ctx, client, media.ID, media.PollAfterMs)
+		uploadStatus = string(finalUpload.Status)
+		uploadTerminal = finalUpload.Terminal
+		uploadSafeToRetry = finalUpload.SafeToRetry
+		if finalUpload.MediaID != "" {
+			media.MediaID = finalUpload.MediaID
+		}
 	}
-	_ = os.Remove(uploadKeyFile)
+	if !uploadTerminal {
+		log.Fatalf("media upload %s stayed non-terminal (%s)", media.ID, uploadStatus)
+	}
+	if uploadStatus != "success" {
+		if uploadStatus == "failed" && uploadSafeToRetry {
+			_ = os.Remove(uploadKeyFile)
+		}
+		log.Fatalf("media upload %s ended with status %s", media.ID, uploadStatus)
+	}
 
 	dmKeyFile := "./dm-send.idem"
 	dm, err := client.X.Dm.Send(ctx, "44196397", xtwitterscraper.XDmSendParams{
@@ -511,17 +581,32 @@ func sendDmWithMedia(ctx context.Context, client xtwitterscraper.Client) {
 		MediaIDs:       []string{media.MediaID},
 	})
 	if err != nil {
-		panic(err)
+		clearKeyIfSafeToRetry(dmKeyFile, err)
+		log.Fatalf("dm send failed: %v", err)
 	}
 	dmStatus := string(dm.Status)
-	if !dm.Terminal {
-		finalDm := pollUntilTerminal(ctx, client, dm.ID)
+	dmTerminal := dm.Terminal
+	dmSafeToRetry := dm.SafeToRetry
+	if !dmTerminal {
+		finalDm := pollUntilTerminal(ctx, client, dm.ID, dm.PollAfterMs)
 		dmStatus = string(finalDm.Status)
+		dmTerminal = finalDm.Terminal
+		dmSafeToRetry = finalDm.SafeToRetry
+		if finalDm.MessageID != "" {
+			dm.MessageID = finalDm.MessageID
+		}
+	}
+	if !dmTerminal {
+		log.Fatalf("dm send %s stayed non-terminal (%s)", dm.ID, dmStatus)
 	}
 	if dmStatus != "success" {
-		panic("dm send ended with status " + dmStatus)
+		if dmStatus == "failed" && dmSafeToRetry {
+			_ = os.Remove(dmKeyFile)
+		}
+		log.Fatalf("dm send %s ended with status %s", dm.ID, dmStatus)
 	}
 	_ = os.Remove(dmKeyFile)
+	_ = os.Remove(uploadKeyFile)
 
 	dmHandoff := map[string]any{
 		"status":     dmStatus,
@@ -531,7 +616,7 @@ func sendDmWithMedia(ctx context.Context, client xtwitterscraper.Client) {
 		"user_id":    "44196397",
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(dmHandoff); err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
 }
 ```
