@@ -1,0 +1,656 @@
+---
+title: "Neo4j graph database for X (Twitter) API analytics"
+sidebarTitle: "Neo4j graph analytics"
+description: "Model X (Twitter) follower, reply, and quote graphs in Neo4j with idempotent Cypher MERGE batches, signed webhooks, and UTC queries from USD 0.15 per 1k."
+keywords:
+  [
+    "Neo4j Twitter API",
+    "Neo4j X social graph",
+    "Twitter follower graph Neo4j",
+    "Cypher MERGE Twitter data",
+    "social network graph analytics",
+    "Twitter quote reply graph",
+    "Neo4j time series tweets",
+    "Xquik follower explorer",
+    "Twitter webhook Neo4j",
+    "knowledge graph Twitter",
+    "Twitter scraper API",
+    "X API alternative",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a live X (Twitter) social network graph in Neo4j covering follower edges, reply trees, quote cascades, and author mentions.
+Combine paginated Xquik graph endpoints and bulk follower extractions with 1-second signed webhooks so every node and edge stays current.
+Key every `User` and `Tweet` node by its immutable X string ID so `UNWIND` plus `MERGE` batches remain idempotent on retries.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) credits cost USD 0.00015 per result, or USD 0.15 per 1,000 rows, starting at USD 10 for 66,666 credits that never expire.
+Starter costs USD 20 a month for 140,000 credits (USD 0.143 per 1,000), and Pro costs USD 99 for 770,000 credits (USD 0.129 per 1,000).
+Business costs USD 199 a month for 1,670,000 credits (USD 0.119 per 1,000), and unused subscription credits carry over.
+Official X API pay-per-usage charges USD 10.00 per 1,000 user reads and USD 5.00 per 1,000 post reads.
+Cost estimates, extraction polling, exports, webhook retries, and failed reads cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Public reads run on Xquik's own infrastructure with an API key alone.
+Connected X accounts serve only posting and write actions.
+
+<Info>
+
+Active 1-second account monitors bill 30 credits per active monitor-hour, or 720 credits a day, and include 30-day event replay.
+Compare lightweight interaction-circle scoring without a graph database in [Twitter interaction circle and follower graph API](/guides/twitter-interaction-circle-graph-api).
+
+</Info>
+
+<section>
+
+## Map Xquik routes to Neo4j nodes and relationships
+
+Separate profile edges, conversation edges, bulk follower backfills, and live webhook mutations across dedicated Xquik endpoints.
+
+| Graph object           | Xquik REST endpoint                  | Credit cost                 | Neo4j pattern                                |
+| ---------------------- | ------------------------------------ | --------------------------- | -------------------------------------------- |
+| Seed user node         | `GET /api/v1/x/users/{id}`           | 1 credit per profile        | `MERGE (u:User {id})`                        |
+| Follower edges         | `GET /api/v1/x/users/{id}/followers` | 1 credit per returned user  | `MERGE (f:User)-[:FOLLOWS]->(u:User)`        |
+| Following edges        | `GET /api/v1/x/users/{id}/following` | 1 credit per returned user  | `MERGE (u:User)-[:FOLLOWS]->(t:User)`        |
+| Quote cascades         | `GET /api/v1/x/tweets/{id}/quotes`   | 1 credit per returned tweet | `MERGE (q:Tweet)-[:QUOTED]->(orig:Tweet)`    |
+| Reply conversations    | `GET /api/v1/x/tweets/{id}/replies`  | 1 credit per returned tweet | `MERGE (r:Tweet)-[:REPLIED_TO]->(p:Tweet)`   |
+| Bulk follower backfill | `POST /api/v1/extractions`           | 1 credit per unique row     | `UNWIND $rows` batch `MERGE` from export     |
+| Live edge updates      | `POST /api/v1/monitors` + webhooks   | 30 credits per monitor-hour | Real-time `FOLLOWS`, `POSTED`, and deletions |
+| Publish graph summary  | `POST /api/v1/x/tweets`              | Write credit rate           | Optional connected-account summary post      |
+
+{"\n"}
+
+Compare graph backfill costs for 200,000 follower profiles and 100,000 conversation tweets plus 1 account monitor for 30 days.
+
+| Workload component                 | Official X API pay-per-usage | Xquik PAYG (USD 0.15/1k) | Xquik Business (USD 0.119/1k) |
+| ---------------------------------- | ---------------------------- | ------------------------ | ----------------------------- |
+| 200,000 follower profiles          | USD 2,000.00                 | USD 30.00                | USD 23.83                     |
+| 100,000 quote and reply tweets     | USD 500.00                   | USD 15.00                | USD 11.92                     |
+| 1 active 1-second monitor (30d)    | Polling per user read        | USD 3.24 (21,600 cr)     | USD 2.57 (21,600 cr)          |
+| Estimate, polling, and JSON export | Custom storage required      | USD 0.00 (0 credits)     | USD 0.00 (0 credits)          |
+
+{"\n"}
+
+Review full credit rates in [API pricing](/guides/billing).
+
+</section>
+
+<section>
+
+## Define Neo4j constraints and UTC graph queries
+
+Create uniqueness constraints on string `User.id` and `Tweet.id` properties before loading any rows.
+Pin every timestamp rollup to `UTC` inside Cypher and companion SQL analytics so daily buckets never drift across server locales.
+
+<CodeGroup>
+
+```cypher Neo4j constraints and MERGE
+CREATE CONSTRAINT user_id_unique IF NOT EXISTS
+FOR (u:User) REQUIRE u.id IS UNIQUE;
+
+CREATE CONSTRAINT tweet_id_unique IF NOT EXISTS
+FOR (t:Tweet) REQUIRE t.id IS UNIQUE;
+
+UNWIND $rows AS row
+MERGE (follower:User {id: row.followerId})
+SET follower.username = row.username,
+    follower.followers = row.followers,
+    follower.verified = row.verified,
+    follower.createdAtUtc = datetime({epochSeconds: row.createdAtEpoch, timezone: 'UTC'}),
+    follower.updatedAtUtc = datetime({timezone: 'UTC'})
+MERGE (target:User {id: row.targetUserId})
+MERGE (follower)-[rel:FOLLOWS]->(target)
+SET rel.observedAtUtc = datetime({timezone: 'UTC'});
+```
+
+```cypher UTC influence query
+MATCH (author:User)-[:POSTED]->(t:Tweet)
+WHERE t.createdAtEpoch >= datetime('2026-12-01T00:00:00Z').epochSeconds
+OPTIONAL MATCH (quote:Tweet)-[:QUOTED]->(t)
+WITH author,
+     datetime({epochSeconds: t.createdAtEpoch, timezone: 'UTC'}) AS tsUtc,
+     count(DISTINCT t) AS posts,
+     count(DISTINCT quote) AS quotes
+RETURN author.username AS username,
+       date({year: tsUtc.year, month: tsUtc.month, day: tsUtc.day}) AS utcDay,
+       posts,
+       quotes
+ORDER BY quotes DESC, posts DESC
+LIMIT 25;
+```
+
+```sql SQL UTC rollup companion
+SELECT
+  author_username,
+  DATE_TRUNC('day', created_at AT TIME ZONE 'UTC') AS utc_day,
+  COUNT(*) AS post_count,
+  SUM(quote_count) AS total_quotes
+FROM neo4j_tweet_snapshots
+WHERE created_at >= TIMESTAMPTZ '2026-12-01 00:00:00+00'
+GROUP BY author_username, DATE_TRUNC('day', created_at AT TIME ZONE 'UTC')
+ORDER BY utc_day DESC, total_quotes DESC
+LIMIT 25;
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Ingest followers, quotes, and bulk extractions in Python
+
+Check `creditInfo.balance` with Python `int()` before running follower crawls or bulk extractions.
+Normalize `createdAt` strings from both X native timestamps (`Wed Oct 10 20:19:24 +0000 2018`) and ISO 8601 into UTC epoch seconds.
+Persist a dynamic UUID v4 `Idempotency-Key` before `POST /api/v1/extractions`, reuse it on `202`, `429`, or `5xx`, and delete it only on terminal completion or non-retryable `4xx`.
+
+{"\n"}
+
+Keep `wait` at 10 seconds or less when polling `GET /api/v1/extractions/{id}`.
+Exit non-zero immediately if job creation fails, if polling ends `failed` or `canceled`, or if polling reaches `max_polls`.
+Stream `GET /api/v1/extractions/{id}/export?format=json` to disk and commit Neo4j Query API v2 batches in 500-row chunks.
+
+```python Neo4j follower and extraction loader
+from datetime import datetime, timezone
+import base64
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+X_NATIVE_FMT = "%a %b %d %H:%M:%S %z %Y"
+
+
+def parse_x_timestamp_utc(value: str | None) -> tuple[str, int]:
+    if not value or not isinstance(value, str):
+        raise ValueError("Missing timestamp")
+    cleaned = value.strip()
+    try:
+        dt = datetime.strptime(cleaned, X_NATIVE_FMT).astimezone(timezone.utc)
+    except ValueError:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00")).astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ"), int(dt.timestamp())
+
+
+def format_http_error(status: int, raw_body: bytes) -> str:
+    text = raw_body.decode("utf-8", errors="replace").strip()
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return f"HTTP {status} {text[:200] or 'request failed'}"
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        if isinstance(err, str):
+            msg = parsed.get("message")
+            suffix = f" {msg}" if isinstance(msg, str) and msg else ""
+            return f"HTTP {status} {err}{suffix}"
+        if isinstance(err, dict):
+            code = err.get("code", "error")
+            msg = err.get("message", "request failed")
+            return f"HTTP {status} {code} {msg}"
+    return f"HTTP {status} request failed"
+
+
+def api_request(
+    method: str,
+    url: str,
+    api_key: str,
+    body: dict | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[int, bytes]:
+    headers = {"x-api-key": api_key}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+def neo4j_query(neo4j_url: str, auth_header: str, statement: str, parameters: dict) -> dict:
+    payload = json.dumps({"statement": statement, "parameters": parameters}).encode("utf-8")
+    req = urllib.request.Request(
+        neo4j_url,
+        data=payload,
+        headers={
+            "Authorization": auth_header,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def load_or_create_idempotency_key(key_path: Path) -> str:
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(key_path.parent, 0o700)
+    if key_path.exists():
+        existing = key_path.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    fresh = str(uuid.uuid4())
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{fresh}\n")
+    os.chmod(key_path, 0o600)
+    return fresh
+
+
+def run_graph_backfill(
+    xquik_base: str,
+    api_key: str,
+    neo4j_query_url: str,
+    neo4j_user: str,
+    neo4j_password: str,
+    target_username: str,
+    min_credits: int = 500,
+    max_polls: int = 30,
+) -> int:
+    status, raw = api_request("GET", f"{xquik_base}/account", api_key)
+    if status != 200:
+        raise RuntimeError(format_http_error(status, raw))
+    balance = int(str(json.loads(raw)["creditInfo"]["balance"]))
+    if balance < min_credits:
+        raise RuntimeError(f"Credit balance {balance} is below {min_credits}")
+
+    status, raw = api_request(
+        "GET",
+        f"{xquik_base}/x/users/{urllib.parse.quote(target_username, safe='')}",
+        api_key,
+    )
+    if status != 200:
+        raise RuntimeError(format_http_error(status, raw))
+    target_user = json.loads(raw)
+    target_user_id = str(target_user["id"])
+
+    payload = {
+        "toolType": "follower_explorer",
+        "targetUsername": target_username,
+        "resultsLimit": 500,
+    }
+    status, raw = api_request("POST", f"{xquik_base}/extractions/estimate", api_key, payload)
+    if status != 200:
+        raise RuntimeError(format_http_error(status, raw))
+    if not json.loads(raw).get("allowed"):
+        raise RuntimeError("Follower extraction estimate was not allowed")
+
+    state_dir = Path(os.environ.get("XQUIK_STATE_DIR") or Path.home() / ".xquik")
+    key_path = state_dir / "neo4j-follower-extraction.key"
+    idem_key = load_or_create_idempotency_key(key_path)
+
+    status, raw = api_request(
+        "POST",
+        f"{xquik_base}/extractions",
+        api_key,
+        payload,
+        {"Idempotency-Key": idem_key},
+    )
+    if status == 429 or status >= 500:
+        raise RuntimeError(format_http_error(status, raw))
+    if 400 <= status < 500:
+        key_path.unlink(missing_ok=True)
+        raise RuntimeError(format_http_error(status, raw))
+    if status not in (200, 202):
+        raise RuntimeError(format_http_error(status, raw))
+
+    job_id = str(json.loads(raw).get("id") or "")
+    if not job_id:
+        raise RuntimeError("Extraction creation response missing id")
+
+    job_status = "pending"
+    for _ in range(max_polls):
+        status, raw = api_request(
+            "GET",
+            f"{xquik_base}/extractions/{urllib.parse.quote(job_id, safe='')}?wait=10&limit=1",
+            api_key,
+        )
+        if status == 429 or status >= 500:
+            time.sleep(0.5)
+            continue
+        if status != 200:
+            raise RuntimeError(format_http_error(status, raw))
+        poll = json.loads(raw)
+        job_status = str(poll.get("job", {}).get("status") or "")
+        if job_status == "completed":
+            key_path.unlink(missing_ok=True)
+            break
+        if job_status in ("failed", "canceled"):
+            key_path.unlink(missing_ok=True)
+            raise RuntimeError(f"Extraction {job_id} ended with status {job_status}")
+        delay = max(0.05, min(5.0, int(poll.get("pollAfterMs") or 1000) / 1000.0))
+        time.sleep(delay)
+
+    if job_status != "completed":
+        raise RuntimeError(f"Extraction {job_id} exceeded {max_polls} polls")
+
+    status, raw = api_request(
+        "GET",
+        f"{xquik_base}/extractions/{urllib.parse.quote(job_id, safe='')}/export?format=json",
+        api_key,
+    )
+    if status != 200:
+        raise RuntimeError(format_http_error(status, raw))
+
+    export_file = state_dir / f"neo4j-export-{job_id}.json"
+    export_file.write_bytes(raw)
+    try:
+        parsed_export = json.loads(export_file.read_text(encoding="utf-8"))
+        rows = parsed_export if isinstance(parsed_export, list) else parsed_export.get("results", [])
+    finally:
+        export_file.unlink(missing_ok=True)
+
+    token = base64.b64encode(f"{neo4j_user}:{neo4j_password}".encode("utf-8")).decode("ascii")
+    auth_header = f"Basic {token}"
+    merge_cypher = (
+        "UNWIND $rows AS row "
+        "MERGE (f:User {id: row.followerId}) "
+        "SET f.username = row.username, f.followers = row.followers, "
+        "f.verified = row.verified, f.createdAtUtc = row.createdAtUtc, "
+        "f.createdAtEpoch = row.createdAtEpoch "
+        "MERGE (t:User {id: row.targetUserId}) "
+        "MERGE (f)-[:FOLLOWS]->(t)"
+    )
+
+    loaded = 0
+    batch: list[dict] = []
+    for row in rows:
+        uid = str(row.get("xUserId") or row.get("id") or "")
+        if not uid:
+            continue
+        raw_ts = row.get("createdAt") or "2026-01-01T00:00:00Z"
+        iso_utc, epoch_utc = parse_x_timestamp_utc(raw_ts)
+        batch.append(
+            {
+                "followerId": uid,
+                "username": str(row.get("xUsername") or row.get("username") or ""),
+                "followers": int(row.get("xFollowersCount") or row.get("followers") or 0),
+                "verified": bool(row.get("xVerified") or row.get("verified") or False),
+                "createdAtUtc": iso_utc,
+                "createdAtEpoch": epoch_utc,
+                "targetUserId": target_user_id,
+            }
+        )
+        if len(batch) >= 500:
+            neo4j_query(neo4j_query_url, auth_header, merge_cypher, {"rows": batch})
+            loaded += len(batch)
+            batch = []
+    if batch:
+        neo4j_query(neo4j_query_url, auth_header, merge_cypher, {"rows": batch})
+        loaded += len(batch)
+    return loaded
+```
+
+</section>
+
+<section>
+
+## Stream live graph edges with verified Python webhooks
+
+Register a webhook via `POST /api/v1/webhooks` and write the returned secret to mode `0600` under `XQUIK_STATE_DIR` or `~/.xquik` without deleting it on exit.
+Call `POST /api/v1/webhooks/{id}/test` and verify `success` is `true` before starting a paid account monitor via `POST /api/v1/monitors`.
+Account monitors emit `tweet.new`, `tweet.reply`, `tweet.quote`, `follower.added`, `follower.removed`, and `tweet.deleted`.
+
+{"\n"}
+
+Guard missing or non-string secrets before calling `.strip()`, and reject blank or whitespace-only secrets.
+Check `re.fullmatch(r"[0-9]+", timestamp)` before calling `int(timestamp)`.
+Unicode digits like superscript two (`²`) then fail closed with HTTP `401` instead of raising an uncaught `ValueError`.
+Compare HMAC-SHA256 over `${timestamp}.${nonce}.${rawBody}` with `hmac.compare_digest` and store the nonce only after verification succeeds.
+
+```python Verified Python webhook receiver for Neo4j
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import time
+import urllib.error
+import urllib.request
+
+FIVE_MINUTES_MS = 300_000
+ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+
+
+def persist_webhook_secret(webhook_id: str, secret: object) -> Path:
+    if not isinstance(secret, str) or not secret.strip():
+        raise ValueError("Webhook secret must be a non-empty string")
+    state_dir = Path(os.environ.get("XQUIK_STATE_DIR") or Path.home() / ".xquik")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    secret_path = state_dir / f"neo4j-webhook-{webhook_id}.secret"
+    fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{secret}\n")
+    os.chmod(secret_path, 0o600)
+    return secret_path
+
+
+def provision_account_monitor(
+    xquik_base: str,
+    api_key: str,
+    webhook_url: str,
+    username: str,
+) -> tuple[str, Path, str]:
+    event_types = [
+        "tweet.new",
+        "tweet.reply",
+        "tweet.quote",
+        "follower.added",
+        "follower.removed",
+        "tweet.deleted",
+    ]
+    hook_req = urllib.request.Request(
+        f"{xquik_base}/webhooks",
+        data=json.dumps({"url": webhook_url, "eventTypes": event_types}).encode("utf-8"),
+        headers={"x-api-key": api_key, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(hook_req, timeout=30) as resp:
+        hook = json.loads(resp.read().decode("utf-8"))
+    secret_path = persist_webhook_secret(hook["id"], hook.get("secret"))
+
+    test_req = urllib.request.Request(
+        f"{xquik_base}/webhooks/{hook['id']}/test",
+        headers={"x-api-key": api_key},
+        method="POST",
+    )
+    with urllib.request.urlopen(test_req, timeout=30) as resp:
+        test_body = json.loads(resp.read().decode("utf-8"))
+    if test_body.get("success") is not True:
+        raise RuntimeError(f"Webhook test failed ({test_body.get('error', 'unknown')})")
+
+    mon_req = urllib.request.Request(
+        f"{xquik_base}/monitors",
+        data=json.dumps({"username": username, "eventTypes": event_types}).encode("utf-8"),
+        headers={"x-api-key": api_key, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(mon_req, timeout=30) as resp:
+        monitor = json.loads(resp.read().decode("utf-8"))
+    return hook["id"], secret_path, monitor["id"]
+
+
+class Neo4jWebhookVerifier:
+    def __init__(self) -> None:
+        self._seen_nonces: dict[str, int] = {}
+
+    def verify(
+        self,
+        secret: object,
+        timestamp: object,
+        nonce: object,
+        signature: object,
+        raw_body: bytes,
+        now_ms: int | None = None,
+    ) -> bool:
+        if not isinstance(secret, str) or not secret.strip():
+            return False
+        if (
+            not isinstance(timestamp, str)
+            or not isinstance(nonce, str)
+            or not isinstance(signature, str)
+            or len(nonce) == 0
+        ):
+            return False
+        if ASCII_DIGITS_RE.fullmatch(timestamp) is None:
+            return False
+        ts_ms = int(timestamp)
+        current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        if abs(current_ms - ts_ms) > FIVE_MINUTES_MS:
+            return False
+
+        signing_string = f"{timestamp}.{nonce}.{raw_body.decode('utf-8')}"
+        expected = "sha256=" + hmac.new(
+            secret.encode("utf-8"),
+            signing_string.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected, signature):
+            return False
+
+        expired = [k for k, exp in self._seen_nonces.items() if exp <= current_ms]
+        for key in expired:
+            del self._seen_nonces[key]
+        if nonce in self._seen_nonces:
+            return False
+        self._seen_nonces[nonce] = current_ms + FIVE_MINUTES_MS
+        return True
+```
+
+</section>
+
+<section>
+
+## Publish graph insights with idempotent X writes
+
+Public reads and graph backfills never require a connected X account.
+Connected X accounts serve only posting and write actions such as publishing a daily Neo4j community summary through `POST /api/v1/x/tweets`.
+Save a fresh dynamic UUID v4 `Idempotency-Key` before calling `POST /api/v1/x/tweets`.
+
+{"\n"}
+
+Keep that key file on HTTP `202` pending responses, `429`, and `5xx` errors while polling `GET /api/v1/x/write-actions/{id}`.
+Delete the key file only after terminal HTTP `200` completion or a non-retryable `4xx` response.
+Non-retryable write errors include `404 account_not_found`, `403 account_needs_reauth`, `403 api_key_budget_reached`, and `402 insufficient_credits`.
+
+```python Idempotent graph summary tweet publisher
+import json
+import os
+from pathlib import Path
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+
+def publish_graph_summary(
+    xquik_base: str,
+    api_key: str,
+    connected_account: str,
+    summary_text: str,
+    max_polls: int = 20,
+) -> dict:
+    state_dir = Path(os.environ.get("XQUIK_STATE_DIR") or Path.home() / ".xquik")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    key_path = state_dir / "neo4j-summary-post.key"
+    if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+        idem_key = key_path.read_text(encoding="utf-8").strip()
+    else:
+        idem_key = str(uuid.uuid4())
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{idem_key}\n")
+        os.chmod(key_path, 0o600)
+
+    req = urllib.request.Request(
+        f"{xquik_base}/x/tweets",
+        data=json.dumps({"account": connected_account, "text": summary_text}).encode("utf-8"),
+        headers={
+            "x-api-key": api_key,
+            "Idempotency-Key": idem_key,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            status = resp.status
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        raw_err = exc.read().decode("utf-8", errors="replace")
+        try:
+            err_obj = json.loads(raw_err)
+            code = err_obj.get("error") if isinstance(err_obj, dict) else "error"
+        except ValueError:
+            code = raw_err[:120]
+        if 400 <= status < 500 and status != 429:
+            key_path.unlink(missing_ok=True)
+        if status == 404 and code == "account_not_found":
+            raise RuntimeError("Connected X account not found (404 account_not_found)") from exc
+        if status == 403 and code == "account_needs_reauth":
+            raise RuntimeError("Connected X account requires reauthentication (403 account_needs_reauth)") from exc
+        if status == 403 and code == "api_key_budget_reached":
+            raise RuntimeError("Monthly API key credit budget reached (403 api_key_budget_reached)") from exc
+        raise RuntimeError(f"Write request failed with HTTP {status} {code}") from exc
+
+    if status == 200 and body.get("terminal") is True:
+        key_path.unlink(missing_ok=True)
+        return body
+
+    action_id = str(body.get("writeActionId") or body.get("id") or "")
+    if not action_id:
+        raise RuntimeError("Write action response missing writeActionId")
+
+    for _ in range(max_polls):
+        delay = max(0.05, min(5.0, int(body.get("pollAfterMs") or 1000) / 1000.0))
+        time.sleep(delay)
+        poll_req = urllib.request.Request(
+            f"{xquik_base}/x/write-actions/{urllib.parse.quote(action_id, safe='')}",
+            headers={"x-api-key": api_key},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(poll_req, timeout=30) as resp:
+                poll_status = resp.status
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 or exc.code >= 500:
+                continue
+            key_path.unlink(missing_ok=True)
+            raise RuntimeError(f"Write status poll failed with HTTP {exc.code}") from exc
+
+        if poll_status == 200 and body.get("terminal") is True:
+            key_path.unlink(missing_ok=True)
+            if body.get("status") != "success":
+                raise RuntimeError(f"Write action ended with status {body.get('status')}")
+            return body
+
+    raise RuntimeError(f"Write action {action_id} stayed pending after {max_polls} polls")
+```
+
+{"\n"}
+
+Inspect write action fields in [X write action status API](/api-reference/x-write/get-write-action-status) and [Verify webhook signatures in Python](/webhooks/verification-python).
+
+</section>

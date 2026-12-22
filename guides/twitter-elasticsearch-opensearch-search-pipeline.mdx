@@ -1,0 +1,896 @@
+---
+title: "Elasticsearch and OpenSearch Twitter API pipeline"
+sidebarTitle: "Elasticsearch and OpenSearch"
+description: "Index X (Twitter) tweets, media, and 1-second webhooks into Elasticsearch and OpenSearch with bulk NDJSON, UTC aggregations, and k-NN at USD 0.15 per 1k."
+keywords:
+  [
+    "Elasticsearch Twitter API",
+    "OpenSearch Twitter API",
+    "Elasticsearch X data pipeline",
+    "OpenSearch tweet indexing",
+    "Twitter bulk NDJSON pipeline",
+    "Kibana Twitter dashboard",
+    "OpenSearch Dashboards Twitter",
+    "hybrid search BM25 k-NN tweets",
+    "Twitter webhook Elasticsearch",
+    "Twitter search archive",
+    "ETL pipeline Twitter data",
+    "Xquik extractions",
+    "Twitter scraper API",
+    "X API alternative",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Index public X (Twitter) posts, media metadata, and 1-second monitor webhooks into Elasticsearch or OpenSearch.
+Combine deduplicated bulk extractions for historical backfills with signed webhooks for near real-time search updates.
+Assign each tweet its immutable string `tweetId` as the document `_id` so repeated loads stay idempotent.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups cost USD 0.00015 per credit, or USD 0.15 per 1,000 results, starting at USD 10 for 66,666 credits that never expire.
+Starter costs USD 20 a month for 140,000 credits (USD 0.143 per 1,000), and Pro costs USD 99 for 770,000 credits (USD 0.129 per 1,000).
+Business costs USD 199 a month for 1,670,000 credits (USD 0.119 per 1,000), and unused subscription credits carry over.
+Official X API pay-per-usage charges USD 5.00 per 1,000 post reads and USD 10.00 per 1,000 user reads.
+Cost estimates, extraction polling, file exports, webhook retries, and empty or failed reads cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Public reads run on Xquik's own infrastructure with an API key alone.
+Connected X accounts serve only posting and write actions.
+
+<Info>
+
+Active 1-second keyword and account monitors cost 30 credits per active monitor-hour, or 720 credits a day.
+Webhook deliveries retry for 30 days, and stored monitor events stay readable for 30 days.
+See [Twitter data pipeline for ClickHouse and BigQuery](/guides/twitter-data-pipeline-clickhouse-bigquery) for analytical warehouse tables.
+
+</Info>
+
+<section>
+
+## Compare Elasticsearch and OpenSearch indexing options
+
+Both engines accept the same `_bulk` NDJSON wire format over HTTP.
+Their vector field definitions and SQL endpoints differ slightly.
+
+| Dimension          | Elasticsearch 8 and 9                     | OpenSearch 2 and 3                             |
+| ------------------ | ----------------------------------------- | ---------------------------------------------- |
+| Document ID        | String `tweetId` as `_id`                 | String `tweetId` as `_id`                      |
+| Bulk ingest route  | `POST /_bulk` with `application/x-ndjson` | `POST /_bulk` with `application/x-ndjson`      |
+| Vector field type  | `dense_vector` with `cosine` similarity   | `knn_vector` with `hnsw` and `cosinesimil`     |
+| Hybrid search      | BM25 `query` with `knn` and RRF retriever | `hybrid` query with search pipeline normalizer |
+| SQL query route    | `POST /_sql?format=json`                  | `POST /_plugins/_sql`                          |
+| Visualization tool | Kibana Lens and Discover                  | OpenSearch Dashboards Discover and Visualize   |
+
+{"\n"}
+
+Compare indexing costs for a 500,000-tweet search backfill plus one 1-second keyword monitor running for 30 days.
+
+| Workload component                 | Official X API pay-per-usage | Xquik PAYG (USD 0.15/1k) | Xquik Business (USD 0.119/1k) |
+| ---------------------------------- | ---------------------------- | ------------------------ | ----------------------------- |
+| 500,000 historical backfill tweets | USD 2,500.00                 | USD 75.00                | USD 59.58                     |
+| 1 active 1-second monitor (30d)    | Filtered stream per post     | USD 3.24 (21,600 cr)     | USD 2.57 (21,600 cr)          |
+| Estimate, polling, and JSON export | Custom storage required      | USD 0.00 (0 credits)     | USD 0.00 (0 credits)          |
+
+{"\n"}
+
+Read complete operation rates in [API pricing](/guides/billing).
+
+</section>
+
+<section>
+
+## Create index mappings for tweets and vectors
+
+Store every 64-bit X snowflake ID (`tweet_id`, `author_id`, `conversation_id`) as a `keyword` string.
+Float and 53-bit JSON numbers round large IDs and corrupt deduplication.
+Store `created_at` in UTC ISO 8601 format so date histograms match across clusters.
+
+<CodeGroup>
+
+```json Elasticsearch mapping
+{
+  "mappings": {
+    "properties": {
+      "tweet_id": { "type": "keyword" },
+      "author_id": { "type": "keyword" },
+      "author_username": { "type": "keyword" },
+      "author_verified": { "type": "boolean" },
+      "text": { "type": "text" },
+      "lang": { "type": "keyword" },
+      "media_type": { "type": "keyword" },
+      "created_at": { "type": "date" },
+      "ingested_at": { "type": "date" },
+      "like_count": { "type": "long" },
+      "retweet_count": { "type": "long" },
+      "reply_count": { "type": "long" },
+      "view_count": { "type": "long" },
+      "source_lane": { "type": "keyword" },
+      "embedding": {
+        "type": "dense_vector",
+        "dims": 1536,
+        "index": true,
+        "similarity": "cosine"
+      }
+    }
+  }
+}
+```
+
+```json OpenSearch mapping
+{
+  "settings": {
+    "index.knn": true
+  },
+  "mappings": {
+    "properties": {
+      "tweet_id": { "type": "keyword" },
+      "author_id": { "type": "keyword" },
+      "author_username": { "type": "keyword" },
+      "author_verified": { "type": "boolean" },
+      "text": { "type": "text" },
+      "lang": { "type": "keyword" },
+      "media_type": { "type": "keyword" },
+      "created_at": { "type": "date" },
+      "ingested_at": { "type": "date" },
+      "like_count": { "type": "long" },
+      "retweet_count": { "type": "long" },
+      "reply_count": { "type": "long" },
+      "view_count": { "type": "long" },
+      "source_lane": { "type": "keyword" },
+      "embedding": {
+        "type": "knn_vector",
+        "dimension": 1536,
+        "method": {
+          "name": "hnsw",
+          "space_type": "cosinesimil",
+          "engine": "lucene"
+        }
+      }
+    }
+  }
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Backfill tweets with extractions and file-based bulk NDJSON
+
+Run bulk historical backfills through `POST /api/v1/extractions` so Xquik deduplicates results before export.
+Estimate spend first with `POST /api/v1/extractions/estimate` at 0 credits.
+Generate and save a dynamic UUID v4 `Idempotency-Key` file before calling `POST /api/v1/extractions`.
+Reuse that saved key across HTTP `202`, `429`, and `5xx` retries, and delete it only after terminal completion or a non-retryable `4xx` error.
+
+{"\n"}
+
+Keep `wait` at 10 seconds or less on `GET /api/v1/extractions/{id}` because 10 is the OpenAPI maximum.
+Exit non-zero immediately if job creation fails, if polling returns `failed` or `canceled`, or if polling exceeds your maximum poll count.
+Write the exported JSON to disk and stream it through `jq --slurpfile` so large row arrays never overflow shell argument limits.
+
+```bash Backfill extraction to bulk NDJSON
+#!/usr/bin/env bash
+set -euo pipefail
+
+XQUIK_API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+SEARCH_ENGINE_BASE="${SEARCH_ENGINE_BASE:-http://127.0.0.1:9200}"
+SEARCH_INDEX="${SEARCH_INDEX:-x_tweets_v1}"
+STATE_DIR="${XQUIK_STATE_DIR:-$HOME/.xquik}"
+KEY_FILE="$STATE_DIR/es-backfill-idempotency.key"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+
+generate_uuid() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import uuid; print(uuid.uuid4())'
+  elif [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid
+  else
+    node -e 'console.log(require("node:crypto").randomUUID())'
+  fi
+}
+
+format_http_error() {
+  local status="$1"
+  local body_file="$2"
+  jq -r --arg s "$status" '
+    if (.error | type) == "string" then
+      "HTTP \($s) \(.error)\(if .message then " " + .message else "" end)"
+    elif (.error | type) == "object" then
+      "HTTP \($s) \(.error.code // "error") \(.error.message // "request failed")"
+    else
+      "HTTP \($s) request failed"
+    end
+  ' "$body_file" 2>/dev/null || printf 'HTTP %s %s\n' "$status" "$(head -c 200 "$body_file")"
+}
+
+ACCT_FILE="$WORK_DIR/account.json"
+ACCT_STATUS="$(curl -sS -o "$ACCT_FILE" -w '%{http_code}' \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  "$XQUIK_API_BASE/account")"
+if [ "$ACCT_STATUS" -ne 200 ]; then
+  format_http_error "$ACCT_STATUS" "$ACCT_FILE" >&2
+  exit 1
+fi
+
+BALANCE_OK="$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+bal = int(str(d["creditInfo"]["balance"]))
+print("ok" if bal >= 500 else f"low:{bal}")
+' "$ACCT_FILE")"
+if [ "$BALANCE_OK" != "ok" ]; then
+  printf 'Insufficient credits (%s)\n' "$BALANCE_OK" >&2
+  exit 1
+fi
+
+PAYLOAD='{"toolType":"tweet_search_extractor","searchQuery":"elasticsearch OR opensearch","mediaType":"images","minFaves":10,"resultsLimit":500}'
+EST_FILE="$WORK_DIR/estimate.json"
+EST_STATUS="$(curl -sS -o "$EST_FILE" -w '%{http_code}' \
+  -X POST "$XQUIK_API_BASE/extractions/estimate" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD")"
+if [ "$EST_STATUS" -ne 200 ]; then
+  format_http_error "$EST_STATUS" "$EST_FILE" >&2
+  exit 1
+fi
+if [ "$(jq -r '.allowed' "$EST_FILE")" != "true" ]; then
+  printf 'Extraction estimate rejected by credit balance\n' >&2
+  exit 1
+fi
+
+if [ ! -s "$KEY_FILE" ]; then
+  umask 077
+  generate_uuid > "$KEY_FILE"
+  chmod 600 "$KEY_FILE"
+fi
+IDEMPOTENCY_KEY="$(tr -d '[:space:]' < "$KEY_FILE")"
+
+CREATE_FILE="$WORK_DIR/create.json"
+CREATE_STATUS="$(curl -sS -o "$CREATE_FILE" -w '%{http_code}' \
+  -X POST "$XQUIK_API_BASE/extractions" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD")"
+
+if [ "$CREATE_STATUS" -eq 429 ] || [ "$CREATE_STATUS" -ge 500 ]; then
+  format_http_error "$CREATE_STATUS" "$CREATE_FILE" >&2
+  exit 1
+fi
+if [ "$CREATE_STATUS" -ge 400 ] && [ "$CREATE_STATUS" -lt 500 ]; then
+  rm -f "$KEY_FILE"
+  format_http_error "$CREATE_STATUS" "$CREATE_FILE" >&2
+  exit 1
+fi
+if [ "$CREATE_STATUS" -ne 202 ] && [ "$CREATE_STATUS" -ne 200 ]; then
+  format_http_error "$CREATE_STATUS" "$CREATE_FILE" >&2
+  exit 1
+fi
+
+JOB_ID="$(jq -r '.id // empty' "$CREATE_FILE")"
+if [ -z "$JOB_ID" ]; then
+  printf 'Extraction response missing job id\n' >&2
+  exit 1
+fi
+
+MAX_POLLS=30
+JOB_STATUS="pending"
+for ((attempt = 1; attempt <= MAX_POLLS; attempt++)); do
+  POLL_FILE="$WORK_DIR/poll.json"
+  POLL_STATUS="$(curl -sS -o "$POLL_FILE" -w '%{http_code}' \
+    -H "x-api-key: $XQUIK_API_KEY" \
+    "$XQUIK_API_BASE/extractions/$JOB_ID?wait=10&limit=1")"
+  if [ "$POLL_STATUS" -eq 429 ] || [ "$POLL_STATUS" -ge 500 ]; then
+    sleep 1
+    continue
+  fi
+  if [ "$POLL_STATUS" -ne 200 ]; then
+    format_http_error "$POLL_STATUS" "$POLL_FILE" >&2
+    exit 1
+  fi
+  JOB_STATUS="$(jq -r '.job.status // empty' "$POLL_FILE")"
+  case "$JOB_STATUS" in
+    completed)
+      rm -f "$KEY_FILE"
+      break
+      ;;
+    failed|canceled)
+      rm -f "$KEY_FILE"
+      printf 'Extraction %s ended with status %s\n' "$JOB_ID" "$JOB_STATUS" >&2
+      exit 1
+      ;;
+    pending|running)
+      POLL_MS="$(jq -r '.pollAfterMs // 1000' "$POLL_FILE")"
+      python3 -c "import time; time.sleep(max(0.05, min(5.0, int('${POLL_MS}') / 1000.0)))"
+      ;;
+    *)
+      printf 'Unexpected extraction status %s\n' "$JOB_STATUS" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ "$JOB_STATUS" != "completed" ]; then
+  printf 'Extraction %s did not complete within %s polls\n' "$JOB_ID" "$MAX_POLLS" >&2
+  exit 1
+fi
+
+EXPORT_FILE="$WORK_DIR/export.json"
+EXPORT_STATUS="$(curl -sS -o "$EXPORT_FILE" -w '%{http_code}' \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  "$XQUIK_API_BASE/extractions/$JOB_ID/export?format=json")"
+if [ "$EXPORT_STATUS" -ne 200 ]; then
+  format_http_error "$EXPORT_STATUS" "$EXPORT_FILE" >&2
+  exit 1
+fi
+
+BULK_FILE="$WORK_DIR/bulk.ndjson"
+jq -cn --arg idx "$SEARCH_INDEX" --arg job "$JOB_ID" --slurpfile rows "$EXPORT_FILE" '
+  ($rows[0] | if type == "array" then . else (.results // []) end)[] |
+  select(.tweetId != null and (.tweetId | tostring | length) > 0) |
+  {"index": {"_index": $idx, "_id": (.tweetId | tostring)}},
+  {
+    "tweet_id": (.tweetId | tostring),
+    "author_id": ((.xUserId // "") | tostring),
+    "author_username": (.xUsername // ""),
+    "author_verified": (.xVerified // false),
+    "text": (.tweetText // ""),
+    "media_type": "images",
+    "created_at": (.tweetCreatedAt // .createdAt),
+    "like_count": (.likeCount // 0),
+    "retweet_count": (.retweetCount // 0),
+    "reply_count": (.replyCount // 0),
+    "view_count": (.viewCount // 0),
+    "source_lane": "extraction",
+    "extraction_id": $job
+  }
+' > "$BULK_FILE"
+
+BULK_RESP="$WORK_DIR/bulk-response.json"
+BULK_STATUS="$(curl -sS -o "$BULK_RESP" -w '%{http_code}' \
+  -X POST "$SEARCH_ENGINE_BASE/_bulk" \
+  -H "Content-Type: application/x-ndjson" \
+  --data-binary "@$BULK_FILE")"
+if [ "$BULK_STATUS" -lt 200 ] || [ "$BULK_STATUS" -ge 300 ]; then
+  printf 'Bulk index failed with HTTP %s\n' "$BULK_STATUS" >&2
+  exit 1
+fi
+if [ "$(jq -r '.errors // false' "$BULK_RESP")" = "true" ]; then
+  printf 'Bulk index reported item errors\n' >&2
+  exit 1
+fi
+printf 'Indexed extraction %s into %s\n' "$JOB_ID" "$SEARCH_INDEX"
+```
+
+</section>
+
+<section>
+
+## Paginate live search and normalize X timestamps in TypeScript
+
+Use `GET /api/v1/x/tweets/search` for incremental catch-up runs between scheduled backfills.
+Pass valid `mediaType` values (`images`, `videos`, `gifs`, `media`, `links`, or `none`).
+Parse `creditInfo.balance` with `BigInt()` so large balances never lose precision.
+
+{"\n"}
+
+Parse `createdAt` values from both X's native format (`Wed Oct 10 20:19:24 +0000 2018`) and ISO 8601 strings into canonical UTC timestamps before indexing.
+Handle both string HTTP error payloads and structured JSON-RPC error objects cleanly.
+
+```ts TypeScript search indexer
+interface CreditInfo {
+  balance: string;
+}
+
+interface AccountResponse {
+  creditInfo: CreditInfo;
+}
+
+interface TweetAuthor {
+  id?: string;
+  username?: string;
+  verified?: boolean;
+}
+
+interface SearchTweet {
+  id: string;
+  text: string;
+  createdAt?: string;
+  lang?: string;
+  likeCount?: number;
+  retweetCount?: number;
+  replyCount?: number;
+  viewCount?: number;
+  author?: TweetAuthor;
+}
+
+interface SearchPage {
+  tweets?: SearchTweet[];
+  has_next_page?: boolean;
+  next_cursor?: string;
+}
+
+interface SearchEngineDocument {
+  tweet_id: string;
+  author_id: string;
+  author_username: string;
+  author_verified: boolean;
+  text: string;
+  lang: string;
+  media_type: string;
+  created_at: string;
+  ingested_at: string;
+  like_count: number;
+  retweet_count: number;
+  reply_count: number;
+  view_count: number;
+  source_lane: "search";
+}
+
+const X_NATIVE_MONTHS: Record<string, number> = {
+  Jan: 0,
+  Feb: 1,
+  Mar: 2,
+  Apr: 3,
+  May: 4,
+  Jun: 5,
+  Jul: 6,
+  Aug: 7,
+  Sep: 8,
+  Oct: 9,
+  Nov: 10,
+  Dec: 11,
+};
+
+const X_NATIVE_RE =
+  /^[A-Z][a-z]{2} ([A-Z][a-z]{2}) (\d{2}) (\d{2}):(\d{2}):(\d{2}) ([+-]\d{4}) (\d{4})$/;
+
+export function parseXTimestampUtc(raw: string | undefined): string {
+  if (!raw || typeof raw !== "string") {
+    throw new Error("Missing tweet timestamp");
+  }
+  const trimmed = raw.trim();
+  const nativeMatch = X_NATIVE_RE.exec(trimmed);
+  if (nativeMatch) {
+    const [, monthName, day, hour, minute, second, offset, year] = nativeMatch;
+    const monthIndex = X_NATIVE_MONTHS[monthName];
+    if (monthIndex === undefined) {
+      throw new Error(`Unknown month in timestamp ${trimmed}`);
+    }
+    const sign = offset.startsWith("-") ? -1 : 1;
+    const offsetHours = Number(offset.slice(1, 3));
+    const offsetMinutes = Number(offset.slice(3, 5));
+    const offsetMs = sign * (offsetHours * 60 + offsetMinutes) * 60 * 1000;
+    const utcMs =
+      Date.UTC(
+        Number(year),
+        monthIndex,
+        Number(day),
+        Number(hour),
+        Number(minute),
+        Number(second),
+      ) - offsetMs;
+    return new Date(utcMs).toISOString();
+  }
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) {
+    throw new Error(`Unsupported timestamp format ${trimmed}`);
+  }
+  return new Date(parsed).toISOString();
+}
+
+export function formatApiError(status: number, rawBody: string): string {
+  try {
+    const parsed: unknown = JSON.parse(rawBody);
+    if (parsed && typeof parsed === "object") {
+      const record = parsed as Record<string, unknown>;
+      if (typeof record.error === "string") {
+        const message = typeof record.message === "string" ? ` ${record.message}` : "";
+        return `HTTP ${String(status)} ${record.error}${message}`;
+      }
+      if (record.error && typeof record.error === "object") {
+        const nested = record.error as Record<string, unknown>;
+        const code =
+          typeof nested.code === "string" || typeof nested.code === "number"
+            ? String(nested.code)
+            : "error";
+        const message = typeof nested.message === "string" ? nested.message : "request failed";
+        return `HTTP ${String(status)} ${code} ${message}`;
+      }
+    }
+  } catch {
+    const snippet = rawBody.trim().slice(0, 200);
+    return `HTTP ${String(status)} ${snippet || "request failed"}`;
+  }
+  return `HTTP ${String(status)} request failed`;
+}
+
+export async function indexSearchCatchUp(options: {
+  xquikApiBase: string;
+  xquikApiKey: string;
+  searchEngineBase: string;
+  indexName: string;
+  query: string;
+  mediaType: "images" | "videos" | "gifs" | "media" | "links" | "none";
+  minCredits: bigint;
+  maxPages: number;
+}): Promise<number> {
+  const accountRes = await fetch(`${options.xquikApiBase}/account`, {
+    headers: { "x-api-key": options.xquikApiKey },
+  });
+  const accountRaw = await accountRes.text();
+  if (!accountRes.ok) {
+    throw new Error(formatApiError(accountRes.status, accountRaw));
+  }
+  const account = JSON.parse(accountRaw) as AccountResponse;
+  const balance = BigInt(account.creditInfo.balance);
+  if (balance < options.minCredits) {
+    throw new Error(
+      `Credit balance ${balance.toString()} is below floor ${options.minCredits.toString()}`,
+    );
+  }
+
+  let cursor = "";
+  let indexedCount = 0;
+
+  for (let page = 0; page < options.maxPages; page += 1) {
+    const url = new URL(`${options.xquikApiBase}/x/tweets/search`);
+    url.searchParams.set("q", options.query);
+    url.searchParams.set("queryType", "Latest");
+    url.searchParams.set("mediaType", options.mediaType);
+    url.searchParams.set("limit", "100");
+    if (cursor) {
+      url.searchParams.set("cursor", cursor);
+    }
+
+    const searchRes = await fetch(url, {
+      headers: { "x-api-key": options.xquikApiKey },
+    });
+    const searchRaw = await searchRes.text();
+    if (!searchRes.ok) {
+      throw new Error(formatApiError(searchRes.status, searchRaw));
+    }
+
+    const body = JSON.parse(searchRaw) as SearchPage;
+    const tweets = body.tweets ?? [];
+    if (tweets.length > 0) {
+      const nowIso = new Date().toISOString();
+      const lines: string[] = [];
+      for (const tweet of tweets) {
+        const doc: SearchEngineDocument = {
+          tweet_id: tweet.id,
+          author_id: tweet.author?.id ?? "",
+          author_username: tweet.author?.username ?? "",
+          author_verified: Boolean(tweet.author?.verified),
+          text: tweet.text,
+          lang: tweet.lang ?? "und",
+          media_type: options.mediaType,
+          created_at: parseXTimestampUtc(tweet.createdAt),
+          ingested_at: nowIso,
+          like_count: tweet.likeCount ?? 0,
+          retweet_count: tweet.retweetCount ?? 0,
+          reply_count: tweet.replyCount ?? 0,
+          view_count: tweet.viewCount ?? 0,
+          source_lane: "search",
+        };
+        lines.push(JSON.stringify({ index: { _index: options.indexName, _id: tweet.id } }));
+        lines.push(JSON.stringify(doc));
+      }
+      const bulkRes = await fetch(`${options.searchEngineBase}/_bulk`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-ndjson" },
+        body: `${lines.join("\n")}\n`,
+      });
+      if (!bulkRes.ok) {
+        throw new Error(`Search engine bulk write failed with HTTP ${String(bulkRes.status)}`);
+      }
+      indexedCount += tweets.length;
+    }
+
+    if (!body.has_next_page || !body.next_cursor) {
+      break;
+    }
+    cursor = body.next_cursor;
+  }
+
+  return indexedCount;
+}
+```
+
+</section>
+
+<section>
+
+## Verify signed webhooks before creating paid monitors
+
+Create the webhook first via `POST /api/v1/webhooks`.
+Write the returned one-time secret to a mode `0600` file under `XQUIK_STATE_DIR` or `~/.xquik`.
+Keep that secret file on disk across restarts instead of deleting it on exit.
+Call `POST /api/v1/webhooks/{id}/test` and confirm `success === true` before creating any paid keyword monitor via `POST /api/v1/monitors/keywords`.
+
+{"\n"}
+
+Reject missing, non-string, empty, or whitespace-only webhook secrets before trimming.
+Validate that `X-Xquik-Timestamp` contains only ASCII digits `[0-9]+` before parsing so malformed Unicode digits never slip through.
+Compute HMAC-SHA256 over `${timestamp}.${nonce}.${rawBody}`, compare with `timingSafeEqual`, and record the nonce in a 5-minute replay cache only after the signature matches.
+
+```ts Webhook setup and HMAC receiver
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const FIVE_MINUTES_MS = 300_000;
+const ASCII_DIGITS_RE = /^[0-9]+$/;
+
+export interface WebhookCreateResponse {
+  id: string;
+  url: string;
+  secret: string;
+  eventTypes: string[];
+}
+
+export interface WebhookTestResponse {
+  success: boolean;
+  statusCode?: number;
+  error?: string;
+}
+
+export interface WebhookDeliveryPayload {
+  deliveryId?: string;
+  streamEventId?: string;
+  eventType: string;
+  data?: {
+    tweetId?: string;
+    text?: string;
+    authorId?: string;
+    authorUsername?: string;
+    createdAt?: string;
+  };
+}
+
+export function persistWebhookSecret(webhookId: string, secret: unknown): string {
+  if (typeof secret !== "string" || secret.trim().length === 0) {
+    throw new Error("Webhook secret must be a non-empty string");
+  }
+  const stateDir = process.env.XQUIK_STATE_DIR || join(homedir(), ".xquik");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  chmodSync(stateDir, 0o700);
+  const secretPath = join(stateDir, `webhook-${webhookId}.secret`);
+  writeFileSync(secretPath, `${secret}\n`, { mode: 0o600 });
+  chmodSync(secretPath, 0o600);
+  return secretPath;
+}
+
+export async function provisionVerifiedMonitor(options: {
+  xquikApiBase: string;
+  xquikApiKey: string;
+  webhookUrl: string;
+  query: string;
+}): Promise<{ webhookId: string; secretPath: string; monitorId: string }> {
+  const hookRes = await fetch(`${options.xquikApiBase}/webhooks`, {
+    method: "POST",
+    headers: {
+      "x-api-key": options.xquikApiKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      url: options.webhookUrl,
+      eventTypes: ["tweet.new", "tweet.reply", "tweet.quote"],
+    }),
+  });
+  if (!hookRes.ok) {
+    throw new Error(`Webhook creation failed with HTTP ${String(hookRes.status)}`);
+  }
+  const hook = (await hookRes.json()) as WebhookCreateResponse;
+  const secretPath = persistWebhookSecret(hook.id, hook.secret);
+
+  const testRes = await fetch(`${options.xquikApiBase}/webhooks/${hook.id}/test`, {
+    method: "POST",
+    headers: { "x-api-key": options.xquikApiKey },
+  });
+  if (!testRes.ok) {
+    throw new Error(`Webhook test failed with HTTP ${String(testRes.status)}`);
+  }
+  const testResult = (await testRes.json()) as WebhookTestResponse;
+  if (testResult.success !== true) {
+    throw new Error(`Webhook test returned success=false (${testResult.error ?? "unknown"})`);
+  }
+
+  const monitorRes = await fetch(`${options.xquikApiBase}/monitors/keywords`, {
+    method: "POST",
+    headers: {
+      "x-api-key": options.xquikApiKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      query: options.query,
+      name: "Elasticsearch search ingest",
+      eventTypes: ["tweet.new", "tweet.reply", "tweet.quote"],
+    }),
+  });
+  if (!monitorRes.ok) {
+    throw new Error(`Keyword monitor creation failed with HTTP ${String(monitorRes.status)}`);
+  }
+  const monitor = (await monitorRes.json()) as { id: string };
+  return { webhookId: hook.id, secretPath, monitorId: monitor.id };
+}
+
+export class ReplayGuardedWebhookVerifier {
+  private readonly seenNonces = new Map<string, number>();
+
+  public verify(input: {
+    secret: unknown;
+    timestamp: unknown;
+    nonce: unknown;
+    signature: unknown;
+    rawBody: Buffer;
+    nowMs?: number;
+  }): boolean {
+    if (typeof input.secret !== "string" || input.secret.trim().length === 0) {
+      return false;
+    }
+    if (
+      typeof input.timestamp !== "string" ||
+      typeof input.nonce !== "string" ||
+      typeof input.signature !== "string" ||
+      input.nonce.length === 0
+    ) {
+      return false;
+    }
+    if (!ASCII_DIGITS_RE.test(input.timestamp)) {
+      return false;
+    }
+    const tsMs = Number(input.timestamp);
+    const nowMs = input.nowMs ?? Date.now();
+    if (!Number.isSafeInteger(tsMs) || Math.abs(nowMs - tsMs) > FIVE_MINUTES_MS) {
+      return false;
+    }
+
+    const signingString = `${input.timestamp}.${input.nonce}.${input.rawBody.toString("utf8")}`;
+    const expected = `sha256=${createHmac("sha256", input.secret).update(signingString).digest("hex")}`;
+    const expectedBytes = Buffer.from(expected, "utf8");
+    const providedBytes = Buffer.from(input.signature, "utf8");
+    if (expectedBytes.length !== providedBytes.length) {
+      return false;
+    }
+    if (!timingSafeEqual(expectedBytes, providedBytes)) {
+      return false;
+    }
+
+    for (const [storedNonce, expiresAt] of this.seenNonces) {
+      if (expiresAt <= nowMs) {
+        this.seenNonces.delete(storedNonce);
+      }
+    }
+    if (this.seenNonces.has(input.nonce)) {
+      return false;
+    }
+    this.seenNonces.set(input.nonce, nowMs + FIVE_MINUTES_MS);
+    return true;
+  }
+}
+
+export async function applyWebhookEventToIndex(options: {
+  searchEngineBase: string;
+  indexName: string;
+  payload: WebhookDeliveryPayload;
+}): Promise<void> {
+  const tweetId = options.payload.data?.tweetId;
+  if (!tweetId) {
+    return;
+  }
+  if (options.payload.eventType === "tweet.deleted") {
+    await fetch(
+      `${options.searchEngineBase}/${options.indexName}/_doc/${encodeURIComponent(tweetId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+    return;
+  }
+  const res = await fetch(
+    `${options.searchEngineBase}/${options.indexName}/_doc/${encodeURIComponent(tweetId)}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tweet_id: tweetId,
+        author_id: options.payload.data?.authorId ?? "",
+        author_username: options.payload.data?.authorUsername ?? "",
+        text: options.payload.data?.text ?? "",
+        created_at: options.payload.data?.createdAt ?? new Date().toISOString(),
+        ingested_at: new Date().toISOString(),
+        source_lane: "webhook",
+      }),
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`Document upsert failed with HTTP ${String(res.status)}`);
+  }
+}
+```
+
+</section>
+
+<section>
+
+## Run UTC-pinned aggregations and SQL analytics
+
+Pin every bucket aggregation and SQL query to UTC so hourly and daily charts stay consistent across client timezones.
+Use `date_histogram` with `time_zone` set to `UTC` in Query DSL, or pin UTC inside SQL queries.
+
+<CodeGroup>
+
+```json Elasticsearch UTC aggregation
+{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        { "term": { "media_type": "images" } },
+        { "range": { "created_at": { "gte": "now-7d/d", "time_zone": "UTC" } } }
+      ]
+    }
+  },
+  "aggs": {
+    "posts_per_utc_hour": {
+      "date_histogram": {
+        "field": "created_at",
+        "calendar_interval": "1h",
+        "time_zone": "UTC"
+      },
+      "aggs": {
+        "avg_likes": { "avg": { "field": "like_count" } }
+      }
+    }
+  }
+}
+```
+
+```sql OpenSearch SQL UTC rollup
+SELECT
+  DATE_FORMAT(CONVERT_TZ(created_at, '+00:00', '+00:00'), 'yyyy-MM-dd HH:00:00') AS utc_hour,
+  COUNT(*) AS tweet_count,
+  SUM(like_count) AS total_likes
+FROM x_tweets_v1
+WHERE created_at >= CAST('2026-12-15T00:00:00Z' AS TIMESTAMP)
+GROUP BY DATE_FORMAT(CONVERT_TZ(created_at, '+00:00', '+00:00'), 'yyyy-MM-dd HH:00:00')
+ORDER BY utc_hour DESC
+LIMIT 24;
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Handle errors and API key budgets cleanly
+
+Map each HTTP error code to a concrete recovery rule so indexers never loop blindly on hard failures.
+
+| HTTP status  | Error code                | Pipeline action                                              |
+| ------------ | ------------------------- | ------------------------------------------------------------ |
+| `401`        | `invalid_api_key`         | Stop indexing and rotate the stored `XQUIK_API_KEY`.         |
+| `402`        | `insufficient_credits`    | Pause new backfills and top up credits before retrying.      |
+| `403`        | `api_key_budget_reached`  | Stop requests until the monthly UTC budget resets or rises.  |
+| `429`        | `rate_limit_exceeded`     | Keep the saved `Idempotency-Key` and wait for `Retry-After`. |
+| `502`, `503` | Temporary service failure | Keep the saved `Idempotency-Key` and retry with backoff.     |
+
+{"\n"}
+
+For replay recovery after receiver downtime, call `POST /api/v1/webhooks/{id}/replay` with `from`, `to`, and `status` set to `exhausted`.
+Read [Twitter webhook HMAC signature verification](/webhooks/verification) and [Error handling](/guides/error-handling) for full retry rules.
+
+</section>
