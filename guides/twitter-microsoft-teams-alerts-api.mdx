@@ -1,0 +1,682 @@
+---
+title: "Microsoft Teams Twitter alerts and webhook API"
+sidebarTitle: "Teams webhook alerts"
+description: "Route real-time X (Twitter) keyword, account, and outage alerts to Microsoft Teams using Workflows webhooks, adaptive cards, SSE streams, and HMAC checks."
+keywords:
+  [
+    "microsoft teams api",
+    "teams api",
+    "ms teams api",
+    "twitter microsoft teams integration",
+    "twitter alerts for keywords",
+    "twitter keyword alerts",
+    "twitter webhook",
+    "twitter monitor",
+    "tweet alerts",
+    "twitter bug",
+    "twitter status page",
+    "teams adaptive cards twitter",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Stream 1-second X (Twitter) keyword, competitor, and outage alerts into Microsoft Teams channels as structured adaptive cards.
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 credits (USD 0.00015 per credit) and never expire.
+Starter costs USD 20 a month for 140,000 credits (USD 0.000143 per credit).
+Pro costs USD 99 a month for 770,000 credits (USD 0.000129 per credit).
+Business costs USD 199 a month for 1,670,000 credits (USD 0.000119 per credit), and unused subscription credits carry over.
+Active 1-second monitors cost 30 credits per active monitor-hour (USD 0.108 daily PAYG).
+Signed webhooks, SSE streaming, retries, replays, failed calls, and 30-day stored event reads cost 0 credits.
+No free tier exists on xquik.com or any marketplace, including Apify and RapidAPI.
+Public reads and monitors need only an API key.
+Write actions and account-scoped routes need a connected X account.
+
+Create your key in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and register endpoints in [Xquik webhooks](https://dashboard.xquik.com/en/webhooks).
+
+<Info>
+
+We verified official X API pricing on 2026-12-22 at [docs.x.com/x-api/getting-started/pricing](https://docs.x.com/x-api/getting-started/pricing).
+Official X API pay-per-usage bills USD 0.005 per post read and USD 0.010 per user read.
+Xquik rates reflect live December 2026 credit billing in [pricing and billing](/guides/billing).
+
+</Info>
+
+<section>
+
+## Microsoft Teams webhook and SSE architecture
+
+Microsoft retired legacy Office 365 Connectors in favor of Power Automate Workflows webhooks that accept Adaptive Card v1.5 JSON payloads.
+Pick the Xquik ingestion pattern that fits your enterprise network boundary.
+
+```text
+1-second Xquik monitor (account, keyword, or post)
+  -> Path A: Signed HTTPS webhook POST -> Relay verifies HMAC -> Teams Workflows Adaptive Card
+  -> Path B: Outbound SSE GET /api/v1/events/stream -> Internal worker -> Teams Workflows Adaptive Card
+```
+
+{"\n"}
+
+| Ingestion path     | Best fit                                       | Inbound port | Routing and recovery                                        |
+| ------------------ | ---------------------------------------------- | ------------ | ----------------------------------------------------------- |
+| Signed HTTPS relay | Multi-channel routing across Teams workspaces  | Yes          | Verify HMAC-SHA256, dedupe `streamEventId`, 30-day replay.  |
+| Outbound SSE loop  | Private VNet or locked-down corporate networks | No           | Stream `GET /api/v1/events/stream`, resume `Last-Event-ID`. |
+
+{"\n"}
+
+Both paths let one service route different monitors into separate Teams channels, such as `#ops-incidents` and `#product-intel`.
+
+</section>
+
+<section>
+
+## Monitoring, triage, and recovery endpoints
+
+Every route below requires only an Xquik API key or OAuth bearer token.
+
+| Teams alerting task            | Xquik REST endpoint                    | Credit cost                 | Notes                                             |
+| ------------------------------ | -------------------------------------- | --------------------------- | ------------------------------------------------- |
+| Track brand and bug keywords   | `POST /api/v1/monitors/keywords`       | 30 credits per active hour  | Captures 10 `tweet.*` event types every 1 second. |
+| Track rival or status accounts | `POST /api/v1/monitors`                | 30 credits per active hour  | Captures 30 tweet, profile, and follow events.    |
+| Track launch reply spikes      | `POST /api/v1/monitors/posts`          | 30 credits per active hour  | Captures 10 `post.*` reply, quote, and view logs. |
+| Register signed relay webhook  | `POST /api/v1/webhooks`                | 0 credits                   | Store one-time `secret` on creation.              |
+| Send signed test event         | `POST /api/v1/webhooks/{id}/test`      | 0 credits                   | Verifies HMAC checks before production routing.   |
+| Stream events behind firewall  | `GET /api/v1/events/stream`            | 0 credits                   | Supports `Last-Event-ID` and `lookBack=true`.     |
+| Classify bug or outage urgency | `POST /api/v1/x/analysis/classify`     | 2 credits per analyzed post | Tag P1 bug reports before paging engineering.     |
+| Inspect delivery history       | `GET /api/v1/webhooks/{id}/deliveries` | 0 credits                   | Review `status`, `attempts`, and `lastError`.     |
+| Replay missed alerts (30 days) | `POST /api/v1/webhooks/{id}/replay`    | 0 credits                   | Requeue `exhausted` or `all` events by window.    |
+
+{"\n"}
+
+Use `monitorName` and `eventType` in every payload to map alerts to the right Teams Workflows URL.
+
+</section>
+
+<section>
+
+## Step 1. Create monitors and a signed webhook relay
+
+Create a Microsoft Teams Workflows webhook trigger in your target channel.
+Then provision your Xquik monitors and relay webhook.
+
+<CodeGroup>
+
+```bash cURL
+curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "(\"Acme Cloud\" (bug OR error OR outage OR latency)) lang:en -is:retweet",
+    "name": "teams-ops-bugs",
+    "eventTypes": ["tweet.new", "tweet.quote", "tweet.mention"]
+  }' | jq '{id, name, query, isActive}'
+
+curl -fsS -X POST "https://xquik.com/api/v1/monitors" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "username": "cloudflare",
+    "name": "teams-rival-launches",
+    "eventTypes": ["tweet.new", "tweet.quote", "profile.pinned_tweet.changed"]
+  }' | jq '{id, name, username, isActive}'
+
+WEBHOOK=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"url\": \"$TEAMS_RELAY_URL\",
+    \"eventTypes\": [\"tweet.new\", \"tweet.quote\", \"tweet.mention\", \"profile.pinned_tweet.changed\"]
+  }")
+WEBHOOK_ID=$(printf '%s' "$WEBHOOK" | jq -er '.id')
+printf '%s\n' "$WEBHOOK" | jq '{id, url, secret}'
+
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq
+```
+
+```typescript TypeScript
+const BASE_URL = "https://xquik.com/api/v1";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+
+async function xquikPost<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${BASE_URL}${path}`, {
+    method: "POST",
+    headers: { "x-api-key": API_KEY, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = (await res.json()) as T & { message?: string };
+  if (!res.ok) throw new Error(`${path} failed (${res.status}): ${data.message ?? "unknown"}`);
+  return data;
+}
+
+export async function provisionTeamsAlerts(
+  relayUrl: string,
+): Promise<{ webhookId: string; secret: string }> {
+  await xquikPost("/monitors/keywords", {
+    query: '("Acme Cloud" (bug OR error OR outage OR latency)) lang:en -is:retweet',
+    name: "teams-ops-bugs",
+    eventTypes: ["tweet.new", "tweet.quote", "tweet.mention"],
+  });
+
+  await xquikPost("/monitors", {
+    username: "cloudflare",
+    name: "teams-rival-launches",
+    eventTypes: ["tweet.new", "tweet.quote", "profile.pinned_tweet.changed"],
+  });
+
+  const webhook = await xquikPost<{ id: string; secret: string }>("/webhooks", {
+    url: relayUrl,
+    eventTypes: ["tweet.new", "tweet.quote", "tweet.mention", "profile.pinned_tweet.changed"],
+  });
+
+  await xquikPost(`/webhooks/${encodeURIComponent(webhook.id)}/test`);
+  return { webhookId: webhook.id, secret: webhook.secret };
+}
+```
+
+```python Python
+import os
+import requests
+
+BASE_URL = "https://xquik.com/api/v1"
+HEADERS = {
+    "x-api-key": os.environ["XQUIK_API_KEY"],
+    "Content-Type": "application/json",
+}
+
+
+def provision_teams_alerts(relay_url: str) -> dict[str, str]:
+    requests.post(
+        f"{BASE_URL}/monitors/keywords",
+        headers=HEADERS,
+        json={
+            "query": '("Acme Cloud" (bug OR error OR outage OR latency)) lang:en -is:retweet',
+            "name": "teams-ops-bugs",
+            "eventTypes": ["tweet.new", "tweet.quote", "tweet.mention"],
+        },
+        timeout=20,
+    ).raise_for_status()
+
+    requests.post(
+        f"{BASE_URL}/monitors",
+        headers=HEADERS,
+        json={
+            "username": "cloudflare",
+            "name": "teams-rival-launches",
+            "eventTypes": ["tweet.new", "tweet.quote", "profile.pinned_tweet.changed"],
+        },
+        timeout=20,
+    ).raise_for_status()
+
+    wh = requests.post(
+        f"{BASE_URL}/webhooks",
+        headers=HEADERS,
+        json={
+            "url": relay_url,
+            "eventTypes": ["tweet.new", "tweet.quote", "tweet.mention", "profile.pinned_tweet.changed"],
+        },
+        timeout=20,
+    )
+    wh.raise_for_status()
+    created = wh.json()
+
+    requests.post(f"{BASE_URL}/webhooks/{created['id']}/test", headers=HEADERS, timeout=20).raise_for_status()
+    return {"webhook_id": str(created["id"]), "secret": str(created["secret"])}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Keep your Teams Workflows trigger URL secret in environment variables.
+Anyone holding that URL can post cards into the linked Microsoft Teams channel.
+
+</section>
+
+<section>
+
+## Step 2. Verify webhooks and post adaptive cards
+
+Verify Xquik's raw HMAC-SHA256 signature first, then map `monitorName` to a Teams channel URL and send an Adaptive Card v1.5 message.
+Include direct `Action.OpenUrl` buttons to open the post on X or prefill a Jira or Linear bug ticket.
+
+<CodeGroup>
+
+```typescript TypeScript
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const seenNonces = new Map<string, number>();
+const seenEvents = new Set<string>();
+
+export interface XquikWebhookEvent {
+  eventType: string;
+  streamEventId?: string;
+  monitorName?: string;
+  username?: string;
+  query?: string;
+  occurredAt?: string;
+  data?: {
+    id?: string;
+    text?: string;
+    author?: { username?: string };
+  };
+}
+
+export function verifyWebhook(
+  rawBody: Buffer,
+  headers: Record<string, string | undefined>,
+  secret: string,
+): boolean {
+  const timestamp = headers["x-xquik-timestamp"] ?? "";
+  const nonce = headers["x-xquik-nonce"] ?? "";
+  const signature = headers["x-xquik-signature"] ?? "";
+  if (!timestamp || !nonce || !signature) return false;
+
+  const ts = Number(timestamp);
+  const now = Date.now();
+  if (!Number.isSafeInteger(ts) || Math.abs(now - ts) > FIVE_MINUTES_MS) return false;
+
+  const expected = `sha256=${createHmac("sha256", secret)
+    .update(`${timestamp}.${nonce}.`)
+    .update(rawBody)
+    .digest("hex")}`;
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(signature, "utf8");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return false;
+
+  for (const [k, exp] of seenNonces) {
+    if (exp <= now) seenNonces.delete(k);
+  }
+  if (seenNonces.has(nonce)) return false;
+  seenNonces.set(nonce, now + FIVE_MINUTES_MS);
+  return true;
+}
+
+export function buildTeamsAdaptiveCard(event: XquikWebhookEvent): Record<string, unknown> {
+  const handle = event.data?.author?.username ?? event.username ?? "unknown";
+  const tweetId = event.data?.id ?? "";
+  const postUrl = tweetId
+    ? `https://x.com/${encodeURIComponent(handle)}/status/${encodeURIComponent(tweetId)}`
+    : "https://x.com";
+  const text = (event.data?.text ?? `Monitor event ${event.eventType}`).slice(0, 600);
+  const issueBase = process.env.ISSUE_CREATE_URL ?? "https://linear.new";
+  const issueTitle = encodeURIComponent(`X alert @${handle} ${event.eventType}`);
+  const issueUrl = `${issueBase}?title=${issueTitle}&description=${encodeURIComponent(postUrl)}`;
+
+  return {
+    type: "message",
+    attachments: [
+      {
+        contentType: "application/vnd.microsoft.card.adaptive",
+        contentUrl: null,
+        content: {
+          $schema: "http://adaptivecards.io/schemas/adaptive-card.json",
+          type: "AdaptiveCard",
+          version: "1.5",
+          body: [
+            {
+              type: "TextBlock",
+              size: "Medium",
+              weight: "Bolder",
+              text: `X Alert | ${event.monitorName ?? event.eventType}`,
+            },
+            {
+              type: "FactSet",
+              facts: [
+                { title: "Author", value: `@${handle}` },
+                { title: "Event", value: event.eventType },
+                { title: "Occurred", value: event.occurredAt ?? "now" },
+              ],
+            },
+            { type: "TextBlock", wrap: true, text },
+          ],
+          actions: [
+            { type: "Action.OpenUrl", title: "Open post on X", url: postUrl },
+            { type: "Action.OpenUrl", title: "Create bug ticket", url: issueUrl },
+          ],
+        },
+      },
+    ],
+  };
+}
+
+export async function routeToTeams(event: XquikWebhookEvent): Promise<void> {
+  if (event.eventType === "webhook.test") return;
+  if (!event.streamEventId || seenEvents.has(event.streamEventId)) return;
+  seenEvents.add(event.streamEventId);
+
+  const targetUrl =
+    event.monitorName === "teams-ops-bugs"
+      ? (process.env.TEAMS_OPS_WEBHOOK_URL ?? "")
+      : (process.env.TEAMS_INTEL_WEBHOOK_URL ?? "");
+  if (!targetUrl) throw new Error("Missing Teams Workflows webhook URL.");
+
+  const res = await fetch(targetUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(buildTeamsAdaptiveCard(event)),
+  });
+  if (!res.ok) throw new Error(`Teams Workflows webhook returned ${res.status}`);
+}
+```
+
+```python Python
+import hashlib
+import hmac
+import os
+import time
+from urllib.parse import quote
+import requests
+
+FIVE_MINUTES_MS = 5 * 60 * 1000
+SEEN_NONCES: dict[str, int] = {}
+SEEN_EVENTS: set[str] = set()
+
+
+def verify_webhook(raw_body: bytes, headers: dict[str, str], secret: str) -> bool:
+    lowered = {k.lower(): v for k, v in headers.items()}
+    ts = lowered.get("x-xquik-timestamp", "")
+    nonce = lowered.get("x-xquik-nonce", "")
+    sig = lowered.get("x-xquik-signature", "")
+    if not ts or not nonce or not sig or not ts.isdigit():
+        return False
+
+    now_ms = int(time.time() * 1000)
+    if abs(now_ms - int(ts)) > FIVE_MINUTES_MS:
+        return False
+
+    mac = hmac.new(secret.encode("utf-8"), digestmod=hashlib.sha256)
+    mac.update(f"{ts}.{nonce}.".encode("utf-8"))
+    mac.update(raw_body)
+    if not hmac.compare_digest(f"sha256={mac.hexdigest()}", sig):
+        return False
+
+    for old in [k for k, exp in SEEN_NONCES.items() if exp <= now_ms]:
+        SEEN_NONCES.pop(old, None)
+    if nonce in SEEN_NONCES:
+        return False
+    SEEN_NONCES[nonce] = now_ms + FIVE_MINUTES_MS
+    return True
+
+
+def build_teams_adaptive_card(event: dict) -> dict:
+    data = event.get("data") or {}
+    handle = (data.get("author") or {}).get("username") or event.get("username") or "unknown"
+    tweet_id = data.get("id") or ""
+    post_url = f"https://x.com/{quote(handle)}/status/{quote(tweet_id)}" if tweet_id else "https://x.com"
+    body_text = (data.get("text") or f"Monitor event {event['eventType']}")[:600]
+    issue_base = os.environ.get("ISSUE_CREATE_URL", "https://linear.new")
+    issue_url = f"{issue_base}?title={quote(f'X alert @{handle}')}&description={quote(post_url)}"
+
+    return {
+        "type": "message",
+        "attachments": [
+            {
+                "contentType": "application/vnd.microsoft.card.adaptive",
+                "contentUrl": None,
+                "content": {
+                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "type": "AdaptiveCard",
+                    "version": "1.5",
+                    "body": [
+                        {
+                            "type": "TextBlock",
+                            "size": "Medium",
+                            "weight": "Bolder",
+                            "text": f"X Alert | {event.get('monitorName') or event['eventType']}",
+                        },
+                        {
+                            "type": "FactSet",
+                            "facts": [
+                                {"title": "Author", "value": f"@{handle}"},
+                                {"title": "Event", "value": event["eventType"]},
+                                {"title": "Occurred", "value": event.get("occurredAt", "now")},
+                            ],
+                        },
+                        {"type": "TextBlock", "wrap": True, "text": body_text},
+                    ],
+                    "actions": [
+                        {"type": "Action.OpenUrl", "title": "Open post on X", "url": post_url},
+                        {"type": "Action.OpenUrl", "title": "Create bug ticket", "url": issue_url},
+                    ],
+                },
+            }
+        ],
+    }
+
+
+def route_to_teams(event: dict) -> None:
+    event_id = event.get("streamEventId")
+    if event.get("eventType") == "webhook.test" or not event_id or event_id in SEEN_EVENTS:
+        return
+    SEEN_EVENTS.add(str(event_id))
+    url = (
+        os.environ["TEAMS_OPS_WEBHOOK_URL"]
+        if event.get("monitorName") == "teams-ops-bugs"
+        else os.environ["TEAMS_INTEL_WEBHOOK_URL"]
+    )
+    res = requests.post(url, json=build_teams_adaptive_card(event), timeout=15)
+    res.raise_for_status()
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Teams Workflows webhooks return HTTP `202` when they accept an adaptive card.
+Standard `res.ok` checks treat both `200` and `202` as success.
+
+</section>
+
+<section>
+
+## Step 3. Stream events behind corporate firewalls with SSE
+
+When enterprise security policy forbids public HTTPS webhooks, read `GET /api/v1/events/stream` over one outbound HTTPS connection.
+Pass `Last-Event-ID` with `lookBack=true` after each 30-minute connection cycle so late-saved events still reach Microsoft Teams.
+
+<CodeGroup>
+
+```typescript TypeScript
+import { buildTeamsAdaptiveCard, type XquikWebhookEvent } from "./teams-card";
+
+const seenIds = new Set<string>();
+
+export async function runTeamsSseWorker(teamsWebhookUrl: string): Promise<void> {
+  let lastEventId: string | undefined;
+
+  while (true) {
+    const headers: Record<string, string> = { "x-api-key": process.env.XQUIK_API_KEY ?? "" };
+    if (lastEventId) headers["Last-Event-ID"] = lastEventId;
+
+    const url = lastEventId
+      ? "https://xquik.com/api/v1/events/stream?lookBack=true"
+      : "https://xquik.com/api/v1/events/stream";
+    const res = await fetch(url, { headers });
+    if (!res.ok || !res.body) throw new Error(`SSE stream failed with ${res.status}`);
+
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for await (const chunk of res.body) {
+      buffer += decoder.decode(chunk, { stream: true });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) {
+        if (!frame.trim() || frame.startsWith(":")) continue;
+        let id = "";
+        let eventType = "";
+        const dataLines: string[] = [];
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("id:")) id = line.slice(3).trim();
+          else if (line.startsWith("event:")) eventType = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+        }
+        if (!id || dataLines.length === 0) continue;
+        lastEventId = id;
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+
+        const parsed = JSON.parse(dataLines.join("\n")) as Omit<
+          XquikWebhookEvent,
+          "eventType" | "streamEventId"
+        >;
+        const card = buildTeamsAdaptiveCard({ ...parsed, eventType, streamEventId: id });
+        const post = await fetch(teamsWebhookUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(card),
+        });
+        if (!post.ok) throw new Error(`Teams card post failed with ${post.status}`);
+      }
+    }
+  }
+}
+```
+
+```python Python
+import json
+import os
+import requests
+
+
+def run_teams_sse_worker(teams_webhook_url: str, build_card) -> None:
+    last_event_id: str | None = None
+    seen_ids: set[str] = set()
+
+    while True:
+        headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+        url = "https://xquik.com/api/v1/events/stream"
+        if last_event_id:
+            headers["Last-Event-ID"] = last_event_id
+            url = f"{url}?lookBack=true"
+
+        with requests.get(url, headers=headers, stream=True, timeout=(15, 60)) as res:
+            res.raise_for_status()
+            event_id = ""
+            event_type = ""
+            data_lines: list[str] = []
+            for raw_line in res.iter_lines(decode_unicode=True):
+                if raw_line is None:
+                    continue
+                if raw_line == "":
+                    if event_id and data_lines and event_id not in seen_ids:
+                        seen_ids.add(event_id)
+                        last_event_id = event_id
+                        payload = json.loads("\n".join(data_lines))
+                        payload["eventType"] = event_type or payload.get("type", "tweet.new")
+                        payload["streamEventId"] = event_id
+                        post = requests.post(teams_webhook_url, json=build_card(payload), timeout=15)
+                        post.raise_for_status()
+                    event_id, event_type, data_lines = "", "", []
+                elif raw_line.startswith(":"):
+                    continue
+                elif raw_line.startswith("id:"):
+                    event_id = raw_line[3:].strip()
+                elif raw_line.startswith("event:"):
+                    event_type = raw_line[6:].strip()
+                elif raw_line.startswith("data:"):
+                    data_lines.append(raw_line[5:].strip())
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Persist `lastEventId` to disk or Redis so container restarts catch up across up to 30 days of stored monitor events.
+
+</section>
+
+<section>
+
+## Recover from downtime and replay exhausted events
+
+Audit delivery failures, resume a paused webhook, and replay missed events inside the 30-day window at 0 credits.
+
+```bash
+curl -fsS "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/deliveries?limit=25" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '.deliveries[] | {id, streamEventId, status, attempts, lastError}'
+
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/resume" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{success, deliveryStatus: .webhook.deliveryStatus}'
+
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$WEBHOOK_ID/replay" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "from": "2026-12-21T00:00:00Z",
+    "to": "2026-12-22T00:00:00Z",
+    "status": "exhausted"
+  }' | jq '{queued}'
+```
+
+{"\n"}
+
+Every replayed delivery receives a fresh `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature`.
+
+</section>
+
+<section>
+
+## FAQ
+
+### Why use webhook workflows instead of legacy connectors?
+
+Microsoft retired legacy Office 365 Connectors for Teams channels.
+Power Automate Workflows webhooks remain supported and render Adaptive Card v1.5 attachments cleanly across desktop and mobile Teams apps.
+
+### Can one Xquik webhook route alerts into multiple Microsoft Teams channels?
+
+Yes. Inspect `monitorName`, `monitorType`, or `eventType` in your relay and look up the matching Teams Workflows URL from a route map.
+One webhook receiver can fan out alerts across engineering, support, and executive channels.
+
+### Does channel alerting require a connected X account?
+
+No. Account monitors, keyword monitors, post monitors, webhooks, and SSE streaming need only an Xquik API key.
+Connected X accounts are required only for posting tweets or other write actions.
+
+### How many concurrent SSE streams can one Xquik account keep open?
+
+Each Xquik account supports up to 200 concurrent SSE connections on `GET /api/v1/events/stream`.
+A single worker stream delivers every active monitor event in your account with zero inbound firewall rules.
+
+### What happens when a channel webhook throttles alerts?
+
+Return HTTP `503` or `429` from your relay when Teams rejects a burst so Xquik retries with backoff for up to 30 days.
+You can also buffer cards in a queue and acknowledge Xquik immediately with HTTP `200`.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Stream events live" icon="radio" href="/api-reference/events/stream">
+
+    Consume real-time monitor events over SSE with `Last-Event-ID` catch-up.
+
+  </Card>
+  <Card title="Webhook signature verification" icon="shield-check" href="/webhooks/verification">
+
+    Verify raw request bytes, 5-minute timestamps, and one-time nonces.
+
+  </Card>
+  <Card title="Customer support helpdesk API" icon="life-buoy" href="/guides/twitter-customer-support-helpdesk-api">
+
+    Escalate X bug reports and outage spikes into support queues.
+
+  </Card>
+  <Card title="Slack keyword alerts" icon="message-square" href="/guides/twitter-slack-alerts-integration">
+
+    Compare Teams adaptive card routing with Slack Block Kit webhooks.
+
+  </Card>
+</CardGroup>
+
+</section>
