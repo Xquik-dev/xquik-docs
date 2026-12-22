@@ -117,15 +117,47 @@ return `200` from this endpoint.
 <CodeGroup>
 
 ```bash cURL
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+WRITE_ACTION_ID="${XQUIK_WRITE_ACTION_ID:-YOUR_WRITE_ACTION_ID}"
+
 curl https://xquik.com/api/v1/x/write-actions/YOUR_WRITE_ACTION_ID \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+  -H "x-api-key: ${API_KEY}" | jq
+
+for _ in $(seq 1 30); do
+  BODY=$(curl -sS -w '\n%{http_code}' "${API_BASE}/x/write-actions/${WRITE_ACTION_ID}" \
+    -H "x-api-key: ${API_KEY}")
+  STATUS=$(printf '%s\n' "$BODY" | tail -n 1)
+  JSON=$(printf '%s\n' "$BODY" | sed '$d')
+  if [ "$STATUS" -eq 429 ]; then
+    sleep 2
+    continue
+  fi
+  if [ "$STATUS" -ge 400 ]; then
+    printf '%s\n' "$JSON" >&2
+    exit 1
+  fi
+  TERMINAL=$(printf '%s' "$JSON" | jq -r '.terminal')
+  if [ "$TERMINAL" = "true" ]; then
+    printf '%s\n' "$JSON" | jq '{id, status, safeToRetry, chargedCredits: (.billing.chargedCredits // "0")}'
+    exit 0
+  fi
+  sleep 2
+done
+echo "Polling exceeded attempt budget" >&2
+exit 1
 ```
 
 ```javascript Node.js
-async function pollWriteAction(writeActionId) {
+const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
+const writeActionId = process.env.XQUIK_WRITE_ACTION_ID ?? "YOUR_WRITE_ACTION_ID";
+
+async function pollWriteAction(id) {
   for (let attempt = 0; attempt < 30; attempt += 1) {
-    const response = await fetch(`https://xquik.com/api/v1/x/write-actions/${writeActionId}`, {
-      headers: { "x-api-key": "xq_YOUR_KEY_HERE" },
+    const response = await fetch(`${apiBase}/x/write-actions/${encodeURIComponent(id)}`, {
+      headers: { "x-api-key": apiKey },
     });
     if (response.status === 429) {
       const waitSec = Number(response.headers.get("retry-after") ?? "2");
@@ -142,10 +174,13 @@ async function pollWriteAction(writeActionId) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
       continue;
     }
+    const plannedCredits = BigInt(action.billing?.plannedCredits ?? "0");
+    const chargedCredits = BigInt(action.billing?.chargedCredits ?? "0");
     return {
       status: action.status,
       safe_to_retry: action.safeToRetry,
-      charged_credits: action.billing?.chargedCredits ?? "0",
+      planned_credits: plannedCredits.toString(),
+      charged_credits: chargedCredits.toString(),
       result: action.result,
       next_action: action.nextAction,
     };
@@ -153,21 +188,26 @@ async function pollWriteAction(writeActionId) {
   throw new Error("Polling exceeded attempt budget; keep checking statusUrl.");
 }
 
-const settled = await pollWriteAction("YOUR_WRITE_ACTION_ID");
+const settled = await pollWriteAction(writeActionId);
 process.stdout.write(`${JSON.stringify(settled)}\n`);
 ```
 
 ```python Python
 import json
+import os
 import time
 import requests
+
+api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+api_key = os.environ["XQUIK_API_KEY"]
+action_id = os.environ.get("XQUIK_WRITE_ACTION_ID", "YOUR_WRITE_ACTION_ID")
 
 
 def poll_write_action(write_action_id: str) -> dict:
     for _ in range(30):
         response = requests.get(
-            f"https://xquik.com/api/v1/x/write-actions/{write_action_id}",
-            headers={"x-api-key": "xq_YOUR_KEY_HERE"},
+            f"{api_base}/x/write-actions/{write_action_id}",
+            headers={"x-api-key": api_key},
             timeout=30,
         )
         if response.status_code == 429:
@@ -183,96 +223,90 @@ def poll_write_action(write_action_id: str) -> dict:
             delay_ms = max(action.get("pollAfterMs") or 2000, int(retry_sec * 1000))
             time.sleep(delay_ms / 1000)
             continue
+        charged = int((action.get("billing") or {}).get("chargedCredits", "0"))
+        planned = int((action.get("billing") or {}).get("plannedCredits", "0"))
         return {
             "status": action["status"],
             "safe_to_retry": action["safeToRetry"],
-            "charged_credits": action.get("billing", {}).get("chargedCredits", "0"),
+            "planned_credits": str(planned),
+            "charged_credits": str(charged),
             "result": action.get("result"),
             "next_action": action.get("nextAction"),
         }
     raise RuntimeError("Polling exceeded attempt budget; keep checking statusUrl.")
 
 
-print(json.dumps(poll_write_action("YOUR_WRITE_ACTION_ID")))
+print(json.dumps(poll_write_action(action_id)))
 ```
 
 ```go Go
 package main
 
 import (
-  "encoding/json"
-  "log"
-  "net/http"
-  "os"
-  "strconv"
-  "time"
+    "encoding/json"
+    "log"
+    "net/http"
+    "net/url"
+    "os"
+    "strconv"
+    "time"
 )
 
 type WriteAction struct {
-  ID          string `json:"id"`
-  Status      string `json:"status"`
-  Terminal    bool   `json:"terminal"`
-  SafeToRetry bool   `json:"safeToRetry"`
-  PollAfterMs *int   `json:"pollAfterMs"`
-  Billing     struct {
-    ChargedCredits string `json:"chargedCredits"`
-  } `json:"billing"`
-  Result any `json:"result"`
+    Status      string `json:"status"`
+    Terminal    bool   `json:"terminal"`
+    SafeToRetry bool   `json:"safeToRetry"`
+    PollAfterMs *int   `json:"pollAfterMs"`
+    Billing     struct{ ChargedCredits string `json:"chargedCredits"` } `json:"billing"`
 }
 
 func main() {
-  for range 30 {
-    req, err := http.NewRequest("GET", "https://xquik.com/api/v1/x/write-actions/YOUR_WRITE_ACTION_ID", nil)
-    if err != nil {
-      log.Fatal(err)
-    }
-    req.Header.Set("x-api-key", "xq_YOUR_KEY_HERE")
+    apiBase, apiKey := os.Getenv("XQUIK_API_BASE"), os.Getenv("XQUIK_API_KEY")
+    if apiBase == "" { apiBase = "https://xquik.com/api/v1" }
+    if apiKey == "" { log.Fatal("Set XQUIK_API_KEY") }
+    actionID := os.Getenv("XQUIK_WRITE_ACTION_ID")
+    if actionID == "" { actionID = "YOUR_WRITE_ACTION_ID" }
+    client := &http.Client{Timeout: 30 * time.Second}
 
-    resp, err := http.DefaultClient.Do(req)
-    if err != nil {
-      log.Fatal(err)
+    for range 30 {
+        req, _ := http.NewRequest("GET", apiBase+"/x/write-actions/"+url.PathEscape(actionID), nil)
+        req.Header.Set("x-api-key", apiKey)
+        resp, err := client.Do(req)
+        if err != nil { log.Fatal(err) }
+        if resp.StatusCode == 429 {
+            w, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+            resp.Body.Close()
+            if w < 1 { w = 2 }
+            time.Sleep(time.Duration(w) * time.Second)
+            continue
+        }
+        var a WriteAction
+        err = json.NewDecoder(resp.Body).Decode(&a)
+        resp.Body.Close()
+        if err != nil || resp.StatusCode >= 400 { log.Fatalf("HTTP %d: %v", resp.StatusCode, err) }
+        if a.Terminal { _ = json.NewEncoder(os.Stdout).Encode(a); return }
+        ms := 2000
+        if a.PollAfterMs != nil && *a.PollAfterMs > ms { ms = *a.PollAfterMs }
+        time.Sleep(time.Duration(ms) * time.Millisecond)
     }
-    if resp.StatusCode == http.StatusTooManyRequests {
-      waitSec, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
-      resp.Body.Close()
-      if waitSec < 1 {
-        waitSec = 2
-      }
-      time.Sleep(time.Duration(waitSec) * time.Second)
-      continue
-    }
-    var action WriteAction
-    decodeErr := json.NewDecoder(resp.Body).Decode(&action)
-    resp.Body.Close()
-    if decodeErr != nil {
-      log.Fatal(decodeErr)
-    }
-    if resp.StatusCode >= 400 {
-      log.Fatalf("poll failed with HTTP %d", resp.StatusCode)
-    }
-    if action.Terminal {
-      out := map[string]any{
-        "status":          action.Status,
-        "safe_to_retry":   action.SafeToRetry,
-        "charged_credits": action.Billing.ChargedCredits,
-        "result":          action.Result,
-      }
-      if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
-        log.Fatal(err)
-      }
-      return
-    }
-    delayMs := 2000
-    if action.PollAfterMs != nil && *action.PollAfterMs > delayMs {
-      delayMs = *action.PollAfterMs
-    }
-    time.Sleep(time.Duration(delayMs) * time.Millisecond)
-  }
-  log.Fatal("polling exceeded attempt budget")
+    log.Fatal("polling exceeded attempt budget")
 }
 ```
 
 </CodeGroup>
+
+</section>
+
+<section>
+
+## Auth scopes, rate limits, and billing settlement
+
+Use an API key with `write` or `full` scope, an OAuth 2.1 bearer token, or a session (`403 insufficient_scope` without `write`).
+Guest `paid_reads` keys and direct MPP cannot read write actions.
+Polling costs 0 credits and uses the read rate-limit tier of 500 reads per second per account (5,000 on partner keys).
+It never uses your 120 X actions per minute write quota.
+Parse `billing.plannedCredits`, `billing.chargedCredits`, `media.credits`, and `media.totalBytes` with `BigInt()`, `int()`, or `math/big`.
+`billing.status` settles to `pending`, `charged`, `not_charged`, `refunded`, or `charge_failed`.
 
 </section>
 
@@ -438,14 +472,6 @@ func main() {
 
 Xquik keeps idempotency replay protection for at least 90 days.
 
-| Outcome combination                                     | Billing settled | Required client branch                                        |
-| ------------------------------------------------------- | --------------- | ------------------------------------------------------------- |
-| `terminal: false`, `nextAction.type: "poll"`            | Pending (`0`)   | Sleep for `pollAfterMs` or `Retry-After`, then poll again.    |
-| `status: "success"`, `terminal: true`                   | Charged once    | Persist `result` and `billing.chargedCredits`. Stop polling.  |
-| `status: "failed"`, `safeToRetry: true`                 | `0` credits     | Fix any input issue and retry with a fresh `Idempotency-Key`. |
-| `status: "failed"`, `safeToRetry: false`                | `0` or settled  | Inspect `error` and `nextAction`. Do not resend blindly.      |
-| `status: "expired"`, `nextAction.type: "verify_result"` | `0` credits     | Check X for the target post or DM before deciding to resend.  |
-
 </section>
 
 <section>
@@ -462,7 +488,15 @@ Retry only when `safeToRetry` is `true`, using a new `Idempotency-Key`. Reusing 
 
 ### What is the difference between `plannedCredits` and `chargedCredits`?
 
-`billing.plannedCredits` shows the quoted write price before settlement (`10` credits for standard writes, `30` text-only plus `2` per started MB for tweets and replies). `billing.chargedCredits` stays `"0"` until `status` is `"success"`. It excludes the separate 10-credit X sign-in fee charged only when a fresh X sign-in is required. Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or marketplaces. Connected X accounts serve only posting and write actions.
+`billing.plannedCredits` shows the quoted write price before settlement (`10` credits for standard writes, `30` text-only plus `2` per started MB for tweets and replies). `billing.chargedCredits` stays `"0"` until `status` is `"success"`. It excludes the separate 10-credit X sign-in fee charged only when a fresh X sign-in is required. Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or marketplaces. Public reads need only an API key. Write actions and account-scoped routes need a connected X account.
+
+### Does polling status count against my 120 X actions per minute write limit?
+
+No. `GET /api/v1/x/write-actions/{id}` runs on the read tier of 500 reads per second per account, or 5,000 on partner keys. It never reduces your 120 X actions per minute write quota.
+
+### Which API key scope is required to poll write action status?
+
+Your API key needs the `write` scope or Full access (`full`). Read-only keys receive `403 insufficient_scope` with `requiredScope` set to `write`.
 
 </section>
 

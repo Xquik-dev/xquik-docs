@@ -45,11 +45,11 @@ Read top to bottom, then export PDF, Markdown, CSV, Excel, JSON, or TXT.
 https://x.com/NASA/status/2102882545427714266
 ```
 
-Xquik is the cheapest X thread unroll API.
+Xquik is the cheapest X thread unroll API per unique, delivered, filter-matching result.
 Developers and AI agents can unroll the same thread through `GET /api/v1/x/tweets/{id}/thread` or Remote MCP at `https://xquik.com/mcp`.
 Public reads need only an API key.
 Write actions and account-scoped routes need a connected X account.
-Each returned tweet costs 1 credit (USD 0.15 per 1,000 PAYG, USD 0.143 Starter, USD 0.129 Pro, USD 0.119 Business).
+Each returned tweet costs 1 credit, or USD 0.15 per 1,000 pay-as-you-go, USD 0.143 on Starter, USD 0.129 on Pro, and USD 0.119 on Business.
 No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
 Missing, deleted, or protected posts return `404 tweet_not_found` at 0 credits.
 
@@ -71,7 +71,7 @@ Missing, deleted, or protected posts return `404 tweet_not_found` at 0 credits.
   </Step>
   <Step title="Read or export the thread">
 
-    Choose a result limit and select Unroll thread. Open Activity to export PDF, Markdown, CSV, Excel, JSON, or TXT.
+    Choose a result limit and select **Unroll thread**. Open **Activity** to export PDF, Markdown, CSV, Excel, JSON, or TXT.
 
   </Step>
 </Steps>
@@ -120,28 +120,45 @@ Xquik's [Twitter advanced search operators](https://github.com/Xquik-dev/x-twitt
 
 Call `GET /api/v1/x/tweets/{id}/thread` for ordered conversation rows in JSON.
 Create an API key on [API keys](https://dashboard.xquik.com/en/api-keys).
-Or fund a [guest wallet](/guides/guest-wallets) via `POST /api/v1/guest-wallets` with a UUID v4 `Idempotency-Key` for 93 eligible paid-read routes.
+You can also fund a [guest wallet](/guides/guest-wallets) with a mode-0600 UUID v4 `Idempotency-Key` for 93 eligible paid-read routes.
 Direct MPP HTTP `402` covers 21 fixed-price GET routes, not including search, timelines, or threads.
 Both numeric tweet IDs and URL-encoded status URLs work in `{id}`.
+Live thread responses return X's native `createdAt` string format such as `"Tue Oct 29 14:22:10 +0000 2024"`, while extraction exports return ISO 8601 `tweetCreatedAt`.
 
 <CodeGroup>
 
 ```bash REST cURL
-curl -fsS -D - -G "https://xquik.com/api/v1/x/tweets/2102882545427714266/thread" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  --data-urlencode "pageSize=100"
+set -euo pipefail
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 
-curl -fsS -X POST "https://xquik.com/api/v1/extractions/estimate" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+BALANCE=$(curl -fsS "$BASE_URL/api/v1/account" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq -r '.creditInfo.balance // "0"')
+python3 - "$BALANCE" <<'PY'
+import sys
+if int(sys.argv[1]) < 50:
+    raise SystemExit("Need at least 50 credits to unroll a thread.")
+PY
+
+curl -fsS -G "$BASE_URL/api/v1/x/tweets/2102882545427714266/thread" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  --data-urlencode "pageSize=100" | jq '{count: (.tweets | length), has_next_page, next_cursor}'
+
+curl -fsS -X POST "$BASE_URL/api/v1/extractions/estimate" \
+  -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "toolType": "thread_extractor",
     "targetTweetId": "2102882545427714266",
     "resultsLimit": 500
-  }' | jq
+  }' | jq '{allowed, estimatedResults, creditsRequired}'
 ```
 
 ```typescript TypeScript
+const BASE_URL = process.env["XQUIK_BASE_URL"] ?? "https://xquik.com";
+const API_KEY = process.env["XQUIK_API_KEY"] ?? "";
+if (!API_KEY) throw new Error("Set XQUIK_API_KEY before running.");
+
 interface ThreadTweet {
   id: string;
   text: string;
@@ -157,11 +174,22 @@ interface ThreadPage {
   endReason?: "stalled";
 }
 
-async function unrollThread(tweetId: string, apiKey: string): Promise<ThreadTweet[]> {
+async function unrollThread(tweetId: string): Promise<ThreadTweet[]> {
+  const acctRes = await fetch(`${BASE_URL}/api/v1/account`, {
+    headers: { "x-api-key": API_KEY },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!acctRes.ok) throw new Error(`Account check failed (${String(acctRes.status)})`);
+  const acct = (await acctRes.json()) as { creditInfo?: { balance?: string } };
+  if (BigInt(acct.creditInfo?.balance ?? "0") < 20n) {
+    throw new Error("Insufficient credits to unroll thread.");
+  }
+
   const seenIds = new Set<string>();
   const seenCursors = new Set<string>();
   const thread: ThreadTweet[] = [];
   let cursor = "";
+  let transientRetries = 0;
 
   while (true) {
     const params = new URLSearchParams({
@@ -171,23 +199,36 @@ async function unrollThread(tweetId: string, apiKey: string): Promise<ThreadTwee
     if (cursor) params.set("cursor", cursor);
 
     const response = await fetch(
-      `https://xquik.com/api/v1/x/tweets/${tweetId}/thread?${params.toString()}`,
-      { headers: { "x-api-key": apiKey } },
+      `${BASE_URL}/api/v1/x/tweets/${encodeURIComponent(tweetId)}/thread?${params.toString()}`,
+      { headers: { "x-api-key": API_KEY }, signal: AbortSignal.timeout(30_000) },
     );
     if (response.status === 429 || response.status === 503) {
-      const waitSeconds = Number(response.headers.get("retry-after") ?? "2");
+      if (transientRetries >= 5) {
+        throw new Error(`Thread request failed after retries (${String(response.status)})`);
+      }
+      transientRetries += 1;
+      const parsedWait = Number(response.headers.get("retry-after") ?? "2");
+      const waitSeconds = Number.isFinite(parsedWait) && parsedWait > 0 ? parsedWait : 2;
       await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
       continue;
     }
     if (!response.ok) {
       throw new Error(`Thread request failed with HTTP ${String(response.status)}`);
     }
+    transientRetries = 0;
 
     const page = (await response.json()) as ThreadPage;
     for (const tweet of page.tweets) {
-      if (!seenIds.has(tweet.id)) {
-        seenIds.add(tweet.id);
-        thread.push(tweet);
+      const id = String(tweet.id);
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        thread.push({
+          ...tweet,
+          id,
+          createdAt: tweet.createdAt
+            ? new Date(Date.parse(tweet.createdAt)).toISOString()
+            : undefined,
+        });
       }
     }
     if (!page.has_next_page || !page.next_cursor || seenCursors.has(page.next_cursor)) {
@@ -200,73 +241,177 @@ async function unrollThread(tweetId: string, apiKey: string): Promise<ThreadTwee
   return thread;
 }
 
-const posts = await unrollThread("2102882545427714266", process.env.XQUIK_API_KEY ?? "");
-process.stdout.write(`${JSON.stringify(posts, null, 2)}\n`);
+const posts = await unrollThread("2102882545427714266");
+process.stdout.write(`${JSON.stringify({ count: posts.length })}\n`);
 ```
 
 ```python Python export to PDF
+import json
 import os
 from pathlib import Path
+import time
 from uuid import uuid4
 import requests
 
-key_file = Path("thread-2102882545427714266.idempotency-key")
-if key_file.exists():
-    idempotency_key = key_file.read_text(encoding="utf-8").strip()
-else:
-    idempotency_key = str(uuid4())
-    key_file.write_text(f"{idempotency_key}\n", encoding="utf-8")
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+headers = {"x-api-key": os.environ["XQUIK_API_KEY"], "Content-Type": "application/json"}
+TRANSIENT = {429, 502, 503, 504}
+state_file = Path("thread-2102882545427714266.state.json")
 
-headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
-create = requests.post(
-    "https://xquik.com/api/v1/extractions",
-    headers={**headers, "Idempotency-Key": idempotency_key},
-    json={
-        "toolType": "thread_extractor",
-        "targetTweetId": "2102882545427714266",
-        "resultsLimit": 500,
-    },
-    timeout=30,
-)
-create.raise_for_status()
-job_id = create.json()["id"]
 
-while True:
-    poll = requests.get(
-        f"https://xquik.com/api/v1/extractions/{job_id}",
-        params={"wait": "10", "limit": "1"},
-        headers=headers,
+def save_state(state: dict[str, str]) -> None:
+    tmp = state_file.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(state))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, state_file)
+
+
+acct = requests.get(f"{BASE_URL}/api/v1/account", headers=headers, timeout=30)
+acct.raise_for_status()
+balance = int(str((acct.json().get("creditInfo") or {}).get("balance", "0")))
+if balance < 50:
+    raise RuntimeError(f"Need at least 50 credits, have {balance}.")
+
+state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {"idempotencyKey": str(uuid4())}
+save_state(state)
+
+if not state.get("jobId"):
+    create = requests.post(
+        f"{BASE_URL}/api/v1/extractions",
+        headers={**headers, "Idempotency-Key": state["idempotencyKey"]},
+        json={"toolType": "thread_extractor", "targetTweetId": "2102882545427714266", "resultsLimit": 500},
         timeout=30,
     )
-    poll.raise_for_status()
-    status = poll.json()["job"]["status"]
+    create.raise_for_status()
+    state["jobId"] = create.json()["id"]
+    save_state(state)
+job_id = state["jobId"]
+
+transient_failures = 0
+completed = False
+for _ in range(120):
+    poll = requests.get(f"{BASE_URL}/api/v1/extractions/{job_id}", params={"wait": "10", "limit": "1"}, headers=headers, timeout=30)
+    if not poll.ok:
+        if poll.status_code in TRANSIENT and transient_failures < 3:
+            transient_failures += 1
+            time.sleep(float(transient_failures))
+            continue
+        poll.raise_for_status()
+    transient_failures = 0
+    body = poll.json()
+    status = body["job"]["status"]
     if status == "completed":
+        completed = True
         break
     if status in ("failed", "canceled"):
+        state_file.unlink(missing_ok=True)
         raise RuntimeError(f"Thread extraction ended with status {status}")
+    time.sleep(max(body.get("pollAfterMs", 1000) / 1000.0, 0.25))
+if not completed:
+    raise RuntimeError(f"Thread extraction {job_id} did not finish within 120 polls.")
 
-pdf = requests.get(
-    f"https://xquik.com/api/v1/extractions/{job_id}/export",
-    params={"format": "pdf"},
-    headers=headers,
-    timeout=60,
-)
+pdf = requests.get(f"{BASE_URL}/api/v1/extractions/{job_id}/export", params={"format": "pdf"}, headers=headers, timeout=60)
 pdf.raise_for_status()
 Path("thread.pdf").write_bytes(pdf.content)
+state_file.unlink(missing_ok=True)
+print(json.dumps({"job_id": job_id, "bytes": len(pdf.content)}))
+```
+
+```go Go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net/http"
+	"net/url"
+	"os"
+	"time"
+)
+
+type acctResp struct {
+	CreditInfo struct {
+		Balance string `json:"balance"`
+	} `json:"creditInfo"`
+}
+
+type threadPage struct {
+	Tweets []struct {
+		ID   string `json:"id"`
+		Text string `json:"text"`
+	} `json:"tweets"`
+	HasNextPage bool   `json:"has_next_page"`
+	NextCursor  string `json:"next_cursor"`
+}
+
+func main() {
+	baseURL := os.Getenv("XQUIK_BASE_URL")
+	if baseURL == "" {
+		baseURL = "https://xquik.com"
+	}
+	apiKey := os.Getenv("XQUIK_API_KEY")
+	if apiKey == "" {
+		log.Fatal("Set XQUIK_API_KEY")
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	acctReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/account", nil)
+	acctReq.Header.Set("x-api-key", apiKey)
+	acctRes, err := client.Do(acctReq)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer acctRes.Body.Close()
+	if acctRes.StatusCode < 200 || acctRes.StatusCode >= 300 {
+		body, _ := io.ReadAll(acctRes.Body)
+		log.Fatalf("account check failed (%d): %s", acctRes.StatusCode, string(body))
+	}
+	var acct acctResp
+	if err := json.NewDecoder(acctRes.Body).Decode(&acct); err != nil {
+		log.Fatal(err)
+	}
+	balance, ok := new(big.Int).SetString(acct.CreditInfo.Balance, 10)
+	if !ok || balance.Cmp(big.NewInt(20)) < 0 {
+		log.Fatalf("insufficient balance: %s", acct.CreditInfo.Balance)
+	}
+
+	reqURL := baseURL + "/api/v1/x/tweets/" + url.PathEscape("2102882545427714266") + "/thread?pageSize=100"
+	req, _ := http.NewRequest(http.MethodGet, reqURL, nil)
+	req.Header.Set("x-api-key", apiKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(resp.Body)
+		log.Fatalf("thread read failed (%d): %s", resp.StatusCode, string(body))
+	}
+	var page threadPage
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("{\"count\":%d,\"has_next_page\":%t}\n", len(page.Tweets), page.HasNextPage)
+}
 ```
 
 ```javascript MCP execute
 async () => {
-  const { result } = await xquik.request({
+  const page = await xquik.request({
     path: "/api/v1/x/tweets/2102882545427714266/thread",
     query: { pageSize: 100 },
   });
 
   return {
-    count: result.tweets.length,
-    has_next_page: result.has_next_page,
-    next_cursor: result.next_cursor,
-    posts: result.tweets.map((tweet) => ({
+    count: page.tweets.length,
+    has_more: page.has_more ?? page.has_next_page,
+    next_cursor: page.next_cursor,
+    posts: page.tweets.map((tweet) => ({
       id: tweet.id,
       author: tweet.author?.username ?? null,
       text: tweet.text,
@@ -282,14 +427,14 @@ Use `https://xquik.com/mcp?codemode=false` for the native `getTweetThread` tool.
 
 ### Choose the right thread or reply endpoint
 
-| Goal                                    | Endpoint or tool                                                              | Cost                                          |
-| --------------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------- |
-| Ordered thread around any tweet ID      | [`GET /x/tweets/{id}/thread`](/api-reference/x/tweet-thread)                  | 1 credit per tweet, 0 credits on `404`        |
-| Saved PDF, Markdown, CSV, or Excel file | [`POST /extractions`](/api-reference/extractions/create) (`thread_extractor`) | 1 credit per row, free file download          |
-| Direct and nested replies with sorting  | [`GET /x/tweets/{id}/replies`](/api-reference/x/tweet-replies)                | 1 credit per reply, 0 credits on empty        |
-| Search inside a thread by keyword/media | [`GET /x/tweets/search`](/api-reference/x/search-tweets)                      | 1 credit per tweet, 0 credits on empty search |
+| Goal                                    | Endpoint or tool                                                            | Required scope   | Cost                                          |
+| --------------------------------------- | --------------------------------------------------------------------------- | ---------------- | --------------------------------------------- |
+| Ordered thread around any tweet ID      | [`GET /x/tweets/{id}/thread`](/api-reference/x/tweet-thread)                | `read` or `full` | 1 credit per tweet, 0 credits on `404`        |
+| Saved PDF, Markdown, CSV, or Excel file | [`POST /extractions`](/api-reference/extractions/create) `thread_extractor` | `exports`        | 1 credit per row, free file download          |
+| Direct and nested replies with sorting  | [`GET /x/tweets/{id}/replies`](/api-reference/x/tweet-replies)              | `read` or `full` | 1 credit per reply, 0 credits on empty        |
+| Search inside a thread by keyword/media | [`GET /x/tweets/search`](/api-reference/x/search-tweets)                    | `read` or `full` | 1 credit per tweet, 0 credits on empty search |
 
-PAYG credits cost USD 0.15 per 1,000 results.
+Pay-as-you-go credits cost USD 0.15 per 1,000 results.
 Business lowers that rate to USD 0.119 per 1,000 results.
 Official X API pay-per-usage bills USD 5.00 per 1,000 post reads.
 Manage credits on [Xquik billing](https://dashboard.xquik.com/en/billing).
@@ -302,11 +447,11 @@ Manage credits on [Xquik billing](https://dashboard.xquik.com/en/billing).
 
 Apply these rules when archiving long Twitter threads via REST or `thread_extractor`.
 
-- **Use valid `pageSize` bounds.** `GET /api/v1/x/tweets/{id}/thread` accepts `pageSize` from `1` through `10000` (default `20`). Keep filters identical across pages.
+- **Use valid `pageSize` bounds.** `GET /api/v1/x/tweets/{id}/thread` accepts `pageSize` from `1` through `10000`, defaulting to `20`. Keep filters identical across pages.
 - **Stop on repeating cursors.** Save every `next_cursor` in a set and deduplicate posts by string `tweet.id`.
 - **Trim payloads with `fields` or `omit`.** Request only `id`, `text`, `createdAt`, `inReplyToId`, and `author.username` to shrink JSON transfer sizes.
 - **Check `endReason` on short reads.** If `endReason` equals `"stalled"`, keep collected posts and retry once after 30 seconds.
-- **Persist extraction idempotency keys.** Save one UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions` with `thread_extractor`. Reuse that key only on retries.
+- **Persist extraction idempotency keys.** Save one UUID v4 `Idempotency-Key` in a mode-0600 file before calling `POST /api/v1/extractions` with `thread_extractor`.
 - **Estimate before large exports.** Call `POST /api/v1/extractions/estimate` at 0 credits before unrolling threads with hundreds of replies.
 
 </section>
@@ -317,21 +462,21 @@ Apply these rules when archiving long Twitter threads via REST or `thread_extrac
 
 Match HTTP status codes and canonical error codes to recover without wasted retries.
 
-| HTTP status | Error code                                                | Cause                                                   | Recovery action                                                         |
-| ----------- | --------------------------------------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `400`       | `invalid_tweet_id`, `invalid_cursor`, or `invalid_format` | Bad tweet ID, expired cursor, or invalid export format. | Verify the numeric ID or status URL, or restart without `cursor`.       |
-| `401`       | `unauthenticated`                                         | Missing or revoked `x-api-key`.                         | Verify your key on [API keys](https://dashboard.xquik.com/en/api-keys). |
-| `402`       | `insufficient_credits` or `no_credits`                    | Balance cannot cover the thread page or export.         | Top up credits or fund a prepaid [guest wallet](/guides/guest-wallets). |
-| `403`       | `api_key_paused` or `x_account_protected`                 | Key is paused or thread author is protected on X.       | Resume the key or switch to a public post. Charged 0 credits.           |
-| `404`       | `tweet_not_found` or `job_not_found`                      | Tweet is deleted, suspended, protected, or missing.     | Record the missing post and skip retries. Charged 0 credits.            |
-| `409`       | `idempotency_conflict`                                    | Reused `Idempotency-Key` with a different body.         | Generate a fresh UUID v4 for a different `targetTweetId`.               |
-| `424`/`502` | `x_api_unavailable` or `pagination_stalled`               | Upstream X read failed or stalled mid-thread.           | Keep collected tweets and retry after backoff or 30 seconds.            |
-| `429`       | `rate_limit_exceeded`                                     | Requests exceeded your per-second API allowance.        | Wait `Retry-After` seconds before sending the next page.                |
-| `503`       | `x_api_unavailable` (with `X-Xquik-Busy`)                 | Endpoint is temporarily overloaded.                     | Sleep `Retry-After` seconds and retry until your deadline.              |
+| HTTP status | Error code                                                    | Cause                                                   | Recovery action                                                         |
+| ----------- | ------------------------------------------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `400`       | `invalid_tweet_id`, `invalid_cursor`, or `invalid_format`     | Bad tweet ID, expired cursor, or invalid export format. | Verify the numeric ID or status URL, or restart without `cursor`.       |
+| `401`       | `unauthenticated`                                             | Missing or revoked `x-api-key`.                         | Verify your key on [API keys](https://dashboard.xquik.com/en/api-keys). |
+| `402`       | `insufficient_credits` or `no_credits`                        | Balance cannot cover the thread page or export.         | Top up credits or fund a prepaid [guest wallet](/guides/guest-wallets). |
+| `403`       | `api_key_paused`, `insufficient_scope`, `x_account_protected` | Key is paused, lacks `exports`, or author is protected. | Resume the key, add scope, or switch to a public post at 0 credits.     |
+| `404`       | `tweet_not_found` or `job_not_found`                          | Tweet is deleted, suspended, protected, or missing.     | Record the missing post and skip retries. Charged 0 credits.            |
+| `409`       | `idempotency_conflict`                                        | Reused `Idempotency-Key` with a different body.         | Generate a fresh UUID v4 for a different `targetTweetId`.               |
+| `424`/`502` | `x_api_unavailable` or `pagination_stalled`                   | Read service error or stalled mid-thread.               | Keep collected tweets and retry after backoff or 30 seconds.            |
+| `429`       | `rate_limit_exceeded`                                         | Requests exceeded 500 reads per second per account.     | Wait `Retry-After` seconds before sending the next page.                |
+| `503`       | `x_api_unavailable` with `X-Xquik-Busy`                       | Endpoint is temporarily overloaded.                     | Sleep `Retry-After` seconds and retry until your deadline.              |
 
 {"\n"}
 
-If a public thread returns `404 tweet_not_found` unexpectedly, open a free ticket via [Create Support Ticket](/api-reference/support/create) (`POST /api/v1/support/tickets`) with `x-request-id`.
+If a public thread returns `404 tweet_not_found` unexpectedly, open a free ticket via [Create Support Ticket](/api-reference/support/create) on `POST /api/v1/support/tickets` with `x-request-id`.
 
 </section>
 
@@ -341,17 +486,20 @@ If a public thread returns `404 tweet_not_found` unexpectedly, open a free ticke
 
 ### Do I need an X account to read a thread?
 
-No. Xquik reads public threads without your X account.
+No.
+Xquik reads public threads without your X account.
 You need Xquik credits or an accountless guest wallet key, not an X login.
 
 ### Do I need to tag a bot to unroll a thread?
 
-No. Paste the post URL or tweet ID straight into [X (Twitter) Thread Reader](https://xquik.com/en/twitter-thread-reader).
+No.
+Paste the post URL or tweet ID straight into [X (Twitter) Thread Reader](https://xquik.com/en/twitter-thread-reader).
 You never have to reply publicly on X.
 
 ### Can I unroll a thread from a middle reply URL?
 
-Yes. Pass any public tweet URL or tweet ID in the thread.
+Yes.
+Pass any public tweet URL or tweet ID in the thread.
 Both the web tool and `GET /api/v1/x/tweets/{id}/thread` rebuild the conversation links.
 
 ### Does it include replies or only the author?
@@ -361,12 +509,14 @@ Enter the author's username in the optional filter box to keep only their posts.
 
 ### Can I save a Twitter thread as a PDF or Markdown?
 
-Yes. Open Activity to export PDF, Markdown, Markdown document, CSV, Excel, JSON, or TXT.
+Yes.
+Open **Activity** to export PDF, Markdown, Markdown document, CSV, Excel, JSON, or TXT.
 Over REST, run `thread_extractor` and call `GET /api/v1/extractions/{id}/export` at 0 extra credits.
 
 ### Does it read threads from private accounts?
 
-No. It reads public threads visible on X.
+No.
+It reads public threads visible on X.
 Deleted, suspended, or protected tweets return `404 tweet_not_found` at 0 credits.
 
 <CardGroup cols={2}>
@@ -393,6 +543,7 @@ Deleted, suspended, or protected tweets return `404 tweet_not_found` at 0 credit
   </Card>
 </CardGroup>
 
-Browse media in [Twitter media viewer](/guides/twitter-media-viewer). Read replies via [read Twitter replies without an account](/guides/read-twitter-replies-without-account) or [Twitter archive search](/guides/twitter-archive-search).
+Browse media in [Twitter media viewer](/guides/twitter-media-viewer).
+Read replies via [read Twitter replies without an account](/guides/read-twitter-replies-without-account) or [Twitter archive search](/guides/twitter-archive-search).
 
 </section>
