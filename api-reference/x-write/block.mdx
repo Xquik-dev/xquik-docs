@@ -60,14 +60,24 @@ if [ ! -s "${KEY_FILE}" ]; then
 fi
 WRITE_KEY="$(tr -d '[:space:]' < "${KEY_FILE}")"
 HDR_FILE="$(mktemp)"
-trap 'rm -f "${HDR_FILE}"' EXIT
+BODY_FILE="$(mktemp)"
+trap 'rm -f -- "${HDR_FILE}" "${BODY_FILE}"' EXIT
 
-RESPONSE="$(curl -fsS --max-time 90 -D "${HDR_FILE}" -X POST "${BASE_ORIGIN}/api/v1/x/users/44196397/block" \
+HTTP_STATUS="$(curl -sS --max-time 90 -D "${HDR_FILE}" -o "${BODY_FILE}" -w '%{http_code}' -X POST "${BASE_ORIGIN}/api/v1/x/users/44196397/block" \
   -H "x-api-key: xq_YOUR_KEY_HERE" \
   -H "Idempotency-Key: ${WRITE_KEY}" \
   -H "Prefer: wait=15" \
   -H "Content-Type: application/json" \
   -d '{"account":"myxaccount"}')"
+
+if [ "${HTTP_STATUS}" -lt 200 ] || [ "${HTTP_STATUS}" -ge 300 ]; then
+  if jq -e '.terminal == true and .safeToRetry == true' "${BODY_FILE}" > /dev/null 2>&1; then
+    rm -f -- "${KEY_FILE}"
+  fi
+  cat "${BODY_FILE}" >&2
+  exit 1
+fi
+RESPONSE="$(cat "${BODY_FILE}")"
 
 for _ in $(seq 1 20); do
   if [ "$(jq -r '.terminal' <<< "${RESPONSE}")" = "true" ]; then
@@ -77,14 +87,23 @@ for _ in $(seq 1 20); do
   RETRY_AFTER="$(awk 'BEGIN{IGNORECASE=1} /^retry-after:/ {sub(/\r$/,"",$2); if ($2 ~ /^[0-9]+$/) print $2; exit}' "${HDR_FILE}")"
   STATUS_URL="$(jq -r '.statusUrl' <<< "${RESPONSE}")"
   python3 -c 'import sys, time; time.sleep(max(int(sys.argv[1]), int(sys.argv[2]) / 1000.0))' "${RETRY_AFTER:-0}" "${POLL_MS}"
-  RESPONSE="$(curl -fsS --max-time 30 -D "${HDR_FILE}" "${BASE_ORIGIN}${STATUS_URL}" \
+  POLL_STATUS="$(curl -sS --max-time 30 -D "${HDR_FILE}" -o "${BODY_FILE}" -w '%{http_code}' "${BASE_ORIGIN}${STATUS_URL}" \
     -H "x-api-key: xq_YOUR_KEY_HERE")"
+  if [ "${POLL_STATUS}" = "429" ]; then
+    continue
+  fi
+  if [ "${POLL_STATUS}" -lt 200 ] || [ "${POLL_STATUS}" -ge 300 ]; then
+    cat "${BODY_FILE}" >&2
+    exit 1
+  fi
+  RESPONSE="$(cat "${BODY_FILE}")"
 done
 
 TERMINAL="$(jq -r '.terminal' <<< "${RESPONSE}")"
 STATUS="$(jq -r '.status' <<< "${RESPONSE}")"
-if [ "${TERMINAL}" = "true" ]; then
-  rm -f "${KEY_FILE}"
+SAFE_TO_RETRY="$(jq -r '.safeToRetry' <<< "${RESPONSE}")"
+if [ "${TERMINAL}" = "true" ] && { [ "${STATUS}" = "success" ] || { [ "${STATUS}" = "failed" ] && [ "${SAFE_TO_RETRY}" = "true" ]; }; }; then
+  rm -f -- "${KEY_FILE}"
 fi
 
 jq '{
@@ -184,8 +203,11 @@ const submitResponse = await fetch(
   },
 );
 
-let action = (await submitResponse.json()) as WriteActionResponse;
+let action = (await submitResponse.json().catch(() => ({}))) as WriteActionResponse;
 if (!submitResponse.ok && submitResponse.status !== 202) {
+  if (action.terminal === true && action.safeToRetry === true) {
+    fs.rmSync(keyFile, { force: true });
+  }
   throw new Error(
     `${submitResponse.status} ${action.error ?? "write_failed"} ${action.message ?? ""}`,
   );
@@ -203,7 +225,10 @@ for (let attempt = 0; attempt < 20 && !action.terminal; attempt += 1) {
     signal: AbortSignal.timeout(30_000),
   });
   retryAfterHeader = pollResponse.headers.get("retry-after");
-  action = (await pollResponse.json()) as WriteActionResponse;
+  if (pollResponse.status === 429) {
+    continue;
+  }
+  action = (await pollResponse.json().catch(() => ({}))) as WriteActionResponse;
   if (!pollResponse.ok && pollResponse.status !== 202) {
     throw new Error(
       `${pollResponse.status} ${action.error ?? "poll_failed"} ${action.message ?? ""}`,
@@ -211,7 +236,10 @@ for (let attempt = 0; attempt < 20 && !action.terminal; attempt += 1) {
   }
 }
 
-if (action.terminal) {
+if (
+  action.terminal &&
+  (action.status === "success" || (action.status === "failed" && action.safeToRetry === true))
+) {
   fs.rmSync(keyFile, { force: true });
 }
 
@@ -283,8 +311,13 @@ response = requests.post(
     json={"account": "myxaccount"},
     timeout=90,
 )
-action = response.json()
+try:
+    action = response.json() if response.content else {}
+except ValueError:
+    action = {}
 if response.status_code not in {200, 202}:
+    if action.get("terminal") is True and action.get("safeToRetry") is True and os.path.exists(key_file):
+        os.remove(key_file)
     raise RuntimeError(f'{response.status_code} {action.get("error")} {action.get("message")}')
 
 for _ in range(20):
@@ -300,11 +333,17 @@ for _ in range(20):
         headers={"x-api-key": api_key},
         timeout=30,
     )
+    if response.status_code == 429:
+        continue
     action = response.json()
     if response.status_code not in {200, 202}:
         raise RuntimeError(f'{response.status_code} {action.get("error")} {action.get("message")}')
 
-if action["terminal"] and os.path.exists(key_file):
+if (
+    action["terminal"]
+    and (action["status"] == "success" or (action["status"] == "failed" and action.get("safeToRetry") is True))
+    and os.path.exists(key_file)
+):
     os.remove(key_file)
 
 print(
