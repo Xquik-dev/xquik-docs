@@ -160,35 +160,43 @@ Webhook setup, 30-day automatic retries, and stored event reads cost 0 credits.
 <CodeGroup>
 
 ```bash Monitor, webhook, and guest wallet (cURL)
-curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
+monitor_response=$(curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"query":"\"Xquik\" OR \"Twitter monitoring\" -is:retweet","eventTypes":["tweet.new","tweet.reply"]}' | jq
+  -d '{"query":"\"Xquik\" OR \"Twitter monitoring\" -is:retweet","eventTypes":["tweet.new","tweet.reply"]}') || exit 1
+jq <<<"$monitor_response" || exit 1
 
+test ! -e xquik-webhook-secret.env || { echo "xquik-webhook-secret.env already exists" >&2; exit 1; }
 webhook_response=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"url":"https://alerts.example.com/xquik","eventTypes":["tweet.new","tweet.reply"]}')
-webhook_secret=$(jq -er '.secret | strings | select(length > 0)' <<<"$webhook_response")
-install -m 0600 /dev/null xquik-webhook-secret.env
-printf 'XQUIK_WEBHOOK_SECRET=%s\n' "$webhook_secret" > xquik-webhook-secret.env
-jq '{id, url}' <<<"$webhook_response"
+  -d '{"url":"https://alerts.example.com/xquik","eventTypes":["tweet.new","tweet.reply"]}') || exit 1
+webhook_secret=$(jq -er '.secret | strings | gsub("^[ \t\r\n]+|[ \t\r\n]+$"; "") | select(length > 0)' <<<"$webhook_response") || exit 1
+(umask 077 && set -C && printf 'XQUIK_WEBHOOK_SECRET=%s\n' "$webhook_secret" > xquik-webhook-secret.env) || exit 1
+jq '{id, url}' <<<"$webhook_response" || exit 1
 
+test ! -e xquik-guest-wallet.env || { echo "xquik-guest-wallet.env already exists" >&2; exit 1; }
 IDEMPOTENCY_KEY=$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid; print(uuid.uuid4())') | tr '[:upper:]' '[:lower:]')
+test -n "$IDEMPOTENCY_KEY" || exit 1
 wallet_response=$(curl -fsS -X POST "https://xquik.com/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
-  -d '{"amount_minor": 1000, "currency": "usd"}')
-guest_api_key=$(jq -er '.api_key | strings | select(length > 0)' <<<"$wallet_response")
-checkout_url=$(jq -er '.checkout_url | strings | select(length > 0)' <<<"$wallet_response")
-install -m 0600 /dev/null xquik-guest-wallet.env
-printf 'XQUIK_GUEST_API_KEY=%s\nXQUIK_WALLET_IDEMPOTENCY_KEY=%s\n' "$guest_api_key" "$IDEMPOTENCY_KEY" > xquik-guest-wallet.env
+  -d '{"amount_minor": 1000, "currency": "usd"}') || exit 1
+guest_api_key=$(jq -er '.api_key | strings | gsub("^[ \t\r\n]+|[ \t\r\n]+$"; "") | select(length > 0)' <<<"$wallet_response") || exit 1
+checkout_url=$(jq -er '.checkout_url | strings | gsub("^[ \t\r\n]+|[ \t\r\n]+$"; "") | select(length > 0)' <<<"$wallet_response") || exit 1
+(umask 077 && set -C && printf 'XQUIK_GUEST_API_KEY=%s\nXQUIK_WALLET_IDEMPOTENCY_KEY=%s\n' "$guest_api_key" "$IDEMPOTENCY_KEY" > xquik-guest-wallet.env) || exit 1
 printf '%s\n' "$checkout_url"
 ```
 
 ```ts TypeScript (fetch)
+import { chmodSync, existsSync, writeFileSync } from "node:fs";
+
 const apiKey = process.env.XQUIK_API_KEY ?? "";
 const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const secretFile = process.env.XQUIK_WEBHOOK_SECRET_FILE ?? "xquik-webhook-secret.env";
+if (existsSync(secretFile)) {
+  throw new Error(`${secretFile} already exists`);
+}
 const headers = {
   "x-api-key": apiKey,
   "Content-Type": "application/json",
@@ -220,12 +228,18 @@ const webhookRes = await fetch(`${baseUrl}/webhooks`, {
 });
 if (!webhookRes.ok) throw new Error(`webhook ${webhookRes.status}`);
 const webhook = await webhookRes.json();
-if (typeof webhook.secret !== "string" || webhook.secret.length === 0) {
+const webhookSecret = typeof webhook.secret === "string" ? webhook.secret.trim() : "";
+if (webhookSecret.length === 0) {
   throw new Error("missing webhook secret");
 }
+writeFileSync(secretFile, `XQUIK_WEBHOOK_SECRET=${webhookSecret}\n`, {
+  flag: "wx",
+  mode: 0o600,
+});
+chmodSync(secretFile, 0o600);
 
 process.stdout.write(
-  `${JSON.stringify({ balanceCredits, monitorId: monitor.id, webhookId: webhook.id })}\n`,
+  `${JSON.stringify({ balanceCredits, monitorId: monitor.id, webhookId: webhook.id, secretFile })}\n`,
 );
 ```
 
@@ -236,6 +250,9 @@ import urllib.request
 
 api_key = os.environ["XQUIK_API_KEY"]
 base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+secret_file = os.environ.get("XQUIK_WEBHOOK_SECRET_FILE", "xquik-webhook-secret.env")
+if os.path.exists(secret_file):
+    raise FileExistsError(f"{secret_file} already exists")
 
 def request_json(method, path, payload=None):
     headers = {"x-api-key": api_key}
@@ -265,9 +282,15 @@ webhook = request_json(
         "eventTypes": ["tweet.new", "tweet.reply"],
     },
 )
-if not webhook.get("secret"):
+raw_secret = webhook.get("secret")
+webhook_secret = raw_secret.strip() if isinstance(raw_secret, str) else ""
+if not webhook_secret:
     raise RuntimeError("missing webhook secret")
-print(balance_credits, monitor.get("id"), webhook.get("id"))
+fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    handle.write(f"XQUIK_WEBHOOK_SECRET={webhook_secret}\n")
+os.chmod(secret_file, 0o600)
+print(balance_credits, monitor.get("id"), webhook.get("id"), secret_file)
 ```
 
 </CodeGroup>
