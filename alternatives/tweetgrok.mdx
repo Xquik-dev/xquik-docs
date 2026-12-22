@@ -37,7 +37,7 @@ Every lookup requires pasting a handle or query into a separate browser page wit
 
 Public reads run on Xquik's own infrastructure and need only an API key.
 Connected X accounts serve only posting and write actions.
-Xquik unifies every workflow TweetGrok splits across browser forms under one REST API.
+Xquik unifies TweetGrok's public X data workflows, including profile viewing, timelines, tweet search, shadowban checks, media downloads, and follower tracking, under one REST API.
 Call `GET /api/v1/x/users/{id}`, `GET /api/v1/x/users/{id}/tweets`, `GET /api/v1/x/tweets/search`, `GET /api/v1/x/users/{id}/shadowban`, and `GET /api/v1/x/users/{id}/followers`.
 Pay-as-you-go credits cost USD 0.00015 per result, or USD 0.15 per 1,000 results, starting at USD 10 for 66,666 non-expiring credits.
 Business plans lower the rate to USD 0.000119 per result, or USD 0.119 per 1,000 results.
@@ -104,9 +104,13 @@ Use prepaid [guest wallets](/guides/guest-wallets) for accountless search or pay
 
 ## Automate profile lookup, search, and shadowban checks
 
-Check your balance on [Get Credits](/api-reference/credits/get) using `BigInt` in TypeScript or `int` in Python before calling read routes.
+Check your balance on [Get Credits](/api-reference/credits/get) with a `billing` or `full` scope API key.
+A read-only key receives HTTP `403`.
+Parse `balance` with `BigInt` in TypeScript or `int` in Python before calling read routes.
 Then combine [Twitter Profile Lookup](/api-reference/x/twitter-profile-lookup), [Search Tweets](/api-reference/x/search-tweets), and [Check User Shadowban](/api-reference/x/user-shadowban) under one API key.
-Handle HTTP `424` upstream failures cleanly at zero credit cost.
+One shadowban check bills 1 credit for each profile, post, suggestion, and reply it reads, up to 20 recent posts by default (`limit=20`).
+The samples pass `limit=5` and check for at least 40 credits to cover the profile, 10 search posts, and shadowban items.
+Handle HTTP `502` (`x_api_unavailable`) for default X read failures and HTTP `424` (`search_unavailable`) when X rejects a search at zero credit cost.
 
 <CodeGroup>
 
@@ -125,7 +129,7 @@ curl -fsS --get "${BASE_URL}/x/tweets/search" \
   --data-urlencode "queryType=Latest" \
   --data-urlencode "limit=10"
 
-curl -fsS "${BASE_URL}/x/users/NASA/shadowban" \
+curl -fsS "${BASE_URL}/x/users/NASA/shadowban?limit=5" \
   -H "x-api-key: ${XQUIK_API_KEY}"
 ```
 
@@ -140,7 +144,7 @@ const creditsRes = await fetch(`${baseUrl}/credits`, { headers });
 if (!creditsRes.ok) throw new Error(`Credits lookup failed with HTTP ${creditsRes.status}`);
 const credits = (await creditsRes.json()) as { balance: string };
 const balance = BigInt(credits.balance);
-if (balance < 12n) throw new Error("Insufficient credits for profile, search, and shadowban");
+if (balance < 40n) throw new Error("Insufficient credits for profile, search, and shadowban");
 
 const profileRes = await fetch(`${baseUrl}/x/users/NASA`, { headers });
 if (!profileRes.ok) throw new Error(`Profile lookup failed with HTTP ${profileRes.status}`);
@@ -151,14 +155,14 @@ searchUrl.searchParams.set("q", "from:NASA");
 searchUrl.searchParams.set("queryType", "Latest");
 searchUrl.searchParams.set("limit", "10");
 const searchRes = await fetch(searchUrl, { headers });
-if (searchRes.status === 424) {
+if (searchRes.status === 502 || searchRes.status === 424) {
   const err = (await searchRes.json()) as { error?: string };
-  throw new Error(`Search returned zero-charge upstream error ${err.error ?? "unknown"}`);
+  throw new Error(`Search returned zero-charge X read error ${err.error ?? "unknown"}`);
 }
 if (!searchRes.ok) throw new Error(`Search failed with HTTP ${searchRes.status}`);
 const searchData = (await searchRes.json()) as { tweets: Array<{ id: string }> };
 
-const sbRes = await fetch(`${baseUrl}/x/users/NASA/shadowban`, { headers });
+const sbRes = await fetch(`${baseUrl}/x/users/NASA/shadowban?limit=5`, { headers });
 if (!sbRes.ok) throw new Error(`Shadowban check failed with HTTP ${sbRes.status}`);
 const shadowban = (await sbRes.json()) as { overall: string };
 
@@ -197,7 +201,7 @@ status, credits = get_json("/credits")
 if status != 200:
     raise RuntimeError(f"Credits lookup failed with HTTP {status}")
 balance = int(credits["balance"])
-if balance < 12:
+if balance < 40:
     raise RuntimeError("Insufficient credits")
 
 status, profile = get_json("/x/users/NASA")
@@ -206,12 +210,12 @@ if status != 200:
 
 qs = urllib.parse.urlencode({"q": "from:NASA", "queryType": "Latest", "limit": "10"})
 status, search = get_json(f"/x/tweets/search?{qs}")
-if status == 424:
-    raise RuntimeError(f"Search upstream error {search.get('error')}")
+if status in (502, 424):
+    raise RuntimeError(f"Search returned zero-charge X read error {search.get('error')}")
 if status != 200:
     raise RuntimeError(f"Search failed with HTTP {status}")
 
-status, sb = get_json("/x/users/NASA/shadowban")
+status, sb = get_json("/x/users/NASA/shadowban?limit=5")
 if status != 200:
     raise RuntimeError(f"Shadowban check failed with HTTP {status}")
 
@@ -238,13 +242,15 @@ print(
 
 TweetGrok displays follower totals in a web box without downloadable datasets.
 Create a `follower_explorer` job on [Create Extraction](/api-reference/extractions/create) with a persisted dynamic UUID v4 `Idempotency-Key`.
-Follow `waitUrl` after `pollAfterMs` milliseconds until `job.status` becomes `completed`, then download CSV from [Export Extraction](/api-reference/extractions/export).
+Follow `waitUrl` after `pollAfterMs` milliseconds until `job.status` becomes `completed`, `failed`, or `canceled`.
+Delete the saved key once the job reaches a terminal state.
+Stop with an error on `failed` or `canceled`, and download CSV from [Export Extraction](/api-reference/extractions/export) only on `completed`.
 
 <CodeGroup>
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiOrigin = new URL(baseUrl).origin;
@@ -252,8 +258,10 @@ const apiKey = process.env.XQUIK_API_KEY ?? "";
 if (apiKey.trim() === "") throw new Error("XQUIK_API_KEY is required");
 
 const keyFile = process.env.XQUIK_FOLLOWER_KEY_FILE ?? "./follower-export-idempotency.key";
-const idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : randomUUID();
+const savedKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+const idempotencyKey = savedKey || randomUUID();
 writeFileSync(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+chmodSync(keyFile, 0o600);
 
 const startRes = await fetch(`${baseUrl}/extractions`, {
   method: "POST",
@@ -279,7 +287,7 @@ let nextWaitUrl = started.waitUrl;
 let delayMs = started.pollAfterMs;
 let jobStatus = "running";
 
-while (jobStatus !== "completed" && jobStatus !== "failed") {
+while (jobStatus !== "completed" && jobStatus !== "failed" && jobStatus !== "canceled") {
   if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
   const pollUrl = nextWaitUrl.startsWith("http") ? nextWaitUrl : `${apiOrigin}${nextWaitUrl}`;
   const pollRes = await fetch(pollUrl, { headers: { "x-api-key": apiKey } });
@@ -292,6 +300,11 @@ while (jobStatus !== "completed" && jobStatus !== "failed") {
   jobStatus = state.job.status;
   if (state.waitUrl) nextWaitUrl = state.waitUrl;
   delayMs = state.pollAfterMs ?? 0;
+}
+
+rmSync(keyFile, { force: true });
+if (jobStatus !== "completed") {
+  throw new Error(`Extraction ${started.id} ended with status ${jobStatus}`);
 }
 
 const exportRes = await fetch(`${baseUrl}/extractions/${started.id}/export?format=csv`, {
@@ -310,9 +323,10 @@ console.log({ extractionId: started.id, jobStatus, csvBytes: csvBody.length });
 
 ## Track follower shifts with 1-second webhooks
 
-Subscribe to `profile.followers.changed` and `tweet.new` on [Create Monitor](/api-reference/monitors/create), then register your receiver on [Create Webhook](/api-reference/webhooks/create).
-Omit `Idempotency-Key` on monitor and webhook creation requests.
-Save the signing secret with mode `0600` and fail closed on a blank secret.
+Register your receiver on [Create Webhook](/api-reference/webhooks/create), verify a non-blank `secret`, and save it with mode `0600`.
+Pass [Test Webhook](/api-reference/webhooks/test) before starting a paid monitor on [Create Monitor](/api-reference/monitors/create).
+Omit `Idempotency-Key` on webhook and monitor creation requests.
+Fail closed on a missing, `null`, or blank secret.
 Verify HMAC-SHA256 over `<timestamp>.<nonce>.<rawBody>`, then claim nonces only after verification passes.
 
 <CodeGroup>
@@ -325,16 +339,6 @@ const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = process.env.XQUIK_API_KEY ?? "";
 if (apiKey.trim() === "") throw new Error("XQUIK_API_KEY is required");
 
-const monitorRes = await fetch(`${baseUrl}/monitors`, {
-  method: "POST",
-  headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
-  body: JSON.stringify({
-    username: "NASA",
-    eventTypes: ["profile.followers.changed", "tweet.new"],
-  }),
-});
-if (!monitorRes.ok) throw new Error(`Monitor create failed with HTTP ${monitorRes.status}`);
-
 const webhookRes = await fetch(`${baseUrl}/webhooks`, {
   method: "POST",
   headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
@@ -344,11 +348,37 @@ const webhookRes = await fetch(`${baseUrl}/webhooks`, {
   }),
 });
 if (!webhookRes.ok) throw new Error(`Webhook create failed with HTTP ${webhookRes.status}`);
-const webhook = (await webhookRes.json()) as { id: string; secret: string };
+const webhook = (await webhookRes.json()) as { id?: string; secret?: unknown };
+if (typeof webhook.id !== "string" || webhook.id.trim() === "") {
+  throw new Error("Webhook create returned no id");
+}
+if (typeof webhook.secret !== "string" || webhook.secret.trim() === "") {
+  throw new Error("Webhook create returned a missing, null, or blank secret");
+}
 
 const secretPath = process.env.XQUIK_WEBHOOK_SECRET_FILE ?? "./xquik-follower-webhook.secret";
 writeFileSync(secretPath, `${webhook.secret}\n`, { mode: 0o600 });
 chmodSync(secretPath, 0o600);
+
+const testRes = await fetch(`${baseUrl}/webhooks/${webhook.id}/test`, {
+  method: "POST",
+  headers: { "x-api-key": apiKey },
+});
+if (!testRes.ok) throw new Error(`Webhook test failed with HTTP ${testRes.status}`);
+const testResult = (await testRes.json()) as { success?: boolean; statusCode?: number };
+if (testResult.success !== true) {
+  throw new Error(`Webhook test returned success=false (HTTP ${testResult.statusCode ?? 0})`);
+}
+
+const monitorRes = await fetch(`${baseUrl}/monitors`, {
+  method: "POST",
+  headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
+  body: JSON.stringify({
+    username: "NASA",
+    eventTypes: ["profile.followers.changed", "tweet.new"],
+  }),
+});
+if (!monitorRes.ok) throw new Error(`Monitor create failed with HTTP ${monitorRes.status}`);
 
 const usedNonces = new Set<string>();
 
@@ -403,13 +433,15 @@ console.log({
 ## Post automated updates through connected X accounts
 
 Connected X accounts serve only posting and write actions such as [Create Tweet](/api-reference/x-write/create-tweet).
-Persist a fresh dynamic UUID v4 `Idempotency-Key` before each write request and poll `statusUrl` after `pollAfterMs` milliseconds when the server answers HTTP `202`.
+Persist a fresh dynamic UUID v4 `Idempotency-Key` before each write request.
+Delete the key file after a terminal result so the next daily summary publishes a new post.
+Poll `statusUrl` after `pollAfterMs` milliseconds when the server answers HTTP `202`.
 
 <CodeGroup>
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiOrigin = new URL(baseUrl).origin;
@@ -417,8 +449,10 @@ const apiKey = process.env.XQUIK_API_KEY ?? "";
 if (apiKey.trim() === "") throw new Error("XQUIK_API_KEY is required");
 
 const keyFile = process.env.XQUIK_POST_KEY_FILE ?? "./follower-milestone-idempotency.key";
-const idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : randomUUID();
+const savedKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+const idempotencyKey = savedKey || randomUUID();
 writeFileSync(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+chmodSync(keyFile, 0o600);
 
 const res = await fetch(`${baseUrl}/x/tweets`, {
   method: "POST",
@@ -432,7 +466,10 @@ const res = await fetch(`${baseUrl}/x/tweets`, {
     text: "Daily X follower summary published through Xquik.",
   }),
 });
-if (res.status === 404) throw new Error("Connected X account not found");
+if (res.status === 404) {
+  rmSync(keyFile, { force: true });
+  throw new Error("Connected X account not found");
+}
 if (!res.ok && res.status !== 202) throw new Error(`Write failed with HTTP ${res.status}`);
 
 let action = (await res.json()) as {
@@ -453,6 +490,13 @@ while (!action.terminal && action.statusUrl) {
     throw new Error(`Write status poll failed with HTTP ${pollRes.status}`);
   }
   action = (await pollRes.json()) as typeof action;
+}
+
+if (action.terminal) {
+  rmSync(keyFile, { force: true });
+}
+if (action.status === "failed") {
+  throw new Error(`Write action ${action.writeActionId} ended with status failed`);
 }
 
 console.log({
@@ -486,8 +530,9 @@ Connected X accounts serve only posting and write actions.
 
 ### How much do shadowban checks and searches cost on Xquik?
 
-Public reads cost 1 credit per delivered result, or USD 0.00015 on pay-as-you-go top-ups and USD 0.000119 on Business.
-Empty filtered searches and failed calls cost 0 credits.
+One shadowban check bills 1 credit per profile, post, suggestion, and reply it reads, up to 20 recent posts by default (`limit=20`).
+Tweet searches and profile lookups bill 1 credit per delivered result, equal to USD 0.00015 on pay-as-you-go top-ups and USD 0.000119 on Business.
+Unknown accounts (`404`), empty filtered searches, and failed calls cost 0 credits.
 
 ### Does Xquik offer a free tier?
 

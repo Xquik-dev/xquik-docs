@@ -109,10 +109,12 @@ You can fund prepaid [guest wallets](/guides/guest-wallets) or pay per call on t
 
 ## Check credits and download tweet media in batches
 
-Read your integer-string balance from [Get Credits](/api-reference/credits/get) before starting large jobs.
+Read your balance from [Get Credits](/api-reference/credits/get) with a `billing` or `full` scope API key.
+A read-only key receives HTTP `403`.
 Parse `balance` with `BigInt` in TypeScript or `int` in Python so large balances never lose precision.
 Send single URLs or arrays of tweet IDs to [Download Media](/api-reference/x/download-media).
-Handle HTTP `402` for low credits and HTTP `424` for upstream X read failures at zero credit cost.
+Handle HTTP `402` for low credits and HTTP `502` (`x_api_unavailable`) for default X read failures.
+Handle HTTP `424` (`search_unavailable` or opt-in normalized `x_api_unavailable`) at zero credit cost too.
 
 <CodeGroup>
 
@@ -151,9 +153,9 @@ const downloadRes = await fetch(`${baseUrl}/x/media/download`, {
     tweetIds: ["2030992440021049730", "2030992440021049731"],
   }),
 });
-if (downloadRes.status === 424) {
+if (downloadRes.status === 502 || downloadRes.status === 424) {
   const err = (await downloadRes.json()) as { error?: string };
-  throw new Error(`Upstream read failed at zero charge ${err.error ?? "unknown"}`);
+  throw new Error(`X read failed at zero charge ${err.error ?? "unknown"}`);
 }
 if (!downloadRes.ok) throw new Error(`Media download failed with HTTP ${downloadRes.status}`);
 const batch = (await downloadRes.json()) as {
@@ -215,8 +217,8 @@ status, batch = api_request(
     "/x/media/download",
     {"tweetIds": ["2030992440021049730", "2030992440021049731"]},
 )
-if status == 424:
-    raise RuntimeError(f"Upstream read failed at zero charge {batch.get('error')}")
+if status in (502, 424):
+    raise RuntimeError(f"X read failed at zero charge {batch.get('error')}")
 if status != 200:
     raise RuntimeError(f"Media download failed with HTTP {status}")
 
@@ -246,14 +248,15 @@ print(
 
 TwitterVideoDownloader handles one tweet link per click and cannot archive a full profile media tab.
 Start a `user_media` job on [Create Extraction](/api-reference/extractions/create) with a persisted dynamic UUID v4 `Idempotency-Key`.
-Reuse that saved key only when retrying the identical creation payload.
-Poll `waitUrl` after `pollAfterMs` milliseconds until `job.status` reaches `completed`, then download CSV from [Export Extraction](/api-reference/extractions/export).
+Reuse that saved key only when retrying the identical creation payload, and delete the key file once the job reaches a terminal state.
+Poll `waitUrl` after `pollAfterMs` milliseconds until `job.status` reaches `completed`, `failed`, or `canceled`.
+Stop with an error on `failed` or `canceled`, and download CSV from [Export Extraction](/api-reference/extractions/export) only on `completed`.
 
 <CodeGroup>
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiOrigin = new URL(baseUrl).origin;
@@ -261,8 +264,10 @@ const apiKey = process.env.XQUIK_API_KEY ?? "";
 if (apiKey.trim() === "") throw new Error("XQUIK_API_KEY is required");
 
 const keyFile = process.env.XQUIK_EXT_KEY_FILE ?? "./user-media-idempotency.key";
-const idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : randomUUID();
+const savedKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+const idempotencyKey = savedKey || randomUUID();
 writeFileSync(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+chmodSync(keyFile, 0o600);
 
 const startRes = await fetch(`${baseUrl}/extractions`, {
   method: "POST",
@@ -288,7 +293,7 @@ let nextWaitUrl = started.waitUrl;
 let delayMs = started.pollAfterMs;
 let jobStatus = "running";
 
-while (jobStatus !== "completed" && jobStatus !== "failed") {
+while (jobStatus !== "completed" && jobStatus !== "failed" && jobStatus !== "canceled") {
   if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
   const pollUrl = nextWaitUrl.startsWith("http") ? nextWaitUrl : `${apiOrigin}${nextWaitUrl}`;
   const pollRes = await fetch(pollUrl, { headers: { "x-api-key": apiKey } });
@@ -301,6 +306,11 @@ while (jobStatus !== "completed" && jobStatus !== "failed") {
   jobStatus = state.job.status;
   if (state.waitUrl) nextWaitUrl = state.waitUrl;
   delayMs = state.pollAfterMs ?? 0;
+}
+
+rmSync(keyFile, { force: true });
+if (jobStatus !== "completed") {
+  throw new Error(`Extraction ${started.id} ended with status ${jobStatus}`);
 }
 
 const exportRes = await fetch(`${baseUrl}/extractions/${started.id}/export?format=csv`, {
@@ -327,14 +337,16 @@ if not api_key:
     raise RuntimeError("XQUIK_API_KEY is required")
 
 key_file = os.environ.get("XQUIK_EXT_KEY_FILE", "./user-media-idempotency.key")
+idem_key = ""
 if os.path.exists(key_file):
     with open(key_file, "r", encoding="utf-8") as fh:
         idem_key = fh.read().strip()
-else:
+if not idem_key:
     idem_key = str(uuid.uuid4())
     fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(f"{idem_key}\n")
+    os.chmod(key_file, 0o600)
 
 req = urllib.request.Request(
     f"{base_url}/extractions",
@@ -355,7 +367,7 @@ wait_url = started["waitUrl"]
 delay_ms = started.get("pollAfterMs", 0)
 job_status = "running"
 
-while job_status not in ("completed", "failed"):
+while job_status not in ("completed", "failed", "canceled"):
     if delay_ms > 0:
         time.sleep(delay_ms / 1000.0)
     poll_target = wait_url if wait_url.startswith("http") else f"{api_origin}{wait_url}"
@@ -365,6 +377,13 @@ while job_status not in ("completed", "failed"):
     job_status = state["job"]["status"]
     wait_url = state.get("waitUrl", wait_url)
     delay_ms = state.get("pollAfterMs", 0)
+
+try:
+    os.unlink(key_file)
+except FileNotFoundError:
+    pass
+if job_status != "completed":
+    raise RuntimeError(f"Extraction {started['id']} ended with status {job_status}")
 
 export_req = urllib.request.Request(
     f"{base_url}/extractions/{started['id']}/export?format=csv",
@@ -384,9 +403,9 @@ print(json.dumps({"extractionId": started["id"], "jobStatus": job_status, "csvBy
 
 ## Automate media alerts with signed webhooks
 
-Create an account monitor on [Create Monitor](/api-reference/monitors/create) and register an HTTPS receiver on [Create Webhook](/api-reference/webhooks/create).
-Do not send an `Idempotency-Key` header on monitor or webhook creation calls.
-Save the returned webhook signing secret with mode `0600` immediately.
+Register your HTTPS receiver on [Create Webhook](/api-reference/webhooks/create), verify a non-blank `secret`, and save it with mode `0600`.
+Pass [Test Webhook](/api-reference/webhooks/test) before creating a paid monitor on [Create Monitor](/api-reference/monitors/create).
+Do not send an `Idempotency-Key` header on webhook or monitor creation calls.
 Reject deliveries if your secret is missing or blank, if timestamp skew exceeds 300,000 milliseconds, or if the timing-safe HMAC-SHA256 digest fails.
 Claim `X-Xquik-Nonce` in your 5-minute replay store only after signature verification passes.
 Read [signature verification](/webhooks/verification) for full receiver rules.
@@ -401,16 +420,6 @@ const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = process.env.XQUIK_API_KEY ?? "";
 if (apiKey.trim() === "") throw new Error("XQUIK_API_KEY is required");
 
-const monitorRes = await fetch(`${baseUrl}/monitors`, {
-  method: "POST",
-  headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
-  body: JSON.stringify({
-    username: "NASA",
-    eventTypes: ["tweet.media", "broadcast.started"],
-  }),
-});
-if (!monitorRes.ok) throw new Error(`Monitor create failed with HTTP ${monitorRes.status}`);
-
 const webhookRes = await fetch(`${baseUrl}/webhooks`, {
   method: "POST",
   headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
@@ -420,11 +429,37 @@ const webhookRes = await fetch(`${baseUrl}/webhooks`, {
   }),
 });
 if (!webhookRes.ok) throw new Error(`Webhook create failed with HTTP ${webhookRes.status}`);
-const webhook = (await webhookRes.json()) as { id: string; secret: string };
+const webhook = (await webhookRes.json()) as { id?: string; secret?: unknown };
+if (typeof webhook.id !== "string" || webhook.id.trim() === "") {
+  throw new Error("Webhook create returned no id");
+}
+if (typeof webhook.secret !== "string" || webhook.secret.trim() === "") {
+  throw new Error("Webhook create returned a missing, null, or blank secret");
+}
 
 const secretPath = process.env.XQUIK_WEBHOOK_SECRET_FILE ?? "./xquik-webhook.secret";
 writeFileSync(secretPath, `${webhook.secret}\n`, { mode: 0o600 });
 chmodSync(secretPath, 0o600);
+
+const testRes = await fetch(`${baseUrl}/webhooks/${webhook.id}/test`, {
+  method: "POST",
+  headers: { "x-api-key": apiKey },
+});
+if (!testRes.ok) throw new Error(`Webhook test failed with HTTP ${testRes.status}`);
+const testResult = (await testRes.json()) as { success?: boolean; statusCode?: number };
+if (testResult.success !== true) {
+  throw new Error(`Webhook test returned success=false (HTTP ${testResult.statusCode ?? 0})`);
+}
+
+const monitorRes = await fetch(`${baseUrl}/monitors`, {
+  method: "POST",
+  headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
+  body: JSON.stringify({
+    username: "NASA",
+    eventTypes: ["tweet.media", "broadcast.started"],
+  }),
+});
+if (!monitorRes.ok) throw new Error(`Monitor create failed with HTTP ${monitorRes.status}`);
 
 const seenNonces = new Set<string>();
 
@@ -481,30 +516,46 @@ api_key = os.environ.get("XQUIK_API_KEY", "").strip()
 if not api_key:
     raise RuntimeError("XQUIK_API_KEY is required")
 
-for path, body in (
-    ("/monitors", {"username": "NASA", "eventTypes": ["tweet.media", "broadcast.started"]}),
-    (
-        "/webhooks",
-        {
-            "url": "https://example.com/webhooks/xquik-media",
-            "eventTypes": ["tweet.media", "broadcast.started"],
-        },
-    ),
-):
-    req = urllib.request.Request(
-        f"{base_url}{path}",
-        data=json.dumps(body).encode("utf-8"),
-        headers={"x-api-key": api_key, "Content-Type": "application/json"},
-        method="POST",
-    )
+
+def post_json(path: str, body: dict | None = None) -> dict:
+    headers = {"x-api-key": api_key}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=30) as resp:
-        result = json.loads(resp.read().decode("utf-8"))
+        return json.loads(resp.read().decode("utf-8"))
+
+
+webhook = post_json(
+    "/webhooks",
+    {
+        "url": "https://example.com/webhooks/xquik-media",
+        "eventTypes": ["tweet.media", "broadcast.started"],
+    },
+)
+webhook_id = webhook.get("id")
+webhook_secret = webhook.get("secret")
+if not isinstance(webhook_id, str) or not webhook_id.strip():
+    raise RuntimeError("Webhook create returned no id")
+if not isinstance(webhook_secret, str) or not webhook_secret.strip():
+    raise RuntimeError("Webhook create returned a missing, null, or blank secret")
 
 secret_path = os.environ.get("XQUIK_WEBHOOK_SECRET_FILE", "./xquik-webhook.secret")
 fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as fh:
-    fh.write(f"{result['secret']}\n")
+    fh.write(f"{webhook_secret}\n")
 os.chmod(secret_path, 0o600)
+
+test_result = post_json(f"/webhooks/{webhook_id}/test")
+if test_result.get("success") is not True:
+    raise RuntimeError(f"Webhook test failed with statusCode={test_result.get('statusCode')}")
+
+post_json(
+    "/monitors",
+    {"username": "NASA", "eventTypes": ["tweet.media", "broadcast.started"]},
+)
 
 seen_nonces: set[str] = set()
 
@@ -536,7 +587,7 @@ sample_nonce = "0123456789abcdef0123456789abcdef"
 sample_sig = (
     "sha256="
     + hmac.new(
-        result["secret"].encode("utf-8"),
+        webhook_secret.encode("utf-8"),
         f"{sample_ts}.{sample_nonce}.{sample_body}".encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
@@ -544,7 +595,7 @@ sample_sig = (
 print(
     json.dumps(
         {
-            "webhookId": result["id"],
+            "webhookId": webhook_id,
             "verified": verify_delivery(sample_body, sample_ts, sample_nonce, sample_sig),
             "replayBlocked": not verify_delivery(sample_body, sample_ts, sample_nonce, sample_sig),
         }
@@ -562,14 +613,15 @@ print(
 
 Connected X accounts serve only posting and write actions such as [Create Tweet](/api-reference/x-write/create-tweet).
 Connect an account on [X accounts](https://dashboard.xquik.com/en/x-accounts) before calling write routes.
-Always persist a fresh dynamic UUID v4 `Idempotency-Key` before calling `POST /api/v1/x/tweets`.
+Persist a fresh dynamic UUID v4 `Idempotency-Key` before calling `POST /api/v1/x/tweets`.
+Delete the key file after a terminal result so the next run creates a new key.
 When the response returns HTTP `202`, poll `statusUrl` on [Get Write Action Status](/api-reference/x-write/get-write-action-status) after `pollAfterMs` milliseconds until `terminal` is `true`.
 
 <CodeGroup>
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiOrigin = new URL(baseUrl).origin;
@@ -577,8 +629,10 @@ const apiKey = process.env.XQUIK_API_KEY ?? "";
 if (apiKey.trim() === "") throw new Error("XQUIK_API_KEY is required");
 
 const keyFile = process.env.XQUIK_WRITE_KEY_FILE ?? "./publish-media-idempotency.key";
-const idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : randomUUID();
+const savedKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+const idempotencyKey = savedKey || randomUUID();
 writeFileSync(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+chmodSync(keyFile, 0o600);
 
 const writeRes = await fetch(`${baseUrl}/x/tweets`, {
   method: "POST",
@@ -592,7 +646,10 @@ const writeRes = await fetch(`${baseUrl}/x/tweets`, {
     text: "Archived launch clip verified through Xquik.",
   }),
 });
-if (writeRes.status === 404) throw new Error("Connected X account not found");
+if (writeRes.status === 404) {
+  rmSync(keyFile, { force: true });
+  throw new Error("Connected X account not found");
+}
 if (!writeRes.ok && writeRes.status !== 202) {
   throw new Error(`Write failed with HTTP ${writeRes.status}`);
 }
@@ -616,6 +673,13 @@ while (!action.terminal && action.statusUrl) {
     throw new Error(`Status poll failed with HTTP ${statusRes.status}`);
   }
   action = (await statusRes.json()) as typeof action;
+}
+
+if (action.terminal) {
+  rmSync(keyFile, { force: true });
+}
+if (action.status === "failed") {
+  throw new Error(`Write action ${action.writeActionId} ended with status failed`);
 }
 
 console.log({
