@@ -64,6 +64,7 @@ URL. Authenticate with an API key or OAuth bearer token. Add one
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
 API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 MEDIA_FILE="${XQUIK_MEDIA_FILE:-/path/to/image.png}"
@@ -71,15 +72,34 @@ KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-${TMPDIR:-.}/upload-media.key}"
 [ -s "$KEY_FILE" ] || (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 WRITE_KEY=$(cat "$KEY_FILE")
 
-curl -fsS -X POST "${API_BASE}/x/media" \
+TB=$(mktemp); trap 'rm -f "$TB"' EXIT
+HC=$(curl -sS -o "$TB" -w '%{http_code}' -X POST "${API_BASE}/x/media" \
   -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${WRITE_KEY}" -H "Prefer: wait=30" \
-  -F "account=myxhandle" -F "file=@${MEDIA_FILE};type=image/png" \
-  | jq '{write_action_id: .writeActionId, status, media_id: (.mediaId // null), media_url: (.mediaUrl // null), status_url: .statusUrl}'
+  -F "account=myxhandle" -F "file=@${MEDIA_FILE};type=image/png")
+R=$(cat "$TB")
+if [ "$HC" -ge 400 ]; then
+  SF=$(jq -r 'if has("safeToRetry") then .safeToRetry else "" end' <<<"$R" 2>/dev/null || true)
+  [ "$HC" -lt 500 ] && { [ "$SF" = "true" ] || { [ "$HC" -eq 402 -o "$HC" -eq 403 ] && [ "$SF" != "false" ]; }; } && rm -f "$KEY_FILE"
+  printf '%s\n' "$R" >&2; exit 1
+fi
+if [ "$(jq -r '.terminal' <<<"$R")" = "true" ]; then
+  ST=$(jq -r '.status' <<<"$R"); SF=$(jq -r '.safeToRetry // false' <<<"$R")
+  if [ "$ST" = "success" ]; then rm -f "$KEY_FILE"
+  else [ "$ST" = "failed" ] && [ "$SF" = "true" ] && rm -f "$KEY_FILE"; printf '%s\n' "$R" >&2; exit 1; fi
+fi
+printf '%s\n' "$R" | jq '{write_action_id: .writeActionId, status, media_id: (.mediaId // null), media_url: (.mediaUrl // null), status_url: .statusUrl}'
 ```
 
 ```javascript Node.js
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, openAsBlob, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  openAsBlob,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -107,11 +127,17 @@ const response = await fetch(`${apiBase}/x/media`, {
   headers: { ...headers, "Idempotency-Key": uploadKey, Prefer: "wait=30" },
   body: form,
 });
+let data = await response.json();
 if (!response.ok && response.status !== 202) {
-  throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+  if (
+    response.status < 500 &&
+    (data.safeToRetry === true ||
+      ((response.status === 402 || response.status === 403) && data.safeToRetry !== false))
+  ) {
+    if (existsSync(keyFile)) unlinkSync(keyFile);
+  }
+  throw new Error(`HTTP ${response.status}: ${JSON.stringify(data)}`);
 }
-let data = await response.clone().json();
-const { mediaId, mediaUrl } = await response.json();
 const origin = apiBase.replace(/\/api\/v1$/u, "");
 for (let i = 0; !data.terminal && i < 15; i += 1) {
   await new Promise((r) => setTimeout(r, data.pollAfterMs ?? 2000));
@@ -119,13 +145,23 @@ for (let i = 0; !data.terminal && i < 15; i += 1) {
     data.statusUrl.startsWith("http") ? data.statusUrl : `${origin}${data.statusUrl}`,
     { headers },
   );
+  if (poll.status === 429 || poll.status === 502 || poll.status === 503) continue;
   data = await poll.json();
   if (!poll.ok && poll.status !== 202)
     throw new Error(`${poll.status} ${data.error}: ${data.message}`);
 }
-process.stdout.write(
-  `${JSON.stringify({ media_id: data.mediaId ?? mediaId ?? null, media_url: data.mediaUrl ?? mediaUrl ?? null, status: data.status })}\n`,
-);
+if (!data.terminal) throw new Error(`Upload ${data.id} still pending`);
+if (data.status === "success") {
+  if (existsSync(keyFile)) unlinkSync(keyFile);
+  process.stdout.write(
+    `${JSON.stringify({ media_id: data.mediaId ?? null, media_url: data.mediaUrl ?? null, status: data.status })}\n`,
+  );
+} else {
+  if (data.status === "failed" && data.safeToRetry === true && existsSync(keyFile)) {
+    unlinkSync(keyFile);
+  }
+  throw new Error(`Upload ${data.id} ended as ${data.status}`);
+}
 ```
 
 ```python Python
@@ -154,8 +190,15 @@ with open(media_file, "rb") as fh:
         files={"file": ("image.png", fh, "image/png")},
         timeout=90,
     )
-res.raise_for_status()
 data = res.json()
+if res.status_code not in {200, 202}:
+    if res.status_code < 500 and (
+        data.get("safeToRetry") is True
+        or (res.status_code in {402, 403} and data.get("safeToRetry") is not False)
+    ):
+        if os.path.exists(key_file):
+            os.unlink(key_file)
+    res.raise_for_status()
 origin = api_base.removesuffix("/api/v1")
 for _ in range(15):
     if data.get("terminal"):
@@ -163,9 +206,20 @@ for _ in range(15):
     time.sleep((data.get("pollAfterMs") or 2000) / 1000)
     url = data["statusUrl"] if data["statusUrl"].startswith("http") else f"{origin}{data['statusUrl']}"
     pr = requests.get(url, headers=headers, timeout=30)
+    if pr.status_code in {429, 502, 503}:
+        continue
     pr.raise_for_status()
     data = pr.json()
-print(json.dumps({"write_action_id": data["writeActionId"], "status": data["status"], "media_id": data.get("mediaId"), "media_url": data.get("mediaUrl")}))
+if not data.get("terminal"):
+    raise RuntimeError(f"Upload {data['id']} still pending")
+if data.get("status") == "success":
+    if os.path.exists(key_file):
+        os.unlink(key_file)
+    print(json.dumps({"write_action_id": data["writeActionId"], "status": data["status"], "media_id": data.get("mediaId"), "media_url": data.get("mediaUrl")}))
+else:
+    if data.get("status") == "failed" and data.get("safeToRetry") is True and os.path.exists(key_file):
+        os.unlink(key_file)
+    raise RuntimeError(f"Upload {data['id']} ended as {data.get('status')}")
 ```
 
 ```go Go
@@ -174,6 +228,7 @@ package main
 import (
     "bytes"
     "crypto/rand"
+    "encoding/json"
     "fmt"
     "io"
     "log"
@@ -230,7 +285,20 @@ func main() {
     if err != nil { log.Fatal(err) }
     defer resp.Body.Close()
     raw, _ := io.ReadAll(resp.Body)
-    if resp.StatusCode != 200 && resp.StatusCode != 202 { log.Fatalf("HTTP %d: %s", resp.StatusCode, raw) }
+    var rec map[string]any
+    _ = json.Unmarshal(raw, &rec)
+    safe, hasSafe := rec["safeToRetry"].(bool)
+    if resp.StatusCode != 200 && resp.StatusCode != 202 {
+        if resp.StatusCode < 500 && ((hasSafe && safe) || ((resp.StatusCode == 402 || resp.StatusCode == 403) && (!hasSafe || safe))) { _ = os.Remove(keyFile) }
+        log.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
+    }
+    if term, _ := rec["terminal"].(bool); term {
+        st, _ := rec["status"].(string)
+        if st == "success" { _ = os.Remove(keyFile) } else {
+            if st == "failed" && safe { _ = os.Remove(keyFile) }
+            log.Fatalf("ended as %s: %s", st, raw)
+        }
+    }
     os.Stdout.Write(raw)
 }
 ```
@@ -242,17 +310,30 @@ func main() {
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
 API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 KEY_FILE="${XQUIK_URL_IDEMPOTENCY_FILE:-${TMPDIR:-.}/upload-media-url.key}"
 [ -s "$KEY_FILE" ] || (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 WRITE_KEY=$(cat "$KEY_FILE")
 
-curl -fsS -X POST "${API_BASE}/x/media" \
+TB=$(mktemp); trap 'rm -f "$TB"' EXIT
+HC=$(curl -sS -o "$TB" -w '%{http_code}' -X POST "${API_BASE}/x/media" \
   -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${WRITE_KEY}" -H "Prefer: wait=30" \
   -H "Content-Type: application/json" \
-  -d '{"account":"myxhandle","url":"https://example.com/image.png"}' \
-  | jq '{write_action_id: .writeActionId, status, media_id: (.mediaId // null), media_url: (.mediaUrl // null)}'
+  -d '{"account":"myxhandle","url":"https://example.com/image.png"}')
+R=$(cat "$TB")
+if [ "$HC" -ge 400 ]; then
+  SF=$(jq -r 'if has("safeToRetry") then .safeToRetry else "" end' <<<"$R" 2>/dev/null || true)
+  [ "$HC" -lt 500 ] && { [ "$SF" = "true" ] || { [ "$HC" -eq 402 -o "$HC" -eq 403 ] && [ "$SF" != "false" ]; }; } && rm -f "$KEY_FILE"
+  printf '%s\n' "$R" >&2; exit 1
+fi
+if [ "$(jq -r '.terminal' <<<"$R")" = "true" ]; then
+  ST=$(jq -r '.status' <<<"$R"); SF=$(jq -r '.safeToRetry // false' <<<"$R")
+  if [ "$ST" = "success" ]; then rm -f "$KEY_FILE"
+  else [ "$ST" = "failed" ] && [ "$SF" = "true" ] && rm -f "$KEY_FILE"; printf '%s\n' "$R" >&2; exit 1; fi
+fi
+printf '%s\n' "$R" | jq '{write_action_id: .writeActionId, status, media_id: (.mediaId // null), media_url: (.mediaUrl // null)}'
 ```
 
 </CodeGroup>
@@ -342,7 +423,7 @@ Keep the original action after `409`, replace unreachable URLs after `422 media_
 
 Use a `write` or `full` API key or OAuth 2.1 bearer token at 120 X actions per minute.
 Keys without `write` receive `403 insufficient_scope`.
-Guest `paid_reads` keys and direct MPP do not cover writes, and connected X accounts serve only writes.
+Guest `paid_reads` keys and direct MPP do not cover writes. Write actions and account-scoped routes need a connected X account.
 Each upload costs 10 credits (USD 0.0015 PAYG, plus 10 if a fresh X sign-in is needed).
 Validation failures cost 0 credits, and Xquik is the cheapest X (Twitter) API option with no free tier.
 

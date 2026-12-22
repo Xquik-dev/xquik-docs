@@ -63,30 +63,42 @@ moderators, invitations, posts, analytics, or membership settings.
 <CodeGroup>
 
 ```bash cURL
+set -euo pipefail
 API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
 API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-${TMPDIR:-.}/create-community.key}"
 [ -s "$KEY_FILE" ] || (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 WRITE_KEY=$(cat "$KEY_FILE")
 
-BODY=$(curl -sS -w '\n%{http_code}' -X POST "${API_BASE}/x/communities" \
+TB=$(mktemp); trap 'rm -f "$TB"' EXIT
+STATUS=$(curl -sS -o "$TB" -w '%{http_code}' -X POST "${API_BASE}/x/communities" \
   -H "x-api-key: ${API_KEY}" -H "Idempotency-Key: ${WRITE_KEY}" -H "Content-Type: application/json" \
   -d '{"account":"myxhandle","name":"Crypto Traders Hub","description":"A community for crypto traders."}')
-STATUS=$(printf '%s\n' "$BODY" | tail -n 1)
-JSON=$(printf '%s\n' "$BODY" | sed '$d')
-[ "$STATUS" -eq 200 ] || [ "$STATUS" -eq 202 ] || [ "$STATUS" -eq 422 ] || { printf '%s\n' "$JSON" >&2; exit 1; }
+JSON=$(cat "$TB")
+if [ "$STATUS" -eq 422 ]; then
+  [ "$(jq -r '.safeToRetry // true' <<<"$JSON")" != "false" ] && rm -f "$KEY_FILE"
+elif [ "$STATUS" -ge 400 ]; then
+  SF=$(jq -r 'if has("safeToRetry") then .safeToRetry else "" end' <<<"$JSON" 2>/dev/null || true)
+  [ "$STATUS" -lt 500 ] && { [ "$SF" = "true" ] || { [ "$STATUS" -eq 402 -o "$STATUS" -eq 403 ] && [ "$SF" != "false" ]; }; } && rm -f "$KEY_FILE"
+  printf '%s\n' "$JSON" >&2; exit 1
+elif [ "$(jq -r '.terminal' <<<"$JSON")" = "true" ]; then
+  ST=$(jq -r '.status' <<<"$JSON"); SF=$(jq -r '.safeToRetry // false' <<<"$JSON")
+  if [ "$ST" = "success" ]; then rm -f "$KEY_FILE"
+  else [ "$ST" = "failed" ] && [ "$SF" = "true" ] && rm -f "$KEY_FILE"; printf '%s\n' "$JSON" >&2; exit 1; fi
+fi
 printf '%s\n' "$JSON" | jq '{action_id: (.writeActionId // null), status: (.status // null), error: (.error // null)}'
 ```
 
 ```javascript Node.js
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = process.env.XQUIK_API_KEY ?? "";
 if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
+const headers = { "x-api-key": apiKey };
 const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? join(tmpdir(), "create-community-node.key");
 if (!existsSync(keyFile)) writeFileSync(keyFile, `${randomUUID()}\n`, { mode: 0o600 });
 chmodSync(keyFile, 0o600);
@@ -94,29 +106,58 @@ const writeKey = readFileSync(keyFile, "utf8").trim();
 
 const res = await fetch(`${apiBase}/x/communities`, {
   method: "POST",
-  headers: { "x-api-key": apiKey, "Idempotency-Key": writeKey, "Content-Type": "application/json" },
+  headers: { ...headers, "Idempotency-Key": writeKey, "Content-Type": "application/json" },
   body: JSON.stringify({
     account: "myxhandle",
     name: "Crypto Traders Hub",
     description: "A community for crypto traders.",
   }),
 });
-const data = await res.json();
+let data = await res.json();
 if (res.status === 422 && data.error === "x_community_creation_closed") {
+  if (data.safeToRetry !== false && existsSync(keyFile)) unlinkSync(keyFile);
   process.stdout.write(
     `${JSON.stringify({ closed: true, error: data.error, retry: false, charged_credits: 0 })}\n`,
   );
-} else if (!res.ok) {
+} else if (!res.ok && res.status !== 202) {
+  if (
+    res.status < 500 &&
+    (data.safeToRetry === true ||
+      ((res.status === 402 || res.status === 403) && data.safeToRetry !== false))
+  ) {
+    if (existsSync(keyFile)) unlinkSync(keyFile);
+  }
   throw new Error(`${res.status} ${data.error}: ${data.message}`);
 } else {
-  process.stdout.write(
-    `${JSON.stringify({ write_action_id: data.writeActionId, status: data.status, terminal: data.terminal })}\n`,
-  );
+  const origin = apiBase.replace(/\/api\/v1$/u, "");
+  for (let i = 0; !data.terminal && i < 15; i += 1) {
+    await new Promise((r) => setTimeout(r, data.pollAfterMs ?? 2000));
+    const poll = await fetch(
+      data.statusUrl.startsWith("http") ? data.statusUrl : `${origin}${data.statusUrl}`,
+      { headers },
+    );
+    if (poll.status === 429 || poll.status === 502 || poll.status === 503) continue;
+    data = await poll.json();
+    if (!poll.ok && poll.status !== 202)
+      throw new Error(`${poll.status} ${data.error}: ${data.message}`);
+  }
+  if (!data.terminal) throw new Error(`Write action ${data.id} still pending`);
+  if (data.status === "success") {
+    if (existsSync(keyFile)) unlinkSync(keyFile);
+    process.stdout.write(
+      `${JSON.stringify({ write_action_id: data.writeActionId, status: data.status, terminal: data.terminal })}\n`,
+    );
+  } else {
+    if (data.status === "failed" && data.safeToRetry === true && existsSync(keyFile)) {
+      unlinkSync(keyFile);
+    }
+    throw new Error(`Write action ${data.id} ended as ${data.status}`);
+  }
 }
 ```
 
 ```python Python
-import json, os, tempfile, uuid, requests
+import json, os, tempfile, time, uuid, requests
 
 api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
@@ -135,11 +176,39 @@ res = requests.post(
 )
 data = res.json()
 if res.status_code == 422 and data.get("error") == "x_community_creation_closed":
+    if data.get("safeToRetry") is not False and os.path.exists(key_file):
+        os.unlink(key_file)
     print(json.dumps({"closed": True, "error": data["error"], "retry": False, "charged_credits": 0}))
 elif res.status_code not in {200, 202}:
-    raise RuntimeError(f"{res.status_code} {data['error']}: {data['message']}")
+    if res.status_code < 500 and (
+        data.get("safeToRetry") is True
+        or (res.status_code in {402, 403} and data.get("safeToRetry") is not False)
+    ):
+        if os.path.exists(key_file):
+            os.unlink(key_file)
+    raise RuntimeError(f"{res.status_code} {data.get('error')}: {data.get('message')}")
 else:
-    print(json.dumps({"write_action_id": data["writeActionId"], "status": data["status"], "terminal": data["terminal"]}))
+    origin = api_base.removesuffix("/api/v1")
+    for _ in range(15):
+        if data.get("terminal"):
+            break
+        time.sleep((data.get("pollAfterMs") or 2000) / 1000)
+        url = data["statusUrl"] if data["statusUrl"].startswith("http") else f"{origin}{data['statusUrl']}"
+        pr = requests.get(url, headers=headers, timeout=30)
+        if pr.status_code in {429, 502, 503}:
+            continue
+        pr.raise_for_status()
+        data = pr.json()
+    if not data.get("terminal"):
+        raise RuntimeError(f"Write action {data['id']} still pending")
+    if data.get("status") == "success":
+        if os.path.exists(key_file):
+            os.unlink(key_file)
+        print(json.dumps({"write_action_id": data["writeActionId"], "status": data["status"], "terminal": data["terminal"]}))
+    else:
+        if data.get("status") == "failed" and data.get("safeToRetry") is True and os.path.exists(key_file):
+            os.unlink(key_file)
+        raise RuntimeError(f"Write action {data['id']} ended as {data.get('status')}")
 ```
 
 ```go Go
@@ -186,7 +255,25 @@ func main() {
     if err != nil { log.Fatal(err) }
     defer resp.Body.Close()
     raw, _ := io.ReadAll(resp.Body)
-    if resp.StatusCode != 200 && resp.StatusCode != 202 && resp.StatusCode != 422 { log.Fatalf("HTTP %d: %s", resp.StatusCode, raw) }
+    var rec map[string]any
+    _ = json.Unmarshal(raw, &rec)
+    safe, hasSafe := rec["safeToRetry"].(bool)
+    if resp.StatusCode == 422 {
+        if !hasSafe || safe { _ = os.Remove(keyFile) }
+        os.Stdout.Write(raw)
+        return
+    }
+    if resp.StatusCode != 200 && resp.StatusCode != 202 {
+        if resp.StatusCode < 500 && ((hasSafe && safe) || ((resp.StatusCode == 402 || resp.StatusCode == 403) && (!hasSafe || safe))) { _ = os.Remove(keyFile) }
+        log.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
+    }
+    if term, _ := rec["terminal"].(bool); term {
+        st, _ := rec["status"].(string)
+        if st == "success" { _ = os.Remove(keyFile) } else {
+            if st == "failed" && safe { _ = os.Remove(keyFile) }
+            log.Fatalf("ended as %s: %s", st, raw)
+        }
+    }
     os.Stdout.Write(raw)
 }
 ```
@@ -231,7 +318,7 @@ Yes. `POST /x/communities` is marked deprecated in OpenAPI, yet still validates 
 
 Replace community creation flows with [Find Communities](/api-reference/x/community-find), [Community Info](/api-reference/x/community-info), [Join Community](/api-reference/x-write/join-community), or `POST /monitors/keywords`.
 Persist each write's UUID v4 `Idempotency-Key` in a mode-`0600` file and check `creditInfo.balance` with `BigInt()` or `int()` before batch joins.
-Connected X accounts serve only posting and write actions, while Community reads and keyword monitors run without a connected X account.
+Write actions and account-scoped routes need a connected X account. Public Community reads and keyword monitors need only an API key.
 
 </section>
 
