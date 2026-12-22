@@ -38,10 +38,10 @@ Export public X (Twitter) followers in PHP 8.1+ using `$client->extractions->run
 Public follower exports run on Xquik's own infrastructure, and you need no X account or X developer approval.
 Connected X accounts serve only posting and write actions.
 Xquik is the cheapest X data provider and offers no free tier on xquik.com or marketplaces.
-Each unique, delivered, filter-matching follower costs 1 credit at USD 0.00015 per follower on PAYG top-ups.
-Business plans lower that rate to USD 0.000119 per follower, and bank transfers over USD 1,000 buy credits at USD 0.00010 each.
-Cost estimates, job status polling, file exports, and empty, failed, or filtered runs cost 0 credits.
-Create a key with Full access or the `exports` scope on the [API keys page](https://dashboard.xquik.com/en/api-keys) after reading [PHP SDK setup](/sdks/php).
+Each unique, delivered, filter-matching follower costs 1 credit at USD 0.00015 on PAYG top-ups or USD 0.000119 on Business plans.
+Bank transfers over USD 1,000 buy credits at USD 0.00010 each.
+Cost estimates, job polling, file exports, and empty, failed, or filtered runs cost 0 credits.
+Create a key with Full access or `exports` scope on the [API keys page](https://dashboard.xquik.com/en/api-keys) after reading [PHP SDK setup](/sdks/php).
 
 <section>
 
@@ -237,7 +237,8 @@ Pass `wait: 10` while polling to cut empty status calls.
 ## REST wire parity with waitUrl and persisted Idempotency-Key
 
 When PHP workers share extraction jobs with shell scripts or other services, call the REST routes directly.
-Each snippet persists a dynamic UUID v4 `Idempotency-Key` on disk and verifies decimal balances with exact integer math. It honors `waitUrl` and `pollAfterMs`, exiting non-zero on `failed` or `canceled`.
+Each snippet persists a dynamic UUID v4 `Idempotency-Key` on disk and verifies decimal balances with exact integer math.
+It honors `waitUrl` and `pollAfterMs`, and exits non-zero without exporting on `failed`, `canceled`, or poll timeout.
 
 <CodeGroup>
 
@@ -268,19 +269,28 @@ if (is_file($keyFile) && '' !== trim((string) file_get_contents($keyFile))) {
   }
 }
 
-$payload = json_encode(['toolType' => 'follower_explorer', 'targetUsername' => 'nasa'], JSON_THROW_ON_ERROR);
+$send = static function (string $method, string $url, array $headers, ?string $body = null, int $timeout = 30): array {
+  $ch = curl_init($url);
+  $opts = [
+    CURLOPT_CUSTOMREQUEST => $method,
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_TIMEOUT => $timeout,
+    CURLOPT_HTTPHEADER => $headers,
+  ];
+  if (null !== $body) {
+    $opts[CURLOPT_POSTFIELDS] = $body;
+  }
+  curl_setopt_array($ch, $opts);
+  $raw = (string) curl_exec($ch);
+  $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+  curl_close($ch);
+  return [$code, $raw];
+};
 
-$estCh = curl_init('https://xquik.com/api/v1/extractions/estimate');
-curl_setopt_array($estCh, [
-  CURLOPT_POST => true,
-  CURLOPT_POSTFIELDS => $payload,
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_TIMEOUT => 30,
-  CURLOPT_HTTPHEADER => ['x-api-key: ' . $apiKey, 'Content-Type: application/json'],
-]);
-$estRaw = (string) curl_exec($estCh);
-$estCode = (int) curl_getinfo($estCh, CURLINFO_HTTP_CODE);
-curl_close($estCh);
+$payload = json_encode(['toolType' => 'follower_explorer', 'targetUsername' => 'nasa'], JSON_THROW_ON_ERROR);
+$jsonHeaders = ['x-api-key: ' . $apiKey, 'Content-Type: application/json'];
+
+[$estCode, $estRaw] = $send('POST', 'https://xquik.com/api/v1/extractions/estimate', $jsonHeaders, $payload);
 if ($estCode !== 200) {
   throw new RuntimeException('Estimate failed with HTTP ' . $estCode);
 }
@@ -289,21 +299,12 @@ if (empty($est['allowed']) || bccomp((string) $est['creditsAvailable'], (string)
   throw new RuntimeException('Insufficient credits for follower export.');
 }
 
-$startCh = curl_init('https://xquik.com/api/v1/extractions');
-curl_setopt_array($startCh, [
-  CURLOPT_POST => true,
-  CURLOPT_POSTFIELDS => $payload,
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_TIMEOUT => 30,
-  CURLOPT_HTTPHEADER => [
-    'x-api-key: ' . $apiKey,
-    'Idempotency-Key: ' . $idempotencyKey,
-    'Content-Type: application/json',
-  ],
-]);
-$startRaw = (string) curl_exec($startCh);
-$startCode = (int) curl_getinfo($startCh, CURLINFO_HTTP_CODE);
-curl_close($startCh);
+[$startCode, $startRaw] = $send(
+  'POST',
+  'https://xquik.com/api/v1/extractions',
+  [...$jsonHeaders, 'Idempotency-Key: ' . $idempotencyKey],
+  $payload,
+);
 if ($startCode !== 200 && $startCode !== 202) {
   throw new RuntimeException('Start failed with HTTP ' . $startCode);
 }
@@ -312,22 +313,16 @@ $started = json_decode($startRaw, true, flags: JSON_THROW_ON_ERROR);
 
 $jobID = (string) $started['id'];
 $pollPath = (string) ($started['waitUrl'] ?? "/api/v1/extractions/{$jobID}?wait=10&limit=1&outputMode=compact");
+$completed = false;
 for ($i = 0; $i < 120; $i++) {
-  $pollCh = curl_init('https://xquik.com' . $pollPath);
-  curl_setopt_array($pollCh, [
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_TIMEOUT => 30,
-    CURLOPT_HTTPHEADER => ['x-api-key: ' . $apiKey],
-  ]);
-  $pollRaw = (string) curl_exec($pollCh);
-  $pollCode = (int) curl_getinfo($pollCh, CURLINFO_HTTP_CODE);
-  curl_close($pollCh);
+  [$pollCode, $pollRaw] = $send('GET', 'https://xquik.com' . $pollPath, ['x-api-key: ' . $apiKey]);
   if ($pollCode !== 200) {
     throw new RuntimeException('Poll failed with HTTP ' . $pollCode);
   }
   $polled = json_decode($pollRaw, true, flags: JSON_THROW_ON_ERROR);
   $status = (string) ($polled['job']['status'] ?? '');
   if ('completed' === $status) {
+    $completed = true;
     break;
   }
   if ('failed' === $status || 'canceled' === $status) {
@@ -338,16 +333,17 @@ for ($i = 0; $i < 120; $i++) {
   }
   usleep(max((int) ($polled['pollAfterMs'] ?? 1000), 250) * 1000);
 }
+if (!$completed) {
+  throw new RuntimeException("Timed out waiting for extraction {$jobID}");
+}
 
-$expCh = curl_init('https://xquik.com/api/v1/extractions/' . rawurlencode($jobID) . '/export?format=csv');
-curl_setopt_array($expCh, [
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_TIMEOUT => 60,
-  CURLOPT_HTTPHEADER => ['x-api-key: ' . $apiKey],
-]);
-$csv = (string) curl_exec($expCh);
-$expCode = (int) curl_getinfo($expCh, CURLINFO_HTTP_CODE);
-curl_close($expCh);
+[$expCode, $csv] = $send(
+  'GET',
+  'https://xquik.com/api/v1/extractions/' . rawurlencode($jobID) . '/export?format=csv',
+  ['x-api-key: ' . $apiKey],
+  null,
+  60,
+);
 if ($expCode !== 200) {
   throw new RuntimeException('Export failed with HTTP ' . $expCode);
 }
@@ -396,10 +392,12 @@ WAIT_URL="$(printf '%s' "$START_JSON" | jq -r '.waitUrl // empty')"
 rm -f -- "$KEY_FILE"
 
 POLL_PATH="${WAIT_URL:-/api/v1/extractions/${JOB_ID}?wait=10&limit=1&outputMode=compact}"
+COMPLETED=0
 for _ in $(seq 1 120); do
   STATUS_JSON="$(curl -fsS "https://xquik.com${POLL_PATH}" -H "x-api-key: $XQUIK_API_KEY")"
   STATUS="$(printf '%s' "$STATUS_JSON" | jq -er '.job.status')"
   if [ "$STATUS" = "completed" ]; then
+    COMPLETED=1
     break
   fi
   if [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then
@@ -413,6 +411,11 @@ for _ in $(seq 1 120); do
   POLL_MS="$(printf '%s' "$STATUS_JSON" | jq -r '.pollAfterMs // 1000')"
   python3 -c "import time; time.sleep(max(int(${POLL_MS}), 250) / 1000.0)"
 done
+
+if [ "$COMPLETED" != "1" ]; then
+  printf 'Timed out waiting for extraction %s\n' "$JOB_ID" >&2
+  exit 1
+fi
 
 curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
   -H "x-api-key: $XQUIK_API_KEY" \
@@ -428,12 +431,10 @@ interface EstimateResponse {
   readonly creditsRequired: string | number;
   readonly creditsAvailable: string | number;
 }
-
 interface StartResponse {
   readonly id: string;
   readonly waitUrl?: string;
 }
-
 interface PollResponse {
   readonly job: { readonly status: string };
   readonly pollAfterMs: number;
@@ -441,89 +442,70 @@ interface PollResponse {
 }
 
 const apiKey = process.env["XQUIK_API_KEY"] ?? "";
-if (apiKey === "") {
-  throw new Error("Set XQUIK_API_KEY before running.");
-}
+if (apiKey === "") throw new Error("Set XQUIK_API_KEY before running.");
 
 const keyFile = process.env["EXTRACTION_IDEMPOTENCY_FILE"] ?? ".php-ts-follower.idempotency-key";
-let idempotencyKey = "";
-try {
-  idempotencyKey = (await readFile(keyFile, "utf8")).trim();
-} catch {
-  idempotencyKey = "";
-}
+let idempotencyKey = await readFile(keyFile, "utf8")
+  .then((raw) => raw.trim())
+  .catch(() => "");
 if (idempotencyKey === "") {
   idempotencyKey = randomUUID();
   await writeFile(keyFile, `${idempotencyKey}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
+const payload = JSON.stringify({ toolType: "follower_explorer", targetUsername: "nasa" });
+const jsonHeaders = { "x-api-key": apiKey, "Content-Type": "application/json" };
+
 const estRes = await fetch("https://xquik.com/api/v1/extractions/estimate", {
   method: "POST",
-  headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
-  body: JSON.stringify({ toolType: "follower_explorer", targetUsername: "nasa" }),
+  headers: jsonHeaders,
+  body: payload,
   signal: AbortSignal.timeout(30_000),
 });
-if (!estRes.ok) {
-  throw new Error(`Estimate failed with HTTP ${String(estRes.status)}`);
-}
-const estimate = (await estRes.json()) as EstimateResponse;
-if (
-  !estimate.allowed ||
-  BigInt(String(estimate.creditsAvailable)) < BigInt(String(estimate.creditsRequired))
-) {
+if (!estRes.ok) throw new Error(`Estimate failed with HTTP ${String(estRes.status)}`);
+const est = (await estRes.json()) as EstimateResponse;
+if (!est.allowed || BigInt(String(est.creditsAvailable)) < BigInt(String(est.creditsRequired))) {
   throw new Error("Insufficient credits for follower export.");
 }
 
 const startRes = await fetch("https://xquik.com/api/v1/extractions", {
   method: "POST",
-  headers: {
-    "x-api-key": apiKey,
-    "Idempotency-Key": idempotencyKey,
-    "Content-Type": "application/json",
-  },
-  body: JSON.stringify({ toolType: "follower_explorer", targetUsername: "nasa" }),
+  headers: { ...jsonHeaders, "Idempotency-Key": idempotencyKey },
+  body: payload,
   signal: AbortSignal.timeout(30_000),
 });
-if (!startRes.ok) {
-  throw new Error(`Start failed with HTTP ${String(startRes.status)}`);
-}
+if (!startRes.ok) throw new Error(`Start failed with HTTP ${String(startRes.status)}`);
 const started = (await startRes.json()) as StartResponse;
 await unlink(keyFile).catch(() => undefined);
 
 let pollPath =
   started.waitUrl ??
   `/api/v1/extractions/${encodeURIComponent(started.id)}?wait=10&limit=1&outputMode=compact`;
+let completed = false;
 for (let attempt = 0; attempt < 120; attempt += 1) {
   const pollRes = await fetch(`https://xquik.com${pollPath}`, {
     headers: { "x-api-key": apiKey },
     signal: AbortSignal.timeout(30_000),
   });
-  if (!pollRes.ok) {
-    throw new Error(`Poll failed with HTTP ${String(pollRes.status)}`);
-  }
+  if (!pollRes.ok) throw new Error(`Poll failed with HTTP ${String(pollRes.status)}`);
   const polled = (await pollRes.json()) as PollResponse;
   if (polled.job.status === "completed") {
+    completed = true;
     break;
   }
   if (polled.job.status === "failed" || polled.job.status === "canceled") {
     throw new Error(`Extraction ${started.id} ended with ${polled.job.status}`);
   }
-  if (polled.waitUrl !== "") {
-    pollPath = polled.waitUrl;
-  }
+  if (polled.waitUrl !== "") pollPath = polled.waitUrl;
   await new Promise((resolve) => setTimeout(resolve, Math.max(polled.pollAfterMs, 250)));
 }
+if (!completed) throw new Error(`Timed out waiting for extraction ${started.id}`);
 
 const exportRes = await fetch(
   `https://xquik.com/api/v1/extractions/${encodeURIComponent(started.id)}/export?format=csv`,
-  {
-    headers: { "x-api-key": apiKey },
-    signal: AbortSignal.timeout(60_000),
-  },
+  { headers: { "x-api-key": apiKey }, signal: AbortSignal.timeout(60_000) },
 );
-if (!exportRes.ok) {
-  throw new Error(`Export failed with HTTP ${String(exportRes.status)}`);
-}
+if (!exportRes.ok) throw new Error(`Export failed with HTTP ${String(exportRes.status)}`);
 await writeFile("xquik-followers.csv", new Uint8Array(await exportRes.arrayBuffer()));
 ```
 
@@ -624,22 +606,14 @@ require __DIR__ . '/vendor/autoload.php';
 use XTwitterScraper\Client;
 use XTwitterScraper\Extractions\ExtractionExportResultsParams\Format as ExportFormat;
 
-$apiKey = getenv('X_TWITTER_SCRAPER_API_KEY') ?: '';
-if ('' === $apiKey) {
-  throw new RuntimeException('Set X_TWITTER_SCRAPER_API_KEY before running.');
-}
+$apiKey = getenv('X_TWITTER_SCRAPER_API_KEY') ?: throw new RuntimeException('Set X_TWITTER_SCRAPER_API_KEY.');
 $client = new Client(apiKey: $apiKey);
 $jobID = getenv('XQUIK_JOB_ID') ?: 'ext_demo_001';
 
-$filteredCsv = $client->extractions->exportResults(
-  $jobID,
-  format: ExportFormat::CSV,
-  minFollowers: 500,
-  hasEmail: true,
-  hideInactive: true,
-  hideFake: true,
+file_put_contents(
+  'xquik-qualified-followers.csv',
+  $client->extractions->exportResults($jobID, format: ExportFormat::CSV, minFollowers: 500, hasEmail: true, hideInactive: true, hideFake: true),
 );
-file_put_contents('xquik-qualified-followers.csv', $filteredCsv);
 ```
 
 Map exported `User ID` or row `xUserId` as the CRM unique key.

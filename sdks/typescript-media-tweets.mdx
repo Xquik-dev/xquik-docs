@@ -151,12 +151,14 @@ const initialTweet = (await client.x.tweets.create({
 })) as TweetWriteAction;
 
 const tweet = await waitForWriteAction(initialTweet);
-await unlink(tweetKeyFile).catch(() => undefined);
-
 const tweetHandoff = createTweetHandoff(tweet, {
   account: "@username",
   media: ["https://example.com/product-demo.mp4"],
 });
+if (tweet.status !== "success" || tweetHandoff.tweet_id === null || tweetHandoff.tweet_id === "") {
+  throw new Error(`Initial tweet ended with ${tweet.status}.`);
+}
+await unlink(tweetKeyFile).catch(() => undefined);
 
 process.stdout.write(`${JSON.stringify(tweetHandoff)}\n`);
 
@@ -164,17 +166,20 @@ const replyKeyFile = process.env["REPLY_IDEMPOTENCY_FILE"] ?? ".ts-media-reply.i
 const initialReply = (await client.x.tweets.create({
   account: "@username",
   text: "Here is the requested screenshot.",
-  reply_to_tweet_id: tweetHandoff.tweet_id ?? "2106061652617568263",
+  reply_to_tweet_id: tweetHandoff.tweet_id,
   media: ["https://example.com/export-preview.png"],
   "Idempotency-Key": await loadOrCreateIdempotencyKey(replyKeyFile),
 })) as TweetWriteAction;
 
 const reply = await waitForWriteAction(initialReply);
+if (reply.status !== "success") {
+  throw new Error(`Reply tweet ended with ${reply.status}.`);
+}
 await unlink(replyKeyFile).catch(() => undefined);
 
 const replyHandoff = createTweetHandoff(reply, {
   account: "@username",
-  reply_to_tweet_id: tweetHandoff.tweet_id ?? "2106061652617568263",
+  reply_to_tweet_id: tweetHandoff.tweet_id,
   media: ["https://example.com/export-preview.png"],
 });
 
@@ -208,27 +213,52 @@ async function loadOrCreateIdempotencyKey(filePath: string): Promise<string> {
 }
 
 const client = new XTwitterScraper();
+
+async function waitForAction<
+  T extends { id: string; terminal: boolean; pollAfterMs: number | null },
+>(initial: T): Promise<T> {
+  let current = initial;
+  for (let attempt = 0; attempt < 60 && !current.terminal; attempt += 1) {
+    const waitMs = Math.max(current.pollAfterMs ?? 2000, 250);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    current = (await client.x.writeActions.retrieve(current.id)) as unknown as T;
+  }
+  if (!current.terminal) {
+    throw new Error(`Timed out waiting for write action ${current.id}`);
+  }
+  return current;
+}
+
 const mediaKeyFile = process.env["MEDIA_IDEMPOTENCY_FILE"] ?? ".ts-media-upload.idempotency-key";
-const media = await client.x.media.upload({
+const initialMedia = await client.x.media.upload({
   account: "@username",
   file: fs.createReadStream("./handoff.png"),
   "Idempotency-Key": await loadOrCreateIdempotencyKey(mediaKeyFile),
 });
+const media = await waitForAction(initialMedia);
+const mediaId = media.mediaId ?? media.result?.id ?? "";
+if (media.status !== "success" || mediaId === "") {
+  throw new Error(`Media upload ended with ${media.status}.`);
+}
 await unlink(mediaKeyFile).catch(() => undefined);
 
 const dmKeyFile = process.env["DM_IDEMPOTENCY_FILE"] ?? ".ts-dm-send.idempotency-key";
-const dm = await client.x.dm.send("44196397", {
+const initialDm = await client.x.dm.send("44196397", {
   account: "@username",
   text: "Here is the asset.",
-  media_ids: [media.mediaId ?? ""],
+  media_ids: [mediaId],
   "Idempotency-Key": await loadOrCreateIdempotencyKey(dmKeyFile),
 });
+const dm = await waitForAction(initialDm);
+if (dm.status !== "success") {
+  throw new Error(`DM send ended with ${dm.status}.`);
+}
 await unlink(dmKeyFile).catch(() => undefined);
 
 const dmHandoff = {
   status: "sent",
-  message_id: dm.messageId,
-  media_id: media.mediaId,
+  message_id: dm.messageId ?? dm.result?.id ?? null,
+  media_id: mediaId,
   account: "@username",
   user_id: "44196397",
 };
@@ -269,7 +299,9 @@ That field uses `media` with public media URLs, while uploaded IDs belong in `me
 Check your credit balance on `GET /credits` before starting media uploads or tweet writes.
 `GET /credits` accepts Full access or `billing` scope, while `GET /account` requires Full access for `creditInfo.balance`.
 Xquik returns balance fields as decimal strings so balances above 53-bit integer limits stay exact.
-Parse them with `BigInt()` in TypeScript or `int()` in Python. Persist a mode `0600` UUID v4 `Idempotency-Key` before calling `POST /x/tweets`. Poll `GET /x/write-actions/{id}` until `terminal` is `true`, then remove the key file.
+Parse them with `BigInt()` in TypeScript or `int()` in Python.
+Persist a mode `0600` UUID v4 `Idempotency-Key` before calling `POST /x/tweets`.
+Poll `GET /x/write-actions/{id}` until `terminal` is `true`, exit non-zero on `failed` or `expired`, and delete the key file on success.
 
 <CodeGroup>
 
@@ -309,13 +341,26 @@ ACTION_JSON="$(curl -fsS -X POST "https://xquik.com/api/v1/x/tweets" \
 ACTION_ID="$(printf '%s' "$ACTION_JSON" | jq -er '.id')"
 TERMINAL="$(printf '%s' "$ACTION_JSON" | jq -r '.terminal')"
 
-while [ "$TERMINAL" != "true" ]; do
+for _ in $(seq 1 60); do
+  if [ "$TERMINAL" = "true" ]; then
+    break
+  fi
   POLL_MS="$(printf '%s' "$ACTION_JSON" | jq -r '.pollAfterMs // 1000')"
   python3 -c "import time; time.sleep(max(int(${POLL_MS}), 250) / 1000.0)"
   ACTION_JSON="$(curl -fsS "https://xquik.com/api/v1/x/write-actions/${ACTION_ID}" \
     -H "x-api-key: $XQUIK_API_KEY")"
   TERMINAL="$(printf '%s' "$ACTION_JSON" | jq -r '.terminal')"
 done
+
+if [ "$TERMINAL" != "true" ]; then
+  printf 'Timed out waiting for write action %s\n' "$ACTION_ID" >&2
+  exit 1
+fi
+STATUS="$(printf '%s' "$ACTION_JSON" | jq -er '.status')"
+if [ "$STATUS" != "success" ]; then
+  printf 'Write action %s ended with %s\n' "$ACTION_ID" "$STATUS" >&2
+  exit 1
+fi
 
 rm -f -- "$KEY_FILE"
 printf '%s' "$ACTION_JSON" | jq '{ id, status, terminal, tweet_id: (.result.id // .tweetId // null) }'
@@ -386,7 +431,7 @@ if (!postResponse.ok) {
 }
 let action = (await postResponse.json()) as WriteActionResponse;
 
-while (!action.terminal) {
+for (let attempt = 0; attempt < 60 && !action.terminal; attempt += 1) {
   const waitMs = Math.max(action.pollAfterMs ?? 1000, 250);
   await new Promise((resolve) => setTimeout(resolve, waitMs));
   const pollResponse = await fetch(
@@ -400,6 +445,12 @@ while (!action.terminal) {
     throw new Error(`Write status poll failed with HTTP ${String(pollResponse.status)}`);
   }
   action = (await pollResponse.json()) as WriteActionResponse;
+}
+if (!action.terminal) {
+  throw new Error(`Timed out waiting for write action ${action.id}`);
+}
+if (action.status !== "success") {
+  throw new Error(`Write action ${action.id} ended with ${action.status}`);
 }
 
 await unlink(keyFile).catch(() => undefined);
@@ -449,7 +500,9 @@ post_response = requests.post(
 post_response.raise_for_status()
 action = post_response.json()
 
-while not action.get("terminal"):
+for _ in range(60):
+    if action.get("terminal"):
+        break
     time.sleep(max(int(action.get("pollAfterMs", 1000)), 250) / 1000.0)
     poll_response = requests.get(
         f"https://xquik.com/api/v1/x/write-actions/{action['id']}",
@@ -458,6 +511,11 @@ while not action.get("terminal"):
     )
     poll_response.raise_for_status()
     action = poll_response.json()
+
+if not action.get("terminal"):
+    raise RuntimeError(f"Timed out waiting for write action {action['id']}")
+if action.get("status") != "success":
+    raise RuntimeError(f"Write action {action['id']} ended with {action.get('status')}")
 
 key_path.unlink(missing_ok=True)
 print(json.dumps({"id": action["id"], "status": action["status"]}))

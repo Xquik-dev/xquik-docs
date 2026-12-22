@@ -168,6 +168,9 @@ tweet_handoff = create_tweet_handoff(
     media: ["https://example.com/product-demo.mp4"]
   }
 )
+if tweet_handoff["status"] != "success" || tweet_handoff["tweet_id"].to_s.empty?
+  raise "Initial tweet ended with #{tweet_handoff['status']}."
+end
 FileUtils.rm_f(tweet_key_file)
 puts(JSON.generate(tweet_handoff))
 
@@ -178,10 +181,11 @@ reply_handoff = create_tweet_handoff(
     account: "@username",
     idempotency_key: load_or_create_idempotency_key(reply_key_file),
     text: "Here is the requested screenshot.",
-    reply_to_tweet_id: tweet_handoff["tweet_id"] || "2106061652617568263",
+    reply_to_tweet_id: tweet_handoff["tweet_id"],
     media: ["https://example.com/export-preview.png"]
   }
 )
+raise "Reply tweet ended with #{reply_handoff['status']}." if reply_handoff["status"] != "success"
 FileUtils.rm_f(reply_key_file)
 puts(JSON.generate(reply_handoff))
 ```
@@ -233,13 +237,17 @@ File.open("./handoff.png", "rb") do |file|
     idempotency_key: load_or_create_key(media_key_file)
   )
 
-  media_id = media.media_id
+  upload_status = media.status.to_s
+  media_id = media.media_id || media.result&.id
   unless media.terminal
     final_upload = wait_for_action(client, media.id)
-    media_id = final_upload.media_id
+    upload_status = final_upload.status.to_s
+    media_id = final_upload.media_id || final_upload.result&.id
+  end
+  if upload_status != "success" || media_id.to_s.empty?
+    raise "Media upload ended with #{upload_status}."
   end
   FileUtils.rm_f(media_key_file)
-  raise "Media upload did not return a media ID." if media_id.to_s.empty?
 
   dm = client.x.dm.send_(
     "44196397",
@@ -248,11 +256,19 @@ File.open("./handoff.png", "rb") do |file|
     media_ids: [media_id],
     idempotency_key: load_or_create_key(dm_key_file)
   )
+  dm_status = dm.status.to_s
+  dm_message_id = dm.message_id || dm.result&.id
+  unless dm.terminal
+    final_dm = wait_for_action(client, dm.id)
+    dm_status = final_dm.status.to_s
+    dm_message_id = final_dm.message_id || final_dm.result&.id
+  end
+  raise "DM send ended with #{dm_status}." if dm_status != "success"
   FileUtils.rm_f(dm_key_file)
 
   dm_handoff = {
-    message_id: dm.message_id,
-    media_id: media.media_id || media_id,
+    message_id: dm_message_id,
+    media_id: media_id,
     user_id: "44196397",
     account: "@username",
     status: "sent"
@@ -352,7 +368,9 @@ end
 raise "Post tweet failed with HTTP #{post_res.code}" unless post_res.is_a?(Net::HTTPSuccess)
 
 action = JSON.parse(post_res.body)
-until action["terminal"]
+60.times do
+  break if action["terminal"]
+
   sleep([action.fetch("pollAfterMs", 1000).to_i, 250].max / 1000.0)
   poll_uri = URI("https://xquik.com/api/v1/x/write-actions/#{action.fetch('id')}")
   poll_req = Net::HTTP::Get.new(poll_uri)
@@ -364,6 +382,8 @@ until action["terminal"]
 
   action = JSON.parse(poll_res.body)
 end
+raise "Timed out polling write action #{action['id']}" unless action["terminal"]
+raise "Write action #{action['id']} ended with #{action['status']}" if action["status"] != "success"
 
 FileUtils.rm_f(key_file)
 puts(JSON.generate({ id: action["id"], status: action["status"], balance: balance.to_s }))
@@ -397,13 +417,26 @@ ACTION_JSON="$(curl -fsS -X POST "https://xquik.com/api/v1/x/tweets" \
 ACTION_ID="$(printf '%s' "$ACTION_JSON" | jq -er '.id')"
 TERMINAL="$(printf '%s' "$ACTION_JSON" | jq -r '.terminal')"
 
-while [ "$TERMINAL" != "true" ]; do
+for _ in $(seq 1 60); do
+  if [ "$TERMINAL" = "true" ]; then
+    break
+  fi
   POLL_MS="$(printf '%s' "$ACTION_JSON" | jq -r '.pollAfterMs // 1000')"
   python3 -c "import time; time.sleep(max(int(${POLL_MS}), 250) / 1000.0)"
   ACTION_JSON="$(curl -fsS "https://xquik.com/api/v1/x/write-actions/${ACTION_ID}" \
     -H "x-api-key: $XQUIK_API_KEY")"
   TERMINAL="$(printf '%s' "$ACTION_JSON" | jq -r '.terminal')"
 done
+
+if [ "$TERMINAL" != "true" ]; then
+  printf 'Timed out waiting for write action %s\n' "$ACTION_ID" >&2
+  exit 1
+fi
+STATUS="$(printf '%s' "$ACTION_JSON" | jq -er '.status')"
+if [ "$STATUS" != "success" ]; then
+  printf 'Write action %s ended with %s\n' "$ACTION_ID" "$STATUS" >&2
+  exit 1
+fi
 
 rm -f -- "$KEY_FILE"
 printf '%s' "$ACTION_JSON" | jq '{ id, status, terminal, tweet_id: (.result.id // .tweetId // null) }'
@@ -472,7 +505,7 @@ if (!postResponse.ok) {
 }
 let action = (await postResponse.json()) as WriteActionPayload;
 
-while (!action.terminal) {
+for (let attempt = 0; attempt < 60 && !action.terminal; attempt += 1) {
   await new Promise((resolve) => setTimeout(resolve, Math.max(action.pollAfterMs ?? 1000, 250)));
   const pollResponse = await fetch(
     `https://xquik.com/api/v1/x/write-actions/${encodeURIComponent(action.id)}`,
@@ -485,6 +518,12 @@ while (!action.terminal) {
     throw new Error(`Poll failed with HTTP ${String(pollResponse.status)}`);
   }
   action = (await pollResponse.json()) as WriteActionPayload;
+}
+if (!action.terminal) {
+  throw new Error(`Timed out waiting for write action ${action.id}`);
+}
+if (action.status !== "success") {
+  throw new Error(`Write action ${action.id} ended with ${action.status}`);
 }
 
 await unlink(keyFile).catch(() => undefined);
@@ -532,7 +571,9 @@ post_response = requests.post(
 post_response.raise_for_status()
 action = post_response.json()
 
-while not action.get("terminal"):
+for _ in range(60):
+    if action.get("terminal"):
+        break
     time.sleep(max(int(action.get("pollAfterMs", 1000)), 250) / 1000.0)
     poll_response = requests.get(
         f"https://xquik.com/api/v1/x/write-actions/{action['id']}",
@@ -541,6 +582,11 @@ while not action.get("terminal"):
     )
     poll_response.raise_for_status()
     action = poll_response.json()
+
+if not action.get("terminal"):
+    raise RuntimeError(f"Timed out waiting for write action {action['id']}")
+if action.get("status") != "success":
+    raise RuntimeError(f"Write action {action['id']} ended with {action.get('status')}")
 
 key_path.unlink(missing_ok=True)
 print(json.dumps({"id": action["id"], "status": action["status"]}))
