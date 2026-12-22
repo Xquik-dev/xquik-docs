@@ -123,8 +123,13 @@ Call `GET /api/v1/x/users/{id}` and read `profilePictureOriginal` whenever you n
 <CodeGroup>
 
 ```bash cURL
-curl -s "https://xquik.com/api/v1/x/tweets/2102882545427714266" \
-  -H "x-api-key: xq_your_api_key_here" | jq '.tweet.media // [] | map({
+set -euo pipefail
+
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+API_KEY="${XQUIK_API_KEY:-xq_your_api_key_here}"
+
+curl --fail-with-body -sS "${BASE_URL}/api/v1/x/tweets/2102882545427714266" \
+  -H "x-api-key: ${API_KEY}" | jq '.tweet.media // [] | map({
     type,
     mediaUrl,
     width,
@@ -141,8 +146,8 @@ curl -s "https://xquik.com/api/v1/x/tweets/2102882545427714266" \
     videoVariants
   })'
 
-curl -s "https://xquik.com/api/v1/x/users/nasa" \
-  -H "x-api-key: xq_your_api_key_here" | jq '{
+curl --fail-with-body -sS "${BASE_URL}/api/v1/x/users/nasa" \
+  -H "x-api-key: ${API_KEY}" | jq '{
     id,
     username,
     profilePicture,
@@ -152,11 +157,12 @@ curl -s "https://xquik.com/api/v1/x/users/nasa" \
 ```
 
 ```ts TypeScript
+const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
 const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "" };
 
 const [tweetRes, userRes] = await Promise.all([
-  fetch("https://xquik.com/api/v1/x/tweets/2102882545427714266", { headers }),
-  fetch("https://xquik.com/api/v1/x/users/nasa", { headers }),
+  fetch(`${baseUrl}/api/v1/x/tweets/2102882545427714266`, { headers }),
+  fetch(`${baseUrl}/api/v1/x/users/nasa`, { headers }),
 ]);
 const tweetData = await tweetRes.json();
 const userData = await userRes.json();
@@ -200,10 +206,11 @@ console.log(
 import os
 import requests
 
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
 headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
 
 tweet_res = requests.get(
-    "https://xquik.com/api/v1/x/tweets/2102882545427714266",
+    f"{base_url}/api/v1/x/tweets/2102882545427714266",
     headers=headers,
     timeout=30,
 )
@@ -247,12 +254,31 @@ Call `POST /api/v1/x/media/download` with `tweetInput` (single) or `tweetIds` (b
 Fresh tweets with media cost 1 credit each, while repeat single lookups return `cacheHit: true` at 0 credits.
 
 ```ts TypeScript
+import { randomUUID } from "node:crypto";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
+
+const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+const keyFile = process.env.XQUIK_MEDIA_KEY_FILE ?? "./media-manifest.idempotency-key";
 const headers = {
-  "x-api-key": process.env.XQUIK_API_KEY ?? "",
+  "x-api-key": apiKey,
   "Content-Type": "application/json",
 };
 
-const dlRes = await fetch("https://xquik.com/api/v1/x/media/download", {
+async function loadOrCreateKey(path: string): Promise<string> {
+  try {
+    const saved = (await readFile(path, "utf8")).trim();
+    if (saved) return saved;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const fresh = randomUUID();
+  await writeFile(path, `${fresh}\n`, { mode: 0o600 });
+  await chmod(path, 0o600);
+  return fresh;
+}
+
+const dlRes = await fetch(`${baseUrl}/api/v1/x/media/download`, {
   method: "POST",
   headers,
   body: JSON.stringify({
@@ -262,24 +288,32 @@ const dlRes = await fetch("https://xquik.com/api/v1/x/media/download", {
 const dlBody = await dlRes.json();
 if (!dlRes.ok) throw new Error(JSON.stringify(dlBody));
 
-const jobRes = await fetch("https://xquik.com/api/v1/extractions", {
+const idempotencyKey = await loadOrCreateKey(keyFile);
+const jobRes = await fetch(`${baseUrl}/api/v1/extractions`, {
   method: "POST",
-  headers,
+  headers: { ...headers, "Idempotency-Key": idempotencyKey },
   body: JSON.stringify({
     toolType: "user_media",
     targetUsername: "nasa",
     resultsLimit: 200,
   }),
 });
-const created = await jobRes.json();
+const created = (await jobRes.json()) as { id: string; status: string };
 if (!jobRes.ok) throw new Error(JSON.stringify(created));
 
 const terminal = new Set(["completed", "failed", "canceled"]);
+const deadline = Date.now() + Number(process.env.XQUIK_POLL_TIMEOUT_MS ?? "30000");
 let job: { id: string; status: string } = created;
 while (!terminal.has(job.status)) {
-  await new Promise((resolve) => setTimeout(resolve, 2000));
-  const pollRes = await fetch(`https://xquik.com/api/v1/extractions/${job.id}`, { headers });
-  const pollBody = await pollRes.json();
+  if (Date.now() >= deadline) {
+    throw new Error(`Media extraction ${job.id} timed out`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, Number(process.env.XQUIK_POLL_MS ?? "500")));
+  const pollRes = await fetch(`${baseUrl}/api/v1/extractions/${encodeURIComponent(job.id)}`, {
+    headers: { "x-api-key": apiKey },
+  });
+  if (pollRes.status === 429 || pollRes.status === 503) continue;
+  const pollBody = (await pollRes.json()) as { job: { id: string; status: string } };
   if (!pollRes.ok) throw new Error(JSON.stringify(pollBody));
   job = pollBody.job;
 }
@@ -287,10 +321,12 @@ while (!terminal.has(job.status)) {
 if (job.status !== "completed") {
   throw new Error(`Media extraction ended with status ${job.status}`);
 }
+await rm(keyFile, { force: true });
 
-const exportRes = await fetch(`https://xquik.com/api/v1/extractions/${job.id}/export?format=json`, {
-  headers: { "x-api-key": process.env.XQUIK_API_KEY ?? "" },
-});
+const exportRes = await fetch(
+  `${baseUrl}/api/v1/extractions/${encodeURIComponent(job.id)}/export?format=json`,
+  { headers: { "x-api-key": apiKey } },
+);
 if (!exportRes.ok) throw new Error(await exportRes.text());
 console.log({ galleryUrl: dlBody.galleryUrl, exportedBytes: (await exportRes.text()).length });
 ```
@@ -312,11 +348,45 @@ Fund a prepaid [guest wallet](/guides/guest-wallets) covering 93 paid-read route
 Confirm USD 10 to USD 250 with the user first, then create a checkout on `POST /api/v1/guest-wallets` with a UUID v4 `Idempotency-Key`.
 
 ```bash
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -sS -X POST "https://xquik.com/api/v1/guest-wallets" \
+set -euo pipefail
+
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+KEY_FILE="${XQUIK_WALLET_KEY_FILE:-./guest-wallet-media.idempotency-key}"
+
+umask 077
+if [ -s "$KEY_FILE" ]; then
+  idempotency_key=$(cat "$KEY_FILE")
+else
+  idempotency_key=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$idempotency_key" > "$KEY_FILE"
+  chmod 600 "$KEY_FILE"
+fi
+
+response=$(curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
-  -d '{"amount_minor": 1000, "currency": "usd"}' | jq '{wallet_id, checkout_url, status}'
+  -d '{"amount_minor": 1000, "currency": "usd"}')
+api_key=$(jq -r '.api_key // empty' <<<"$response")
+checkout_url=$(jq -r '.checkout_url // empty' <<<"$response")
+test -n "$api_key" && test -n "$checkout_url"
+
+for _ in $(seq 1 30); do
+  status_json=$(curl --fail-with-body -sS "${BASE_URL}/api/v1/guest-wallets/status" \
+    -H "Authorization: Bearer $api_key")
+  usable=$(jq -r '.usable' <<<"$status_json")
+  latest_status=$(jq -r '.latest_purchase.status // "unknown"' <<<"$status_json")
+  if [ "$usable" = "true" ]; then
+    break
+  fi
+  if [ "$latest_status" = "failed" ] || [ "$latest_status" = "expired" ]; then
+    printf 'Guest wallet purchase ended with %s\n' "$latest_status" >&2
+    exit 1
+  fi
+  sleep "${XQUIK_POLL_SLEEP_SECONDS:-2}"
+done
+
+test "${usable:-false}" = "true"
+jq '{wallet_id, status, usable}' <<<"$status_json"
 ```
 
 Connect Claude, ChatGPT, Cursor, or Codex to Remote MCP at `https://xquik.com/mcp` to inspect CDN URLs, pixel sizes, and crop coordinates interactively.
@@ -324,6 +394,88 @@ Connect Claude, ChatGPT, Cursor, or Codex to Remote MCP at `https://xquik.com/mc
 {"\n"}
 
 <XquikCapabilities />
+
+</section>
+
+<section>
+
+## Handle media CDN, archive, and upload errors
+
+Verify `POST /api/v1/x/media` uploads with a persisted mode `0600` UUID v4 `Idempotency-Key` and poll `statusUrl` until `terminal` is `true`.
+Delete the upload key file only after `success`, or after `failed` when `safeToRetry` is `true`.
+Retry only idempotent `GET` media metadata reads on `429` or `503`.
+
+| HTTP status | Common error code            | Route                           | Recovery action                                                    |
+| ----------- | ---------------------------- | ------------------------------- | ------------------------------------------------------------------ |
+| `400`       | `invalid_media_url`          | `POST /api/v1/x/media`          | Pass a reachable HTTPS image, GIF, or MP4 URL.                     |
+| `400`       | `missing_idempotency_key`    | `POST /api/v1/x/media`          | Persist a UUID v4 `Idempotency-Key` header before submitting.      |
+| `400`       | `no_media`                   | `POST /api/v1/x/media/download` | Tweet contains no downloadable media. Skip at 0 credits.           |
+| `402`       | `insufficient_credits`       | Any media read, archive, upload | Top up credits before retrying media downloads or uploads.         |
+| `404`       | `account_not_found`          | `POST /api/v1/x/media`          | Connect the X account at `/dashboard/x-accounts` first.            |
+| `409`       | `idempotency_conflict`       | `/x/media` or `/extractions`    | Poll the original action or generate a new key for a new asset.    |
+| `413`       | `media_too_large`            | `POST /api/v1/x/media`          | Resize or re-encode the file under X's media size ceiling.         |
+| `415`       | `unsupported_media_type`     | `POST /api/v1/x/media`          | Convert the asset to JPEG, PNG, WebP, GIF, or MP4 before upload.   |
+| `422`       | `x_image_invalid`            | `POST /api/v1/x/media`          | Re-export the file to remove corrupt headers or unsupported modes. |
+| `429`       | `rate_limit_exceeded`        | Any media endpoint              | Wait `Retry-After` seconds before sending the next request.        |
+| `502`       | `x_api_unavailable`          | `POST /api/v1/x/media/download` | Retry later with bounded backoff at 0 prior credit cost.           |
+| `503`       | `write_tracking_unavailable` | `POST /api/v1/x/media`          | Retry with the exact same saved `Idempotency-Key`.                 |
+
+### Upload a remote image URL with polling
+
+Persist the upload key before calling `POST /api/v1/x/media` and poll until `terminal` is `true`.
+
+```python Python
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+import requests
+
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
+headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+key_path = Path(os.environ.get("XQUIK_UPLOAD_KEY_FILE", "./media-upload.idempotency-key"))
+
+if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+    idem_key = key_path.read_text(encoding="utf-8").strip()
+else:
+    idem_key = str(uuid.uuid4())
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{idem_key}\n")
+    os.chmod(key_path, 0o600)
+
+res = requests.post(
+    f"{base_url}/api/v1/x/media",
+    headers={**headers, "Idempotency-Key": idem_key, "Prefer": "wait=30"},
+    json={
+        "account": os.environ.get("XQUIK_ACCOUNT", "NASA"),
+        "url": "https://pbs.twimg.com/media/example.jpg",
+    },
+    timeout=45,
+)
+res.raise_for_status()
+action = res.json()
+
+deadline = time.monotonic() + float(os.environ.get("XQUIK_POLL_TIMEOUT_SEC", "30"))
+while not action.get("terminal"):
+    if time.monotonic() >= deadline:
+        raise TimeoutError(f"Upload action {action['id']} timed out")
+    time.sleep(float(os.environ.get("XQUIK_POLL_SLEEP_SECONDS", "0.5")))
+    poll = requests.get(f"{base_url}{action['statusUrl']}", headers=headers, timeout=15)
+    if poll.status_code in (429, 503):
+        continue
+    poll.raise_for_status()
+    action = poll.json()
+
+if action.get("status") == "success":
+    key_path.unlink(missing_ok=True)
+    print(json.dumps({"write_action_id": action["id"], "media_id": action.get("mediaId")}))
+else:
+    if action.get("status") == "failed" and action.get("safeToRetry") is True:
+        key_path.unlink(missing_ok=True)
+    raise RuntimeError(f"Upload action {action['id']} ended with status {action.get('status')}")
+```
 
 </section>
 
