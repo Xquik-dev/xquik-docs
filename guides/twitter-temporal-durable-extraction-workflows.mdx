@@ -1,0 +1,643 @@
+---
+title: "Temporal durable X (Twitter) extraction workflows"
+sidebarTitle: "Temporal workflows"
+description: "Orchestrate durable X (Twitter) bulk extractions, video backfills, and scheduled enrichment in Temporal with free exports and UUID v4 Idempotency-Key retries."
+keywords:
+  [
+    "Temporal Twitter API workflow",
+    "durable X data extraction",
+    "Twitter extraction jobs API",
+    "Twitter scraper API",
+    "Twitter data extraction",
+    "ETL pipeline",
+    "ELT pipeline",
+    "data pipeline architecture",
+    "export Twitter data",
+    "Twitter bulk backfill",
+    "Idempotency-Key UUID v4",
+    "Temporal Python TypeScript",
+    "X API pricing",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Orchestrate crash-safe X (Twitter) bulk extractions, video backfills, scheduled search enrichment, and idempotent publishing workflows with Temporal and Xquik.
+Temporal persists workflow history across worker restarts, while Xquik runs 24 bulk extraction tools asynchronously and serves completed exports at 0 extra credits.
+You need no X account for public searches, profile lookups, or bulk extractions.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) API and bulk extraction service.
+Standard tweets, replies, profiles, followers, and lists bill 1 credit per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) top-ups cost USD 0.00015 per result, with a USD 10 minimum top-up for 66,666 credits that never expire.
+Starter costs USD 20 per month for 140,000 credits (USD 0.000143 per result).
+Pro costs USD 99 for 770,000 credits (USD 0.000129 per result).
+Business costs USD 199 for 1,670,000 credits (USD 0.000119 per result).
+AI `topic` and `imageShows` extraction filters cost 2 credits per stored post, and `article_extractor` costs 5 credits per article.
+Cost estimates, extraction polling, job cancellation, and file exports cost 0 credits.
+Failed, empty, and `"canceled"` extraction jobs cost 0 credits.
+Text-only posts on `POST /api/v1/x/tweets` cost 30 credits (USD 0.0045 PAYG), and attached media adds 2 credits per started MB across all files.
+A fresh X sign-in adds 10 credits only when needed.
+No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
+Generate keys on [API keys](https://dashboard.xquik.com/en/api-keys) or compare tiers in [Xquik billing](https://dashboard.xquik.com/en/billing).
+
+<section>
+
+## Map Temporal activities to Xquik routes
+
+Split every external HTTP call into a deterministic Temporal activity so retries never duplicate paid jobs or tweets.
+Generate 1 dynamic UUID v4 `Idempotency-Key` in workflow state before invoking an activity.
+Pass that exact key into every retry of that same activity.
+
+| Workflow phase          | Xquik endpoint                        | Credits charged | Retry and idempotency contract                                       |
+| ----------------------- | ------------------------------------- | --------------- | -------------------------------------------------------------------- |
+| Preflight balance check | `GET /api/v1/account`                 | 0 credits       | Parse `creditInfo.balance` as a BigInt string before starting.       |
+| Cost estimation         | `POST /api/v1/extractions/estimate`   | 0 credits       | Parse `creditsAvailable` and `creditsRequired` strings.              |
+| Start extraction job    | `POST /api/v1/extractions`            | Billed on rows  | Pass 1 workflow-persisted UUID v4 `Idempotency-Key` per job.         |
+| Poll job lifecycle      | `GET /api/v1/extractions/{id}`        | 0 credits       | Poll with `wait=10` until `completed`, `failed`, or `canceled`.      |
+| Cancel on abort         | `DELETE /api/v1/extractions/{id}`     | 0 credits       | Safe to retry. Returns `200` with `status: "canceled"`.              |
+| Stream export download  | `GET /api/v1/extractions/{id}/export` | 0 credits       | Stream `format=json` or `format=csv` to disk or object storage.      |
+| Scheduled enrichment    | `GET /api/v1/x/tweets/search`         | 1 credit/tweet  | Pass `limit`, `mediaType=videos`, and `next_cursor` checkpoints.     |
+| Durable post publishing | `POST /api/v1/x/tweets`               | 30 credits+     | 1 dynamic UUID v4 `Idempotency-Key` per distinct post, never reused. |
+
+{"\n"}
+
+Never hardcode a static `Idempotency-Key` across different runs or posts.
+A different payload sent with a previously used key returns `409 idempotency_conflict`.
+
+</section>
+
+<section>
+
+## Estimate cost and parse credit balances
+
+Run a preflight activity before launching bulk extractions.
+`GET /api/v1/account` returns `creditInfo.balance` as a stringified integer, and `POST /api/v1/extractions/estimate` returns `creditsAvailable` and `creditsRequired` as stringified integers.
+Parse them with `BigInt()` in TypeScript or `int()` in Python.
+
+<CodeGroup>
+
+```bash cURL
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+
+curl -fsS "$BASE_URL/api/v1/account" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{plan, balance: .creditInfo.balance}'
+
+curl -fsS -X POST "$BASE_URL/api/v1/extractions/estimate" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "toolType": "tweet_search_extractor",
+    "searchQuery": "temporal workflow",
+    "mediaType": "videos",
+    "resultsLimit": 500
+  }' | jq '{allowed, estimatedResults, creditsAvailable, creditsRequired, source}'
+```
+
+```ts TypeScript
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+
+export interface ExtractionEstimate {
+  readonly allowed: boolean;
+  readonly creditsAvailable: string;
+  readonly creditsRequired: string;
+  readonly estimatedResults: number;
+  readonly source: string;
+}
+
+export async function preflightExtractionActivity(
+  apiKey: string,
+  request: {
+    readonly toolType: string;
+    readonly searchQuery: string;
+    readonly mediaType?: "images" | "videos" | "gifs" | "media" | "links" | "none";
+    readonly resultsLimit: number;
+  },
+): Promise<{
+  readonly allowed: boolean;
+  readonly balance: bigint;
+  readonly required: bigint;
+  readonly estimatedResults: number;
+}> {
+  const accountRes = await fetch(`${BASE_URL}/api/v1/account`, {
+    headers: { "x-api-key": apiKey },
+  });
+  if (!accountRes.ok) {
+    throw new Error(`Account check failed with ${String(accountRes.status)}`);
+  }
+  const account = (await accountRes.json()) as {
+    readonly creditInfo?: { readonly balance: string };
+  };
+  const balance = BigInt(account.creditInfo?.balance ?? "0");
+
+  const estimateRes = await fetch(`${BASE_URL}/api/v1/extractions/estimate`, {
+    method: "POST",
+    headers: {
+      "x-api-key": apiKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(request),
+  });
+  if (!estimateRes.ok) {
+    throw new Error(`Estimate failed with ${String(estimateRes.status)}`);
+  }
+  const estimate = (await estimateRes.json()) as ExtractionEstimate;
+  const required = BigInt(estimate.creditsRequired);
+
+  return {
+    allowed: estimate.allowed && balance >= required,
+    balance,
+    required,
+    estimatedResults: estimate.estimatedResults,
+  };
+}
+```
+
+```python Python
+import os
+import requests
+
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+
+
+def preflight_extraction_activity(
+    api_key: str,
+    search_query: str,
+    results_limit: int = 500,
+) -> dict[str, int | bool]:
+    account_resp = requests.get(
+        f"{BASE_URL}/api/v1/account",
+        headers={"x-api-key": api_key},
+        timeout=15,
+    )
+    account_resp.raise_for_status()
+    balance = int(account_resp.json().get("creditInfo", {}).get("balance", "0"))
+
+    est_resp = requests.post(
+        f"{BASE_URL}/api/v1/extractions/estimate",
+        headers={"x-api-key": api_key},
+        json={
+            "toolType": "tweet_search_extractor",
+            "searchQuery": search_query,
+            "mediaType": "videos",
+            "resultsLimit": results_limit,
+        },
+        timeout=30,
+    )
+    est_resp.raise_for_status()
+    est = est_resp.json()
+    required = int(est["creditsRequired"])
+    return {
+        "allowed": bool(est["allowed"]) and balance >= required,
+        "balance": balance,
+        "required": required,
+        "estimated_results": int(est["estimatedResults"]),
+    }
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Run durable extraction, polling, and cancellation
+
+Start the extraction job with a workflow-persisted UUID v4 `Idempotency-Key`, then poll `GET /api/v1/extractions/{id}?wait=10&limit=1&outputMode=compact` until `job.status` reaches `"completed"`, `"failed"`, or `"canceled"`.
+Notice the American spelling `"canceled"` in the OpenAPI status enum.
+When Temporal cancels a `"pending"` or `"running"` workflow, call `DELETE /api/v1/extractions/{id}` inside a non-cancellable block.
+That halts execution at 0 credits.
+
+<CodeGroup>
+
+```ts TypeScript
+import crypto from "node:crypto";
+
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+
+export type ExtractionStatus = "pending" | "running" | "completed" | "failed" | "canceled";
+
+export interface StartExtractionResult {
+  readonly id: string;
+  readonly status: ExtractionStatus;
+  readonly waitUrl: string;
+  readonly pollAfterMs: number;
+}
+
+export interface ExtractionStatusPage {
+  readonly job: {
+    readonly id: string;
+    readonly status: ExtractionStatus;
+    readonly totalResults: number;
+    readonly completionReason?: string;
+    readonly errorMessage?: string;
+  };
+  readonly pollAfterMs: number;
+  readonly waitUrl: string;
+}
+
+export async function startExtractionActivity(
+  apiKey: string,
+  idempotencyKey: string,
+  payload: {
+    readonly toolType: string;
+    readonly searchQuery: string;
+    readonly mediaType?: "images" | "videos" | "gifs" | "media" | "links" | "none";
+    readonly resultsLimit: number;
+  },
+): Promise<StartExtractionResult> {
+  const response = await fetch(`${BASE_URL}/api/v1/extractions`, {
+    method: "POST",
+    headers: {
+      "x-api-key": apiKey,
+      "Idempotency-Key": idempotencyKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(`Create extraction failed with ${String(response.status)}`);
+  }
+  return (await response.json()) as StartExtractionResult;
+}
+
+export async function pollExtractionUntilTerminal(
+  apiKey: string,
+  jobId: string,
+  maxPolls = 60,
+): Promise<ExtractionStatusPage["job"]> {
+  for (let attempt = 0; attempt < maxPolls; attempt += 1) {
+    const params = new URLSearchParams({
+      wait: "10",
+      limit: "1",
+      outputMode: "compact",
+    });
+    const response = await fetch(
+      `${BASE_URL}/api/v1/extractions/${encodeURIComponent(jobId)}?${params.toString()}`,
+      { headers: { "x-api-key": apiKey } },
+    );
+    if (!response.ok) {
+      throw new Error(`Poll extraction failed with ${String(response.status)}`);
+    }
+    const page = (await response.json()) as ExtractionStatusPage;
+    const status = page.job.status;
+    if (status === "completed" || status === "failed" || status === "canceled") {
+      return page.job;
+    }
+    const waitMs = Math.max(page.pollAfterMs, 250);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+  throw new Error(`Extraction ${jobId} did not finish within poll limit`);
+}
+
+export async function cancelExtractionActivity(
+  apiKey: string,
+  jobId: string,
+): Promise<{ readonly id: string; readonly status: string }> {
+  const response = await fetch(`${BASE_URL}/api/v1/extractions/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+    headers: { "x-api-key": apiKey },
+  });
+  if (response.status === 409) {
+    const problem = (await response.json()) as { readonly status?: string };
+    return { id: jobId, status: problem.status ?? "completed" };
+  }
+  if (!response.ok) {
+    throw new Error(`Cancel extraction failed with ${String(response.status)}`);
+  }
+  return (await response.json()) as { readonly id: string; readonly status: string };
+}
+
+export async function runDurableExtraction(
+  apiKey: string,
+  searchQuery: string,
+): Promise<{
+  readonly jobId: string;
+  readonly status: ExtractionStatus;
+  readonly totalResults: number;
+  readonly exportBytes: number;
+}> {
+  const jobIdempotencyKey = crypto.randomUUID();
+  const started = await startExtractionActivity(apiKey, jobIdempotencyKey, {
+    toolType: "tweet_search_extractor",
+    searchQuery,
+    mediaType: "videos",
+    resultsLimit: 500,
+  });
+
+  const job = await pollExtractionUntilTerminal(apiKey, started.id);
+  if (job.status !== "completed") {
+    return { jobId: job.id, status: job.status, totalResults: job.totalResults, exportBytes: 0 };
+  }
+
+  const exportRes = await fetch(
+    `${BASE_URL}/api/v1/extractions/${encodeURIComponent(job.id)}/export?format=json`,
+    { headers: { "x-api-key": apiKey } },
+  );
+  if (!exportRes.ok) {
+    throw new Error(`Export download failed with ${String(exportRes.status)}`);
+  }
+  const buffer = await exportRes.arrayBuffer();
+  return {
+    jobId: job.id,
+    status: job.status,
+    totalResults: job.totalResults,
+    exportBytes: buffer.byteLength,
+  };
+}
+```
+
+```python Python
+import os
+import time
+from uuid import uuid4
+import requests
+
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+
+
+def run_extraction_lifecycle(
+    api_key: str,
+    search_query: str,
+    job_idempotency_key: str | None = None,
+) -> dict[str, str | int]:
+    key = job_idempotency_key or str(uuid4())
+    create_resp = requests.post(
+        f"{BASE_URL}/api/v1/extractions",
+        headers={"x-api-key": api_key, "Idempotency-Key": key},
+        json={
+            "toolType": "tweet_search_extractor",
+            "searchQuery": search_query,
+            "mediaType": "videos",
+            "resultsLimit": 500,
+        },
+        timeout=30,
+    )
+    create_resp.raise_for_status()
+    job_id = create_resp.json()["id"]
+
+    while True:
+        poll_resp = requests.get(
+            f"{BASE_URL}/api/v1/extractions/{job_id}",
+            headers={"x-api-key": api_key},
+            params={"wait": 10, "limit": 1, "outputMode": "compact"},
+            timeout=30,
+        )
+        poll_resp.raise_for_status()
+        page = poll_resp.json()
+        status = page["job"]["status"]
+        if status in ("completed", "failed", "canceled"):
+            break
+        time.sleep(max(page.get("pollAfterMs", 1000) / 1000.0, 0.25))
+
+    if status != "completed":
+        return {"job_id": job_id, "status": status, "export_bytes": 0}
+
+    export_bytes = 0
+    with requests.get(
+        f"{BASE_URL}/api/v1/extractions/{job_id}/export",
+        headers={"x-api-key": api_key},
+        params={"format": "json"},
+        stream=True,
+        timeout=60,
+    ) as export_resp:
+        export_resp.raise_for_status()
+        for chunk in export_resp.iter_content(chunk_size=65536):
+            export_bytes += len(chunk)
+
+    return {
+        "job_id": job_id,
+        "status": status,
+        "export_bytes": export_bytes,
+    }
+```
+
+```bash cURL
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+JOB_KEY="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen)"
+
+JOB_ID="$(curl -fsS -X POST "$BASE_URL/api/v1/extractions" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Idempotency-Key: $JOB_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "toolType": "tweet_search_extractor",
+    "searchQuery": "temporal workflow",
+    "mediaType": "videos",
+    "resultsLimit": 500
+  }' | jq -r '.id')"
+
+curl -fsS "$BASE_URL/api/v1/extractions/$JOB_ID?wait=10&limit=1&outputMode=compact" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{status: .job.status, totalResults: .job.totalResults}'
+
+curl -fsS "$BASE_URL/api/v1/extractions/$JOB_ID/export?format=json" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq 'length'
+```
+
+</CodeGroup>
+
+For streaming row-by-row warehouse ingestion instead of full file downloads, paginate `GET /api/v1/extractions/{id}` with `limit=1000` (up to `10000`) and `cursor` set to the previous `nextCursor`.
+Never pass `offset` or `pageSize` on extraction result reads because the API uses cursor pagination with `limit`.
+
+</section>
+
+<section>
+
+## Schedule enrichment and safe tweet publishing
+
+Use a Temporal Schedule to run incremental enrichment with `GET /api/v1/x/tweets/search` anchored on `sinceId` and `mediaType=videos`.
+To publish summaries from a connected X account, generate 1 dynamic UUID v4 `Idempotency-Key` per distinct post.
+Store that key in workflow state before invoking the activity.
+Temporal passes that saved key on every activity retry of the same post, preventing double-posting after network timeouts.
+Poll `statusUrl` (`GET /api/v1/x/write-actions/{id}`) whenever `POST /api/v1/x/tweets` returns `202` until `terminal` is `true`.
+Generate a fresh UUID v4 only when `safeToRetry` is `true` after a failed write.
+
+<CodeGroup>
+
+```ts TypeScript
+import crypto from "node:crypto";
+
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+
+export interface WriteActionResponse {
+  readonly id: string;
+  readonly status: string;
+  readonly terminal: boolean;
+  readonly safeToRetry: boolean;
+  readonly statusUrl: string;
+  readonly pollAfterMs: number | null;
+  readonly tweetId?: string;
+  readonly result?: { readonly id?: string };
+}
+
+export async function publishPostActivity(
+  apiKey: string,
+  account: string,
+  text: string,
+  postIdempotencyKey: string,
+): Promise<WriteActionResponse> {
+  const response = await fetch(`${BASE_URL}/api/v1/x/tweets`, {
+    method: "POST",
+    headers: {
+      "x-api-key": apiKey,
+      "Idempotency-Key": postIdempotencyKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ account, text }),
+  });
+  if (!response.ok) {
+    throw new Error(`Create tweet failed with ${String(response.status)}`);
+  }
+  let action = (await response.json()) as WriteActionResponse;
+
+  while (!action.terminal) {
+    const delayMs = Math.max(action.pollAfterMs ?? 1000, 250);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    const statusRes = await fetch(`${BASE_URL}${action.statusUrl}`, {
+      headers: { "x-api-key": apiKey },
+    });
+    if (!statusRes.ok) {
+      throw new Error(`Write status check failed with ${String(statusRes.status)}`);
+    }
+    action = (await statusRes.json()) as WriteActionResponse;
+  }
+  return action;
+}
+
+export async function publishTwoDistinctPosts(
+  apiKey: string,
+  account: string,
+  summaries: readonly string[],
+): Promise<readonly WriteActionResponse[]> {
+  const results: WriteActionResponse[] = [];
+  for (const text of summaries) {
+    const uniquePostKey = crypto.randomUUID();
+    const published = await publishPostActivity(apiKey, account, text, uniquePostKey);
+    results.push(published);
+  }
+  return results;
+}
+```
+
+```python Python
+import os
+import time
+from uuid import uuid4
+import requests
+
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+
+
+def publish_post_activity(
+    api_key: str,
+    account: str,
+    text: str,
+    post_idempotency_key: str | None = None,
+) -> dict:
+    key = post_idempotency_key or str(uuid4())
+    response = requests.post(
+        f"{BASE_URL}/api/v1/x/tweets",
+        headers={
+            "x-api-key": api_key,
+            "Idempotency-Key": key,
+        },
+        json={"account": account, "text": text},
+        timeout=30,
+    )
+    response.raise_for_status()
+    action = response.json()
+
+    while not action.get("terminal", False):
+        delay_s = max((action.get("pollAfterMs") or 1000) / 1000.0, 0.25)
+        time.sleep(delay_s)
+        status_resp = requests.get(
+            f"{BASE_URL}{action['statusUrl']}",
+            headers={"x-api-key": api_key},
+            timeout=30,
+        )
+        status_resp.raise_for_status()
+        action = status_resp.json()
+    return action
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Configure Temporal retry policies for Xquik errors
+
+Classify HTTP errors into Temporal `nonRetryableErrorTypes` so permanent client errors fail fast without wasting worker slots or risking duplicate writes.
+
+| HTTP status         | Temporal retry policy | Required workflow action                                                          |
+| ------------------- | --------------------- | --------------------------------------------------------------------------------- |
+| `400`, `401`, `404` | Non-retryable         | Fix invalid fields, credentials, or missing target IDs before starting a new run. |
+| `402`               | Non-retryable         | Pause schedule and alert billing to top up credits (USD 10 minimum PAYG).         |
+| `403`               | Non-retryable         | Raise key budget, resume paused key, or skip protected target accounts.           |
+| `409`               | Non-retryable         | Resolve `idempotency_conflict` or inspect terminal extraction status.             |
+| `422`               | Non-retryable         | Handle X write rejection (`0` credits charged) without repeating unchanged body.  |
+| `424`, `429`, `502` | Retryable             | Honor `Retry-After` seconds and replay the same `Idempotency-Key`.                |
+| `503`               | Retryable             | Back off exponentially and check `statusUrl` before any write retry.              |
+
+</section>
+
+<section>
+
+## FAQ
+
+### Why should Temporal persist the UUID v4 Idempotency-Key in workflow state?
+
+If an activity generates a fresh UUID inside its own body, every retry sends a different key and can duplicate extraction jobs or tweets.
+Generating 1 UUID v4 in workflow state per distinct job or post lets retries reuse that key.
+Every new post still receives a fresh key.
+
+### What extraction statuses end the Temporal polling loop?
+
+Stop polling when `job.status` is `"completed"`, `"failed"`, or `"canceled"`.
+For `"completed"` jobs, inspect `job.completionReason` to detect `partial_failure` or `budget_limited` before triggering downstream loads.
+
+### Does downloading extraction exports in Temporal activities cost credits?
+
+No. `GET /api/v1/extractions/{id}/export`, `GET /api/v1/extractions/{id}`, `POST /api/v1/extractions/estimate`, and `DELETE /api/v1/extractions/{id}` cost 0 credits.
+You pay once when rows are extracted (1 credit per standard row, USD 0.00015 PAYG).
+
+### Do I need a connected X account to run Temporal extraction workflows?
+
+No. You need no X account for public searches or bulk extractions.
+Connected X accounts serve only posting and write actions such as `POST /api/v1/x/tweets`.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Create extraction reference" icon="download" href="/api-reference/extractions/create">
+
+    Review all 24 extraction tools, `resultsLimit`, and `mediaType` filters.
+
+  </Card>
+  <Card title="Export extraction reference" icon="file-spreadsheet" href="/api-reference/extractions/export">
+
+    Download free CSV, JSON, XLSX, Markdown, PDF, and TXT exports with diff filters.
+
+  </Card>
+  <Card title="Cancel extraction reference" icon="circle-x" href="/api-reference/extractions/cancel">
+
+    Stop active extraction jobs cleanly at 0 credits using `DELETE /api/v1/extractions/{id}`.
+
+  </Card>
+  <Card title="Error handling and idempotency" icon="shield-check" href="/guides/twitter-api-error-handling-idempotency">
+
+    Apply safe retry classification and `Idempotency-Key` rules across all endpoints.
+
+  </Card>
+</CardGroup>
+
+</section>
