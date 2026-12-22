@@ -183,6 +183,18 @@ class TerminalExtractionError(RuntimeError):
     pass
 
 
+class XquikApiError(RuntimeError):
+    def __init__(self, status_code: int, payload: dict[str, Any], raw_text: str) -> None:
+        super().__init__(f"Xquik HTTP {status_code}: {raw_text}")
+        self.status_code = status_code
+        self.payload = payload
+        self.terminal = payload.get("terminal") is True
+        next_action = payload.get("nextAction")
+        self.requires_new_idempotency_key = (
+            isinstance(next_action, dict) and next_action.get("requiresNewIdempotencyKey") is True
+        )
+
+
 class XquikPythonClient:
     def __init__(
         self,
@@ -230,19 +242,27 @@ class XquikPythonClient:
                 headers=headers,
                 timeout=30,
             )
-            if resp.status_code in (429, 502, 503) and attempt < 3:
+            try:
+                payload = resp.json() if resp.content else {}
+            except ValueError:
+                payload = {}
+            next_action = payload.get("nextAction") if isinstance(payload, dict) else None
+            is_terminal_error = isinstance(payload, dict) and (
+                payload.get("terminal") is True
+                or (isinstance(next_action, dict) and next_action.get("requiresNewIdempotencyKey") is True)
+            )
+            if not is_terminal_error and resp.status_code in (429, 502, 503) and attempt < 3:
                 retry_after = resp.headers.get("Retry-After", "")
                 delay = float(retry_after) if retry_after.isdigit() and int(retry_after) > 0 else attempt * 0.1
                 time.sleep(min(delay, 5.0))
                 continue
 
-            payload = resp.json() if resp.content else {}
             if (resp.status_code == 404 and payload.get("error") == "account_not_found") or (
                 resp.status_code == 424 and payload.get("error") == "account_required"
             ):
                 raise AccountRequiredError("Connect an X account via POST /api/v1/x/account-connection-links.")
             if not resp.ok:
-                raise RuntimeError(f"Xquik HTTP {resp.status_code}: {resp.text}")
+                raise XquikApiError(resp.status_code, payload if isinstance(payload, dict) else {}, resp.text)
             return payload
         raise RuntimeError("Xquik request exhausted retries.")
 
@@ -542,7 +562,7 @@ import uuid
 
 from flask import Flask, jsonify, request
 
-from xquik_client import AccountRequiredError, XquikPythonClient
+from xquik_client import AccountRequiredError, XquikApiError, XquikPythonClient
 
 FIVE_MINUTES_MS = 5 * 60 * 1000
 
@@ -673,6 +693,18 @@ def create_flask_app(
                 json_body={"reference": account},
             )
             return jsonify({"error": "account_not_connected", "connectUrl": link["url"]}), 424
+        except XquikApiError as exc:
+            if exc.terminal or exc.requires_new_idempotency_key:
+                store.delete(intent_id)
+            return jsonify(
+                {
+                    "error": exc.payload.get("error") or "x_write_failed",
+                    "message": exc.payload.get("message") or str(exc),
+                    "terminal": exc.terminal,
+                    "safeToRetry": exc.payload.get("safeToRetry"),
+                    "nextAction": exc.payload.get("nextAction"),
+                }
+            ), exc.status_code
 
     return app
 ```
@@ -698,7 +730,9 @@ See [Python webhook verification](/webhooks/verification-python) and [webhook id
 
 {"\n"}
 
-If your webhook pauses after downstream outages, inspect `GET /api/v1/webhooks/{id}/deliveries` and reactivate delivery with `POST /api/v1/webhooks/{id}/resume`.
+Xquik retries failed deliveries for 30 days and never pauses or disables a webhook.
+Check `deliveryStatus` for `needs_attention` and fix your receiver.
+Call `POST /api/v1/webhooks/{id}/resume` to send waiting deliveries at once.
 
 </section>
 
