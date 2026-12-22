@@ -61,84 +61,443 @@ for an owned post that should disappear.
 <CodeGroup>
 
 ```bash cURL
-curl -X DELETE https://xquik.com/api/v1/x/communities/1493446837214187523/join \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: community-leave-1895432178065391234" \
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+COMMUNITY_ID="${XQUIK_COMMUNITY_ID:-1493446837214187523}"
+ACCOUNT="${XQUIK_ACCOUNT:-myxhandle}"
+KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-leave-community-${COMMUNITY_ID}.key}"
+
+BALANCE=$(curl -fsS --fail-with-body "https://xquik.com/api/v1/credits" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
+python3 - "$BALANCE" <<'PY'
+import sys
+balance = int(sys.argv[1])
+if balance < 20:
+    raise SystemExit(f"Need at least 20 credits including sign-in reserve, found {balance}")
+PY
+
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(tr -d '\r\n' < "$KEY_FILE")
+else
+  umask 077
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IDEMPOTENCY_KEY=$(cat /proc/sys/kernel/random/uuid)
+  else
+    IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  fi
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+fi
+
+ACTION=$(curl -fsS --fail-with-body -X DELETE \
+  "https://xquik.com/api/v1/x/communities/${COMMUNITY_ID}/join" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Prefer: wait=15" \
   -H "Content-Type: application/json" \
-  -d '{
-    "account": "myxhandle"
-  }' | jq
+  -d "{\"account\":\"${ACCOUNT}\"}")
+
+POLL_COUNT=0
+while [ "$(printf '%s' "$ACTION" | jq -r '.terminal')" != "true" ]; do
+  POLL_COUNT=$((POLL_COUNT + 1))
+  if [ "$POLL_COUNT" -gt 30 ]; then
+    printf 'Write action did not reach terminal status in time\n' >&2
+    exit 1
+  fi
+  STATUS_URL=$(printf '%s' "$ACTION" | jq -r '.statusUrl')
+  POLL_MS=$(printf '%s' "$ACTION" | jq -r '.pollAfterMs // 2000')
+  python3 -c "import time; time.sleep(max(0.2, int('$POLL_MS') / 1000.0))"
+  ACTION=$(curl -fsS --fail-with-body "https://xquik.com${STATUS_URL}" \
+    -H "x-api-key: $XQUIK_API_KEY")
+done
+
+STATUS=$(printf '%s' "$ACTION" | jq -r '.status')
+SAFE_TO_RETRY=$(printf '%s' "$ACTION" | jq -r '.safeToRetry')
+if [ "$STATUS" = "success" ] || [ "$SAFE_TO_RETRY" = "true" ]; then
+  rm -f "$KEY_FILE"
+fi
+printf '%s\n' "$ACTION" | jq -c '{writeActionId: .id, action, status, terminal, safeToRetry, statusUrl}'
+if [ "$STATUS" != "success" ]; then
+  exit 1
+fi
 ```
 
 ```javascript Node.js
-const response = await fetch("https://xquik.com/api/v1/x/communities/1493446837214187523/join", {
+import { randomUUID } from "node:crypto";
+import { readFile, rm, writeFile } from "node:fs/promises";
+
+const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!apiKey) {
+  throw new Error("Set XQUIK_API_KEY before running.");
+}
+const communityId = process.env.XQUIK_COMMUNITY_ID?.trim() || "1493446837214187523";
+const account = process.env.XQUIK_ACCOUNT?.trim() || "myxhandle";
+const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE?.trim() || `leave-community-${communityId}.key`;
+
+const creditsRes = await fetch("https://xquik.com/api/v1/credits", {
+  headers: { "x-api-key": apiKey },
+});
+const credits = await creditsRes.json();
+if (!creditsRes.ok) {
+  throw new Error(`${creditsRes.status} ${credits.error}: ${credits.message}`);
+}
+if (BigInt(credits.balance ?? "0") < 20n) {
+  throw new Error(`Need at least 20 credits, found ${credits.balance}.`);
+}
+
+let idempotencyKey = "";
+try {
+  idempotencyKey = (await readFile(keyFile, "utf8")).trim();
+} catch {
+  idempotencyKey = randomUUID();
+  await writeFile(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+}
+
+const response = await fetch(`https://xquik.com/api/v1/x/communities/${communityId}/join`, {
   method: "DELETE",
   headers: {
-    "x-api-key": "xq_YOUR_KEY_HERE",
-    "Idempotency-Key": "community-leave-1895432178065391234",
+    "x-api-key": apiKey,
+    "Idempotency-Key": idempotencyKey,
+    Prefer: "wait=15",
     "Content-Type": "application/json",
   },
-  body: JSON.stringify({
-    account: "myxhandle",
-  }),
+  body: JSON.stringify({ account }),
 });
-const data = await response.json();
+let action = await response.json();
+if (!response.ok) {
+  throw new Error(`${response.status} ${action.error}: ${action.message}`);
+}
+
+for (let polls = 0; !action.terminal; polls += 1) {
+  if (polls >= 30) {
+    throw new Error(`Write action ${action.id} timed out before terminal status.`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, Math.max(200, action.pollAfterMs ?? 2000)));
+  const pollRes = await fetch(`https://xquik.com${action.statusUrl}`, {
+    headers: { "x-api-key": apiKey },
+  });
+  action = await pollRes.json();
+  if (!pollRes.ok) {
+    throw new Error(`${pollRes.status} ${action.error}: ${action.message}`);
+  }
+}
+
+if (action.status === "success" || action.safeToRetry === true) {
+  await rm(keyFile, { force: true });
+}
+process.stdout.write(
+  `${JSON.stringify({
+    writeActionId: action.id,
+    action: action.action,
+    status: action.status,
+    terminal: action.terminal,
+    safeToRetry: action.safeToRetry,
+    statusUrl: action.statusUrl,
+  })}\n`,
+);
+if (action.status !== "success") {
+  throw new Error(`Leave community ended with status ${action.status}.`);
+}
 ```
 
 ```python Python
+import json
+import os
+import time
+import uuid
+from pathlib import Path
 import requests
 
-response = requests.delete(
-    "https://xquik.com/api/v1/x/communities/1493446837214187523/join",
-    headers={
-        "x-api-key": "xq_YOUR_KEY_HERE",
-        "Idempotency-Key": "community-leave-1895432178065391234",
-    },
-    json={
-        "account": "myxhandle",
-    },
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise RuntimeError("Set XQUIK_API_KEY before running.")
+community_id = os.environ.get("XQUIK_COMMUNITY_ID", "1493446837214187523").strip()
+account = os.environ.get("XQUIK_ACCOUNT", "myxhandle").strip()
+key_path = Path(
+    os.environ.get("XQUIK_IDEMPOTENCY_FILE", f"leave-community-{community_id}.key")
 )
-data = response.json()
+
+credits_res = requests.get(
+    "https://xquik.com/api/v1/credits",
+    headers={"x-api-key": api_key},
+    timeout=30,
+)
+credits = credits_res.json()
+if not credits_res.ok:
+    raise RuntimeError(
+        f'{credits_res.status_code} {credits.get("error")}: {credits.get("message")}'
+    )
+if int(credits.get("balance", "0")) < 20:
+    raise RuntimeError(f'Need at least 20 credits, found {credits.get("balance")}.')
+
+if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+    idempotency_key = key_path.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid.uuid4())
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{idempotency_key}\n")
+
+response = requests.delete(
+    f"https://xquik.com/api/v1/x/communities/{community_id}/join",
+    headers={
+        "x-api-key": api_key,
+        "Idempotency-Key": idempotency_key,
+        "Prefer": "wait=15",
+    },
+    json={"account": account},
+    timeout=30,
+)
+action = response.json()
+if not response.ok:
+    raise RuntimeError(
+        f'{response.status_code} {action.get("error")}: {action.get("message")}'
+    )
+
+polls = 0
+while not action.get("terminal"):
+    polls += 1
+    if polls > 30:
+        raise RuntimeError(f'Write action {action.get("id")} timed out.')
+    time.sleep(max(0.2, (action.get("pollAfterMs") or 2000) / 1000.0))
+    poll_res = requests.get(
+        f'https://xquik.com{action["statusUrl"]}',
+        headers={"x-api-key": api_key},
+        timeout=30,
+    )
+    action = poll_res.json()
+    if not poll_res.ok:
+        raise RuntimeError(
+            f'{poll_res.status_code} {action.get("error")}: {action.get("message")}'
+        )
+
+if action.get("status") == "success" or action.get("safeToRetry") is True:
+    key_path.unlink(missing_ok=True)
+print(
+    json.dumps(
+        {
+            "writeActionId": action.get("id"),
+            "action": action.get("action"),
+            "status": action.get("status"),
+            "terminal": action.get("terminal"),
+            "safeToRetry": action.get("safeToRetry"),
+            "statusUrl": action.get("statusUrl"),
+        }
+    )
+)
+if action.get("status") != "success":
+    raise RuntimeError(f'Leave community ended with status {action.get("status")}.')
 ```
 
 ```go Go
 package main
 
 import (
-    "bytes"
-    "encoding/json"
-    "fmt"
-    "net/http"
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net/http"
+	"os"
+	"strings"
+	"time"
 )
 
+type CreditsResponse struct {
+	Balance string `json:"balance"`
+}
+
+type WriteAction struct {
+	ID          string `json:"id"`
+	Action      string `json:"action"`
+	Status      string `json:"status"`
+	Terminal    bool   `json:"terminal"`
+	SafeToRetry bool   `json:"safeToRetry"`
+	StatusURL   string `json:"statusUrl"`
+	PollAfterMs int    `json:"pollAfterMs"`
+}
+
+func newUUIDv4() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func loadOrCreateKey(path string) (string, error) {
+	if raw, err := os.ReadFile(path); err == nil {
+		if existing := strings.TrimSpace(string(raw)); existing != "" {
+			return existing, nil
+		}
+	}
+	key, err := newUUIDv4()
+	if err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := f.WriteString(key + "\n")
+	closeErr := f.Close()
+	if writeErr != nil {
+		return "", writeErr
+	}
+	return key, closeErr
+}
+
 func main() {
-    body, _ := json.Marshal(map[string]interface{}{
-        "account": "myxhandle",
-    })
+	apiKey := strings.TrimSpace(os.Getenv("XQUIK_API_KEY"))
+	if apiKey == "" {
+		log.Fatal("Set XQUIK_API_KEY before running.")
+	}
+	communityID := strings.TrimSpace(os.Getenv("XQUIK_COMMUNITY_ID"))
+	if communityID == "" {
+		communityID = "1493446837214187523"
+	}
+	account := strings.TrimSpace(os.Getenv("XQUIK_ACCOUNT"))
+	if account == "" {
+		account = "myxhandle"
+	}
+	keyFile := strings.TrimSpace(os.Getenv("XQUIK_IDEMPOTENCY_FILE"))
+	if keyFile == "" {
+		keyFile = "leave-community-" + communityID + ".key"
+	}
 
-    req, err := http.NewRequest("DELETE", "https://xquik.com/api/v1/x/communities/1493446837214187523/join", bytes.NewReader(body))
-    if err != nil {
-        panic(err)
-    }
-    req.Header.Set("x-api-key", "xq_YOUR_KEY_HERE")
-    req.Header.Set("Idempotency-Key", "community-leave-1895432178065391234")
-    req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 30 * time.Second}
+	creditReq, err := http.NewRequest(http.MethodGet, "https://xquik.com/api/v1/credits", nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	creditReq.Header.Set("x-api-key", apiKey)
+	creditResp, err := client.Do(creditReq)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer creditResp.Body.Close()
+	if creditResp.StatusCode >= 400 {
+		problem, _ := io.ReadAll(creditResp.Body)
+		log.Fatalf("credits preflight failed with %d: %s", creditResp.StatusCode, string(problem))
+	}
+	var credits CreditsResponse
+	if err := json.NewDecoder(creditResp.Body).Decode(&credits); err != nil {
+		log.Fatal(err)
+	}
+	bal, ok := new(big.Int).SetString(credits.Balance, 10)
+	if !ok || bal.Cmp(big.NewInt(20)) < 0 {
+		log.Fatalf("need at least 20 credits, have %s", credits.Balance)
+	}
 
-    resp, err := http.DefaultClient.Do(req)
-    if err != nil {
-        panic(err)
-    }
-    defer resp.Body.Close()
+	idempotencyKey, err := loadOrCreateKey(keyFile)
+	if err != nil {
+		log.Fatal(err)
+	}
 
-    var data map[string]interface{}
-    if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-        panic(err)
-    }
-    fmt.Println(data)
+	body, err := json.Marshal(map[string]string{"account": account})
+	if err != nil {
+		log.Fatal(err)
+	}
+	req, err := http.NewRequest(
+		http.MethodDelete,
+		"https://xquik.com/api/v1/x/communities/"+communityID+"/join",
+		bytes.NewReader(body),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	req.Header.Set("x-api-key", apiKey)
+	req.Header.Set("Idempotency-Key", idempotencyKey)
+	req.Header.Set("Prefer", "wait=15")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if resp.StatusCode >= 400 {
+		problem, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		log.Fatalf("leave community failed with %d: %s", resp.StatusCode, string(problem))
+	}
+	var action WriteAction
+	if err := json.NewDecoder(resp.Body).Decode(&action); err != nil {
+		resp.Body.Close()
+		log.Fatal(err)
+	}
+	resp.Body.Close()
+
+	for polls := 0; !action.Terminal; polls++ {
+		if polls >= 30 {
+			log.Fatalf("write action %s timed out", action.ID)
+		}
+		waitMs := action.PollAfterMs
+		if waitMs < 200 {
+			waitMs = 2000
+		}
+		time.Sleep(time.Duration(waitMs) * time.Millisecond)
+		pollReq, err := http.NewRequest(http.MethodGet, "https://xquik.com"+action.StatusURL, nil)
+		if err != nil {
+			log.Fatal(err)
+		}
+		pollReq.Header.Set("x-api-key", apiKey)
+		pollResp, err := client.Do(pollReq)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if pollResp.StatusCode >= 400 {
+			problem, _ := io.ReadAll(pollResp.Body)
+			pollResp.Body.Close()
+			log.Fatalf("poll failed with %d: %s", pollResp.StatusCode, string(problem))
+		}
+		if err := json.NewDecoder(pollResp.Body).Decode(&action); err != nil {
+			pollResp.Body.Close()
+			log.Fatal(err)
+		}
+		pollResp.Body.Close()
+	}
+
+	if action.Status == "success" || action.SafeToRetry {
+		_ = os.Remove(keyFile)
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(action); err != nil {
+		log.Fatal(err)
+	}
+	if action.Status != "success" {
+		log.Fatalf("leave community ended with status %s", action.Status)
+	}
 }
 ```
 
 </CodeGroup>
+
+</section>
+
+<section>
+
+## Authentication, scope, rate limits, and pricing
+
+Send an `x-api-key` header or an OAuth 2.1 `Authorization` bearer header.
+Scoped API keys must include the `write` scope or hold Full access.
+Calling `GET /api/v1/credits` for the balance preflight requires the `billing` scope or Full access.
+Guest wallet keys and direct MPP HTTP `402` do not cover write endpoints.
+
+{"\n"}
+
+Leaving a Community requires a connected X account specified in `account`.
+Connected X accounts serve only posting and write actions, while public Community reads run on Xquik's own infrastructure.
+This route enforces the `write` rate limit tier of 120 X actions per minute per account.
+Responses carry `RateLimit-Policy` set to `"write";q=120;w=60` and `RateLimit` with remaining quota and reset seconds.
+
+{"\n"}
+
+Leaving a Community bills 10 credits on terminal success, or USD 0.0015 on pay-as-you-go top-ups and USD 0.00119 on Business.
+If the connected account requires a fresh X sign-in, Xquik adds 10 credits and refunds that fee on failure.
+Failed writes, invalid inputs, and `GET /api/v1/x/write-actions/{id}` status polls cost 0 credits.
+Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result, with no free tier on xquik.com or marketplaces.
 
 </section>
 
@@ -168,7 +527,7 @@ Record these values before the write.
 - Numeric Community ID and verified name.
 - Connected username and stable account ID.
 - Departure reason and approval reference.
-- New idempotency key for this request.
+- New mode-`0600` persisted UUID v4 idempotency key for this request.
 - Pre-departure roster time and cursor coverage.
 
 Never reuse the earlier join key. Joining and leaving are separate actions.
@@ -207,8 +566,9 @@ sends a farewell post, direct message, or moderator alert.
 
 ## Leave an X (Twitter) community step by step
 
-Create one idempotency key for this departure. Send the Community ID in the
-path. Send the connected username through `account`.
+Persist one UUID v4 idempotency key in a mode-`0600` file before sending this departure.
+Send the numeric Community ID or URL-encoded Community link in `{id}`.
+Send the connected username through `account`.
 
 {"\n"}
 
@@ -216,13 +576,15 @@ Use this sequence.
 
 1. Verify the Community and connected account.
 2. Archive required Community posts and member evidence.
-3. Approve one membership-removal request.
-4. Submit `DELETE /x/communities/{id}/join` once.
-5. Store the returned action ID.
-6. Poll until the action reaches a terminal result.
-7. Verify the account no longer appears as a member.
+3. Preflight credit balance using arbitrary-precision integers.
+4. Approve one membership-removal request and persist its UUID v4 key.
+5. Submit `DELETE /x/communities/{id}/join` once with `Prefer: wait=15`.
+6. Store the returned action ID and `statusUrl`.
+7. Poll `statusUrl` until `terminal` is `true`, then remove the key file.
+8. Verify the account no longer appears as a member.
 
 A `202` response confirms accepted processing. It does not confirm departure.
+`Prefer: wait=<seconds>` accepts values up to `85` seconds before returning `202`.
 Do not create another key during a timeout. Inspect the existing action first.
 
 </section>
@@ -360,6 +722,24 @@ After `500` or `503`, inspect `safeToRetry` and the existing lifecycle. Never
 infer failure from a dropped connection. Verify first to avoid a duplicate
 membership write.
 
+| HTTP status | Error code                   | Cause                                               | Recovery action                                                            |
+| ----------- | ---------------------------- | --------------------------------------------------- | -------------------------------------------------------------------------- |
+| `400`       | `missing_idempotency_key`    | `Idempotency-Key` header is absent                  | Persist a UUID v4 key and send it in `Idempotency-Key`.                    |
+| `400`       | `invalid_idempotency_key`    | Key fails 1 to 255 visible ASCII char rule          | Generate a clean UUID v4 key with no spaces.                               |
+| `400`       | `invalid_input`              | Bad Community ID or missing `account` string        | Verify `{id}` and pass a connected username in `account`.                  |
+| `401`       | `unauthenticated`            | Missing or invalid API key or OAuth bearer token    | Replace the credential in headers.                                         |
+| `402`       | `insufficient_credits`       | Credit balance cannot cover 10 credits plus reserve | Top up credits in billing before retrying.                                 |
+| `403`       | `insufficient_scope`         | API key lacks the `write` scope                     | Add the `write` scope or enable Full access on the dashboard.              |
+| `403`       | `api_key_paused`             | API key is paused                                   | Resume the key on the API Keys dashboard.                                  |
+| `403`       | `api_key_budget_reached`     | API key hit its monthly credit budget cap           | Increase or clear the key budget on the dashboard.                         |
+| `403`       | `account_needs_reauth`       | Connected X account session expired or needs review | Reauthenticate the account via [Reauth](/api-reference/x-accounts/reauth). |
+| `404`       | `account_not_found`          | `account` is not connected to this Xquik user       | Connect the account first at `/dashboard/x-accounts`.                      |
+| `409`       | `idempotency_conflict`       | Key already used with a different route or payload  | Generate a new key only for a newly approved request.                      |
+| `422`       | `x_rejected`                 | X refused departure such as sole-admin restriction  | Transfer ownership or resolve on x.com before retrying.                    |
+| `429`       | `rate_limit_exceeded`        | Exceeded 120 X actions per minute                   | Wait `Retry-After` seconds, then replay with the same key.                 |
+| `500`       | `x_write_failed`             | Unexpected execution failure                        | Poll `statusUrl` and retry only when `safeToRetry` is `true`.              |
+| `503`       | `write_tracking_unavailable` | Write tracker temporarily unavailable               | Wait briefly and replay with the same `Idempotency-Key`.                   |
+
 </section>
 
 <section>
@@ -370,7 +750,7 @@ membership write.
 | ----------------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | `x-api-key`       | `string` | No       | Your API key. OAuth bearer authentication is also supported. Generate a key from the [dashboard](https://dashboard.xquik.com/en/api-keys). |
 | `Authorization`   | `string` | No       | OAuth bearer token as `Bearer YOUR_TOKEN`. Send this header or `x-api-key`, not both.                                                      |
-| `Idempotency-Key` | `string` | Yes      | Unique key for this intended write. Reuse it only for an exact network replay.                                                             |
+| `Idempotency-Key` | `string` | Yes      | Unique key of 1 to 255 visible ASCII characters for this intended write. Reuse it only for an exact network replay.                        |
 | `Content-Type`    | `string` | Yes      | Must be `application/json`.                                                                                                                |
 | `Prefer`          | `string` | No       | Send `wait=<seconds>` up to 85 to wait before `202` polling.                                                                               |
 
