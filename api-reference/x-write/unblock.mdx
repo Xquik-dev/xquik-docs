@@ -47,295 +47,176 @@ Follows removed when the original block took effect stay removed after unblockin
 
 ```bash cURL
 set -euo pipefail
-
-BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
-API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
-KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-./unblock-44196397.idempotency-key}"
-
-ACCOUNT_JSON="$(curl -sS --fail-with-body "${BASE_URL}/api/v1/account" \
-  -H "x-api-key: ${API_KEY}")"
-BALANCE="$(printf '%s' "${ACCOUNT_JSON}" | jq -r '.creditInfo.balance // "0"')"
-if [ "${#BALANCE}" -eq 1 ] && [ "${BALANCE}" -lt 10 ]; then
-  echo "Need at least 10 credits, found ${BALANCE}" >&2
-  exit 1
+BASE="${XQUIK_BASE_URL:-https://xquik.com}"
+KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-./unblock-44196397.idem}"
+BAL="$(curl -sS --fail-with-body "$BASE/api/v1/account" -H "x-api-key: $KEY" | jq -r '.creditInfo.balance // "0"')"
+[ "${#BAL}" -gt 1 ] || [ "$BAL" -ge 10 ] || { echo "Need >=10 credits, found $BAL" >&2; exit 1; }
+[ -s "$KEY_FILE" ] || (umask 077 && { cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid; print(uuid.uuid4())'; } > "$KEY_FILE")
+chmod 600 "$KEY_FILE"
+IDEM="$(tr -d '[:space:]' < "$KEY_FILE")"
+RAW="$(curl -sS -w '\n%{http_code}' -X DELETE "$BASE/api/v1/x/users/44196397/block" -H "x-api-key: $KEY" -H "Idempotency-Key: $IDEM" -H "Prefer: wait=30" -H "Content-Type: application/json" -d '{"account":"myxaccount"}')"
+CODE="${RAW##*$'\n'}"; RES="${RAW%$'\n'*}"
+if [ "$CODE" != "200" ] && [ "$CODE" != "202" ]; then
+  printf '%s' "$RES" | jq -e '(.nextAction.requiresNewIdempotencyKey == true) or (.status == "failed" and .safeToRetry == true)' >/dev/null 2>&1 && rm -f "$KEY_FILE"
+  printf '%s\n' "$RES" >&2; exit 1
 fi
-
-if [ ! -s "${KEY_FILE}" ]; then
-  umask 077
-  if [ -r /proc/sys/kernel/random/uuid ]; then
-    cat /proc/sys/kernel/random/uuid > "${KEY_FILE}"
-  else
-    python3 -c 'import uuid; print(uuid.uuid4())' > "${KEY_FILE}"
-  fi
-fi
-chmod 600 "${KEY_FILE}"
-IDEM_KEY="$(tr -d '[:space:]' < "${KEY_FILE}")"
-
-RAW="$(curl -sS -w '\n%{http_code}' -X DELETE "${BASE_URL}/api/v1/x/users/44196397/block" \
-  -H "x-api-key: ${API_KEY}" \
-  -H "Idempotency-Key: ${IDEM_KEY}" \
-  -H "Prefer: wait=30" \
-  -H "Content-Type: application/json" \
-  -d '{"account":"myxaccount"}')"
-HTTP_CODE="${RAW##*$'\n'}"
-BODY="${RAW%$'\n'*}"
-
-if [ "${HTTP_CODE}" != "200" ] && [ "${HTTP_CODE}" != "202" ]; then
-  if printf '%s' "${BODY}" | jq -e '(.nextAction.requiresNewIdempotencyKey == true) or (.status == "failed" and .safeToRetry == true)' >/dev/null 2>&1; then
-    rm -f "${KEY_FILE}"
-  fi
-  printf '%s\n' "${BODY}" >&2
-  exit 1
-fi
-
-CURRENT="${BODY}"
-POLLS=0
-while [ "$(printf '%s' "${CURRENT}" | jq -r '.terminal // false')" != "true" ]; do
-  POLLS=$((POLLS + 1))
-  if [ "${POLLS}" -gt 60 ]; then
-    echo "Timed out waiting for terminal write status" >&2
-    exit 1
-  fi
-  POLL_MS="$(printf '%s' "${CURRENT}" | jq -r '.pollAfterMs // 2000')"
-  STATUS_URL="$(printf '%s' "${CURRENT}" | jq -r '.statusUrl')"
-  case "${STATUS_URL}" in
-    http://*|https://*) NEXT_URL="${STATUS_URL}" ;;
-    *) NEXT_URL="${BASE_URL}${STATUS_URL}" ;;
-  esac
-  sleep "$(awk -v ms="${POLL_MS}" 'BEGIN { s = ms / 1000; if (s < 0.05) s = 0.05; if (s > 10) s = 10; printf "%.2f", s }')"
-  CURRENT="$(curl -sS --fail-with-body "${NEXT_URL}" -H "x-api-key: ${API_KEY}")"
+for _ in $(seq 1 60); do
+  [ "$(printf '%s' "$RES" | jq -r '.terminal // false')" = "true" ] && break
+  URL="$(printf '%s' "$RES" | jq -r '.statusUrl')"
+  sleep 0.2
+  RES="$(curl -sS --fail-with-body "${BASE}${URL#$BASE}" -H "x-api-key: $KEY")"
 done
-
-STATUS="$(printf '%s' "${CURRENT}" | jq -r '.status')"
-if [ "${STATUS}" = "success" ]; then
-  rm -f "${KEY_FILE}"
-  printf '%s' "${CURRENT}" | jq --arg balance "${BALANCE}" --arg idem "${IDEM_KEY}" '{
-    balance: $balance,
-    idempotency_key: $idem,
-    write_action_id: .id,
-    action,
-    status,
-    terminal,
-    safe_to_retry: .safeToRetry,
-    status_url: .statusUrl,
-    poll_after_ms: .pollAfterMs,
-    charged_credits: .chargedCredits
-  }'
-else
-  if [ "${STATUS}" = "failed" ] && printf '%s' "${CURRENT}" | jq -e '(.safeToRetry == true) or (.nextAction.requiresNewIdempotencyKey == true)' >/dev/null 2>&1; then
-    rm -f "${KEY_FILE}"
-  fi
-  printf '%s\n' "${CURRENT}" >&2
-  exit 1
+ST="$(printf '%s' "$RES" | jq -r '.status')"
+if [ "$ST" != "success" ]; then
+  [ "$ST" = "failed" ] && printf '%s' "$RES" | jq -e '(.safeToRetry == true) or (.nextAction.requiresNewIdempotencyKey == true)' >/dev/null 2>&1 && rm -f "$KEY_FILE"
+  printf '%s\n' "$RES" >&2; exit 1
 fi
+rm -f "$KEY_FILE"
+printf '%s\n' "$RES" | jq --arg bal "$BAL" '{balance: $bal, id, status, terminal, chargedCredits}'
 ```
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
-interface AccountResponse {
-  creditInfo: { balance: string };
-}
-
-interface WriteActionReceipt {
+interface WriteAction {
   id: string;
-  writeActionId: string;
-  action: string;
   status: string;
   terminal: boolean;
-  retryable: boolean;
-  safeToRetry: boolean;
+  safeToRetry?: boolean;
   statusUrl: string;
   pollAfterMs: number | null;
   chargedCredits?: string;
-  nextAction?: { requiresNewIdempotencyKey?: boolean; type?: string } | null;
+  nextAction?: { requiresNewIdempotencyKey?: boolean } | null;
   error?: string;
   message?: string;
 }
 
-const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
+const base = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
 const apiKey = process.env.XQUIK_API_KEY ?? "xq_YOUR_KEY_HERE";
-const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? "./unblock-44196397.idempotency-key";
+const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE ?? "./unblock-44196397.idem";
+const headers = { "x-api-key": apiKey };
 
-const accountRes = await fetch(`${baseUrl}/api/v1/account`, {
-  headers: { "x-api-key": apiKey },
+const acctRes = await fetch(`${base}/api/v1/account`, {
+  headers,
   signal: AbortSignal.timeout(30_000),
 });
-if (!accountRes.ok) {
-  throw new Error(`Account check failed with HTTP ${String(accountRes.status)}`);
-}
-const account = (await accountRes.json()) as AccountResponse;
-const balance = BigInt(account.creditInfo.balance);
-if (balance < 10n) {
-  throw new Error(`Need at least 10 credits, found ${balance.toString()}`);
-}
+if (!acctRes.ok) throw new Error(`Account HTTP ${String(acctRes.status)}`);
+const balance = BigInt(
+  ((await acctRes.json()) as { creditInfo: { balance: string } }).creditInfo.balance,
+);
+if (balance < 10n) throw new Error(`Need >=10 credits, found ${balance.toString()}`);
 
-let idempotencyKey = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
-if (!idempotencyKey) {
-  idempotencyKey = randomUUID();
-  writeFileSync(keyFile, `${idempotencyKey}\n`, { encoding: "utf8", mode: 0o600 });
+let key = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+if (!key) {
+  key = randomUUID();
+  writeFileSync(keyFile, `${key}\n`, { encoding: "utf8", mode: 0o600 });
 }
 chmodSync(keyFile, 0o600);
 
-const targetUserId = "44196397";
-const response = await fetch(
-  `${baseUrl}/api/v1/x/users/${encodeURIComponent(targetUserId)}/block`,
-  {
-    method: "DELETE",
-    headers: {
-      "x-api-key": apiKey,
-      "Idempotency-Key": idempotencyKey,
-      Prefer: "wait=30",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ account: "myxaccount" }),
-    signal: AbortSignal.timeout(45_000),
+const clearIfSafe = (a: WriteAction) => {
+  if (
+    a.nextAction?.requiresNewIdempotencyKey === true ||
+    (a.status === "failed" && a.safeToRetry === true)
+  ) {
+    rmSync(keyFile, { force: true });
+  }
+};
+
+const res = await fetch(`${base}/api/v1/x/users/44196397/block`, {
+  method: "DELETE",
+  headers: {
+    ...headers,
+    "Idempotency-Key": key,
+    Prefer: "wait=30",
+    "Content-Type": "application/json",
   },
-);
-const body = (await response.json()) as WriteActionReceipt;
-if (!response.ok) {
-  if (
-    body.nextAction?.requiresNewIdempotencyKey === true ||
-    (body.status === "failed" && body.safeToRetry === true)
-  ) {
-    rmSync(keyFile, { force: true });
-  }
-  throw new Error(`${String(response.status)} ${body.error ?? "error"} ${body.message ?? ""}`);
+  body: JSON.stringify({ account: "myxaccount" }),
+  signal: AbortSignal.timeout(45_000),
+});
+let action = (await res.json()) as WriteAction;
+if (!res.ok) {
+  clearIfSafe(action);
+  throw new Error(`${String(res.status)} ${action.error ?? ""} ${action.message ?? ""}`);
 }
-
-let action = body;
-for (let attempt = 0; !action.terminal; attempt += 1) {
-  if (attempt >= 60) {
-    throw new Error(`Timed out waiting for write action ${action.id}`);
-  }
-  const delayMs = Math.min(Math.max(action.pollAfterMs ?? 2000, 50), 10_000);
-  await new Promise((resolve) => setTimeout(resolve, delayMs));
-  const pollUrl = action.statusUrl.startsWith("http")
-    ? action.statusUrl
-    : `${baseUrl}${action.statusUrl}`;
-  const pollRes = await fetch(pollUrl, {
-    headers: { "x-api-key": apiKey },
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!pollRes.ok) {
-    throw new Error(`Status poll failed with HTTP ${String(pollRes.status)}`);
-  }
-  action = (await pollRes.json()) as WriteActionReceipt;
+for (let i = 0; !action.terminal; i += 1) {
+  if (i >= 60) throw new Error(`Timed out polling ${action.id}`);
+  await new Promise((r) =>
+    setTimeout(r, Math.min(Math.max(action.pollAfterMs ?? 2000, 50), 10_000)),
+  );
+  const poll = await fetch(
+    action.statusUrl.startsWith("http") ? action.statusUrl : `${base}${action.statusUrl}`,
+    { headers },
+  );
+  if (!poll.ok) throw new Error(`Poll HTTP ${String(poll.status)}`);
+  action = (await poll.json()) as WriteAction;
 }
-
 if (action.status !== "success") {
-  if (
-    action.status === "failed" &&
-    (action.safeToRetry === true || action.nextAction?.requiresNewIdempotencyKey === true)
-  ) {
-    rmSync(keyFile, { force: true });
-  }
-  throw new Error(`Unblock ended with status ${action.status}`);
+  clearIfSafe(action);
+  throw new Error(`Unblock status ${action.status}`);
 }
-
 rmSync(keyFile, { force: true });
 process.stdout.write(
-  `${JSON.stringify({
-    balance: balance.toString(),
-    idempotencyKey,
-    writeActionId: action.id,
-    status: action.status,
-    terminal: action.terminal,
-    statusUrl: action.statusUrl,
-    pollAfterMs: action.pollAfterMs,
-  })}\n`,
+  `${JSON.stringify({ balance: balance.toString(), id: action.id, status: action.status })}\n`,
 );
 ```
 
 ```python Python
-import json
-import os
+import json, os, time, uuid
 from pathlib import Path
-import time
-import uuid
 import requests
 
-base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
+base = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
 api_key = os.environ.get("XQUIK_API_KEY", "xq_YOUR_KEY_HERE")
-key_path = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", "unblock-44196397.idempotency-key"))
+key_path = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", "unblock-44196397.idem"))
+headers = {"x-api-key": api_key}
 
-account_res = requests.get(
-    f"{base_url}/api/v1/account",
-    headers={"x-api-key": api_key},
-    timeout=30,
-)
-account_res.raise_for_status()
-balance = int(account_res.json()["creditInfo"]["balance"])
+acct = requests.get(f"{base}/api/v1/account", headers=headers, timeout=30)
+acct.raise_for_status()
+balance = int(acct.json()["creditInfo"]["balance"])
 if balance < 10:
-    raise RuntimeError(f"Need at least 10 credits, found {balance}")
+    raise RuntimeError(f"Need >=10 credits, found {balance}")
 
-idempotency_key = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else ""
-if not idempotency_key:
-    idempotency_key = str(uuid.uuid4())
-    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(f"{idempotency_key}\n")
+key = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else ""
+if not key:
+    key = str(uuid.uuid4())
+    with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+        fh.write(f"{key}\n")
 os.chmod(key_path, 0o600)
 
-target_user_id = "44196397"
-response = requests.delete(
-    f"{base_url}/api/v1/x/users/{target_user_id}/block",
-    headers={
-        "x-api-key": api_key,
-        "Idempotency-Key": idempotency_key,
-        "Prefer": "wait=30",
-    },
+
+def clear_if_safe(payload: dict) -> None:
+    na = payload.get("nextAction") or {}
+    if na.get("requiresNewIdempotencyKey") is True or (payload.get("status") == "failed" and payload.get("safeToRetry") is True):
+        key_path.unlink(missing_ok=True)
+
+
+res = requests.delete(
+    f"{base}/api/v1/x/users/44196397/block",
+    headers={**headers, "Idempotency-Key": key, "Prefer": "wait=30"},
     json={"account": "myxaccount"},
     timeout=45,
 )
-body = response.json()
-if not response.ok:
-    next_action = body.get("nextAction") or {}
-    if next_action.get("requiresNewIdempotencyKey") is True or (
-        body.get("status") == "failed" and body.get("safeToRetry") is True
-    ):
-        key_path.unlink(missing_ok=True)
-    raise RuntimeError(f"{response.status_code} {body.get('error')} {body.get('message')}")
-
-action = body
+action = res.json()
+if not res.ok:
+    clear_if_safe(action)
+    raise RuntimeError(f"{res.status_code} {action.get('error')} {action.get('message')}")
 for _ in range(60):
     if action.get("terminal") is True:
         break
-    delay_ms = action.get("pollAfterMs") or 2000
-    time.sleep(min(max(delay_ms / 1000.0, 0.05), 10.0))
-    status_url = action["statusUrl"]
-    poll_url = status_url if status_url.startswith("http") else f"{base_url}{status_url}"
-    poll_res = requests.get(poll_url, headers={"x-api-key": api_key}, timeout=30)
-    poll_res.raise_for_status()
-    action = poll_res.json()
-
+    time.sleep(min(max((action.get("pollAfterMs") or 2000) / 1000.0, 0.05), 10.0))
+    url = action["statusUrl"]
+    poll = requests.get(url if url.startswith("http") else f"{base}{url}", headers=headers, timeout=30)
+    poll.raise_for_status()
+    action = poll.json()
 if action.get("terminal") is not True:
-    raise RuntimeError(f"Timed out waiting for write action {action.get('id')}")
-
+    raise RuntimeError(f"Timed out polling {action.get('id')}")
 if action.get("status") != "success":
-    next_action = action.get("nextAction") or {}
-    if action.get("status") == "failed" and (
-        action.get("safeToRetry") is True
-        or next_action.get("requiresNewIdempotencyKey") is True
-    ):
-        key_path.unlink(missing_ok=True)
-    raise RuntimeError(f"Unblock ended with status {action.get('status')}")
-
+    clear_if_safe(action)
+    raise RuntimeError(f"Unblock status {action.get('status')}")
 key_path.unlink(missing_ok=True)
-print(
-    json.dumps(
-        {
-            "balance": str(balance),
-            "idempotency_key": idempotency_key,
-            "write_action_id": action["id"],
-            "status": action["status"],
-            "terminal": action["terminal"],
-            "status_url": action["statusUrl"],
-            "poll_after_ms": action.get("pollAfterMs"),
-        }
-    )
-)
+print(json.dumps({"balance": str(balance), "id": action["id"], "status": action["status"]}))
 ```
 
 </CodeGroup>
