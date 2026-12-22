@@ -78,7 +78,7 @@ Every route below reads public data on Xquik's own infrastructure without connec
 
 | Sourcing workflow stage            | Xquik endpoint                        | Credit cost                 | Auth and payment modes                            |
 | ---------------------------------- | ------------------------------------- | --------------------------- | ------------------------------------------------- |
-| Poll verified MRR startup rankings | `GET /api/v1/radar`                   | 0 credits                   | `x-api-key` or OAuth bearer token                 |
+| Poll verified MRR startup rankings | `GET /api/v1/radar`                   | 0 credits                   | Full access `x-api-key` or OAuth bearer token     |
 | Enrich founder handles in batches  | `GET /api/v1/x/users/batch`           | 1 credit per returned user  | `x-api-key`, OAuth, guest `paid_reads`            |
 | Search stealth and seed founders   | `GET /api/v1/x/users/search`          | 1 credit per returned user  | `x-api-key`, OAuth, guest `paid_reads`            |
 | Inspect 1 founder's full profile   | `GET /api/v1/x/users/{id}`            | 1 credit per call           | `x-api-key`, OAuth, guest `paid_reads`, MPP `402` |
@@ -92,6 +92,7 @@ Every route below reads public data on Xquik's own infrastructure without connec
 
 {"\n"}
 
+`GET /api/v1/radar` requires a Full access API key and returns `403 insufficient_scope` on scoped keys.
 Direct MPP `402` covers 21 fixed-price GET routes such as `GET /api/v1/x/users/{id}` at USD 0.00015 per call.
 Radar, monitors, webhooks, and extractions require an account `x-api-key` or OAuth bearer token.
 
@@ -447,6 +448,22 @@ if __name__ == "__main__":
 
 Watch high-priority engineers and repeat founders with `POST /api/v1/monitors` subscribing to `profile.bio.changed`, `profile.url.changed`, and `tweet.link`.
 These events detect "building something new" bio edits within 1 second for 30 credits per active monitor-hour.
+Run this monitor setup once so extraction retries never stop at `409 monitor_already_exists`.
+
+```bash cURL monitor setup
+set -euo pipefail
+
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+
+curl -fsS -X POST "$BASE_URL/monitors" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "username": "levelsio",
+    "name": "Founder stealth launch watch",
+    "eventTypes": ["profile.bio.changed", "profile.url.changed", "tweet.link"]
+  }' | jq '{id, username, xUserId, nextBillingAt}'
+```
 
 {"\n"}
 
@@ -454,8 +471,8 @@ For quarterly sector theses, run `POST /api/v1/extractions` with `toolType: "peo
 Save a UUID v4 `Idempotency-Key` with mode `0600` before the first request.
 Reusing that key keeps network retries from starting a second paid job.
 Follow `waitUrl` (or `wait=10`, the maximum allowed by the API) sleeping `pollAfterMs` until `job.status` reaches `completed`, `failed`, or `canceled`.
-Remove the saved key once the job reaches a terminal state.
-Stop with an error on `failed` or `canceled`, and download CSV at 0 credits on `completed`.
+Delete the saved key only after the CSV export saves, or when the job ends as `failed` or `canceled`.
+If the export fails, keep the key so the next run downloads the completed job without paying twice.
 
 <CodeGroup>
 
@@ -466,15 +483,6 @@ BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
 API_ORIGIN=$(printf '%s' "$BASE_URL" | sed -E 's#^(https?://[^/]+).*#\1#')
 KEY_FILE="${XQUIK_ROSTER_KEY_FILE:-./founder-roster-idempotency.key}"
 EXPORT_FILE="${XQUIK_EXPORT_FILE:-./founder-roster.csv}"
-
-curl -fsS -X POST "$BASE_URL/monitors" \
-  -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "username": "levelsio",
-    "name": "Founder stealth launch watch",
-    "eventTypes": ["profile.bio.changed", "profile.url.changed", "tweet.link"]
-  }' | jq '{id, username, xUserId, nextBillingAt}'
 
 IDEM_KEY=""
 if [ -f "$KEY_FILE" ]; then
@@ -542,22 +550,28 @@ while [ "$JOB_STATUS" != "completed" ] && [ "$JOB_STATUS" != "failed" ] && [ "$J
   POLL_MS=$(printf '%s' "$SNAP" | jq -r '.pollAfterMs // 0')
 done
 
-rm -f -- "$KEY_FILE"
 if [ "$JOB_STATUS" != "completed" ]; then
+  rm -f -- "$KEY_FILE"
   echo "Roster extraction $JOB_ID ended with status $JOB_STATUS." >&2
   exit 1
 fi
 
-curl -fsS "${BASE_URL}/extractions/${JOB_ID}/export?format=csv" \
+if ! curl -fsS "${BASE_URL}/extractions/${JOB_ID}/export?format=csv" \
   -H "x-api-key: $XQUIK_API_KEY" \
-  -o "$EXPORT_FILE"
+  -o "${EXPORT_FILE}.tmp"; then
+  rm -f -- "${EXPORT_FILE}.tmp"
+  echo "Export failed for roster job $JOB_ID. Kept $KEY_FILE for safe retry." >&2
+  exit 1
+fi
+mv "${EXPORT_FILE}.tmp" "$EXPORT_FILE"
+rm -f -- "$KEY_FILE"
 jq -n --arg id "$JOB_ID" --arg status "$JOB_STATUS" --arg file "$EXPORT_FILE" \
   '{jobId: $id, status: $status, exportFile: $file}'
 ```
 
 ```ts TypeScript
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
 interface ExtractionJob {
   readonly id: string;
@@ -592,6 +606,7 @@ async function exportFounderDealRoster(
   searchQuery: string,
   resultsLimit = 500,
   keyFile = process.env.XQUIK_ROSTER_KEY_FILE ?? "./founder-roster-idempotency.key",
+  exportFile = process.env.XQUIK_EXPORT_FILE ?? "./founder-roster.csv",
 ): Promise<{
   readonly jobId: string;
   readonly totalResults: number;
@@ -648,16 +663,21 @@ async function exportFounderDealRoster(
     pollAfterMs = polled.pollAfterMs ?? 0;
   }
 
-  rmSync(keyFile, { force: true });
   if (job.status !== "completed") {
+    rmSync(keyFile, { force: true });
     throw new Error(`Roster job ${created.id} ended in status ${job.status}`);
   }
 
   const exportRes = await fetch(`${baseUrl}/extractions/${created.id}/export?format=csv`, {
     headers: { "x-api-key": apiKey },
   });
-  if (!exportRes.ok) throw new Error(`Export failed with status ${exportRes.status}`);
+  if (!exportRes.ok) {
+    throw new Error(`Export failed for roster job ${created.id} with status ${exportRes.status}`);
+  }
   const bytes = Buffer.from(await exportRes.arrayBuffer());
+  writeFileSync(`${exportFile}.tmp`, bytes);
+  renameSync(`${exportFile}.tmp`, exportFile);
+  rmSync(keyFile, { force: true });
   const csvSha256 = createHash("sha256").update(bytes).digest("hex");
   return { jobId: created.id, totalResults: job.totalResults, csvSha256 };
 }
@@ -706,8 +726,10 @@ def export_founder_deal_roster(
     search_query: str,
     results_limit: int = 500,
     key_file: str | None = None,
+    export_file: str | None = None,
 ) -> dict:
     resolved_key_file = key_file or os.environ.get("XQUIK_ROSTER_KEY_FILE", "./founder-roster-idempotency.key")
+    resolved_export_file = export_file or os.environ.get("XQUIK_EXPORT_FILE", "./founder-roster.csv")
     idem_key = load_or_create_key(resolved_key_file)
     created = requests.post(
         f"{BASE_URL}/extractions",
@@ -744,11 +766,11 @@ def export_founder_deal_roster(
         next_wait_url = payload.get("waitUrl")
         poll_ms = int(payload.get("pollAfterMs") or 0)
 
-    try:
-        os.unlink(resolved_key_file)
-    except FileNotFoundError:
-        pass
     if job["status"] != "completed":
+        try:
+            os.unlink(resolved_key_file)
+        except FileNotFoundError:
+            pass
         raise RuntimeError(f"Roster job {job_id} ended with status {job['status']}")
 
     exp = requests.get(
@@ -757,7 +779,16 @@ def export_founder_deal_roster(
         params={"format": "csv"},
         timeout=60,
     )
-    exp.raise_for_status()
+    if not exp.ok:
+        raise RuntimeError(f"Export failed for roster job {job_id} with status {exp.status_code}")
+    tmp_export = f"{resolved_export_file}.tmp"
+    with open(tmp_export, "wb") as fh:
+        fh.write(exp.content)
+    os.replace(tmp_export, resolved_export_file)
+    try:
+        os.unlink(resolved_key_file)
+    except FileNotFoundError:
+        pass
     return {
         "jobId": job_id,
         "totalResults": job["totalResults"],
