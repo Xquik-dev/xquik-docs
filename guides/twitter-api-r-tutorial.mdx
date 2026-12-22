@@ -44,7 +44,7 @@ Create a key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
 | --------------------------- | ------------------------------------- | ------------------------------- | -------------------------- |
 | Single tweet & batch lookup | `GET /api/v1/x/tweets/{id}`, `/batch` | `httr2`, `tibble`               | 1 credit/result            |
 | Paginated search to tibble  | `GET /api/v1/x/tweets/search`         | `httr2`, `dplyr`, `readr`       | 1 credit/tweet             |
-| Async extraction & CSV/XLSX | `POST /api/v1/extractions`            | `httr2`, `readr`                | 1 credit/row (export free) |
+| Async extraction & CSV/XLSX | `POST /api/v1/extractions`            | `httr2`, `readr`, `uuid`        | 1 credit/row (export free) |
 | AI sentiment analysis       | `POST /api/v1/x/analysis/sentiment`   | `httr2`, `dplyr`                | 2 credits/analyzed post    |
 | Monitors & signed webhook   | `POST /api/v1/monitors`, `/webhooks`  | `plumber`, `digest`, `jsonlite` | 30 cr/monitor-hr (hook 0)  |
 | Idempotent tweet publish    | `POST /api/v1/x/tweets`               | `httr2`, `uuid`                 | 30 credits text-only       |
@@ -76,14 +76,18 @@ library(httr2)
 
 `%||%` <- function(a, b) if (is.null(a)) b else a
 
-xquik_req <- function(path, method = "GET", query = list(), payload = NULL, timeout_sec = 30) {
+xquik_req <- function(path, method = "GET", query = list(), payload = NULL, headers = list(), timeout_sec = 30) {
   api_key <- trimws(Sys.getenv("X_TWITTER_SCRAPER_API_KEY"))
   if (!nzchar(api_key)) stop("Set X_TWITTER_SCRAPER_API_KEY before calling Xquik.")
+  verb <- toupper(method)
   req <- request(paste0("https://xquik.com/api/v1", path)) |>
-    req_method(method) |>
+    req_method(verb) |>
     req_headers("x-api-key" = api_key, "Accept" = "application/json") |>
-    req_timeout(timeout_sec) |>
-    req_retry(
+    req_timeout(timeout_sec)
+  if (length(headers) > 0L) req <- do.call(req_headers, c(list(.req = req), headers))
+  if (identical(verb, "GET")) {
+    req <- req_retry(
+      req,
       max_tries = 4,
       is_transient = function(resp) resp_status(resp) %in% c(429L, 502L, 503L),
       after = function(resp) {
@@ -91,13 +95,14 @@ xquik_req <- function(path, method = "GET", query = list(), payload = NULL, time
         if (length(val) == 1L && !is.na(val) && val > 0) val else NA
       }
     )
+  }
   if (length(query) > 0L) req <- do.call(req_url_query, c(list(.req = req), query))
   if (!is.null(payload)) req <- req_body_json(req, payload, auto_unbox = TRUE)
   req
 }
 
-xquik_json <- function(path, method = "GET", query = list(), payload = NULL, timeout_sec = 30) {
-  resp_body_json(req_perform(xquik_req(path, method, query, payload, timeout_sec)), simplifyVector = FALSE)
+xquik_json <- function(path, method = "GET", query = list(), payload = NULL, headers = list(), timeout_sec = 30) {
+  resp_body_json(req_perform(xquik_req(path, method, query, payload, headers, timeout_sec)), simplifyVector = FALSE)
 }
 ```
 
@@ -155,6 +160,7 @@ source("xquik_client.R")
 library(tibble); library(dplyr); library(readr)
 
 search_tweets_to_csv <- function(query_text, max_pages = 5L, page_limit = 50L, out_csv = "r-tweets.csv", checkpoint_file = "r-search-cursor.txt") {
+  empty_tweets <- tibble(tweet_id = character(), created_at = character(), author_username = character(), text = character(), like_count = integer(), retweet_count = integer(), reply_count = integer(), view_count = numeric())
   csv_cols <- cols(tweet_id = col_character(), created_at = col_character(), author_username = col_character(), text = col_character(), like_count = col_integer(), retweet_count = col_integer(), reply_count = col_integer(), view_count = col_double())
   seen_ids <- if (file.exists(out_csv) && isTRUE(file.info(out_csv)$size > 0)) unique(read_csv(out_csv, col_types = csv_cols, show_col_types = FALSE)$tweet_id) else character()
   cursor <- if (file.exists(checkpoint_file)) trimws(readLines(checkpoint_file, warn = FALSE)[1] %||% "") else ""
@@ -184,7 +190,12 @@ search_tweets_to_csv <- function(query_text, max_pages = 5L, page_limit = 50L, o
     if (!isTRUE(body$has_next_page) || !nzchar(next_cursor)) { if (file.exists(checkpoint_file)) file.remove(checkpoint_file); break }
     cursor <- next_cursor; writeLines(cursor, checkpoint_file)
   }
-  read_csv(out_csv, col_types = csv_cols, show_col_types = FALSE)
+  if (file.exists(out_csv) && isTRUE(file.info(out_csv)$size > 0)) {
+    read_csv(out_csv, col_types = csv_cols, show_col_types = FALSE)
+  } else {
+    write_csv(empty_tweets, out_csv)
+    empty_tweets
+  }
 }
 
 print(head(search_tweets_to_csv("(#rstats OR tidyverse) lang:en -is:retweet", max_pages = 3L)))
@@ -196,17 +207,28 @@ print(head(search_tweets_to_csv("(#rstats OR tidyverse) lang:en -is:retweet", ma
 
 ## Run async extraction jobs and download CSV or XLSX in R
 
-Estimate cost via `POST /api/v1/extractions/estimate` (0 credits), then start `POST /api/v1/extractions`. Poll until `"completed"` (stopping on `"failed"` or `"canceled"`), and export CSV, JSON, or XLSX at 0 extra credits.
+Estimate cost via `POST /api/v1/extractions/estimate` (0 credits), then start `POST /api/v1/extractions` with a persisted UUID v4 `Idempotency-Key`. Poll until `"completed"` (stopping on `"failed"` or `"canceled"`), and export CSV, JSON, or XLSX at 0 extra credits.
 
 ```r
 source("xquik_client.R")
 library(readr)
+library(uuid)
 
-run_extraction_export <- function(search_query, results_limit = 500L, out_csv = "r-extraction.csv") {
+run_extraction_export <- function(search_query, results_limit = 500L, out_csv = "r-extraction.csv", key_file = "r-extraction-key.txt") {
   payload <- list(toolType = "tweet_search_extractor", searchQuery = search_query, resultsLimit = results_limit)
   est <- xquik_json("/extractions/estimate", "POST", payload = payload)
   if (!isTRUE(est$allowed)) stop(sprintf("Insufficient credits. Need %s, have %s.", est$creditsRequired, est$creditsAvailable))
-  job_id <- xquik_json("/extractions", "POST", payload = payload)$id
+  existing <- if (file.exists(key_file)) trimws(readLines(key_file, warn = FALSE)[1] %||% "") else ""
+  if (nzchar(existing)) {
+    idem_key <- existing
+  } else {
+    idem_key <- tolower(UUIDgenerate(use.time = FALSE))
+    writeLines(idem_key, key_file)
+    Sys.chmod(key_file, "0600")
+  }
+  job_id <- xquik_json("/extractions", "POST", payload = payload, headers = list("Idempotency-Key" = idem_key))$id
+  if (is.null(job_id) || !nzchar(job_id)) stop("Missing extraction job id.")
+  unlink(key_file)
   repeat {
     poll <- xquik_json(paste0("/extractions/", job_id), query = list(limit = 1L))
     status <- poll$job$status %||% ""
@@ -357,8 +379,9 @@ publish_tweet_idempotent <- function(account, text, key_file = "xquik-write-key.
   if (nzchar(existing)) {
     idem_key <- existing
   } else {
-    idem_key <- tolower(UUIDgenerate())
+    idem_key <- tolower(UUIDgenerate(use.time = FALSE))
     writeLines(idem_key, key_file)
+    Sys.chmod(key_file, "0600")
   }
   resp <- xquik_req("/x/tweets", "POST", payload = list(account = account, text = text)) |>
     req_headers("Idempotency-Key" = idem_key) |>
