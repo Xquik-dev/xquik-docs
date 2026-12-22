@@ -29,7 +29,7 @@ import XquikCapabilities from "/snippets/xquik-capabilities.mdx";
 Detect cloud, SaaS, and platform outages on X (Twitter) in 1 second, triage noise with AI classification, and publish verified incident updates through one API.
 Xquik is the cheapest X (Twitter) API for real-time outage monitoring, AI triage, and incident communications.
 Official X API pay-per-usage bills USD 5.00 per 1,000 posts read and USD 0.015 per posted status update.
-It includes no built-in 1-second monitor or AI classifier.
+It includes no built-in AI classifier and bills each delivered Activity post event at USD 0.005.
 An Xquik account or keyword monitor checks every second at 30 credits per active monitor-hour.
 That equals USD 0.108 a day PAYG or USD 2.57 a month on Business.
 That rate includes signed HMAC-SHA256 webhooks with 30-day retries, 30-day event history, and `GET /api/v1/events/stream` SSE delivery at 0 extra credits.
@@ -52,15 +52,15 @@ Xquik rates reflect live December 2026 credit billing.
 
 Compare outage detection latency, AI false-alarm filtering, webhook recovery, status publishing, and December 2026 costs.
 
-| Incident workflow capability  | Official X API v2                          | Xquik monitors, AI triage, webhooks, and writes                      |
-| ----------------------------- | ------------------------------------------ | -------------------------------------------------------------------- |
-| Vendor status-account watch   | Poll timelines or maintain filtered stream | `POST /api/v1/monitors` checks every 1 second at 30 credits per hour |
-| Real-time user outage reports | USD 5.00 per 1,000 posts read              | `POST /api/v1/monitors/keywords` checks every 1 second               |
-| Outage and false-alarm triage | Build and host an external LLM service     | `POST /api/v1/x/analysis/classify` at 2 credits per post             |
-| Signed webhook retry window   | No managed webhook delivery                | HMAC-SHA256 delivery with 30-day retries at 0 extra credits          |
-| Outage recovery and replay    | Rebuild missed stream state yourself       | `POST /api/v1/webhooks/{id}/resume` and `/replay` at 0 extra credits |
-| Private-VPC event streaming   | Not offered                                | `GET /api/v1/events/stream` SSE with 30-day `Last-Event-ID` replay   |
-| Post incident status update   | USD 0.015 per text post                    | `POST /api/v1/x/tweets` at 30 credits (USD 0.0045 PAYG)              |
+| Incident workflow capability  | Official X API v2                                                   | Xquik monitors, AI triage, webhooks, and writes                      |
+| ----------------------------- | ------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Vendor status-account watch   | X Activity API `post.create` (stream or webhook) at USD 0.005 each  | `POST /api/v1/monitors` checks every 1 second at 30 credits per hour |
+| Real-time user outage reports | USD 5.00 per 1,000 posts read                                       | `POST /api/v1/monitors/keywords` checks every 1 second               |
+| Outage and false-alarm triage | Build and host an external LLM service                              | `POST /api/v1/x/analysis/classify` at 2 credits per post             |
+| Signed webhook delivery       | V2 Webhooks API with CRC validation, signed requests, and retries   | HMAC-SHA256 delivery with 30-day retries at 0 extra credits          |
+| Outage recovery and replay    | V2 Webhooks replay endpoint (requires CRC-validated webhook setup)  | `POST /api/v1/webhooks/{id}/resume` and `/replay` at 0 extra credits |
+| Persistent event streaming    | X Activity API and filtered stream over persistent HTTP connections | `GET /api/v1/events/stream` SSE with 30-day `Last-Event-ID` replay   |
+| Post incident status update   | USD 0.015 per text post                                             | `POST /api/v1/x/tweets` at 30 credits (USD 0.0045 PAYG)              |
 
 {"\n"}
 
@@ -127,14 +127,18 @@ curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
   }' \
   | jq '{id, query, eventTypes, nextBillingAt}'
 
-curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "url": "https://alerts.example.com/webhooks/xquik-incidents",
-    "eventTypes": ["tweet.new", "tweet.reply"]
-  }' \
-  | jq '{id, url, eventTypes}'
+(
+  umask 077
+  curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
+    -H "x-api-key: xq_your_api_key_here" \
+    -H "Content-Type: application/json" \
+    -d '{
+      "url": "https://alerts.example.com/webhooks/xquik-incidents",
+      "eventTypes": ["tweet.new", "tweet.reply"]
+    }' > webhook-created.json
+)
+jq '{id, url, eventTypes}' webhook-created.json
+# Copy .secret from webhook-created.json into your secret manager, load it into your receiver, then delete the file.
 ```
 
 ```ts TypeScript (Webhook + AI triage)
@@ -145,10 +149,25 @@ const MAX_SKEW_MS = 300_000;
 const seenNonces = new Map<string, number>();
 const seenDeliveries = new Set<string>();
 
+export type WebhookVerificationResult =
+  | { readonly ok: false; readonly status: 401; readonly reason: string; readonly event: null }
+  | {
+      readonly ok: true;
+      readonly status: 200;
+      readonly kind: "test" | "duplicate";
+      readonly event: null;
+    }
+  | {
+      readonly ok: true;
+      readonly status: 202;
+      readonly kind: "event";
+      readonly event: Record<string, unknown>;
+    };
+
 export function verifyIncidentWebhook(
   rawBody: Buffer,
   headers: Record<string, string | undefined>,
-): Record<string, unknown> | null {
+): WebhookVerificationResult {
   const secret = (process.env.XQUIK_WEBHOOK_SECRET ?? "").trim();
   if (secret.length === 0) {
     throw new Error("XQUIK_WEBHOOK_SECRET must be non-empty.");
@@ -159,8 +178,12 @@ export function verifyIncidentWebhook(
   const signature = headers["x-xquik-signature"] ?? "";
   const ts = /^\d+$/.test(timestamp) ? Number(timestamp) : Number.NaN;
 
-  if (!timestamp || !nonce || !signature || !Number.isSafeInteger(ts)) return null;
-  if (Math.abs(Date.now() - ts) > MAX_SKEW_MS) return null;
+  if (!timestamp || !nonce || !signature || !Number.isSafeInteger(ts)) {
+    return { ok: false, status: 401, reason: "missing_or_invalid_headers", event: null };
+  }
+  if (Math.abs(Date.now() - ts) > MAX_SKEW_MS) {
+    return { ok: false, status: 401, reason: "stale_timestamp", event: null };
+  }
 
   const signingBytes = Buffer.concat([Buffer.from(`${timestamp}.${nonce}.`, "utf8"), rawBody]);
   const expected = Buffer.from(
@@ -168,22 +191,29 @@ export function verifyIncidentWebhook(
     "utf8",
   );
   const received = Buffer.from(signature, "utf8");
-  if (expected.length !== received.length || !crypto.timingSafeEqual(expected, received))
-    return null;
+  if (expected.length !== received.length || !crypto.timingSafeEqual(expected, received)) {
+    return { ok: false, status: 401, reason: "invalid_signature", event: null };
+  }
 
   const now = Date.now();
   for (const [key, expiresAt] of seenNonces) {
     if (expiresAt <= now) seenNonces.delete(key);
   }
-  if (seenNonces.has(nonce)) return null;
+  if (seenNonces.has(nonce)) {
+    return { ok: false, status: 401, reason: "replayed_nonce", event: null };
+  }
   seenNonces.set(nonce, now + MAX_SKEW_MS);
 
   const event = JSON.parse(rawBody.toString("utf8")) as Record<string, unknown>;
-  if (event.eventType === "webhook.test") return null;
+  if (event.eventType === "webhook.test") {
+    return { ok: true, status: 200, kind: "test", event: null };
+  }
   const dedupeKey = String(event.deliveryId ?? event.streamEventId ?? "");
-  if (dedupeKey !== "" && seenDeliveries.has(dedupeKey)) return null;
+  if (dedupeKey !== "" && seenDeliveries.has(dedupeKey)) {
+    return { ok: true, status: 200, kind: "duplicate", event: null };
+  }
   if (dedupeKey !== "") seenDeliveries.add(dedupeKey);
-  return event;
+  return { ok: true, status: 202, kind: "event", event };
 }
 
 export async function triageOutagePosts(
@@ -255,7 +285,7 @@ SEEN_NONCES: dict[str, int] = {}
 SEEN_DELIVERIES: set[str] = set()
 
 
-def verify_incident_webhook(raw_body: bytes, headers: dict[str, str]) -> dict | None:
+def verify_incident_webhook(raw_body: bytes, headers: dict[str, str]) -> dict:
     secret = os.environ.get("XQUIK_WEBHOOK_SECRET", "").strip()
     if not secret:
         raise RuntimeError("XQUIK_WEBHOOK_SECRET must be non-empty.")
@@ -265,32 +295,32 @@ def verify_incident_webhook(raw_body: bytes, headers: dict[str, str]) -> dict | 
     nonce = lower.get("x-xquik-nonce", "")
     signature = lower.get("x-xquik-signature", "")
     if not (timestamp.isdigit() and nonce and signature):
-        return None
+        return {"ok": False, "status": 401, "kind": "rejected", "reason": "missing_or_invalid_headers", "event": None}
 
     now_ms = int(time.time() * 1000)
     if abs(now_ms - int(timestamp)) > MAX_SKEW_MS:
-        return None
+        return {"ok": False, "status": 401, "kind": "rejected", "reason": "stale_timestamp", "event": None}
 
     signing_bytes = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
     expected = "sha256=" + hmac.new(secret.encode("utf-8"), signing_bytes, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, signature):
-        return None
+        return {"ok": False, "status": 401, "kind": "rejected", "reason": "invalid_signature", "event": None}
 
     for key in [k for k, exp in SEEN_NONCES.items() if exp <= now_ms]:
         del SEEN_NONCES[key]
     if nonce in SEEN_NONCES:
-        return None
+        return {"ok": False, "status": 401, "kind": "rejected", "reason": "replayed_nonce", "event": None}
     SEEN_NONCES[nonce] = now_ms + MAX_SKEW_MS
 
     event = json.loads(raw_body.decode("utf-8"))
     if event.get("eventType") == "webhook.test":
-        return None
+        return {"ok": True, "status": 200, "kind": "test", "event": None}
     dedupe_key = str(event.get("deliveryId") or event.get("streamEventId") or "")
     if dedupe_key and dedupe_key in SEEN_DELIVERIES:
-        return None
+        return {"ok": True, "status": 200, "kind": "duplicate", "event": None}
     if dedupe_key:
         SEEN_DELIVERIES.add(dedupe_key)
-    return event
+    return {"ok": True, "status": 202, "kind": "event", "event": event}
 
 
 def triage_outage_posts(tweet_ids: list[str]) -> list[dict]:
@@ -361,7 +391,12 @@ Handle `404 account_not_found` explicitly when the target account is not connect
 <CodeGroup>
 
 ```bash cURL
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+key_file="status-post-idempotency-key.txt"
+if [ ! -s "$key_file" ]; then
+  uuidgen | tr '[:upper:]' '[:lower:]' > "$key_file"
+fi
+idempotency_key=$(cat "$key_file")
+
 curl -fsS -X POST "https://xquik.com/api/v1/x/tweets" \
   -H "x-api-key: xq_your_api_key_here" \
   -H "Idempotency-Key: $idempotency_key" \
@@ -375,6 +410,7 @@ curl -fsS -X POST "https://xquik.com/api/v1/x/tweets" \
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
+import { readFile, rm, writeFile } from "node:fs/promises";
 
 const API_BASE = "https://xquik.com/api/v1";
 const API_ORIGIN = "https://xquik.com";
@@ -424,17 +460,33 @@ export async function backfillIncidentTimeline(
   return rows;
 }
 
-export async function publishStatusUpdate(account: string, text: string, savedRetryKey?: string) {
-  const idempotencyKey = savedRetryKey ?? randomUUID();
+export async function publishStatusUpdate(
+  account: string,
+  text: string,
+  keyFile = "status-post-idempotency-key.txt",
+) {
+  let idempotencyKey = "";
+  try {
+    idempotencyKey = (await readFile(keyFile, "utf8")).trim();
+  } catch {
+    idempotencyKey = "";
+  }
+  if (!idempotencyKey) {
+    idempotencyKey = randomUUID().toLowerCase();
+    await writeFile(keyFile, `${idempotencyKey}\n`, "utf8");
+  }
+
   const res = await fetch(`${API_BASE}/x/tweets`, {
     method: "POST",
     headers: { ...headers, "Idempotency-Key": idempotencyKey },
     body: JSON.stringify({ account, text }),
   });
-  const receipt = (await res.json()) as {
+
+  let receipt: {
     id?: string;
     error?: string;
     status?: string;
+    success?: boolean;
     terminal?: boolean;
     safeToRetry?: boolean;
     statusUrl?: string;
@@ -442,13 +494,33 @@ export async function publishStatusUpdate(account: string, text: string, savedRe
     tweetId?: string;
     result?: { id?: string };
   };
+  try {
+    receipt = (await res.json()) as typeof receipt;
+  } catch {
+    throw new Error(
+      `Non-JSON HTTP ${String(res.status)} response. Kept Idempotency-Key ${idempotencyKey} in ${keyFile} for retry.`,
+    );
+  }
 
   if (res.status === 404 && receipt.error === "account_not_found") {
+    await rm(keyFile, { force: true });
     throw new Error(
       `Connect @${account} at https://dashboard.xquik.com/en/x-accounts before posting status updates.`,
     );
   }
-  if (!res.ok) throw new Error(JSON.stringify(receipt));
+  if (res.status === 409 && receipt.error === "idempotency_conflict") {
+    throw new Error(
+      `409 idempotency_conflict for saved key ${idempotencyKey}. Verify prior post on X before clearing ${keyFile}.`,
+    );
+  }
+  if (!res.ok && res.status !== 202) {
+    if (receipt.terminal !== false && receipt.safeToRetry === true) {
+      await rm(keyFile, { force: true });
+    }
+    throw new Error(
+      `HTTP ${String(res.status)} (Idempotency-Key ${idempotencyKey}): ${JSON.stringify(receipt)}`,
+    );
+  }
 
   let action = receipt;
   for (
@@ -461,10 +533,21 @@ export async function publishStatusUpdate(account: string, text: string, savedRe
       headers: { "x-api-key": headers["x-api-key"] },
     });
     action = (await pollRes.json()) as typeof receipt;
-    if (!pollRes.ok) throw new Error(JSON.stringify(action));
+    if (!pollRes.ok && pollRes.status !== 202) {
+      throw new Error(
+        `Poll HTTP ${String(pollRes.status)} (Idempotency-Key ${idempotencyKey}): ${JSON.stringify(action)}`,
+      );
+    }
   }
   if (action.terminal === false) {
-    throw new Error(`Write action ${action.id ?? "unknown"} is still pending.`);
+    throw new Error(
+      `Write action ${action.id ?? "unknown"} is still pending. Kept Idempotency-Key ${idempotencyKey} in ${keyFile}.`,
+    );
+  }
+
+  const succeeded = action.status === "success" || action.success === true;
+  if (succeeded || action.safeToRetry === true) {
+    await rm(keyFile, { force: true });
   }
 
   return {
@@ -480,6 +563,7 @@ export async function publishStatusUpdate(account: string, text: string, savedRe
 ```python Python
 import json
 import os
+from pathlib import Path
 import time
 import uuid
 import requests
@@ -517,28 +601,59 @@ def backfill_incident_timeline(query: str, since_time: str, until_time: str, max
     return rows
 
 
-def publish_status_update(account: str, text: str, saved_retry_key: str | None = None) -> dict:
-    idempotency_key = saved_retry_key or str(uuid.uuid4())
+def publish_status_update(
+    account: str,
+    text: str,
+    key_file: str | Path = "status-post-idempotency-key.txt",
+) -> dict:
+    key_path = Path(key_file)
+    if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+        idempotency_key = key_path.read_text(encoding="utf-8").strip()
+    else:
+        idempotency_key = str(uuid.uuid4()).lower()
+        key_path.write_text(f"{idempotency_key}\n", encoding="utf-8")
+
     res = requests.post(
         f"{API_BASE}/x/tweets",
         headers={**HEADERS, "Idempotency-Key": idempotency_key},
         json={"account": account, "text": text},
         timeout=30,
     )
-    if res.status_code == 404 and res.json().get("error") == "account_not_found":
+    try:
+        action = res.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Non-JSON HTTP {res.status_code} response. Kept Idempotency-Key {idempotency_key} in {key_path} for retry."
+        ) from exc
+
+    if res.status_code == 404 and action.get("error") == "account_not_found":
+        key_path.unlink(missing_ok=True)
         raise RuntimeError(f"Connect @{account} at https://dashboard.xquik.com/en/x-accounts before posting status updates.")
-    res.raise_for_status()
-    action = res.json()
+    if res.status_code == 409 and action.get("error") == "idempotency_conflict":
+        raise RuntimeError(
+            f"409 idempotency_conflict for saved key {idempotency_key}. Verify prior post on X before clearing {key_path}."
+        )
+    if res.status_code not in (200, 202):
+        if action.get("terminal") is not False and action.get("safeToRetry") is True:
+            key_path.unlink(missing_ok=True)
+        raise RuntimeError(f"HTTP {res.status_code} (Idempotency-Key {idempotency_key}): {json.dumps(action)}")
 
     for _ in range(20):
         if action.get("terminal") is not False or not action.get("statusUrl"):
             break
         time.sleep(max((action.get("pollAfterMs") or 2000) / 1000.0, 1.0))
         poll_res = requests.get(f"{API_ORIGIN}{action['statusUrl']}", headers=HEADERS, timeout=30)
-        poll_res.raise_for_status()
+        if poll_res.status_code not in (200, 202):
+            raise RuntimeError(f"Poll HTTP {poll_res.status_code} (Idempotency-Key {idempotency_key}): {poll_res.text}")
         action = poll_res.json()
     if action.get("terminal") is False:
-        raise RuntimeError(f"Write action {action.get('id')} is still pending.")
+        raise RuntimeError(
+            f"Write action {action.get('id')} is still pending. Kept Idempotency-Key {idempotency_key} in {key_path}."
+        )
+
+    succeeded = action.get("status") == "success" or action.get("success") is True
+    if succeeded or action.get("safeToRetry") is True:
+        key_path.unlink(missing_ok=True)
 
     return {
         "idempotencyKey": idempotency_key,
