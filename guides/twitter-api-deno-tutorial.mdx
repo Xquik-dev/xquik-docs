@@ -83,9 +83,9 @@ Export `X_TWITTER_SCRAPER_API_KEY` in your shell before running any script.
     "strict": true
   },
   "tasks": {
-    "preflight": "deno run --allow-env=X_TWITTER_SCRAPER_API_KEY,XQUIK_BASE_URL --allow-net=xquik.com src/xquik_client.ts",
-    "webhook": "deno run --allow-env=XQUIK_WEBHOOK_SECRET,PORT --allow-net=0.0.0.0:8787 src/webhook_server.ts",
-    "stream": "deno run --allow-env=X_TWITTER_SCRAPER_API_KEY,XQUIK_BASE_URL --allow-net=xquik.com src/sse_collector.ts"
+    "preflight": "deno run --allow-env=X_TWITTER_SCRAPER_API_KEY,XQUIK_BASE_URL,XQUIK_MIN_CREDITS --allow-net=xquik.com,127.0.0.1,localhost src/xquik_client.ts",
+    "webhook": "deno run --allow-env=XQUIK_WEBHOOK_SECRET,PORT --allow-net=0.0.0.0,127.0.0.1,localhost src/webhook_server.ts",
+    "stream": "deno run --allow-env=X_TWITTER_SCRAPER_API_KEY,XQUIK_BASE_URL,XQUIK_LAST_EVENT_ID,XQUIK_MAX_EVENTS --allow-net=xquik.com,127.0.0.1,localhost src/sse_collector.ts"
   }
 }
 ```
@@ -207,6 +207,12 @@ export async function assertMinimumCredits(minimumCredits: bigint): Promise<bigi
   }
   return balance;
 }
+
+if (import.meta.main) {
+  const minimum = BigInt(Deno.env.get("XQUIK_MIN_CREDITS") ?? "0");
+  const balance = await assertMinimumCredits(minimum);
+  console.log(JSON.stringify({ ok: true, balance: balance.toString() }));
+}
 ```
 
 Run `deno task preflight` to confirm your key and parsed `BigInt` balance at 0 credits.
@@ -312,11 +318,13 @@ Read [Search tweets](/api-reference/x/search-tweets) and [Get user timeline](/ap
 ## Run async extractions and export CSV files
 
 Estimate credit requirements through `POST /api/v1/extractions/estimate` at 0 credits before starting a bulk job.
-Send a dynamic UUID v4 `Idempotency-Key` on `POST /api/v1/extractions` and reuse that key only if you retry the same job.
-Poll `GET /api/v1/extractions/{id}` with `limit=1&wait=10` and stop on `"completed"`, `"failed"`, or `"canceled"`.
+Generate and persist one dynamic UUID v4 `Idempotency-Key` per logical job before calling `POST /api/v1/extractions` so retries after dropped connections reuse the exact same key.
+Poll `GET /api/v1/extractions/{id}` with `limit=1&wait=10` until `"completed"`, and throw if the job fails, cancels, or never finishes within the poll budget.
 
 ```ts src/extraction_worker.ts
 import { getApiKey, getBaseUrl, xquikRequest } from "./xquik_client.ts";
+
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 interface EstimateResponse {
   allowed: boolean;
@@ -340,10 +348,37 @@ interface PollExtractionResponse {
   pollAfterMs?: number;
 }
 
+export function createExtractionIdempotencyKey(): string {
+  return crypto.randomUUID().toLowerCase();
+}
+
+export async function loadOrCreateExtractionKey(keyFilePath: string): Promise<string> {
+  try {
+    const existing = (await Deno.readTextFile(keyFilePath)).trim().toLowerCase();
+    if (UUID_V4_RE.test(existing)) {
+      return existing;
+    }
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) {
+      throw error;
+    }
+  }
+  const fresh = createExtractionIdempotencyKey();
+  await Deno.writeTextFile(keyFilePath, `${fresh}\n`, { mode: 0o600 });
+  return fresh;
+}
+
 export async function runSearchExtractionCsv(
   searchQuery: string,
+  idempotencyKey: string,
   resultsLimit = 250,
-): Promise<{ jobId: string; totalResults: number; csv: string }> {
+  maxPolls = 120,
+): Promise<{ jobId: string; idempotencyKey: string; totalResults: number; csv: string }> {
+  const normalizedKey = idempotencyKey.trim().toLowerCase();
+  if (!UUID_V4_RE.test(normalizedKey)) {
+    throw new Error("Pass a persisted lowercase UUID v4 idempotencyKey for this extraction.");
+  }
+
   const body = JSON.stringify({
     toolType: "tweet_search_extractor",
     searchQuery,
@@ -366,12 +401,11 @@ export async function runSearchExtractionCsv(
     );
   }
 
-  const idempotencyKey = crypto.randomUUID().toLowerCase();
   const started = await xquikRequest<StartExtractionResponse>("/extractions", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Idempotency-Key": idempotencyKey,
+      "Idempotency-Key": normalizedKey,
     },
     body,
   });
@@ -381,8 +415,10 @@ export async function runSearchExtractionCsv(
 
   const jobId = started.data.id;
   let totalResults = 0;
+  let completed = false;
+  let lastStatus = started.data.status || "pending";
 
-  for (let attempt = 0; attempt < 60; attempt += 1) {
+  for (let attempt = 0; attempt < maxPolls; attempt += 1) {
     const poll = await xquikRequest<PollExtractionResponse>(
       `/extractions/${encodeURIComponent(jobId)}?limit=1&wait=10`,
     );
@@ -390,8 +426,10 @@ export async function runSearchExtractionCsv(
       throw new Error(`Extraction poll failed with HTTP ${poll.status}. ${poll.raw}`);
     }
     const { status } = poll.data.job;
+    lastStatus = status;
     if (status === "completed") {
       totalResults = poll.data.job.totalResults;
+      completed = true;
       break;
     }
     if (status === "failed" || status === "canceled") {
@@ -399,6 +437,12 @@ export async function runSearchExtractionCsv(
     }
     const delayMs = Math.max(1000, poll.data.pollAfterMs ?? 2000);
     await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+
+  if (!completed) {
+    throw new Error(
+      `Extraction ${jobId} did not finish after ${maxPolls} polls (last status: ${lastStatus}).`,
+    );
   }
 
   const exportResp = await fetch(
@@ -412,7 +456,7 @@ export async function runSearchExtractionCsv(
     throw new Error(`CSV export failed with HTTP ${exportResp.status}.`);
   }
 
-  return { jobId, totalResults, csv: await exportResp.text() };
+  return { jobId, idempotencyKey: normalizedKey, totalResults, csv: await exportResp.text() };
 }
 ```
 
@@ -537,27 +581,60 @@ export function createWebhookHandler(secret: string) {
     return Response.json({ ok: true, eventType: event.eventType ?? "" });
   };
 }
+
+if (import.meta.main) {
+  const secret = (Deno.env.get("XQUIK_WEBHOOK_SECRET") ?? "").trim();
+  if (!secret) {
+    console.error("Set XQUIK_WEBHOOK_SECRET before starting the webhook server.");
+    Deno.exit(1);
+  }
+  const port = Number(Deno.env.get("PORT") ?? "8787");
+  Deno.serve({ hostname: "0.0.0.0", port }, createWebhookHandler(secret));
+}
 ```
 
 {"\n"}
 
-Deploy `XQUIK_WEBHOOK_SECRET`, run `POST /api/v1/webhooks/{id}/test`, and confirm `success` is `true` before creating billing monitors.
-Notice that `POST /api/v1/monitors` returns `id`, `username`, `xUserId`, `eventTypes`, `isActive`, `createdAt`, and `nextBillingAt` without a `name` property in its create response.
+Register the webhook first and save the one-time `secret` to a mode `0600` file, failing closed if the secret is blank.
+Keep that file intact until you copy its value into your secret manager, then start `deno task webhook` with `XQUIK_WEBHOOK_SECRET` set.
 
 ```bash
+set -euo pipefail
+umask 077
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-webhook.secret}"
+
 WEBHOOK=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://collector.example.com/hooks/xquik",
     "eventTypes": ["tweet.new", "tweet.reply"]
-  }') || exit 1
-export WEBHOOK_ID=$(echo "$WEBHOOK" | jq -r '.id')
-echo "$WEBHOOK" | jq '{id, url, eventTypes}'
+  }')
+WEBHOOK_ID=$(printf '%s\n' "$WEBHOOK" | jq -r '.id // empty')
+WEBHOOK_SECRET=$(printf '%s\n' "$WEBHOOK" | jq -r '.secret // empty')
+if [ -z "$WEBHOOK_ID" ] || [ -z "$WEBHOOK_SECRET" ]; then
+  printf 'Webhook registration did not return id and secret.\n' >&2
+  exit 1
+fi
 
-PROBE=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks/$WEBHOOK_ID/test" \
-  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY") || exit 1
-echo "$PROBE" | jq -e '.success == true' > /dev/null || exit 1
+install -m 0600 /dev/null "$SECRET_FILE"
+printf '%s\n' "$WEBHOOK_SECRET" > "$SECRET_FILE"
+chmod 0600 "$SECRET_FILE"
+export XQUIK_WEBHOOK_ID="$WEBHOOK_ID"
+printf '%s\n' "$WEBHOOK" | jq '{id, url, eventTypes}'
+```
+
+Deploy `XQUIK_WEBHOOK_SECRET` from `xquik-webhook.secret` to your Deno server, then run the signed test before creating billing monitors.
+Notice that `POST /api/v1/monitors` returns `id`, `username`, `xUserId`, `eventTypes`, `isActive`, `createdAt`, and `nextBillingAt` without a `name` property in its create response.
+
+```bash
+set -euo pipefail
+: "${XQUIK_WEBHOOK_ID:?Export XQUIK_WEBHOOK_ID from the registration step first.}"
+
+PROBE=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks/$XQUIK_WEBHOOK_ID/test" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY")
+printf '%s\n' "$PROBE" | jq '{success, statusCode, error}'
+printf '%s\n' "$PROBE" | jq -e '.success == true' > /dev/null
 
 curl -fsS -X POST "$XQUIK_BASE_URL/monitors" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
@@ -571,7 +648,8 @@ curl -fsS -X POST "$XQUIK_BASE_URL/monitors" \
 ### Consume monitor events with SSE and Last-Event-ID
 
 If your Deno 2 collector runs behind a firewall without an inbound HTTPS URL, stream stored monitor events over `GET /api/v1/events/stream` at 0 extra credits.
-Send `Last-Event-ID` with `lookBack=true` after reconnects and deduplicate by event `id`.
+Do not attach a short `AbortSignal.timeout` to the stream, because Xquik holds connections open for up to 30 minutes.
+Reconnect automatically with `Last-Event-ID` and `lookBack=true`, and pass an optional `AbortSignal` to stop cleanly without losing the saved event ID.
 
 ```ts src/sse_collector.ts
 import { getApiKey, getBaseUrl } from "./xquik_client.ts";
@@ -584,78 +662,182 @@ export interface StreamEventRecord {
   data?: Record<string, unknown>;
 }
 
+export interface StreamOptions {
+  signal?: AbortSignal;
+  maxReconnects?: number;
+  initialBackoffMs?: number;
+}
+
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  return (
+    Boolean(signal?.aborted) ||
+    (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof Error && error.name === "AbortError")
+  );
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function consumeMonitorStream(
   onEvent: (event: StreamEventRecord) => void,
   initialLastEventId = "",
-  maxEvents = 50,
+  maxEvents = Number.POSITIVE_INFINITY,
+  options: StreamOptions = {},
 ): Promise<string> {
+  const { signal, maxReconnects = 5, initialBackoffMs = 1000 } = options;
   let lastEventId = initialLastEventId;
   const seenIds = new Set<string>();
-  const params = new URLSearchParams({ include: "post_metrics", lookBack: "true" });
-  const headers: Record<string, string> = {
-    "x-api-key": getApiKey(),
-    Accept: "text/event-stream",
-  };
-  if (lastEventId) {
-    headers["Last-Event-ID"] = lastEventId;
-  }
-
-  const response = await fetch(`${getBaseUrl()}/events/stream?${params.toString()}`, {
-    headers,
-    signal: AbortSignal.timeout(60_000),
-  });
-  if (!response.ok || !response.body) {
-    throw new Error(`Stream refused with HTTP ${response.status}.`);
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
   let processed = 0;
+  let reconnects = 0;
+  let backoffMs = initialBackoffMs;
+  const params = new URLSearchParams({ include: "post_metrics", lookBack: "true" });
 
-  while (processed < maxEvents) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
+  while (processed < maxEvents && !signal?.aborted) {
+    const headers: Record<string, string> = {
+      "x-api-key": getApiKey(),
+      Accept: "text/event-stream",
+    };
+    if (lastEventId) {
+      headers["Last-Event-ID"] = lastEventId;
     }
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split("\n\n");
-    buffer = frames.pop() ?? "";
 
-    for (const frame of frames) {
-      const fields: Record<string, string> = {};
-      for (const line of frame.split("\n")) {
-        if (!line || line.startsWith(":")) {
-          continue;
-        }
-        const sep = line.indexOf(":");
-        if (sep === -1) {
-          continue;
-        }
-        fields[line.slice(0, sep)] = line.slice(sep + 1).replace(/^ /, "");
-      }
-      if (!fields.data) {
-        continue;
-      }
-      const parsed = JSON.parse(fields.data) as StreamEventRecord;
-      const eventId = fields.id ?? parsed.id;
-      if (eventId && seenIds.has(eventId)) {
-        continue;
-      }
-      if (eventId) {
-        seenIds.add(eventId);
-        lastEventId = eventId;
-      }
-      onEvent(parsed);
-      processed += 1;
-      if (processed >= maxEvents) {
-        await reader.cancel();
+    let response: Response;
+    try {
+      response = await fetch(`${getBaseUrl()}/events/stream?${params.toString()}`, {
+        headers,
+        signal,
+      });
+    } catch (error) {
+      if (isAbortError(error, signal)) {
         break;
       }
+      if (reconnects >= maxReconnects) {
+        throw error;
+      }
+      reconnects += 1;
+      await sleepWithAbort(backoffMs, signal);
+      backoffMs = Math.min(backoffMs * 2, 30_000);
+      continue;
     }
+
+    if (!response.ok || !response.body) {
+      if (response.status === 429 || response.status === 502 || response.status === 503) {
+        if (reconnects >= maxReconnects) {
+          throw new Error(`Stream refused with HTTP ${response.status}.`);
+        }
+        const retryAfter = Number(response.headers.get("Retry-After") ?? "0");
+        const waitMs =
+          Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoffMs;
+        reconnects += 1;
+        await sleepWithAbort(waitMs, signal);
+        backoffMs = Math.min(backoffMs * 2, 30_000);
+        continue;
+      }
+      throw new Error(`Stream refused with HTTP ${response.status}.`);
+    }
+
+    backoffMs = initialBackoffMs;
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    try {
+      while (processed < maxEvents && !signal?.aborted) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true }).replaceAll("\r\n", "\n");
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() ?? "";
+
+        for (const frame of frames) {
+          let frameId = "";
+          const dataLines: string[] = [];
+          for (const line of frame.split("\n")) {
+            if (!line || line.startsWith(":")) {
+              continue;
+            }
+            const sep = line.indexOf(":");
+            if (sep === -1) {
+              continue;
+            }
+            const field = line.slice(0, sep);
+            const val = line.slice(sep + 1).replace(/^ /, "");
+            if (field === "id") frameId = val;
+            else if (field === "data") dataLines.push(val);
+          }
+          if (dataLines.length === 0) {
+            continue;
+          }
+          const parsed = JSON.parse(dataLines.join("\n")) as StreamEventRecord;
+          const eventId = frameId || parsed.id;
+          if (eventId && seenIds.has(eventId)) {
+            continue;
+          }
+          if (eventId) {
+            seenIds.add(eventId);
+            lastEventId = eventId;
+          }
+          onEvent(parsed);
+          processed += 1;
+          if (processed >= maxEvents) {
+            await reader.cancel();
+            break;
+          }
+        }
+      }
+    } catch (error) {
+      if (isAbortError(error, signal)) {
+        break;
+      }
+      if (reconnects >= maxReconnects) {
+        throw error;
+      }
+      reconnects += 1;
+      await sleepWithAbort(backoffMs, signal);
+      backoffMs = Math.min(backoffMs * 2, 30_000);
+      continue;
+    }
+
+    if (processed >= maxEvents || signal?.aborted) {
+      break;
+    }
+    if (reconnects >= maxReconnects) {
+      break;
+    }
+    reconnects += 1;
+    await sleepWithAbort(backoffMs, signal);
+    backoffMs = Math.min(backoffMs * 2, 30_000);
   }
 
   return lastEventId;
+}
+
+if (import.meta.main) {
+  const initialId = (Deno.env.get("XQUIK_LAST_EVENT_ID") ?? "").trim();
+  const maxEventsRaw = Number(Deno.env.get("XQUIK_MAX_EVENTS") ?? "0");
+  const maxEvents =
+    Number.isFinite(maxEventsRaw) && maxEventsRaw > 0 ? maxEventsRaw : Number.POSITIVE_INFINITY;
+  const lastId = await consumeMonitorStream(
+    (event) => console.log(JSON.stringify(event)),
+    initialId,
+    maxEvents,
+  );
+  console.log(JSON.stringify({ done: true, lastEventId: lastId }));
 }
 ```
 

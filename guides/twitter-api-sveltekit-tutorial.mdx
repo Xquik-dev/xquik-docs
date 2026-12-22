@@ -182,9 +182,11 @@ Pass `mediaType=videos` when filtering for video posts, and forward `next_cursor
 <CodeGroup>
 
 ```ts src/routes/api/x/search/+server.ts
-import { createXquikServerClient, type SearchTweetsPage } from "../../../../lib/server/xquik.ts";
+import { env } from "$env/dynamic/private";
+import type { RequestHandler } from "@sveltejs/kit";
+import { createXquikServerClient, type SearchTweetsPage } from "$lib/server/xquik";
 
-export async function handleSearchGet(
+export async function _handleSearchGet(
   url: URL,
   apiKey: string,
   baseUrl?: string,
@@ -225,12 +227,17 @@ export async function handleSearchGet(
     { headers: { "Cache-Control": "private, max-age=30" } },
   );
 }
+
+export const GET: RequestHandler = ({ url }) =>
+  _handleSearchGet(url, env.X_TWITTER_SCRAPER_API_KEY ?? "", env.XQUIK_BASE_URL);
 ```
 
 ```ts src/routes/api/x/timeline/[user]/+server.ts
-import { createXquikServerClient, type SearchTweetsPage } from "../../../../../lib/server/xquik.ts";
+import { env } from "$env/dynamic/private";
+import type { RequestHandler } from "@sveltejs/kit";
+import { createXquikServerClient, type SearchTweetsPage } from "$lib/server/xquik";
 
-export async function handleTimelineGet(
+export async function _handleTimelineGet(
   username: string,
   url: URL,
   apiKey: string,
@@ -269,13 +276,21 @@ export async function handleTimelineGet(
     nextCursor: res.data.next_cursor ?? "",
   });
 }
+
+export const GET: RequestHandler = ({ params, url }) =>
+  _handleTimelineGet(
+    params.user ?? "",
+    url,
+    env.X_TWITTER_SCRAPER_API_KEY ?? "",
+    env.XQUIK_BASE_URL,
+  );
 ```
 
 </CodeGroup>
 
 {"\n"}
 
-In your SvelteKit `+server.ts` route file, export `GET` by passing `event.url` and `env.X_TWITTER_SCRAPER_API_KEY` from `$env/dynamic/private` into `handleSearchGet` or `handleTimelineGet`.
+SvelteKit `+server.ts` files allow only HTTP verb exports and helper names prefixed with `_`, so both routes export `GET` alongside `_handleSearchGet` and `_handleTimelineGet`.
 
 </section>
 
@@ -284,10 +299,15 @@ In your SvelteKit `+server.ts` route file, export `GET` by passing `event.url` a
 ## Step 3. Run bulk extractions and stream CSV exports
 
 Estimate extraction cost first via `POST /api/v1/extractions/estimate` and parse `creditsAvailable` and `creditsRequired` with `BigInt`.
-Pass a dynamic UUID v4 `Idempotency-Key` to `POST /api/v1/extractions`, poll `GET /api/v1/extractions/{id}` until `"completed"`, and abort on `"failed"` or `"canceled"`.
+Generate and persist one dynamic UUID v4 `Idempotency-Key` per logical job before calling `POST /api/v1/extractions` so retries after dropped connections never start a second paid job.
+Poll `GET /api/v1/extractions/{id}` until `"completed"`, and throw if the job fails, cancels, or does not finish within the poll budget.
 
 ```ts src/routes/api/x/extractions/+server.ts
-import { createXquikServerClient } from "../../../../lib/server/xquik.ts";
+import { env } from "$env/dynamic/private";
+import type { RequestHandler } from "@sveltejs/kit";
+import { createXquikServerClient } from "$lib/server/xquik";
+
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 interface EstimateResponse {
   allowed: boolean;
@@ -311,12 +331,23 @@ interface PollResponse {
   pollAfterMs?: number;
 }
 
-export async function runExtractionExport(
+export function _createExtractionIdempotencyKey(): string {
+  return crypto.randomUUID().toLowerCase();
+}
+
+export async function _runExtractionExport(
   searchQuery: string,
   resultsLimit: number,
+  idempotencyKey: string,
   apiKey: string,
   baseUrl?: string,
-): Promise<{ jobId: string; totalResults: number; csv: string }> {
+  maxPolls = 120,
+): Promise<{ jobId: string; idempotencyKey: string; totalResults: number; csv: string }> {
+  const normalizedKey = idempotencyKey.trim().toLowerCase();
+  if (!UUID_V4_RE.test(normalizedKey)) {
+    throw new Error("Provide a persisted lowercase UUID v4 idempotencyKey for this extraction.");
+  }
+
   const client = createXquikServerClient({ apiKey, baseUrl });
   const payload = JSON.stringify({
     toolType: "tweet_search_extractor",
@@ -344,7 +375,7 @@ export async function runExtractionExport(
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Idempotency-Key": crypto.randomUUID().toLowerCase(),
+      "Idempotency-Key": normalizedKey,
     },
     body: payload,
   });
@@ -354,8 +385,10 @@ export async function runExtractionExport(
 
   const jobId = started.data.id;
   let totalResults = 0;
+  let completed = false;
+  let lastStatus = started.data.status || "pending";
 
-  for (let attempt = 0; attempt < 50; attempt += 1) {
+  for (let attempt = 0; attempt < maxPolls; attempt += 1) {
     const poll = await client.requestJson<PollResponse>(
       `/extractions/${encodeURIComponent(jobId)}?limit=1&wait=10`,
     );
@@ -363,8 +396,10 @@ export async function runExtractionExport(
       throw new Error(`Extraction poll failed with HTTP ${poll.status}. ${poll.raw}`);
     }
     const { status } = poll.data.job;
+    lastStatus = status;
     if (status === "completed") {
       totalResults = poll.data.job.totalResults;
+      completed = true;
       break;
     }
     if (status === "failed" || status === "canceled") {
@@ -372,6 +407,12 @@ export async function runExtractionExport(
     }
     const waitMs = Math.max(1000, poll.data.pollAfterMs ?? 2000);
     await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+
+  if (!completed) {
+    throw new Error(
+      `Extraction ${jobId} did not finish after ${maxPolls} polls (last status: ${lastStatus}).`,
+    );
   }
 
   const exportResp = await fetch(
@@ -384,8 +425,31 @@ export async function runExtractionExport(
   if (!exportResp.ok) {
     throw new Error(`Export download failed with HTTP ${exportResp.status}.`);
   }
-  return { jobId, totalResults, csv: await exportResp.text() };
+  return { jobId, idempotencyKey: normalizedKey, totalResults, csv: await exportResp.text() };
 }
+
+export const POST: RequestHandler = async ({ request }) => {
+  const body = (await request.json()) as {
+    searchQuery?: string;
+    resultsLimit?: number;
+    idempotencyKey?: string;
+  };
+  const key = (body.idempotencyKey ?? request.headers.get("idempotency-key") ?? "").trim();
+  if (!body.searchQuery?.trim() || !UUID_V4_RE.test(key)) {
+    return Response.json(
+      { error: "Provide searchQuery and a persisted UUID v4 idempotencyKey." },
+      { status: 400 },
+    );
+  }
+  const result = await _runExtractionExport(
+    body.searchQuery.trim(),
+    Number(body.resultsLimit ?? 250),
+    key,
+    env.X_TWITTER_SCRAPER_API_KEY ?? "",
+    env.XQUIK_BASE_URL,
+  );
+  return Response.json(result);
+};
 ```
 
 Exporting `csv`, `json`, `xlsx`, `md`, `md-document`, `pdf`, or `txt` costs 0 extra credits after the job completes.
@@ -400,6 +464,9 @@ Read raw bytes with `request.arrayBuffer()` inside `src/routes/api/webhooks/xqui
 Reject empty or whitespace-only webhook secrets immediately, check the 5-minute timestamp window, compare HMAC-SHA256 in constant time, and record nonces only after the signature matches.
 
 ```ts src/routes/api/webhooks/xquik/+server.ts
+import { env } from "$env/dynamic/private";
+import type { RequestHandler } from "@sveltejs/kit";
+
 const WINDOW_MS = 5 * 60 * 1000;
 const encoder = new TextEncoder();
 
@@ -418,7 +485,7 @@ function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
 }
 
-export function createSvelteKitWebhookPost(secret: string) {
+export function _createSvelteKitWebhookPost(secret: string) {
   const seenNonces = new Map<string, number>();
   const seenDeliveries = new Set<string>();
   const seenEvents = new Set<string>();
@@ -487,27 +554,62 @@ export function createSvelteKitWebhookPost(secret: string) {
     return Response.json({ ok: true, eventType: event.eventType ?? "" });
   };
 }
+
+let cachedSecret = "";
+let cachedPostHandler: ((request: Request, nowMs?: number) => Promise<Response>) | null = null;
+
+export const POST: RequestHandler = ({ request }) => {
+  const secret = env.XQUIK_WEBHOOK_SECRET ?? "";
+  if (!cachedPostHandler || secret !== cachedSecret) {
+    cachedSecret = secret;
+    cachedPostHandler = _createSvelteKitWebhookPost(secret);
+  }
+  return cachedPostHandler(request);
+};
 ```
 
 {"\n"}
 
-Register the webhook first, deploy `XQUIK_WEBHOOK_SECRET` to your SvelteKit host, and verify `POST /api/v1/webhooks/{id}/test` returns `success: true` before creating billing monitors.
-`POST /api/v1/monitors` returns `id`, `username`, `xUserId`, `eventTypes`, `isActive`, `createdAt`, and `nextBillingAt` without a `name` field in the response.
+Register the webhook first and save the one-time `secret` to a mode `0600` file, failing closed if the secret is blank.
+Keep that file intact until you load `XQUIK_WEBHOOK_SECRET` into your SvelteKit host, then run the signed test before creating billing monitors.
 
 ```bash
+set -euo pipefail
+umask 077
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-webhook.secret}"
+
 WEBHOOK=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://app.example.com/api/webhooks/xquik",
     "eventTypes": ["tweet.new", "tweet.reply"]
-  }') || exit 1
-export WEBHOOK_ID=$(echo "$WEBHOOK" | jq -r '.id')
-echo "$WEBHOOK" | jq '{id, url, eventTypes}'
+  }')
+WEBHOOK_ID=$(printf '%s\n' "$WEBHOOK" | jq -r '.id // empty')
+WEBHOOK_SECRET=$(printf '%s\n' "$WEBHOOK" | jq -r '.secret // empty')
+if [ -z "$WEBHOOK_ID" ] || [ -z "$WEBHOOK_SECRET" ]; then
+  printf 'Webhook registration did not return id and secret.\n' >&2
+  exit 1
+fi
 
-PROBE=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks/$WEBHOOK_ID/test" \
-  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY") || exit 1
-echo "$PROBE" | jq -e '.success == true' > /dev/null || exit 1
+install -m 0600 /dev/null "$SECRET_FILE"
+printf '%s\n' "$WEBHOOK_SECRET" > "$SECRET_FILE"
+chmod 0600 "$SECRET_FILE"
+export XQUIK_WEBHOOK_ID="$WEBHOOK_ID"
+printf '%s\n' "$WEBHOOK" | jq '{id, url, eventTypes}'
+```
+
+Deploy `XQUIK_WEBHOOK_SECRET` from `xquik-webhook.secret` to your SvelteKit host, then verify `POST /api/v1/webhooks/{id}/test` returns `success: true` before creating billing monitors.
+`POST /api/v1/monitors` returns `id`, `username`, `xUserId`, `eventTypes`, `isActive`, `createdAt`, and `nextBillingAt` without a `name` field in the response.
+
+```bash
+set -euo pipefail
+: "${XQUIK_WEBHOOK_ID:?Export XQUIK_WEBHOOK_ID from the registration step first.}"
+
+PROBE=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks/$XQUIK_WEBHOOK_ID/test" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY")
+printf '%s\n' "$PROBE" | jq '{success, statusCode, error}'
+printf '%s\n' "$PROBE" | jq -e '.success == true' > /dev/null
 
 curl -fsS -X POST "$XQUIK_BASE_URL/monitors/keywords" \
   -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
@@ -532,7 +634,9 @@ Poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`, and clear th
 <CodeGroup>
 
 ```ts src/routes/api/x/tweets/+server.ts
-import { createXquikServerClient } from "../../../../lib/server/xquik.ts";
+import { env } from "$env/dynamic/private";
+import type { RequestHandler } from "@sveltejs/kit";
+import { createXquikServerClient } from "$lib/server/xquik";
 
 interface WriteActionRecord {
   id?: string;
@@ -546,13 +650,16 @@ interface WriteActionRecord {
   error?: string;
 }
 
-export async function publishTweetFromServer(
+export async function _publishTweetFromServer(
   account: string,
   text: string,
   apiKey: string,
   idempotencyKey = crypto.randomUUID().toLowerCase(),
   baseUrl?: string,
 ): Promise<WriteActionRecord> {
+  if (!idempotencyKey.trim()) {
+    throw new Error("Provide a non-empty UUID v4 idempotencyKey.");
+  }
   const client = createXquikServerClient({ apiKey, baseUrl });
   const create = await client.requestJson<WriteActionRecord>("/x/tweets", {
     method: "POST",
@@ -582,6 +689,29 @@ export async function publishTweetFromServer(
 
   return action;
 }
+
+export const POST: RequestHandler = async ({ request }) => {
+  const body = (await request.json()) as {
+    account?: string;
+    text?: string;
+    idempotencyKey?: string;
+  };
+  const key = (body.idempotencyKey ?? request.headers.get("idempotency-key") ?? "").trim();
+  if (!body.account?.trim() || !body.text?.trim() || !key) {
+    return Response.json(
+      { error: "Provide account, text, and a persisted UUID v4 idempotencyKey." },
+      { status: 400 },
+    );
+  }
+  const result = await _publishTweetFromServer(
+    body.account.trim(),
+    body.text.trim(),
+    env.X_TWITTER_SCRAPER_API_KEY ?? "",
+    key,
+    env.XQUIK_BASE_URL,
+  );
+  return Response.json(result);
+};
 ```
 
 ```bash Shell
