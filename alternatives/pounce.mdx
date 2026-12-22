@@ -159,10 +159,15 @@ SECRET_FILE="${STATE_DIR}/webhook-${WH_ID}.secret"
 (umask 077 && printf '%s\n' "${WH_SECRET}" > "${SECRET_FILE}")
 chmod 600 "${SECRET_FILE}"
 
-curl -fsS -X POST "${BASE}/webhooks/${WH_ID}/test" \
+TEST_JSON="$(curl -fsS -X POST "${BASE}/webhooks/${WH_ID}/test" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{}' | jq -r '.success'
+  -d '{}')"
+if [ "$(jq -r '.success' <<<"${TEST_JSON}")" != "true" ]; then
+  echo "Webhook test failed before creating monitor: ${TEST_JSON}" >&2
+  exit 1
+fi
+jq -r '.success' <<<"${TEST_JSON}"
 
 curl -fsS -X POST "${BASE}/monitors/keywords" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
@@ -172,6 +177,7 @@ curl -fsS -X POST "${BASE}/monitors/keywords" \
 
 ```ts TypeScript (BigInt balance, AI brand analysis, and reply write)
 import crypto from "node:crypto";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 interface AccountResponse {
   creditInfo: { balance: string };
@@ -190,16 +196,18 @@ interface BrandAnalysisResponse {
 }
 
 interface TweetWriteResponse {
-  id: string;
-  status: string;
-  terminal: boolean;
-}
-
-interface ErrorResponse {
+  id?: string;
+  writeActionId?: string;
+  status?: string;
+  terminal?: boolean;
+  safeToRetry?: boolean;
+  statusUrl?: string;
+  pollAfterMs?: number | null;
   error?: string | { code?: string };
 }
 
 const base = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const origin = new URL(base).origin;
 const apiKey = process.env.XQUIK_API_KEY ?? "";
 const headers = {
   "x-api-key": apiKey,
@@ -226,7 +234,20 @@ if (!analysisRes.ok) {
 }
 const analysis = (await analysisRes.json()) as BrandAnalysisResponse;
 
-const replyKey = crypto.randomUUID();
+const keyFile = process.env.XQUIK_WRITE_KEY_FILE ?? "./pounce-reply-idempotency.key";
+const loadOrCreateKey = (): string => {
+  const existing = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+  if (existing !== "") {
+    chmodSync(keyFile, 0o600);
+    return existing;
+  }
+  const fresh = crypto.randomUUID();
+  writeFileSync(keyFile, `${fresh}\n`, { mode: 0o600 });
+  chmodSync(keyFile, 0o600);
+  return fresh;
+};
+
+let replyKey = loadOrCreateKey();
 let replyResult: TweetWriteResponse | null = null;
 for (let attempt = 1; attempt <= 3; attempt += 1) {
   const res = await fetch(`${base}/x/tweets`, {
@@ -238,17 +259,25 @@ for (let attempt = 1; attempt <= 3; attempt += 1) {
       reply_to_tweet_id: "1895432178065391234",
     }),
   });
+  const body = (await res.json().catch(() => ({}))) as TweetWriteResponse;
   if (res.status === 404) {
-    const errBody = (await res.json()) as ErrorResponse;
-    const code = typeof errBody.error === "string" ? errBody.error : errBody.error?.code;
+    rmSync(keyFile, { force: true });
+    const code = typeof body.error === "string" ? body.error : body.error?.code;
     throw new Error(`Connect an X account for replies: ${code ?? "account_not_found"}`);
   }
-  if (res.ok) {
-    replyResult = (await res.json()) as TweetWriteResponse;
+  if (res.ok || res.status === 202) {
+    replyResult = body;
     break;
+  }
+  const canClearKey = body.terminal === true && body.safeToRetry === true;
+  if (canClearKey) {
+    rmSync(keyFile, { force: true });
   }
   if ((res.status !== 429 && res.status < 500) || attempt === 3) {
     throw new Error(`reply failed ${res.status}`);
+  }
+  if (canClearKey) {
+    replyKey = loadOrCreateKey();
   }
   const retryAfterHeader = res.headers.get("retry-after");
   const retryAfterSec = retryAfterHeader === null ? Number.NaN : Number(retryAfterHeader);
@@ -259,8 +288,41 @@ for (let attempt = 1; attempt <= 3; attempt += 1) {
   await new Promise((resolve) => setTimeout(resolve, delayMs));
 }
 
+if (replyResult === null) {
+  throw new Error("reply did not return a write action");
+}
+
+let polls = 0;
+while (replyResult.terminal !== true && replyResult.statusUrl && polls < 30) {
+  polls += 1;
+  await new Promise((resolve) => setTimeout(resolve, replyResult?.pollAfterMs ?? 2000));
+  const pollUrl = new URL(replyResult.statusUrl, origin).toString();
+  const pollRes = await fetch(pollUrl, { headers });
+  if (pollRes.status === 429) {
+    const retrySec = Number(pollRes.headers.get("retry-after") ?? "2");
+    await new Promise((resolve) => setTimeout(resolve, Math.max(retrySec, 1) * 1000));
+    continue;
+  }
+  if (!pollRes.ok && pollRes.status !== 202) {
+    throw new Error(`reply status poll failed ${pollRes.status}`);
+  }
+  replyResult = (await pollRes.json()) as TweetWriteResponse;
+}
+
+const actionId = replyResult.writeActionId ?? replyResult.id ?? "unknown";
+if (replyResult.terminal !== true) {
+  throw new Error(`write action ${actionId} stayed non-terminal after 30 polls`);
+}
+if (replyResult.status !== "success") {
+  if (replyResult.status === "failed" && replyResult.safeToRetry === true) {
+    rmSync(keyFile, { force: true });
+  }
+  throw new Error(`write action ${actionId} ended with status ${replyResult.status ?? "unknown"}`);
+}
+rmSync(keyFile, { force: true });
+
 const analyzedCount = analysis.analysisSummary?.rows?.analyzed ?? analysis.results.length;
-console.log(balance.toString(), analyzedCount, replyResult?.id ?? "none");
+console.log(balance.toString(), analyzedCount, actionId);
 ```
 
 ```python Python (extraction waitUrl polling and support ticket)
@@ -284,7 +346,18 @@ req_acc = urllib.request.Request(f"{base}/account", headers=headers)
 with urllib.request.urlopen(req_acc, timeout=30) as resp:
     balance = int(json.loads(resp.read().decode())["creditInfo"]["balance"])
 
-extract_key = str(uuid.uuid4())
+extract_key_file = os.environ.get("XQUIK_EXTRACT_KEY_FILE", "./pounce-extract-idempotency.key")
+extract_key = ""
+if os.path.exists(extract_key_file):
+    with open(extract_key_file, "r", encoding="utf-8") as fh:
+        extract_key = fh.read().strip()
+if not extract_key:
+    extract_key = str(uuid.uuid4())
+    fd = os.open(extract_key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(f"{extract_key}\n")
+os.chmod(extract_key_file, 0o600)
+
 ext_body = json.dumps({
     "toolType": "tweet_search_extractor",
     "searchQuery": "\"twitter api\" lang:en",
@@ -317,9 +390,9 @@ next_url = (
     if started.get("waitUrl")
     else f"{base}/extractions/{started['id']}"
 )
-poll_ms = started.get("pollAfterMs", 50)
+poll_ms = started.get("pollAfterMs", 1000)
 final_page = None
-for _ in range(5):
+for _ in range(60):
     req_poll = urllib.request.Request(next_url, headers=headers)
     with urllib.request.urlopen(req_poll, timeout=30) as resp:
         page = json.loads(resp.read().decode())
@@ -329,11 +402,15 @@ for _ in range(5):
     if page.get("waitUrl"):
         next_url = urllib.parse.urljoin(origin, page["waitUrl"])
     poll_ms = page.get("pollAfterMs", poll_ms)
-    time.sleep(min(poll_ms, 200) / 1000.0)
+    time.sleep(max(poll_ms, 50) / 1000.0)
 
 if final_page is None:
-    raise RuntimeError(f"Extraction {started['id']} did not finish within 5 polls")
+    raise RuntimeError(f"Extraction {started['id']} did not finish within 60 polls")
 job_status = final_page["job"]["status"]
+try:
+    os.unlink(extract_key_file)
+except FileNotFoundError:
+    pass
 if job_status != "completed":
     raise RuntimeError(f"Extraction {started['id']} ended with status {job_status}")
 

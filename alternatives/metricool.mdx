@@ -148,15 +148,21 @@ curl -fsS -G "${BASE}/x/tweets/search" \
 
 ```ts TypeScript (BigInt balance, idempotent post, and 404 handling)
 import crypto from "node:crypto";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 interface AccountResponse {
   creditInfo: { balance: string };
 }
 
 interface TweetWriteResponse {
-  id: string;
-  status: string;
-  terminal: boolean;
+  id?: string;
+  writeActionId?: string;
+  status?: string;
+  terminal?: boolean;
+  safeToRetry?: boolean;
+  statusUrl?: string;
+  pollAfterMs?: number | null;
+  error?: string | { code?: string };
 }
 
 interface MonitorResponse {
@@ -165,11 +171,8 @@ interface MonitorResponse {
   isActive: boolean;
 }
 
-interface ErrorResponse {
-  error?: string | { code?: string };
-}
-
 const base = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const origin = new URL(base).origin;
 const apiKey = process.env.XQUIK_API_KEY ?? "";
 const headers = {
   "x-api-key": apiKey,
@@ -183,7 +186,20 @@ if (!accRes.ok) {
 const account = (await accRes.json()) as AccountResponse;
 const balance = BigInt(account.creditInfo.balance);
 
-const postKey = crypto.randomUUID();
+const keyFile = process.env.XQUIK_WRITE_KEY_FILE ?? "./metricool-post-idempotency.key";
+const loadOrCreateKey = (): string => {
+  const existing = existsSync(keyFile) ? readFileSync(keyFile, "utf8").trim() : "";
+  if (existing !== "") {
+    chmodSync(keyFile, 0o600);
+    return existing;
+  }
+  const fresh = crypto.randomUUID();
+  writeFileSync(keyFile, `${fresh}\n`, { mode: 0o600 });
+  chmodSync(keyFile, 0o600);
+  return fresh;
+};
+
+let postKey = loadOrCreateKey();
 let writeResult: TweetWriteResponse | null = null;
 for (let attempt = 1; attempt <= 3; attempt += 1) {
   const res = await fetch(`${base}/x/tweets`, {
@@ -194,17 +210,25 @@ for (let attempt = 1; attempt <= 3; attempt += 1) {
       text: "Automated X publishing moved from Metricool to Xquik.",
     }),
   });
+  const body = (await res.json().catch(() => ({}))) as TweetWriteResponse;
   if (res.status === 404) {
-    const errBody = (await res.json()) as ErrorResponse;
-    const code = typeof errBody.error === "string" ? errBody.error : errBody.error?.code;
+    rmSync(keyFile, { force: true });
+    const code = typeof body.error === "string" ? body.error : body.error?.code;
     throw new Error(`Connect an X account first: ${code ?? "account_not_found"}`);
   }
-  if (res.ok) {
-    writeResult = (await res.json()) as TweetWriteResponse;
+  if (res.ok || res.status === 202) {
+    writeResult = body;
     break;
+  }
+  const canClearKey = body.terminal === true && body.safeToRetry === true;
+  if (canClearKey) {
+    rmSync(keyFile, { force: true });
   }
   if ((res.status !== 429 && res.status < 500) || attempt === 3) {
     throw new Error(`post failed ${res.status}`);
+  }
+  if (canClearKey) {
+    postKey = loadOrCreateKey();
   }
   const retryAfterHeader = res.headers.get("retry-after");
   const retryAfterSec = retryAfterHeader === null ? Number.NaN : Number(retryAfterHeader);
@@ -214,6 +238,39 @@ for (let attempt = 1; attempt <= 3; attempt += 1) {
       : attempt * 500;
   await new Promise((resolve) => setTimeout(resolve, delayMs));
 }
+
+if (writeResult === null) {
+  throw new Error("post did not return a write action");
+}
+
+let polls = 0;
+while (writeResult.terminal !== true && writeResult.statusUrl && polls < 30) {
+  polls += 1;
+  await new Promise((resolve) => setTimeout(resolve, writeResult?.pollAfterMs ?? 2000));
+  const pollUrl = new URL(writeResult.statusUrl, origin).toString();
+  const pollRes = await fetch(pollUrl, { headers });
+  if (pollRes.status === 429) {
+    const retrySec = Number(pollRes.headers.get("retry-after") ?? "2");
+    await new Promise((resolve) => setTimeout(resolve, Math.max(retrySec, 1) * 1000));
+    continue;
+  }
+  if (!pollRes.ok && pollRes.status !== 202) {
+    throw new Error(`write status poll failed ${pollRes.status}`);
+  }
+  writeResult = (await pollRes.json()) as TweetWriteResponse;
+}
+
+const actionId = writeResult.writeActionId ?? writeResult.id ?? "unknown";
+if (writeResult.terminal !== true) {
+  throw new Error(`write action ${actionId} stayed non-terminal after 30 polls`);
+}
+if (writeResult.status !== "success") {
+  if (writeResult.status === "failed" && writeResult.safeToRetry === true) {
+    rmSync(keyFile, { force: true });
+  }
+  throw new Error(`write action ${actionId} ended with status ${writeResult.status ?? "unknown"}`);
+}
+rmSync(keyFile, { force: true });
 
 const monitorRes = await fetch(`${base}/monitors`, {
   method: "POST",
@@ -227,7 +284,7 @@ if (!monitorRes.ok) {
   throw new Error(`monitor ${monitorRes.status}`);
 }
 const monitor = (await monitorRes.json()) as MonitorResponse;
-console.log(balance.toString(), writeResult?.id ?? "none", monitor.id);
+console.log(balance.toString(), actionId, monitor.id);
 ```
 
 ```python Python (webhook 0600 secret, account monitor, and support ticket)
@@ -282,6 +339,8 @@ req_test = urllib.request.Request(
 )
 with urllib.request.urlopen(req_test, timeout=30) as resp:
     test_res = json.loads(resp.read().decode())
+if test_res.get("success") is not True:
+    raise RuntimeError(f"Webhook test failed before creating monitor: {test_res}")
 
 mon_body = json.dumps({
     "username": "nasa",
