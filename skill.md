@@ -53,7 +53,7 @@ Use REST or API MCP with a full account key or write-enabled OAuth. Docs MCP is 
 
 Describe the user's goal and the steps to reproduce the issue. Name the endpoint, MCP tool, or Apify Actor. Add the UTC time, `x-request-id` response header, and run ID when available. Compare the expected result with the HTTP status, error, and response body. Remove secrets and private data from parameters, responses, and attachments.
 
-Generate a random REST `Idempotency-Key` for each ticket or reply. Reuse it only for identical retries. API MCP supplies the key. If the result is unclear, check the ticket history before sending again.
+Generate one new UUID for the REST `Idempotency-Key` per ticket or reply. Reuse it only on retry of the same request. API MCP supplies the key. If the result is unclear, check the ticket history before sending again.
 
 ## Quick reference
 

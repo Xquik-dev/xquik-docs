@@ -346,8 +346,12 @@ Open the returned `url` in a browser tab.
 Attach this pre-request script to `POST /api/v1/x/tweets` so Postman persists the key across timeout retries.
 Clear the key only when the JSON body has `terminal: true` with `success` or `safeToRetry` set to `true`.
 Apply the same rule after polling `GET /api/v1/x/write-actions/{id}`, and keep the key on empty gateway errors.
+If a write ends unconfirmed with `safeToRetry: false`, the script keeps `pendingWriteKey`.
+A different post with that saved key returns `409 idempotency_conflict`.
+Check the post on X first, then unset `pendingWriteKey` to recover.
 
 ```js Pre-request script (POST /api/v1/x/tweets)
+pm.environment.unset("writePollAttempts");
 let idemKey = pm.environment.get("pendingWriteKey");
 if (!idemKey) {
   idemKey = pm.variables.replaceIn("{{$guid}}").toLowerCase();
@@ -357,7 +361,9 @@ pm.request.headers.upsert({ key: "Idempotency-Key", value: idemKey });
 ```
 
 Attach this post-response script to `POST /api/v1/x/tweets` and to your `GET /api/v1/x/write-actions/{id}` poll request using `{{writeActionId}}`.
-It inspects the JSON body regardless of HTTP status, keeps the key on non-JSON gateway errors, and polls until `terminal` is `true`.
+It checks the JSON body on any status, keeps the key on non-JSON gateway errors, and caps polling at 15 attempts.
+Each wait honors `pollAfterMs`, `Retry-After`, and linear backoff up to 10 seconds.
+Pass `--delay-request 2000` when you run write folders in Newman CLI.
 
 ```js Post-response script (create write and Get write action status)
 let action = null;
@@ -367,16 +373,44 @@ try {
   // Non-JSON gateway error (for example 502 or 503 HTML): keep pendingWriteKey.
 }
 
-if (action && typeof action === "object") {
+if (!action || typeof action !== "object") {
+  pm.environment.unset("writePollAttempts");
+  pm.execution.setNextRequest(null);
+} else {
   const actionId = action.writeActionId || action.id;
   if (actionId) {
     pm.environment.set("writeActionId", actionId);
   }
-  if (action.terminal === true && (action.success === true || action.safeToRetry === true)) {
-    pm.environment.unset("pendingWriteKey");
+  if (action.terminal === true) {
+    pm.environment.unset("writePollAttempts");
+    if (action.success === true || action.safeToRetry === true) {
+      pm.environment.unset("pendingWriteKey");
+    }
     pm.execution.setNextRequest(null);
   } else if (action.terminal === false && actionId) {
-    pm.execution.setNextRequest("Get write action status");
+    const attempts = Number(pm.environment.get("writePollAttempts") || "0") + 1;
+    if (attempts >= 15) {
+      pm.environment.unset("writePollAttempts");
+      pm.test("Write action reached terminal state within poll limit", () => {
+        pm.expect.fail(`Write action stayed pending after ${attempts} polls`);
+      });
+      pm.execution.setNextRequest(null);
+    } else {
+      pm.environment.set("writePollAttempts", String(attempts));
+      const retryAfterSec = Number(pm.response.headers.get("Retry-After") || "0");
+      const serverDelayMs = Math.max(
+        Number(action.pollAfterMs || 0),
+        Number.isFinite(retryAfterSec) ? retryAfterSec * 1000 : 0,
+      );
+      const backoffMs = Math.min(10000, 2000 * attempts);
+      const delayMs = Math.max(serverDelayMs, backoffMs);
+      setTimeout(() => {
+        pm.execution.setNextRequest("Get write action status");
+      }, delayMs);
+    }
+  } else {
+    pm.environment.unset("writePollAttempts");
+    pm.execution.setNextRequest(null);
   }
 }
 ```
