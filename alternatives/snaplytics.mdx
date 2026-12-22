@@ -130,8 +130,8 @@ Check `GET /api/v1/account` at 0 credits first, and parse `creditInfo.balance` w
 Generate one dynamic UUID v4 `Idempotency-Key` for each write call such as `POST /api/v1/extractions` or `POST /api/v1/support/tickets`, and reuse that key only when retrying that call.
 Never send `Idempotency-Key` on `POST /api/v1/monitors` or `POST /api/v1/webhooks`.
 Reject blank webhook secrets fail-closed and keep the mode-`0600` secret file under `~/.xquik` or `XQUIK_STATE_DIR`.
-Verify delivery with `POST /api/v1/webhooks/{id}/test`.
-Poll extraction jobs through `waitUrl` while honoring `pollAfterMs`.
+Verify delivery with `POST /api/v1/webhooks/{id}/test` and start a monitor only after `success` is `true`.
+Poll extraction jobs through `waitUrl` while honoring `pollAfterMs`, then fetch rows from `/extractions/{id}?limit=100`.
 
 <CodeGroup>
 
@@ -164,10 +164,15 @@ interface ExtractionAccepted {
 }
 
 interface ExtractionPollResponse {
-  job: { status: string };
+  job: { status: string; totalResults: number };
   results: unknown[];
   waitUrl: string;
   pollAfterMs: number | null;
+}
+
+interface ExtractionRowsResponse {
+  job: { status: string; totalResults: number };
+  results: unknown[];
 }
 
 interface MonitorCreated {
@@ -206,18 +211,37 @@ const trendsRes = await fetch(`${base}/trends?woeid=1&count=30`, { headers });
 if (!trendsRes.ok) throw new Error(`trends failed with HTTP ${trendsRes.status}`);
 const trends = (await trendsRes.json()) as TrendsResponse;
 
-const extractionIdempotencyKey = crypto.randomUUID();
+const stateDir = process.env.XQUIK_STATE_DIR?.trim() || path.join(os.homedir(), ".xquik");
+fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+const keyPath =
+  process.env.XQUIK_EXTRACTION_KEY_FILE?.trim() ||
+  path.join(stateDir, "xquik-snaplytics-extraction.idem-key");
+let extractionIdempotencyKey = fs.existsSync(keyPath)
+  ? fs.readFileSync(keyPath, "utf8").trim()
+  : "";
+if (extractionIdempotencyKey.length === 0) {
+  extractionIdempotencyKey = crypto.randomUUID();
+  fs.writeFileSync(keyPath, `${extractionIdempotencyKey}\n`, { mode: 0o600 });
+  fs.chmodSync(keyPath, 0o600);
+}
+
 let accepted: ExtractionAccepted | undefined;
 for (let attempt = 1; attempt <= 3; attempt += 1) {
-  const res = await fetch(`${base}/extractions`, {
-    method: "POST",
-    headers: { ...headers, "Idempotency-Key": extractionIdempotencyKey },
-    body: JSON.stringify({
-      toolType: "post_extractor",
-      targetUsername: profile.username,
-      resultsLimit: 25,
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${base}/extractions`, {
+      method: "POST",
+      headers: { ...headers, "Idempotency-Key": extractionIdempotencyKey },
+      body: JSON.stringify({
+        toolType: "post_extractor",
+        targetUsername: profile.username,
+        resultsLimit: 25,
+      }),
+    });
+  } catch (err) {
+    if (attempt === 3) throw err;
+    continue;
+  }
   if (res.status === 200 || res.status === 202) {
     accepted = (await res.json()) as ExtractionAccepted;
     break;
@@ -237,10 +261,11 @@ for (let step = 0; step < 10; step += 1) {
   if (!pollRes.ok) throw new Error(`poll failed with HTTP ${pollRes.status}`);
   const poll = (await pollRes.json()) as ExtractionPollResponse;
   if (poll.job.status === "completed") {
-    postCount = poll.results.length;
+    postCount = poll.job.totalResults;
     break;
   }
   if (poll.job.status === "failed" || poll.job.status === "canceled") {
+    fs.rmSync(keyPath, { force: true });
     throw new Error(`extraction job ended with status ${poll.job.status}`);
   }
   if (poll.job.status !== "pending" && poll.job.status !== "running") {
@@ -253,16 +278,10 @@ if (postCount === undefined) {
   throw new Error("extraction job did not complete within 10 polls");
 }
 
-const monitorRes = await fetch(`${base}/monitors`, {
-  method: "POST",
-  headers,
-  body: JSON.stringify({
-    username: profile.username,
-    eventTypes: ["tweet.new", "profile.avatar.changed"],
-  }),
-});
-if (!monitorRes.ok) throw new Error(`monitor create failed with HTTP ${monitorRes.status}`);
-const monitor = (await monitorRes.json()) as MonitorCreated;
+const rowsRes = await fetch(`${base}/extractions/${accepted.id}?limit=100`, { headers });
+if (!rowsRes.ok) throw new Error(`extraction rows failed with HTTP ${rowsRes.status}`);
+const rowsPayload = (await rowsRes.json()) as ExtractionRowsResponse;
+fs.rmSync(keyPath, { force: true });
 
 const webhookRes = await fetch(`${base}/webhooks`, {
   method: "POST",
@@ -277,8 +296,6 @@ const webhook = (await webhookRes.json()) as WebhookCreated;
 const secret = typeof webhook.secret === "string" ? webhook.secret.trim() : "";
 if (secret.length === 0) throw new Error("webhook creation returned a blank secret");
 
-const stateDir = process.env.XQUIK_STATE_DIR?.trim() || path.join(os.homedir(), ".xquik");
-fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
 const secretPath = path.join(stateDir, `xquik-wh-${webhook.id}.secret`);
 fs.writeFileSync(secretPath, `${secret}\n`, { mode: 0o600 });
 fs.chmodSync(secretPath, 0o600);
@@ -290,6 +307,20 @@ const testRes = await fetch(`${base}/webhooks/${webhook.id}/test`, {
 });
 if (!testRes.ok) throw new Error(`webhook test failed with HTTP ${testRes.status}`);
 const testResult = (await testRes.json()) as WebhookTestResponse;
+if (testResult.success !== true) {
+  throw new Error(`webhook test failed with HTTP ${testResult.statusCode}`);
+}
+
+const monitorRes = await fetch(`${base}/monitors`, {
+  method: "POST",
+  headers,
+  body: JSON.stringify({
+    username: profile.username,
+    eventTypes: ["tweet.new", "profile.avatar.changed"],
+  }),
+});
+if (!monitorRes.ok) throw new Error(`monitor create failed with HTTP ${monitorRes.status}`);
+const monitor = (await monitorRes.json()) as MonitorCreated;
 
 console.log(
   JSON.stringify({
@@ -297,6 +328,7 @@ console.log(
     userId: profile.id,
     trendCount: trends.total,
     postCount,
+    fetchedRows: rowsPayload.results.length,
     monitorId: monitor.id,
     secretPath,
     webhookTestSuccess: testResult.success,
@@ -328,14 +360,6 @@ with urllib.request.urlopen(urllib.request.Request(f"{base}/x/users/nasa", heade
 with urllib.request.urlopen(urllib.request.Request(f"{base}/trends?woeid=1&count=30", headers=headers), timeout=30) as resp:
     trends = json.loads(resp.read().decode())
 
-monitor_payload = json.dumps({
-    "username": profile["username"],
-    "eventTypes": ["tweet.new", "profile.avatar.changed"],
-}).encode()
-req_mon = urllib.request.Request(f"{base}/monitors", data=monitor_payload, headers=headers, method="POST")
-with urllib.request.urlopen(req_mon, timeout=30) as resp:
-    monitor = json.loads(resp.read().decode())
-
 wh_payload = json.dumps({
     "url": "https://hooks.example.com/xquik-snaplytics",
     "eventTypes": ["tweet.new", "profile.avatar.changed"],
@@ -360,8 +384,30 @@ os.chmod(secret_path, 0o600)
 req_test = urllib.request.Request(f"{base}/webhooks/{webhook['id']}/test", data=b"{}", headers=headers, method="POST")
 with urllib.request.urlopen(req_test, timeout=30) as resp:
     test_result = json.loads(resp.read().decode())
+if test_result.get("success") is not True:
+    raise RuntimeError(f"webhook test failed with HTTP {test_result.get('statusCode')}")
 
-ticket_key = str(uuid.uuid4())
+monitor_payload = json.dumps({
+    "username": profile["username"],
+    "eventTypes": ["tweet.new", "profile.avatar.changed"],
+}).encode()
+req_mon = urllib.request.Request(f"{base}/monitors", data=monitor_payload, headers=headers, method="POST")
+with urllib.request.urlopen(req_mon, timeout=30) as resp:
+    monitor = json.loads(resp.read().decode())
+
+ticket_key_path = (os.environ.get("XQUIK_TICKET_KEY_FILE") or "").strip() or os.path.join(
+    state_dir, "xquik-snaplytics-ticket.idem-key"
+)
+ticket_key = ""
+if os.path.exists(ticket_key_path):
+    with open(ticket_key_path, "r", encoding="utf-8") as handle:
+        ticket_key = handle.read().strip()
+if not ticket_key:
+    ticket_key = str(uuid.uuid4())
+    fd = os.open(ticket_key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(ticket_key + "\n")
+    os.chmod(ticket_key_path, 0o600)
 ticket_payload = json.dumps({
     "subject": "Request additional WOEID trend coverage",
     "body": "Need hourly trend snapshots for WOEID 1 alongside GET /api/v1/trends.",
@@ -381,9 +427,16 @@ for attempt in range(1, 4):
     except urllib.error.HTTPError as err:
         if err.code < 500 or attempt == 3:
             raise
+    except (urllib.error.URLError, OSError):
+        if attempt == 3:
+            raise
 
 if ticket is None:
     raise RuntimeError("support ticket request did not return a receipt")
+try:
+    os.unlink(ticket_key_path)
+except FileNotFoundError:
+    pass
 
 print(json.dumps({
     "balance": balance,
@@ -408,7 +461,16 @@ echo "balance=${BALANCE}"
 curl -fsS "${BASE}/x/users/nasa" -H "${AUTH}"
 curl -fsS "${BASE}/trends?woeid=1&count=30" -H "${AUTH}"
 
-IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+STATE_DIR="${XQUIK_STATE_DIR:-${HOME}/.xquik}"
+mkdir -p "${STATE_DIR}"
+chmod 700 "${STATE_DIR}"
+KEY_FILE="${XQUIK_EXTRACTION_KEY_FILE:-${STATE_DIR}/xquik-snaplytics-extraction.idem-key}"
+if [ -s "${KEY_FILE}" ]; then
+  IDEMPOTENCY_KEY="$(tr -d '[:space:]' < "${KEY_FILE}")"
+else
+  IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  (umask 077 && printf '%s\n' "${IDEMPOTENCY_KEY}" > "${KEY_FILE}.tmp" && mv "${KEY_FILE}.tmp" "${KEY_FILE}")
+fi
 RESP_FILE="$(mktemp)"
 POLL_FILE="$(mktemp)"
 trap 'rm -f "${RESP_FILE}" "${POLL_FILE}"' EXIT
@@ -417,16 +479,17 @@ for attempt in 1 2 3; do
     -H "${AUTH}" \
     -H "Content-Type: application/json" \
     -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
-    -d '{"toolType":"post_extractor","targetUsername":"nasa","resultsLimit":25}')"
+    -d '{"toolType":"post_extractor","targetUsername":"nasa","resultsLimit":25}')" || STATUS="000"
   if [ "${STATUS}" = "200" ] || [ "${STATUS}" = "202" ]; then
     break
   fi
-  if [ "${STATUS}" -lt 500 ] || [ "${attempt}" -eq 3 ]; then
+  if { [ "${STATUS}" != "000" ] && [ "${STATUS}" -lt 500 ]; } || [ "${attempt}" -eq 3 ]; then
     echo "extraction failed with HTTP ${STATUS}" >&2
     exit 1
   fi
 done
 
+JOB_ID="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "${RESP_FILE}")"
 WAIT_URL="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["waitUrl"])' "${RESP_FILE}")"
 POLL_MS="$(python3 -c 'import json, sys; print(int(json.load(open(sys.argv[1])).get("pollAfterMs") or 0))' "${RESP_FILE}")"
 COMPLETED="0"
@@ -435,11 +498,13 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   curl -fsS "${ORIGIN}${WAIT_URL}" -H "${AUTH}" -o "${POLL_FILE}"
   JOB_STATUS="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["job"]["status"])' "${POLL_FILE}")"
   if [ "${JOB_STATUS}" = "completed" ]; then
-    cat "${POLL_FILE}"
+    curl -fsS "${BASE}/extractions/${JOB_ID}?limit=100" -H "${AUTH}"
+    rm -f "${KEY_FILE}"
     COMPLETED="1"
     break
   fi
   if [ "${JOB_STATUS}" = "failed" ] || [ "${JOB_STATUS}" = "canceled" ]; then
+    rm -f "${KEY_FILE}"
     echo "extraction job ended with status ${JOB_STATUS}" >&2
     exit 1
   fi
