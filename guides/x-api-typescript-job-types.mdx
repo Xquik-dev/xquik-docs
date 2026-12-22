@@ -334,60 +334,168 @@ await writeFile(`draw-${draw.id}.csv`, Buffer.from(await csvResponse.arrayBuffer
 ## REST extraction and draw lifecycle across cURL, TypeScript, and Python
 
 Use raw HTTP clients when running jobs in CI, shell scripts, or Python workers without the TypeScript SDK.
+Persist every `Idempotency-Key` in a mode `0600` file before `POST /api/v1/extractions` or `POST /api/v1/draws`.
+Keep status polling (`wait=10&limit=1`) separate from result paging (`limit=10000`), and exit non-zero when a job ends in `failed` or `canceled`.
+Parse `creditsRequired` and `creditsAvailable` with `BigInt()` or Python `int()` so totals above `9007199254740991` never lose precision.
 
 <CodeGroup>
 
 ```bash cURL
-curl -fsS -X POST "https://xquik.com/api/v1/extractions/estimate" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Content-Type: application/json" \
-  -d '{"toolType":"follower_explorer","targetUsername":"nasa","resultsLimit":500}' | jq
+set -euo pipefail
+umask 077
 
-KEY_FILE="nasa-followers-job.idempotency-key"
-if [ -f "$KEY_FILE" ]; then
-  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+new_uuid_v4() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import uuid; print(uuid.uuid4())'
+  else
+    node -e 'process.stdout.write(crypto.randomUUID() + "\n")'
+  fi
+}
+
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:-xq_YOUR_KEY_HERE}"
+KEY_FILE="${XQUIK_JOB_KEY_FILE:-./nasa-followers-job.idempotency-key}"
+EXPORT_FILE="${XQUIK_EXPORT_FILE:-./nasa-followers.csv}"
+
+curl -fsS -X POST "$API_BASE/extractions/estimate" \
+  -H "x-api-key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"toolType":"follower_explorer","targetUsername":"nasa","resultsLimit":500}' | jq '{allowed, estimatedResults, creditsRequired, creditsAvailable}'
+
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "$KEY_FILE")
 else
-  IDEMPOTENCY_KEY=$(uuidgen)
+  IDEMPOTENCY_KEY=$(new_uuid_v4)
   printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+  chmod 600 "$KEY_FILE"
 fi
 
-curl -fsS -X POST "https://xquik.com/api/v1/extractions" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+CREATED=$(curl -fsS -X POST "$API_BASE/extractions" \
+  -H "x-api-key: $API_KEY" \
   -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"toolType":"follower_explorer","targetUsername":"nasa","resultsLimit":500}' | jq
+  -d '{"toolType":"follower_explorer","targetUsername":"nasa","resultsLimit":500}')
+JOB_ID=$(printf '%s' "$CREATED" | jq -er '.id')
 
-curl -fsS "https://xquik.com/api/v1/extractions/a1b2c3d4-e5f6-7890-abcd-ef1234567890?wait=10&limit=1000" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+# Poll loop: wait for a terminal status before exporting.
+while true; do
+  POLL=$(curl -fsS "$API_BASE/extractions/$JOB_ID?wait=10&limit=1" \
+    -H "x-api-key: $API_KEY")
+  STATUS=$(printf '%s' "$POLL" | jq -r '.job.status')
+  if [ "$STATUS" = "completed" ]; then
+    break
+  elif [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then
+    printf 'Extraction %s ended with status %s\n' "$JOB_ID" "$STATUS" >&2
+    exit 1
+  fi
+  sleep 1
+done
 
-curl -fsS "https://xquik.com/api/v1/extractions/a1b2c3d4-e5f6-7890-abcd-ef1234567890/export?format=csv" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -o nasa-followers.csv
+curl -fsS "$API_BASE/extractions/$JOB_ID/export?format=csv" \
+  -H "x-api-key: $API_KEY" \
+  -o "$EXPORT_FILE"
+rm -f "$KEY_FILE"
+printf '{"job_id":"%s","status":"completed","export_file":"%s"}\n' "$JOB_ID" "$EXPORT_FILE"
 ```
 
 ```typescript TypeScript (raw fetch poller)
-import type { ExtractionPage, ExtractionResult } from "./xquik-types";
+import { randomUUID } from "node:crypto";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
+import type {
+  ExtractionEstimate,
+  ExtractionPage,
+  ExtractionResult,
+  ExtractionRunAccepted,
+} from "./xquik-types";
 
-async function collectExtractionRows(
-  jobId: string,
+async function loadOrCreateKey(path: string): Promise<string> {
+  try {
+    const existing = (await readFile(path, "utf8")).trim();
+    if (existing !== "") return existing;
+  } catch {
+    // Key file does not exist yet.
+  }
+  const key = randomUUID();
+  await writeFile(path, `${key}\n`, { encoding: "utf8", mode: 0o600 });
+  await chmod(path, 0o600);
+  return key;
+}
+
+async function requestJsonOrNoContent<T>(url: string, init: RequestInit): Promise<T | undefined> {
+  const response = await fetch(url, { ...init, signal: AbortSignal.timeout(30_000) });
+  if (response.status === 204) return undefined;
+  const body = (await response.json()) as T & { error?: string; message?: string };
+  if (!response.ok) {
+    throw new Error(
+      `HTTP ${String(response.status)} ${body.error ?? "error"}: ${body.message ?? ""}`,
+    );
+  }
+  return body;
+}
+
+async function runAndCollectExtraction(
   apiKey: string,
-): Promise<{ rows: ExtractionResult[]; completionReason: string }> {
+  keyFile = "./extraction.idempotency-key",
+): Promise<{ jobId: string; rows: ExtractionResult[]; completionReason: string }> {
+  const apiBase = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
   const headers = { "x-api-key": apiKey };
-  let page: ExtractionPage;
+  const payload = {
+    toolType: "follower_explorer",
+    targetUsername: "nasa",
+    resultsLimit: 500,
+  };
 
-  while (true) {
-    const pollRes = await fetch(`https://xquik.com/api/v1/extractions/${jobId}?wait=10&limit=1`, {
-      headers,
-    });
-    if (!pollRes.ok) {
-      throw new Error(`Poll failed with HTTP ${String(pollRes.status)}`);
-    }
-    page = (await pollRes.json()) as ExtractionPage;
-    if (page.job.status !== "pending" && page.job.status !== "running") {
-      break;
-    }
+  const estimate = await requestJsonOrNoContent<ExtractionEstimate>(
+    `${apiBase}/extractions/estimate`,
+    {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  if (
+    !estimate ||
+    !estimate.allowed ||
+    BigInt(estimate.creditsAvailable) < BigInt(estimate.creditsRequired)
+  ) {
+    throw new Error(
+      `Insufficient credits: need ${estimate?.creditsRequired ?? "unknown"}, have ${estimate?.creditsAvailable ?? "unknown"}`,
+    );
   }
 
+  const idempotencyKey = await loadOrCreateKey(keyFile);
+  const accepted = await requestJsonOrNoContent<ExtractionRunAccepted>(`${apiBase}/extractions`, {
+    method: "POST",
+    headers: {
+      ...headers,
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!accepted) throw new Error("Expected accepted extraction job.");
+
+  // Poll loop: wait for terminal status before paging results.
+  let finalPage: ExtractionPage;
+  while (true) {
+    const poll = await requestJsonOrNoContent<ExtractionPage>(
+      `${apiBase}/extractions/${encodeURIComponent(accepted.id)}?wait=10&limit=1`,
+      { headers },
+    );
+    if (!poll) throw new Error("Unexpected empty poll response.");
+    finalPage = poll;
+    if (poll.job.status === "completed") break;
+    if (poll.job.status === "failed" || poll.job.status === "canceled") {
+      throw new Error(
+        `Extraction ended with status=${poll.job.status} reason=${poll.job.completionReason ?? "none"}`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, poll.pollAfterMs || 1000));
+  }
+
+  // Page loop: walk all saved rows using opaque cursors.
   const seenIds = new Set<string>();
   const seenCursors = new Set<string>();
   const rows: ExtractionResult[] = [];
@@ -395,14 +503,12 @@ async function collectExtractionRows(
 
   while (true) {
     const params = new URLSearchParams({ limit: "10000", outputPreset: "flat" });
-    if (cursor) params.set("cursor", cursor);
-    const res = await fetch(`https://xquik.com/api/v1/extractions/${jobId}?${params.toString()}`, {
-      headers,
-    });
-    if (!res.ok) {
-      throw new Error(`Page read failed with HTTP ${String(res.status)}`);
-    }
-    const batch = (await res.json()) as ExtractionPage;
+    if (cursor !== "") params.set("cursor", cursor);
+    const batch = await requestJsonOrNoContent<ExtractionPage>(
+      `${apiBase}/extractions/${encodeURIComponent(accepted.id)}?${params.toString()}`,
+      { headers },
+    );
+    if (!batch) break;
     for (const row of batch.results) {
       if (!seenIds.has(row.id)) {
         seenIds.add(row.id);
@@ -416,10 +522,15 @@ async function collectExtractionRows(
     cursor = batch.nextCursor;
   }
 
-  return { rows, completionReason: page.job.completionReason ?? page.job.status };
+  await rm(keyFile, { force: true });
+  return {
+    jobId: accepted.id,
+    rows,
+    completionReason: finalPage.job.completionReason ?? finalPage.job.status,
+  };
 }
 
-export { collectExtractionRows };
+export { requestJsonOrNoContent, runAndCollectExtraction };
 ```
 
 ```python Python
@@ -429,16 +540,22 @@ from pathlib import Path
 from uuid import uuid4
 import requests
 
+api_base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
-key_file = Path("draw-run.idempotency-key")
+key_file = Path(os.environ.get("XQUIK_DRAW_KEY_FILE", "draw-run.idempotency-key"))
+export_dir = Path(os.environ.get("XQUIK_DRAW_EXPORT_DIR", "."))
+
 if key_file.exists():
     idempotency_key = key_file.read_text(encoding="utf-8").strip()
 else:
     idempotency_key = str(uuid4())
-    key_file.write_text(f"{idempotency_key}\n", encoding="utf-8")
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{idempotency_key}\n")
+    os.chmod(key_file, 0o600)
 
 draw_res = requests.post(
-    "https://xquik.com/api/v1/draws",
+    f"{api_base}/draws",
     headers={**headers, "Idempotency-Key": idempotency_key},
     json={
         "tweetUrl": "https://x.com/nasa/status/1234567890",
@@ -453,13 +570,14 @@ draw = draw_res.json()
 print(json.dumps({"drawId": draw["id"], "validEntries": draw["validEntries"]}))
 
 export_res = requests.get(
-    f"https://xquik.com/api/v1/draws/{draw['id']}/export",
+    f"{api_base}/draws/{draw['id']}/export",
     params={"format": "csv", "type": "winners"},
     headers=headers,
     timeout=60,
 )
 export_res.raise_for_status()
-Path(f"draw-{draw['id']}.csv").write_bytes(export_res.content)
+(export_dir / f"draw-{draw['id']}.csv").write_bytes(export_res.content)
+key_file.unlink(missing_ok=True)
 ```
 
 </CodeGroup>
@@ -471,13 +589,15 @@ Path(f"draw-{draw['id']}.csv").write_bytes(export_res.content)
 ## Completion reasons and error recovery
 
 Read `job.completionReason` before exporting so partial runs, budget stops, and failures follow the right branch.
+Check response status codes on delete helpers across routes.
+`DELETE /api/v1/extractions/{id}` returns HTTP `200` with `{ id, status: "canceled" }`, while empty-body deletes such as `DELETE /api/v1/drafts/{id}` and `DELETE /api/v1/styles/{id}` return `204 No Content`.
 
 | `completionReason`        | Meaning                                                       | Recommended action                                                          |
 | ------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | `requested_limit_reached` | Job collected every row up to `resultsLimit`.                 | Export rows or run another job with a higher `resultsLimit`.                |
 | `source_exhausted`        | X had no more matching rows to return.                        | Treat the dataset as complete and export saved rows.                        |
 | `budget_limited`          | Credits ran out or key budget capped the job.                 | Export collected rows, top up credits, then resume if needed.               |
-| `partial_failure`         | Upstream X failed after saving partial results.               | Export saved rows at 0 extra credits and check `errorMessage`.              |
+| `partial_failure`         | Read service failed after saving partial results.             | Export saved rows at 0 extra credits and check `errorMessage`.              |
 | `deadline_reached`        | Job hit its runtime ceiling while still scanning.             | Export saved rows and split wide date ranges into smaller windows.          |
 | `pagination_safety_limit` | Job reached its page safety cap.                              | Export saved rows and narrow filters before running a follow-up.            |
 | `canceled`                | Caller stopped the job via `DELETE /api/v1/extractions/{id}`. | Canceled jobs save no rows and charge 0 credits. Start a new job if needed. |
@@ -486,17 +606,18 @@ Read `job.completionReason` before exporting so partial runs, budget stops, and 
 {"\n"}
 
 Match HTTP status codes from draw and extraction endpoints to their exact recovery step.
+On `GET /api/v1/extractions/{id}`, passing `offset`, an integer `wait` outside `0` to `10`, or a non-positive-integer `cursor` returns `400 invalid_input`.
 
-| HTTP status | Error code                                                    | Cause                                              | Recovery action                                                        |
-| ----------- | ------------------------------------------------------------- | -------------------------------------------------- | ---------------------------------------------------------------------- |
-| `400`       | `invalid_tool_type`, `invalid_tweet_url`, or `invalid_format` | Unknown tool, malformed URL, or bad export format. | Validate against `ExtractionToolType` and `DrawExportFormat`.          |
-| `401`       | `unauthenticated`                                             | Missing or revoked `x-api-key`.                    | Check your key on [API keys](https://dashboard.xquik.com/en/api-keys). |
-| `402`       | `insufficient_credits` or `no_credits`                        | Credit balance cannot fund the draw or extraction. | Call `POST /api/v1/extractions/estimate` and top up credits first.     |
-| `403`       | `insufficient_scope` or `api_key_paused`                      | Key lacks `exports` scope or is paused.            | Grant `requiredScope` or resume the key in the dashboard.              |
-| `404`       | `job_not_found` or `tweet_not_found`                          | Job ID or source tweet does not exist.             | Confirm IDs with `GET /api/v1/extractions` or `GET /api/v1/draws`.     |
-| `409`       | `extraction_terminal` or `idempotency_conflict`               | Cancel sent to finished job or key body changed.   | Skip cancel on terminal jobs, or use a fresh key for new payloads.     |
-| `424`/`502` | `x_api_unavailable`                                           | Upstream X lookup failed temporarily.              | Retry with the same `Idempotency-Key` after short backoff.             |
-| `429`       | `rate_limit_exceeded`                                         | Too many job creates or polls per minute.          | Wait `Retry-After` seconds and use `wait=10` long-polling.             |
+| HTTP status | Error code                                                   | Cause                                              | Recovery action                                                        |
+| ----------- | ------------------------------------------------------------ | -------------------------------------------------- | ---------------------------------------------------------------------- |
+| `400`       | `invalid_input`, `invalid_tool_type`, or `invalid_tweet_url` | Unknown tool, bad `wait`, `offset`, or bad URL.    | Validate against `ExtractionToolType` and keep `wait` in `0` to `10`.  |
+| `401`       | `unauthenticated`                                            | Missing or revoked `x-api-key`.                    | Check your key on [API keys](https://dashboard.xquik.com/en/api-keys). |
+| `402`       | `insufficient_credits` or `no_credits`                       | Credit balance cannot fund the draw or extraction. | Call `POST /api/v1/extractions/estimate` and top up credits first.     |
+| `403`       | `insufficient_scope` or `api_key_paused`                     | Key lacks `exports` scope or is paused.            | Grant `requiredScope` or resume the key in the dashboard.              |
+| `404`       | `not_found` or `tweet_not_found`                             | Job ID, draw ID, or source tweet does not exist.   | Confirm IDs with `GET /api/v1/extractions` or `GET /api/v1/draws`.     |
+| `409`       | `extraction_terminal` or `idempotency_conflict`              | Cancel sent to finished job or key body changed.   | Skip cancel on terminal jobs, or use a fresh key for new payloads.     |
+| `424`/`502` | `x_api_unavailable`                                          | Read service failed temporarily.                   | Retry with the same `Idempotency-Key` after short backoff.             |
+| `429`       | `rate_limit_exceeded`                                        | Too many job creates or polls per minute.          | Wait `Retry-After` seconds and use `wait=10` long-polling.             |
 
 {"\n"}
 
