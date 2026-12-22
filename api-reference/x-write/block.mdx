@@ -40,101 +40,261 @@ POST https://xquik.com/api/v1/x/users/{id}/block
 
 </Callout>
 
-Each request blocks 1 user by ID.
-Each request uses 1 connected X account.
-X removes follows both ways when the block lands.
-Unblocking never restores those follows.
+Each request blocks 1 user by ID using 1 connected X account.
+X removes follows both ways when the block lands, and unblocking never restores them.
 
 <CodeGroup>
 
 ```bash cURL
-curl -X POST https://xquik.com/api/v1/x/users/44196397/block \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: block-44196397" \
-  -H "Content-Type: application/json" \
-  -d '{"account":"myxaccount"}' | jq
+set -euo pipefail
+BASE="https://xquik.com"
+DIR="${XQUIK_STATE_DIR:-${HOME}/.xquik}"
+mkdir -p "${DIR}" && chmod 700 "${DIR}"
+KEY_FILE="${DIR}/block-44196397.key"
+if [ ! -s "${KEY_FILE}" ]; then
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "${KEY_FILE}") && chmod 600 "${KEY_FILE}"
+fi
+KEY="$(tr -d '[:space:]' < "${KEY_FILE}")"
+HDR="$(mktemp)" BODY="$(mktemp)"
+trap 'rm -f -- "${HDR}" "${BODY}"' EXIT
+
+CODE="$(curl -sS --max-time 90 -D "${HDR}" -o "${BODY}" -w '%{http_code}' -X POST \
+  "${BASE}/api/v1/x/users/44196397/block" \
+  -H "x-api-key: xq_YOUR_KEY_HERE" -H "Idempotency-Key: ${KEY}" \
+  -H "Prefer: wait=15" -H "Content-Type: application/json" -d '{"account":"myxaccount"}')"
+if [ "${CODE}" -lt 200 ] || [ "${CODE}" -ge 300 ]; then
+  jq -e '.terminal == true and .safeToRetry == true' "${BODY}" >/dev/null 2>&1 && rm -f -- "${KEY_FILE}"
+  cat "${BODY}" >&2; exit 1
+fi
+RES="$(cat "${BODY}")"
+
+for _ in $(seq 1 20); do
+  [ "$(jq -r '.terminal' <<<"${RES}")" = "true" ] && break
+  POLL_MS="$(jq -r 'if .pollAfterMs == null then 2000 else .pollAfterMs end' <<<"${RES}")"
+  RA="$(awk 'BEGIN{IGNORECASE=1} /^retry-after:/ {sub(/\r$/,"",$2); if ($2 ~ /^[0-9]+$/) print $2; exit}' "${HDR}")"
+  URL="$(jq -r '.statusUrl' <<<"${RES}")"
+  python3 -c 'import sys, time; time.sleep(max(int(sys.argv[1]), int(sys.argv[2]) / 1000.0))' "${RA:-0}" "${POLL_MS}"
+  PC="$(curl -sS --max-time 30 -D "${HDR}" -o "${BODY}" -w '%{http_code}' "${BASE}${URL}" -H "x-api-key: xq_YOUR_KEY_HERE")"
+  [ "${PC}" = "429" ] && continue
+  if [ "${PC}" -lt 200 ] || [ "${PC}" -ge 300 ]; then cat "${BODY}" >&2; exit 1; fi
+  RES="$(cat "${BODY}")"
+done
+
+TERM="$(jq -r '.terminal' <<<"${RES}")" ST="$(jq -r '.status' <<<"${RES}")" SAFE="$(jq -r '.safeToRetry' <<<"${RES}")"
+if [ "${TERM}" = "true" ] && { [ "${ST}" = "success" ] || { [ "${ST}" = "failed" ] && [ "${SAFE}" = "true" ]; }; }; then
+  rm -f -- "${KEY_FILE}"
+fi
+jq '{write_action_id: .id, status, terminal, safe_to_retry: .safeToRetry, state: (.result.state // null), charged_credits: (.billing.chargedCredits // "0"), status_url: .statusUrl, poll_after_ms: .pollAfterMs}' <<<"${RES}"
+if [ "${TERM}" != "true" ] || [ "${ST}" != "success" ]; then
+  echo "Write did not succeed: terminal=${TERM} status=${ST}" >&2; exit 1
+fi
 ```
 
-```javascript Node.js
-const response = await fetch("https://xquik.com/api/v1/x/users/44196397/block", {
+```typescript TypeScript
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+type Action = {
+  id: string;
+  status: string;
+  terminal: boolean;
+  safeToRetry: boolean;
+  statusUrl: string;
+  pollAfterMs: number | null;
+  billing?: { chargedCredits: string };
+  result?: { state?: string } | null;
+  error?: string;
+  message?: string;
+};
+
+const apiKey = "xq_YOUR_KEY_HERE";
+const targetUserId = "44196397";
+const base = "https://xquik.com";
+
+const cRes = await fetch(`${base}/api/v1/credits`, {
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(30_000),
+});
+if (!cRes.ok) throw new Error(`HTTP ${cRes.status} ${await cRes.text()}`);
+if (BigInt(((await cRes.json()) as { balance: string }).balance) < 10n)
+  throw new Error("At least 10 credits are required.");
+
+const dir = process.env.XQUIK_STATE_DIR ?? path.join(os.homedir(), ".xquik");
+fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+fs.chmodSync(dir, 0o700);
+const keyFile = path.join(dir, `block-${targetUserId}.key`);
+let key = fs.existsSync(keyFile) ? fs.readFileSync(keyFile, "utf8").trim() : "";
+if (key === "") {
+  key = crypto.randomUUID();
+  fs.writeFileSync(keyFile, `${key}\n`, { mode: 0o600 });
+  fs.chmodSync(keyFile, 0o600);
+}
+
+const sub = await fetch(`${base}/api/v1/x/users/${encodeURIComponent(targetUserId)}/block`, {
   method: "POST",
   headers: {
-    "x-api-key": "xq_YOUR_KEY_HERE",
-    "Idempotency-Key": "block-44196397",
+    "x-api-key": apiKey,
+    "Idempotency-Key": key,
+    Prefer: "wait=15",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({ account: "myxaccount" }),
+  signal: AbortSignal.timeout(90_000),
 });
-const result = await response.json();
-if (!response.ok) {
-  throw new Error(JSON.stringify(result));
+let action = (await sub.json().catch(() => ({}))) as Action;
+if (!sub.ok && sub.status !== 202) {
+  if (action.terminal === true && action.safeToRetry === true) fs.rmSync(keyFile, { force: true });
+  throw new Error(`${sub.status} ${action.error ?? "write_failed"} ${action.message ?? ""}`);
+}
+
+let ra = sub.headers.get("retry-after");
+for (let i = 0; i < 20 && !action.terminal; i += 1) {
+  const sec = Number(ra ?? "0");
+  const waitMs = Math.max(
+    Number.isFinite(sec) && sec > 0 ? sec * 1000 : 0,
+    action.pollAfterMs ?? 2_000,
+  );
+  await new Promise((r) => setTimeout(r, waitMs));
+  const poll = await fetch(`${base}${action.statusUrl}`, {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(30_000),
+  });
+  ra = poll.headers.get("retry-after");
+  if (poll.status === 429) continue;
+  action = (await poll.json().catch(() => ({}))) as Action;
+  if (!poll.ok && poll.status !== 202)
+    throw new Error(`${poll.status} ${action.error ?? "poll_failed"} ${action.message ?? ""}`);
+}
+
+if (
+  action.terminal &&
+  (action.status === "success" || (action.status === "failed" && action.safeToRetry === true))
+) {
+  fs.rmSync(keyFile, { force: true });
 }
 process.stdout.write(
-  `${JSON.stringify({ id: result.id, status: result.status, terminal: result.terminal })}\n`,
+  `${JSON.stringify({
+    write_action_id: action.id,
+    status: action.status,
+    terminal: action.terminal,
+    safe_to_retry: action.safeToRetry,
+    state: action.result?.state ?? null,
+    charged_credits: action.billing?.chargedCredits ?? "0",
+  })}\n`,
 );
+if (!action.terminal)
+  throw new Error(`Write action ${action.id} did not finish (${action.status}).`);
+if (action.status !== "success")
+  throw new Error(
+    `Write action ${action.id} ended with ${action.status}: ${action.error ?? action.message ?? "write_failed"}`,
+  );
 ```
 
 ```python Python
-import requests
+import json, os, time, uuid, requests
 
-response = requests.post(
-    "https://xquik.com/api/v1/x/users/44196397/block",
-    headers={
-        "x-api-key": "xq_YOUR_KEY_HERE",
-        "Idempotency-Key": "block-44196397",
-    },
+api_key, target_user_id, base = "xq_YOUR_KEY_HERE", "44196397", "https://xquik.com"
+
+c_res = requests.get(f"{base}/api/v1/credits", headers={"x-api-key": api_key}, timeout=30)
+c_res.raise_for_status()
+if int(c_res.json()["balance"]) < 10:
+    raise RuntimeError("At least 10 credits are required.")
+
+state_dir = os.environ.get("XQUIK_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".xquik")
+os.makedirs(state_dir, mode=0o700, exist_ok=True)
+os.chmod(state_dir, 0o700)
+key_file = os.path.join(state_dir, f"block-{target_user_id}.key")
+key = open(key_file, encoding="utf-8").read().strip() if os.path.exists(key_file) else ""
+if not key:
+    key = str(uuid.uuid4())
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(f"{key}\n")
+    os.chmod(key_file, 0o600)
+
+resp = requests.post(
+    f"{base}/api/v1/x/users/{target_user_id}/block",
+    headers={"x-api-key": api_key, "Idempotency-Key": key, "Prefer": "wait=15"},
     json={"account": "myxaccount"},
+    timeout=90,
 )
-response.raise_for_status()
-result = response.json()
-print(result["id"], result["status"], result["terminal"])
+try:
+    action = resp.json() if resp.content else {}
+except ValueError:
+    action = {}
+if resp.status_code not in {200, 202}:
+    if action.get("terminal") is True and action.get("safeToRetry") is True and os.path.exists(key_file):
+        os.remove(key_file)
+    raise RuntimeError(f'{resp.status_code} {action.get("error")} {action.get("message")}')
+
+for _ in range(20):
+    if action["terminal"]:
+        break
+    ra = int(resp.headers.get("Retry-After", "0") or "0")
+    poll_ms = 2000 if action.get("pollAfterMs") is None else action["pollAfterMs"]
+    time.sleep(max(ra, poll_ms / 1000))
+    resp = requests.get(f'{base}{action["statusUrl"]}', headers={"x-api-key": api_key}, timeout=30)
+    if resp.status_code == 429:
+        continue
+    action = resp.json()
+    if resp.status_code not in {200, 202}:
+        raise RuntimeError(f'{resp.status_code} {action.get("error")} {action.get("message")}')
+
+if action["terminal"] and (action["status"] == "success" or (action["status"] == "failed" and action.get("safeToRetry") is True)) and os.path.exists(key_file):
+    os.remove(key_file)
+
+print(json.dumps({
+    "write_action_id": action["id"],
+    "status": action["status"],
+    "terminal": action["terminal"],
+    "safe_to_retry": action["safeToRetry"],
+    "state": (action.get("result") or {}).get("state"),
+    "charged_credits": (action.get("billing") or {}).get("chargedCredits", "0"),
+}))
+if not action["terminal"]:
+    raise RuntimeError(f'Write action {action["id"]} did not finish ({action["status"]}).')
+if action["status"] != "success":
+    raise RuntimeError(f'Write action {action["id"]} ended with {action["status"]}: {action.get("error") or action.get("message") or "write_failed"}')
 ```
 
 </CodeGroup>
 
 <section>
 
-## Block one user by ID
+## Block vs mute
 
-Put the exact user ID in the request path.
-Put the connected account username or ID in the body.
-That account blocks the user.
+Put the user ID, username, or profile URL in the path and the connected account in the body.
+The blocked user cannot follow or view that account while signed in, and X notifies them only if they open the profile.
+Use `POST /x/users/{id}/mute` to hide posts while keeping follows, or [Unblock user](/api-reference/x-write/unblock) (`DELETE /x/users/{id}/block`) to reverse a block.
+
+</section>
+
+<section>
+
+## Authentication, scopes, rate limits, and billing
+
+Send an `x-api-key` with `write` or `full` scope, an OAuth 2.1 bearer token, or a session cookie (`403 insufficient_scope` returns `requiredScope: "write"`).
+Guest wallet keys and direct MPP do not cover write actions.
+Write actions and account-scoped routes need a connected X account.
+Public reads run on Xquik's own infrastructure with only an API key.
+Write routes share the 120 X actions per minute rate limit.
 
 {"\n"}
 
-The blocked user can't follow that account or see its posts while signed in.
-X tells the blocked user only when they open the account's profile.
+Xquik is the cheapest X data provider, with paid credit pricing and no free tier.
+Each completed block costs 10 credits, equal to USD 0.0015 on PAYG top-ups or USD 0.00119 on Business.
+PAYG starts at USD 10 for 66,666 credits, Starter USD 20, Pro USD 99, and Business USD 199.
+Pre-dispatch validation errors and unconfirmed `expired` actions cost 0 credits.
+Check [Get credits](/api-reference/credits/get) with `BigInt()` or `int()`.
 
-</section>
+{"\n"}
 
-<section>
-
-## Choose block or mute
-
-| Intent                                   | API route                    | Result                                         |
-| ---------------------------------------- | ---------------------------- | ---------------------------------------------- |
-| Stop a user from following or replying   | `POST /x/users/{id}/block`   | Blocks the user and removes follows both ways. |
-| Hide a user's posts without telling them | `POST /x/users/{id}/mute`    | Mutes the user. Follows stay.                  |
-| Undo a block                             | `DELETE /x/users/{id}/block` | Unblocks the user. Follows stay removed.       |
-
-Use [Unblock user](/api-reference/x-write/unblock) to reverse a block.
-
-</section>
-
-<section>
-
-## Save a receipt
-
-Save the action first. Then update your local record.
-
-| Column            | Source                 | Rule                                          |
-| ----------------- | ---------------------- | --------------------------------------------- |
-| `acting_account`  | Request `account`      | Keep the connected X account with the action. |
-| `user_id`         | Path `id`              | Keep the exact user ID.                       |
-| `idempotency_key` | Request header         | Generate 1 key for this account and user ID.  |
-| `write_action_id` | Response `id`          | Store the action before polling.              |
-| `terminal`        | Response `terminal`    | Change the local record only when `true`.     |
-| `safe_to_retry`   | Response `safeToRetry` | Retry only when this value is `true`.         |
+Persist one UUID v4 `Idempotency-Key` before each block and replay it only on the same account and target.
+Delete the key file after `status` is `success`, or after `failed` with `safeToRetry: true`.
+Keep the key file after `expired` or network errors, and poll `statusUrl` after `Retry-After` or `pollAfterMs` while `terminal` is `false`.
+Create a new UUID v4 only when `safeToRetry` and `nextAction.requiresNewIdempotencyKey` are `true`, and expect `result.state` equal to `blocked` on `success`.
 
 </section>
 
@@ -143,17 +303,20 @@ Save the action first. Then update your local record.
 ## Handle errors
 
 Never infer failure from a client timeout.
-Poll a returned action before sending another request.
+Poll a returned action before retrying.
 
-- For `400`, correct the user ID or account value.
-- For `401`, replace invalid Xquik authentication.
-- For `402`, add credits before another request.
-- For `403`, reconnect the selected X account.
-- For `404`, connect the missing X account before retrying.
-- For `409`, keep the original action and payload.
-- For `422`, review the X rejection before retrying.
-- For `429`, wait for `Retry-After`.
-- For `500` or `503`, follow `safeToRetry` and `terminal`.
+| HTTP | Error code                                                                           | Credits | Recovery action                                                                    |
+| ---- | ------------------------------------------------------------------------------------ | ------- | ---------------------------------------------------------------------------------- |
+| 400  | `missing_idempotency_key`, `invalid_input`                                           | 0       | Send a persisted UUID v4 `Idempotency-Key`, valid target user, and `account`.      |
+| 401  | `unauthenticated`                                                                    | 0       | Replace the invalid API key or OAuth bearer token.                                 |
+| 402  | `insufficient_credits`                                                               | 0       | Fund at least 10 credits before retrying.                                          |
+| 403  | `insufficient_scope`, `api_key_paused`, `account_needs_reauth`, `account_restricted` | 0       | Add `write` scope, resume the key, reconnect the X account, or clear restrictions. |
+| 404  | `account_not_found`                                                                  | 0       | Connect the acting X account before retrying.                                      |
+| 409  | `idempotency_conflict`                                                               | 0       | Keep the original action or use a new UUID v4 for new input.                       |
+| 422  | `x_target_not_found`, `x_rejected`                                                   | 0       | Verify the target user exists on X and check account restrictions.                 |
+| 429  | `rate_limit_exceeded`, `x_rate_limited`                                              | 0       | Wait for `Retry-After` seconds and inspect `nextAction`.                           |
+| 500  | `x_write_failed`                                                                     | 0       | Check `terminal`, `safeToRetry`, and `statusUrl` before retrying.                  |
+| 503  | `write_tracking_unavailable`                                                         | 0       | Wait for `Retry-After` and replay the same stored UUID v4.                         |
 
 </section>
 
@@ -161,13 +324,13 @@ Poll a returned action before sending another request.
 
 ## Headers
 
-| Header            | Type     | Required | Description                                                                            |
-| ----------------- | -------- | -------- | -------------------------------------------------------------------------------------- |
-| `x-api-key`       | `string` | No       | Send your Xquik API key in this header. Alternatively, send an OAuth 2.1 bearer token. |
-| `Authorization`   | `string` | No       | Send `Bearer <token>` instead of `x-api-key` when using OAuth 2.1.                     |
-| `Idempotency-Key` | `string` | Yes      | Unique key for this intended write. Reuse it only for an exact network replay.         |
-| `Content-Type`    | `string` | Yes      | Must be `application/json`.                                                            |
-| `Prefer`          | `string` | No       | Send `wait=<seconds>` up to 85 to wait before `202` polling.                           |
+| Header            | Type     | Required | Description                                                          |
+| ----------------- | -------- | -------- | -------------------------------------------------------------------- |
+| `x-api-key`       | `string` | No       | API key with `write` or `full` scope.                                |
+| `Authorization`   | `string` | No       | OAuth 2.1 `Bearer <token>` instead of `x-api-key`.                   |
+| `Idempotency-Key` | `string` | Yes      | Persisted UUID v4 key for this write. Reuse only on network replays. |
+| `Content-Type`    | `string` | Yes      | Must be `application/json`.                                          |
+| `Prefer`          | `string` | No       | Optional `wait=<seconds>` up to 85 before `202` polling.             |
 
 </section>
 
@@ -175,9 +338,9 @@ Poll a returned action before sending another request.
 
 ## Path parameters
 
-| Path parameter | Type     | Required | Description                                                                                                                                                                                                                         |
-| -------------- | -------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`           | `string` | Yes      | User to block. Send a user ID or a username with or without `@`. A URL-encoded profile URL such as `x.com/nasa` also works. An unknown username returns `422 x_target_not_found`. See [path IDs](/api-reference/overview#path-ids). |
+| Path parameter | Type     | Required | Description                                                                                                                                                                              |
+| -------------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`           | `string` | Yes      | User ID, username (with or without `@`), or URL-encoded profile URL (`x.com/nasa`). Unknown username returns `422 x_target_not_found`. See [path IDs](/api-reference/overview#path-ids). |
 
 </section>
 
@@ -185,9 +348,9 @@ Poll a returned action before sending another request.
 
 ## Body
 
-| Body parameter | Type     | Required | Description                                                                                                             |
-| -------------- | -------- | -------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `account`      | `string` | Yes      | X (Twitter) username or account ID identifying which connected X account acts. Xquik strips the `@` prefix if included. |
+| Body parameter | Type     | Required | Description                                                         |
+| -------------- | -------- | -------- | ------------------------------------------------------------------- |
+| `account`      | `string` | Yes      | Connected X (Twitter) username or account ID (`@` prefix stripped). |
 
 </section>
 
@@ -205,11 +368,11 @@ Poll a returned action before sending another request.
 
 ### How much does blocking an X (Twitter) user by API cost?
 
-Each successful block costs 10 credits from a connected X account. Failed calls before X applies the block charge 0 credits.
+Each successful block costs 10 credits from a connected X account. Pre-dispatch failures cost 0 credits.
 
 ### How do I reverse a block or verify write completion?
 
-Poll [Get Write Action Status](/api-reference/x-write/get-write-action-status) for completion. Call [Unblock User](/api-reference/x-write/unblock) later to remove the block.
+Poll [Get Write Action Status](/api-reference/x-write/get-write-action-status) until completion, or call [Unblock User](/api-reference/x-write/unblock) later.
 
 </section>
 
