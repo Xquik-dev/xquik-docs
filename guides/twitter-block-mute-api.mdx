@@ -54,10 +54,11 @@ Xquik is the cheapest self-serve X (Twitter) API for moderation writes and profi
 Call `POST /api/v1/x/users/{id}/block`, `DELETE /api/v1/x/users/{id}/block`, `POST /api/v1/x/users/{id}/mute`, and `DELETE /api/v1/x/users/{id}/mute`.
 Every successful block, unblock, mute, or unmute costs 10 credits.
 Pay-as-you-go credits cost USD 0.00015 each, or USD 0.0015 per action.
-Business plans lower the credit rate to USD 0.00012, or USD 0.0012 per action.
+Business plans lower the credit rate to USD 0.000119, or USD 0.00119 per action.
+No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
 Failed calls before X applies the action charge 0 credits.
-Public profile lookups require only an Xquik API key.
-Write actions and account-scoped routes require a connected X account.
+Public profile lookups run on Xquik's own infrastructure with an API key, OAuth token, or guest wallet key.
+Write actions and account-scoped routes need a connected X account.
 
 <Info>
 
@@ -80,15 +81,15 @@ Compare plan access, idempotent retries, batch user resolution, and December 202
 | Remove follower soft-block  | No native endpoint, manual workaround    | Block then unblock hack      | Dedicated `POST /api/v1/x/users/{id}/remove-follower`     |
 | Batch target lookup         | USD 0.010 per user read                  | Extra browser page loads     | `GET /api/v1/x/users/batch`, as many IDs as fit in 1 URL  |
 | Duplicate write protection  | No built-in 90-day idempotency           | Duplicate clicks on timeouts | Mandatory `Idempotency-Key` plus async status polling     |
-| Price per block or mute     | Enterprise block, USD 0.015 mute         | Browser subscription or risk | 10 credits, USD 0.0015 PAYG or USD 0.0012 Business        |
-| Price per profile read      | USD 0.010 per user resource              | Unstructured DOM scraping    | 1 credit, USD 0.00015 PAYG or USD 0.00012 Business        |
+| Price per block or mute     | Enterprise block, USD 0.015 mute         | Browser subscription or risk | 10 credits, USD 0.0015 PAYG or USD 0.00119 Business       |
+| Price per profile read      | USD 0.010 per user resource              | Unstructured DOM scraping    | 1 credit, USD 0.00015 PAYG or USD 0.000119 Business       |
 
 {"\n"}
 
-Pay-as-you-go top-ups start at USD 10 for 66,666 credits and never expire.
-Starter costs USD 20 a month for 140,000 credits.
-Pro costs USD 99 a month for 770,000 credits.
-Business costs USD 199 monthly for 1.67M credits, and unused credits carry over.
+Pay-as-you-go top-ups start at USD 10 for 66,666 credits (USD 0.00015 per credit) and never expire.
+Starter costs USD 20 a month for 140,000 credits (USD 0.000143 per credit).
+Pro costs USD 99 a month for 770,000 credits (USD 0.000129 per credit).
+Business costs USD 199 monthly for 1,670,000 credits (USD 0.000119 per credit), and unused credits carry over.
 A write requiring an initial X sign-in adds 10 credits.
 Read [the X sign-in fee](/guides/billing#x-sign-in-fee) for full billing rules.
 
@@ -98,8 +99,8 @@ Read [the X sign-in fee](/guides/billing#x-sign-in-fee) for full billing rules.
 
 ## Block, mute, and lookup endpoints
 
-Resolve target user IDs with Xquik first. Public lookups require only an Xquik API key.
-Write actions and account-scoped routes require a connected X account.
+Resolve target user IDs on Xquik's own infrastructure first without a connected X account.
+Write actions and account-scoped routes need a connected X account.
 
 | Moderation task                          | Xquik endpoint                              | Credit cost             | Auth and payment modes                        |
 | ---------------------------------------- | ------------------------------------------- | ----------------------- | --------------------------------------------- |
@@ -127,131 +128,234 @@ For bot scoring and follower cleanup, read [Twitter follower audit API](/guides/
 
 ## Block, unblock, and mute users safely via REST
 
-Always send a unique `Idempotency-Key` header on every write request.
-Add `Prefer: wait=50` when you want the server to wait before returning `202`.
-If the call returns `202`, poll `statusUrl` until `terminal` is `true`.
+Preflight `GET /api/v1/credits` using arbitrary-precision integers so at least 20 credits exist per write including sign-in reserve.
+Persist a mode `0600` UUID v4 `Idempotency-Key` file before calling `POST` or `DELETE` and reuse it on retries.
+Poll `statusUrl` until `terminal` is `true`, then delete the key file only on confirmed `success` or `safeToRetry: true`.
+Exit non-zero on `failed`, `expired`, or timeout so failed moderation jobs never silently advance.
 
 <CodeGroup>
 
 ```bash cURL
-block_uuid=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) && [ -n "$block_uuid" ] &&
-  block_key="block-$(printf '%s' "$block_uuid" | tr '[:upper:]' '[:lower:]')" &&
-  echo "$block_key" &&
-  curl -s -X POST "https://xquik.com/api/v1/x/users/44196397/block" \
-    -H "x-api-key: xq_your_api_key_here" \
-    -H "Idempotency-Key: $block_key" \
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+ACCOUNT="${XQUIK_ACCOUNT:-myxaccount}"
+TARGET_ID="${XQUIK_TARGET_USER_ID:-44196397}"
+RESP_FILE=$(mktemp)
+trap 'rm -f "$RESP_FILE"' EXIT
+
+BALANCE=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/credits" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
+python3 - "$BALANCE" <<'PY'
+import sys
+if int(sys.argv[1]) < 20:
+    raise SystemExit(f"Need at least 20 credits including sign-in reserve, found {sys.argv[1]}")
+PY
+
+run_moderation_write() {
+  local method="$1"
+  local action_path="$2"
+  local key_file="$3"
+  local key http_code state polls status safe_to_retry status_url poll_ms
+
+  if [ -s "$key_file" ]; then
+    key=$(tr -d '\r\n' < "$key_file")
+  else
+    key=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    (umask 077 && printf '%s\n' "$key" > "$key_file")
+  fi
+
+  http_code=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X "$method" "${BASE_URL}${action_path}" \
+    -H "x-api-key: $XQUIK_API_KEY" \
+    -H "Idempotency-Key: $key" \
     -H "Prefer: wait=50" \
     -H "Content-Type: application/json" \
-    -d '{"account": "myxaccount"}' \
-    | jq '{id, action, status, terminal, statusUrl}'
+    -d "{\"account\":\"${ACCOUNT}\"}")
 
-unblock_uuid=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) && [ -n "$unblock_uuid" ] &&
-  unblock_key="unblock-$(printf '%s' "$unblock_uuid" | tr '[:upper:]' '[:lower:]')" &&
-  echo "$unblock_key" &&
-  curl -s -X DELETE "https://xquik.com/api/v1/x/users/44196397/block" \
-    -H "x-api-key: xq_your_api_key_here" \
-    -H "Idempotency-Key: $unblock_key" \
-    -H "Content-Type: application/json" \
-    -d '{"account": "myxaccount"}' \
-    | jq '{id, action, status, terminal}'
+  safe_to_retry=$(jq -r 'if .safeToRetry == true then "true" else "false" end' "$RESP_FILE" 2>/dev/null || echo "false")
+  if [ "$http_code" -ne 200 ] && [ "$http_code" -ne 202 ]; then
+    if [ "$http_code" -eq 402 ] || [ "$safe_to_retry" = "true" ]; then
+      rm -f "$key_file"
+    fi
+    cat "$RESP_FILE" >&2
+    return 1
+  fi
+  state=$(cat "$RESP_FILE")
 
-mute_uuid=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) && [ -n "$mute_uuid" ] &&
-  mute_key="mute-$(printf '%s' "$mute_uuid" | tr '[:upper:]' '[:lower:]')" &&
-  echo "$mute_key" &&
-  curl -s -X POST "https://xquik.com/api/v1/x/users/44196397/mute" \
-    -H "x-api-key: xq_your_api_key_here" \
-    -H "Idempotency-Key: $mute_key" \
-    -H "Content-Type: application/json" \
-    -d '{"account": "myxaccount"}' \
-    | jq '{id, action, status, terminal}'
+  polls=0
+  while [ "$(printf '%s' "$state" | jq -r '.terminal // false')" != "true" ]; do
+    polls=$((polls + 1))
+    if [ "$polls" -gt 30 ]; then
+      printf 'Moderation write timed out before terminal status\n' >&2
+      return 1
+    fi
+    status_url=$(printf '%s' "$state" | jq -r '.statusUrl // empty')
+    [ -n "$status_url" ] || { printf 'Pending moderation write missing statusUrl\n' >&2; return 1; }
+    poll_ms=$(printf '%s' "$state" | jq -r '.pollAfterMs // 2000')
+    python3 -c "import time; time.sleep(max(0.2, int('${poll_ms}') / 1000.0))"
+    state=$(curl -sS --fail-with-body "${BASE_URL}${status_url}" \
+      -H "x-api-key: $XQUIK_API_KEY")
+  done
+
+  status=$(printf '%s' "$state" | jq -r '.status // empty')
+  safe_to_retry=$(printf '%s' "$state" | jq -r 'if .safeToRetry == true then "true" else "false" end')
+  if [ "$status" = "success" ] || [ "$safe_to_retry" = "true" ]; then
+    rm -f "$key_file"
+  fi
+  printf '%s\n' "$state" | jq -c '{writeActionId: .id, action, status, terminal, safeToRetry}'
+  [ "$status" = "success" ]
+}
+
+run_moderation_write "POST" "/api/v1/x/users/${TARGET_ID}/block" "block-${ACCOUNT}-${TARGET_ID}.key"
 ```
 
 ```ts TypeScript
-const headers = {
-  "x-api-key": process.env.XQUIK_API_KEY ?? "",
-  "Content-Type": "application/json",
-};
+import { randomUUID } from "node:crypto";
+import { readFile, rm, writeFile } from "node:fs/promises";
+
+const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY before running.");
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+const account = process.env.XQUIK_ACCOUNT?.trim() || "myxaccount";
+const targetId = process.env.XQUIK_TARGET_USER_ID?.trim() || "44196397";
+const headers = { "x-api-key": apiKey };
+
+const creditsRes = await fetch(`${baseUrl}/api/v1/credits`, { headers });
+const credits = await creditsRes.json();
+if (!creditsRes.ok) throw new Error(`${creditsRes.status} ${JSON.stringify(credits)}`);
+if (BigInt(credits.balance ?? "0") < 20n) {
+  throw new Error(`Need at least 20 credits including sign-in reserve, found ${credits.balance}.`);
+}
 
 async function runModerationWrite(
-  targetId: string,
-  action: "block" | "mute",
+  userId: string,
+  action: "block" | "mute" | "remove-follower",
   method: "POST" | "DELETE",
-  account: string,
-  idempotencyKey: string,
+  keyFile: string,
 ) {
-  const res = await fetch(`https://xquik.com/api/v1/x/users/${targetId}/${action}`, {
+  let idempotencyKey = "";
+  try {
+    idempotencyKey = (await readFile(keyFile, "utf8")).trim();
+  } catch {
+    idempotencyKey = randomUUID();
+    await writeFile(keyFile, `${idempotencyKey}\n`, { mode: 0o600 });
+  }
+
+  const res = await fetch(`${baseUrl}/api/v1/x/users/${userId}/${action}`, {
     method,
     headers: {
       ...headers,
       "Idempotency-Key": idempotencyKey,
       Prefer: "wait=50",
+      "Content-Type": "application/json",
     },
     body: JSON.stringify({ account }),
   });
-  let state = await res.json();
-  if (!res.ok) throw new Error(JSON.stringify(state));
+  const raw = await res.text();
+  let state: Record<string, any> = {};
+  try {
+    state = JSON.parse(raw) as Record<string, any>;
+  } catch {
+    state = {};
+  }
+  if (!res.ok && res.status !== 202) {
+    if (res.status === 402 || state.safeToRetry === true) {
+      await rm(keyFile, { force: true });
+    }
+    throw new Error(`${res.status} ${state.error ?? "error"}: ${state.message ?? raw}`);
+  }
 
-  while (!state.terminal && state.statusUrl) {
-    await new Promise((resolve) => setTimeout(resolve, state.pollAfterMs ?? 2000));
-    const poll = await fetch(`https://xquik.com${state.statusUrl}`, { headers });
-    state = await poll.json();
+  for (let polls = 0; !state.terminal; polls += 1) {
+    if (polls >= 30) throw new Error(`Write ${state.id} timed out before terminal status.`);
+    await new Promise((resolve) => setTimeout(resolve, Math.max(200, state.pollAfterMs ?? 2000)));
+    const pollRes = await fetch(`${baseUrl}${state.statusUrl}`, { headers });
+    state = await pollRes.json();
+    if (!pollRes.ok) throw new Error(`${pollRes.status} ${state.error}: ${state.message}`);
+  }
+
+  if (state.status === "success" || state.safeToRetry === true) {
+    await rm(keyFile, { force: true });
+  }
+  if (state.status !== "success") {
+    throw new Error(`Moderation write ${state.id} ended with status ${state.status}.`);
   }
   return state;
 }
 
-const blocked = await runModerationWrite(
-  "44196397",
-  "block",
-  "POST",
-  "myxaccount",
-  "block-myxaccount-44196397-v1",
+const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE?.trim() || `block-${account}-${targetId}.key`;
+const blocked = await runModerationWrite(targetId, "block", "POST", keyFile);
+process.stdout.write(
+  `${JSON.stringify({ writeActionId: blocked.id, status: blocked.status, terminal: blocked.terminal })}\n`,
 );
-process.stdout.write(`${JSON.stringify({ id: blocked.id, status: blocked.status })}\n`);
 ```
 
 ```python Python
+import json
 import os
 import time
+import uuid
+from pathlib import Path
 import requests
 
-api_key = os.environ["XQUIK_API_KEY"]
-headers = {"x-api-key": api_key, "Content-Type": "application/json"}
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise SystemExit("Set XQUIK_API_KEY before running.")
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+account = os.environ.get("XQUIK_ACCOUNT", "myxaccount")
+target_id = os.environ.get("XQUIK_TARGET_USER_ID", "44196397")
+headers = {"x-api-key": api_key}
+
+credits_res = requests.get(f"{base_url}/api/v1/credits", headers=headers, timeout=30)
+credits_res.raise_for_status()
+if int(credits_res.json().get("balance", "0")) < 20:
+    raise SystemExit("Need at least 20 credits including sign-in reserve.")
 
 
-def moderate_user(target_id, action, method, account, idempotency_key):
+def moderate_user(user_id: str, action: str, method: str, key_file: Path) -> dict:
+    if key_file.exists() and key_file.read_text(encoding="utf-8").strip():
+        idempotency_key = key_file.read_text(encoding="utf-8").strip()
+    else:
+        idempotency_key = str(uuid.uuid4())
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{idempotency_key}\n")
+
     res = requests.request(
         method,
-        f"https://xquik.com/api/v1/x/users/{target_id}/{action}",
-        headers={
-            **headers,
-            "Idempotency-Key": idempotency_key,
-            "Prefer": "wait=50",
-        },
+        f"{base_url}/api/v1/x/users/{user_id}/{action}",
+        headers={**headers, "Idempotency-Key": idempotency_key, "Prefer": "wait=50"},
         json={"account": account},
         timeout=95,
     )
-    res.raise_for_status()
-    state = res.json()
-    while not state.get("terminal") and state.get("statusUrl"):
-        time.sleep((state.get("pollAfterMs") or 2000) / 1000)
-        poll = requests.get(
-            f"https://xquik.com{state['statusUrl']}",
-            headers=headers,
-            timeout=30,
-        )
+    try:
+        state = res.json()
+    except ValueError:
+        state = {}
+    if not res.ok and res.status_code != 202:
+        if res.status_code == 402 or state.get("safeToRetry") is True:
+            key_file.unlink(missing_ok=True)
+        res.raise_for_status()
+
+    for _ in range(30):
+        if state.get("terminal") is True:
+            break
+        time.sleep(max(0.2, (state.get("pollAfterMs") or 2000) / 1000.0))
+        poll = requests.get(f"{base_url}{state['statusUrl']}", headers=headers, timeout=30)
         poll.raise_for_status()
         state = poll.json()
+    else:
+        raise SystemExit(f"Write {state.get('id')} timed out before terminal status.")
+
+    if state.get("status") == "success" or state.get("safeToRetry") is True:
+        key_file.unlink(missing_ok=True)
+    if state.get("status") != "success":
+        raise SystemExit(f"Moderation write {state.get('id')} ended with status {state.get('status')}.")
     return state
 
 
-result = moderate_user(
-    "44196397",
-    "mute",
-    "POST",
-    "myxaccount",
-    "mute-myxaccount-44196397-v1",
-)
-print(result["id"], result["status"], result["terminal"])
+key_path = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", f"mute-{account}-{target_id}.key"))
+result = moderate_user(target_id, "mute", "POST", key_path)
+print(json.dumps({"writeActionId": result["id"], "status": result["status"], "terminal": result["terminal"]}))
 ```
 
 </CodeGroup>
@@ -268,12 +372,43 @@ Read [Block user reference](/api-reference/x-write/block) and [Mute user referen
 
 <section>
 
+## Moderation audit log and error recovery
+
+Record every moderation write receipt in a durable queue table before moving to the next account.
+
+| Audit column      | Source                   | Why teams store it                                    |
+| ----------------- | ------------------------ | ----------------------------------------------------- |
+| `acting_account`  | Request `account`        | Links the block or mute to one connected handle       |
+| `target_user_id`  | Numeric user ID string   | Survives username changes during later unblock sweeps |
+| `write_action_id` | Response `id`            | Supports async polling and support escalation         |
+| `idempotency_key` | Request header           | Enables safe replay after network drops               |
+| `charged_credits` | `billing.chargedCredits` | Reconciles 10-credit actions and sign-in charges      |
+
+### Error codes and recovery
+
+| HTTP status | Error code                   | Credit cost | Meaning                                                 | Recovery action                                                                    |
+| ----------- | ---------------------------- | ----------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`              | 0 credits   | Invalid user identifier or missing `account` body field | Fix the target ID or `account` field and generate a new UUID v4 key                |
+| `401`       | `unauthenticated`            | 0 credits   | Missing, revoked, or malformed API key or OAuth token   | Send a valid `x-api-key` or refresh OAuth                                          |
+| `402`       | `insufficient_credits`       | 0 credits   | Balance cannot cover 10 credits plus sign-in reserve    | Fund credits before resuming the moderation queue                                  |
+| `403`       | `account_needs_reauth`       | 0 credits   | Connected X account needs re-authentication             | Reconnect via [Re-authenticate](/api-reference/x-accounts/reauth)                  |
+| `403`       | `account_restricted`         | 0 credits   | Connected X account is locked, suspended, or cooling    | Pause writes for this handle and resolve the restriction on X                      |
+| `404`       | `account_not_found`          | 0 credits   | Named X account is not connected on your Xquik account  | Connect the handle first at [Connect X account](/api-reference/x-accounts/connect) |
+| `409`       | `idempotency_conflict`       | 0 credits   | Same `Idempotency-Key` reused with a different target   | Poll original `statusUrl` or create a new UUID v4 key for the new target           |
+| `422`       | `x_rejected`                 | 0 credits   | X rejected the moderation action for this target        | Check whether the target was deleted or suspended before retrying                  |
+| `429`       | `x_rate_limited`             | 0 credits   | Account or Xquik 120 actions/min limit reached          | Wait `Retry-After` seconds before sending the next moderation write                |
+| `500`/`503` | `write_tracking_unavailable` | 0 credits   | Write tracking service temporarily busy                 | Inspect `safeToRetry` and `terminal`, or replay the exact saved key                |
+
+</section>
+
+<section>
+
 ## Filter unwanted keywords, soft-block cleanly, and automate via MCP
 
 X stores muted words inside your account settings rather than exposing a public API.
 In Xquik workflows, exclude unwanted terms at read time using negative search operators.
 Pass queries like `brand -spam -giveaway` to `GET /api/v1/x/tweets/search` or `POST /api/v1/monitors/keywords`.
-Those public search and monitor routes require only an Xquik API key.
+Those public search and monitor routes run on Xquik's own infrastructure without a connected X account.
 When a spam account replies repeatedly, call `POST /api/v1/x/users/{id}/mute` or `/block`.
 Skip the old soft-block workaround of blocking and immediately unblocking a follower.
 Call `POST /api/v1/x/users/{id}/remove-follower` instead for 10 credits in one step.
