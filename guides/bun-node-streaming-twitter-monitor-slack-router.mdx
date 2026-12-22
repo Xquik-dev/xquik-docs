@@ -27,7 +27,7 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 <LlmsDirective />
 
-Build a Bun or Node.js 20+ worker that reads live X (Twitter) monitor events from `GET /api/v1/events/stream` and routes alerts to Slack channels.
+Build a Bun or Node.js 24+ worker that reads live X (Twitter) monitor events from `GET /api/v1/events/stream` and routes alerts to Slack channels.
 Your worker opens one outbound HTTPS Server-Sent Events (SSE) connection, so it needs no public webhook URL and no inbound firewall rules.
 Public reads, 1-second monitors, and SSE streams need only an API key.
 Connected X accounts serve only posting and write actions.
@@ -155,11 +155,14 @@ interface CheckpointSnapshot {
 const MAX_SEEN_IDS = 5_000;
 
 export class CheckpointStore {
+  private readonly filePath: string;
   private lastEventId: string | null = null;
   private readonly seenOrder: string[] = [];
   private readonly seenSet = new Set<string>();
 
-  constructor(private readonly filePath: string) {}
+  constructor(filePath: string) {
+    this.filePath = filePath;
+  }
 
   async load(): Promise<void> {
     try {
@@ -369,12 +372,12 @@ If a Slack webhook answers `429`, the sender waits for Slack's `Retry-After` sec
 ## Step 4. Run the reconnecting Bun and Node.js SSE loop
 
 Use either the `x-twitter-scraper` SDK (`client.events.stream`) or the raw Fetch Web Streams client below.
-Both share the same `CheckpointStore` and `SlackRouteRule` table and run identically under `bun run` and `node`.
+Both share the same `CheckpointStore` and `SlackRouteRule` table and run identically under `bun run` and `node` 24+ using explicit `.ts` imports.
 
 <CodeGroup>
 
 ```ts src/stream-router-fetch.ts
-import { CheckpointStore } from "./checkpoint-store";
+import { CheckpointStore } from "./checkpoint-store.ts";
 import {
   buildSlackBlockKitPayload,
   isNoiseFollowEvent,
@@ -382,7 +385,7 @@ import {
   postToSlackWebhook,
   type MonitorEventEnvelope,
   type SlackRouteRule,
-} from "./slack-router";
+} from "./slack-router.ts";
 
 const FATAL_ERROR_CODES = new Set([
   "invalid_input",
@@ -391,6 +394,18 @@ const FATAL_ERROR_CODES = new Set([
   "api_key_paused",
   "too_many_streams",
 ]);
+
+export class FatalStreamError extends Error {
+  readonly status: number;
+  readonly errorCode: string;
+
+  constructor(status: number, errorCode: string) {
+    super(`Fatal stream error ${String(status)} ${errorCode}`);
+    this.name = "FatalStreamError";
+    this.status = status;
+    this.errorCode = errorCode;
+  }
+}
 
 export interface StreamRouterConfig {
   apiKey: string;
@@ -431,7 +446,7 @@ export async function consumeStreamOnce(config: StreamRouterConfig): Promise<num
       response.status === 403 ||
       FATAL_ERROR_CODES.has(errorCode)
     ) {
-      throw new Error(`Fatal stream error ${String(response.status)} ${errorCode}`);
+      throw new FatalStreamError(response.status, errorCode);
     }
     const retryAfter = Number(response.headers.get("retry-after") ?? "3");
     return Math.max(3_000, (Number.isFinite(retryAfter) ? retryAfter : 3) * 1_000);
@@ -496,11 +511,29 @@ export async function consumeStreamOnce(config: StreamRouterConfig): Promise<num
 
   return retryDelayMs;
 }
+
+export async function runReconnectingStreamRouter(config: StreamRouterConfig): Promise<void> {
+  await config.store.load();
+
+  while (!config.signal?.aborted) {
+    let delayMs = 3_000;
+    try {
+      delayMs = await consumeStreamOnce(config);
+    } catch (error) {
+      if (error instanceof FatalStreamError || config.signal?.aborted) {
+        throw error;
+      }
+    }
+    if (config.signal?.aborted) break;
+    const jitterMs = Math.floor(Math.random() * 1_000);
+    await new Promise((resolve) => setTimeout(resolve, delayMs + jitterMs));
+  }
+}
 ```
 
 ```ts src/stream-router-sdk.ts
 import XTwitterScraper from "x-twitter-scraper";
-import { CheckpointStore } from "./checkpoint-store";
+import { CheckpointStore } from "./checkpoint-store.ts";
 import {
   buildSlackBlockKitPayload,
   isNoiseFollowEvent,
@@ -508,7 +541,7 @@ import {
   postToSlackWebhook,
   type MonitorEventEnvelope,
   type SlackRouteRule,
-} from "./slack-router";
+} from "./slack-router.ts";
 
 export async function runSdkStreamRouter(options: {
   apiKey: string;
@@ -517,41 +550,59 @@ export async function runSdkStreamRouter(options: {
   store: CheckpointStore;
   signal?: AbortSignal;
 }): Promise<void> {
+  await options.store.load();
   const client = new XTwitterScraper({
     apiKey: options.apiKey,
     ...(options.baseURL ? { baseURL: options.baseURL } : {}),
   });
 
-  const lastEventId = options.store.getLastEventId();
-  const stream = await client.events.stream(
-    {
-      ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}),
-      lookBack: true,
-    },
-    { signal: options.signal },
-  );
+  while (!options.signal?.aborted) {
+    try {
+      const lastEventId = options.store.getLastEventId();
+      const stream = await client.events.stream(
+        {
+          ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}),
+          lookBack: true,
+        },
+        { signal: options.signal },
+      );
 
-  for await (const rawEvent of stream) {
-    const event = rawEvent as unknown as MonitorEventEnvelope;
-    if (typeof event.id !== "string" || event.id.length === 0) continue;
-    if (options.store.hasProcessed(event.id)) continue;
+      for await (const rawEvent of stream) {
+        const event = rawEvent as unknown as MonitorEventEnvelope;
+        if (typeof event.id !== "string" || event.id.length === 0) continue;
+        if (options.store.hasProcessed(event.id)) continue;
 
-    if (!isNoiseFollowEvent(event)) {
-      const payload = buildSlackBlockKitPayload(event);
-      for (const rule of matchSlackRoutes(event, options.rules)) {
-        await postToSlackWebhook(rule.webhookUrl, payload);
+        if (!isNoiseFollowEvent(event)) {
+          const payload = buildSlackBlockKitPayload(event);
+          for (const rule of matchSlackRoutes(event, options.rules)) {
+            await postToSlackWebhook(rule.webhookUrl, payload);
+          }
+        }
+
+        await options.store.recordProcessed(event.id);
+      }
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      if (
+        error instanceof XTwitterScraper.APIError &&
+        (error.status === 400 ||
+          error.status === 401 ||
+          error.status === 403 ||
+          String(error.message).includes("too_many_streams"))
+      ) {
+        throw error;
       }
     }
-
-    await options.store.recordProcessed(event.id);
+    if (options.signal?.aborted) break;
+    await new Promise((resolve) => setTimeout(resolve, 3_000 + Math.floor(Math.random() * 1_000)));
   }
 }
 ```
 
 </CodeGroup>
 
-Wrap `consumeStreamOnce` in a reconnect loop that exits on fatal errors (`400`, `401`, `403`, or `429 too_many_streams`).
-On clean 30-minute closes or transient drops, sleep for the returned delay plus random jitter before reconnecting.
+`runReconnectingStreamRouter` rethrows `FatalStreamError` on `400`, `401`, `403`, or `429 too_many_streams` so workers exit instead of spinning.
+On clean 30-minute closes or transient drops, it sleeps for the returned delay plus random jitter before reconnecting.
 
 | Stream response status | `error` code          | Router action                                                                                           |
 | ---------------------- | --------------------- | ------------------------------------------------------------------------------------------------------- |

@@ -112,7 +112,8 @@ Configure an R2 bucket (`ANALYTICS_BUCKET`), a KV namespace (`EXPORT_STATE`), an
 }
 ```
 
-Set `X_TWITTER_SCRAPER_API_KEY` with `wrangler secret put X_TWITTER_SCRAPER_API_KEY` and never commit keys to `wrangler.jsonc`.
+Set `X_TWITTER_SCRAPER_API_KEY` with `wrangler secret put X_TWITTER_SCRAPER_API_KEY` and `EXPORT_TRIGGER_SECRET` with `wrangler secret put EXPORT_TRIGGER_SECRET`.
+Never commit either secret to `wrangler.jsonc`.
 
 </section>
 
@@ -142,12 +143,27 @@ export interface AnalyticsSnapshotRow {
   topPostConversation: number | null;
 }
 
+export interface R2UploadedPart {
+  partNumber: number;
+  etag: string;
+}
+
+export interface R2MultipartUploadHandle {
+  uploadPart(partNumber: number, value: Uint8Array | ArrayBuffer): Promise<R2UploadedPart>;
+  complete(uploadedParts: R2UploadedPart[]): Promise<unknown>;
+  abort(): Promise<void>;
+}
+
 export interface R2WritableBucket {
   put(
     key: string,
-    value: ReadableStream | ArrayBuffer | string,
+    value: ArrayBuffer | Uint8Array | string,
     options?: { httpMetadata?: { contentType?: string } },
   ): Promise<unknown>;
+  createMultipartUpload(
+    key: string,
+    options?: { httpMetadata?: { contentType?: string } },
+  ): Promise<R2MultipartUploadHandle>;
 }
 
 const FORMULA_PREFIX = /^[=+\-@\t\r]/u;
@@ -283,12 +299,19 @@ Reading 24 hourly buckets from `client.monitors.posts.retrieveMetrics` adds 0 cr
 ## Step 3. Stream bulk extraction exports to object storage
 
 Large post or follower archives should never block one Cloudflare Worker request.
-Start the job on one tick after checking `estimateCost` and store `job.id` in KV.
-On later ticks, stream the finished `csv`, `json`, or `xlsx` export straight into R2 via `exportResponse.body`.
+Start the job once per UTC day after checking `estimateCost` and store `job.id` in KV.
+Finish the export on the next hourly tick and record the UTC date so the bulk job runs once daily.
+That caps bulk extraction at 1,000 credits, or USD 0.15 PAYG per day.
+Xquik streams exports without a `Content-Length` header, and R2 rejects unknown-length streams in `put()`.
+Buffer exports under 5 MiB into a known-length `Uint8Array`, and upload larger exports with R2 multipart parts.
 
 ```ts src/extraction-r2-pipeline.ts
 import XTwitterScraper from "x-twitter-scraper";
-import type { R2WritableBucket } from "./insights-exporter";
+import type {
+  R2MultipartUploadHandle,
+  R2UploadedPart,
+  R2WritableBucket,
+} from "./insights-exporter.ts";
 
 export interface KvCheckpointStore {
   get(key: string): Promise<string | null>;
@@ -301,6 +324,7 @@ interface PendingExportJob {
   targetUsername: string;
   format: "csv" | "json" | "xlsx";
   startedAt: string;
+  utcDay: string;
 }
 
 const CONTENT_TYPES: Record<PendingExportJob["format"], string> = {
@@ -309,6 +333,80 @@ const CONTENT_TYPES: Record<PendingExportJob["format"], string> = {
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 };
 
+const R2_MIN_PART_BYTES = 5 * 1024 * 1024;
+
+function concatChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+export async function uploadUnknownLengthStreamToR2(
+  bucket: R2WritableBucket,
+  key: string,
+  stream: ReadableStream<Uint8Array>,
+  contentType: string,
+  minPartBytes: number = R2_MIN_PART_BYTES,
+): Promise<{ mode: "single" | "multipart"; bytesUploaded: number }> {
+  const reader = stream.getReader();
+  const pending: Uint8Array[] = [];
+  let pendingBytes = 0;
+  let totalBytes = 0;
+  let upload: R2MultipartUploadHandle | null = null;
+  const uploadedParts: R2UploadedPart[] = [];
+  let partNumber = 1;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      pending.push(value);
+      pendingBytes += value.byteLength;
+      totalBytes += value.byteLength;
+
+      if (pendingBytes >= minPartBytes) {
+        if (!upload) {
+          upload = await bucket.createMultipartUpload(key, {
+            httpMetadata: { contentType },
+          });
+        }
+        const partBytes = concatChunks(pending, pendingBytes);
+        pending.length = 0;
+        pendingBytes = 0;
+        uploadedParts.push(await upload.uploadPart(partNumber, partBytes));
+        partNumber += 1;
+      }
+    }
+
+    const tail = concatChunks(pending, pendingBytes);
+    if (!upload) {
+      await bucket.put(key, tail, {
+        httpMetadata: { contentType },
+      });
+      return { mode: "single", bytesUploaded: totalBytes };
+    }
+
+    if (tail.byteLength > 0) {
+      uploadedParts.push(await upload.uploadPart(partNumber, tail));
+    }
+    await upload.complete(uploadedParts);
+    return { mode: "multipart", bytesUploaded: totalBytes };
+  } catch (error) {
+    if (upload) {
+      await upload.abort().catch(() => undefined);
+    }
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export async function advanceBulkExportJob(
   client: XTwitterScraper,
   kv: KvCheckpointStore,
@@ -316,11 +414,17 @@ export async function advanceBulkExportJob(
   checkpointKey: string,
   targetUsername: string,
   format: "csv" | "json" | "xlsx" = "csv",
-  resultsLimit: number = 2_000,
-): Promise<{ state: string; jobId?: string; objectKey?: string }> {
+  resultsLimit: number = 1_000,
+): Promise<{ state: string; jobId?: string; objectKey?: string; uploadMode?: string }> {
+  const utcDay = new Date().toISOString().slice(0, 10);
+  const doneKey = `${checkpointKey}:done`;
   const savedRaw = await kv.get(checkpointKey);
 
   if (!savedRaw) {
+    if ((await kv.get(doneKey)) === utcDay) {
+      return { state: "already_exported_today" };
+    }
+
     const estimate = await client.extractions.estimateCost({
       toolType: "post_extractor",
       targetUsername,
@@ -346,6 +450,7 @@ export async function advanceBulkExportJob(
       targetUsername,
       format,
       startedAt: new Date().toISOString(),
+      utcDay,
     };
     await kv.put(checkpointKey, JSON.stringify(record));
     return { state: "started", jobId: job.id };
@@ -376,16 +481,25 @@ export async function advanceBulkExportJob(
   }
 
   const objectKey = `extractions/${pending.targetUsername}/${pending.jobId}.${pending.format}`;
-  await bucket.put(objectKey, exportResponse.body, {
-    httpMetadata: { contentType: CONTENT_TYPES[pending.format] },
-  });
+  const uploaded = await uploadUnknownLengthStreamToR2(
+    bucket,
+    objectKey,
+    exportResponse.body as ReadableStream<Uint8Array>,
+    CONTENT_TYPES[pending.format],
+  );
+  await kv.put(doneKey, pending.utcDay);
   await kv.delete(checkpointKey);
 
-  return { state: "exported", jobId: pending.jobId, objectKey };
+  return {
+    state: "exported",
+    jobId: pending.jobId,
+    objectKey,
+    uploadMode: uploaded.mode,
+  };
 }
 ```
 
-Passing `exportResponse.body` straight into `bucket.put()` streams bytes from Xquik to R2 without buffering the full file in isolate memory.
+Small exports finish in one known-length `bucket.put()` write, while exports reaching 5 MiB flush cleanly through R2 multipart parts with automatic `abort()` on errors.
 
 </section>
 
@@ -393,23 +507,50 @@ Passing `exportResponse.body` straight into `bucket.put()` streams bytes from Xq
 
 ## Step 4. Wire the Worker entrypoint and handle API errors
 
-Expose both a `scheduled` cron handler and a protected `fetch` endpoint for on-demand analytics exports.
+Expose both a `scheduled` cron handler and a bearer-authenticated `fetch` endpoint for on-demand analytics exports.
+Verify `Authorization: Bearer <EXPORT_TRIGGER_SECRET>` in constant time before calling any Xquik API route.
 Check `XTwitterScraper.RateLimitError` and `error.status === 402` so your Worker logs actionable recovery states instead of retrying endlessly.
 
 <CodeGroup>
 
 ```ts src/index.ts
 import XTwitterScraper from "x-twitter-scraper";
-import { advanceBulkExportJob, type KvCheckpointStore } from "./extraction-r2-pipeline";
-import { exportAccountInsightsToR2, type R2WritableBucket } from "./insights-exporter";
+import { advanceBulkExportJob, type KvCheckpointStore } from "./extraction-r2-pipeline.ts";
+import { exportAccountInsightsToR2, type R2WritableBucket } from "./insights-exporter.ts";
 
 export interface WorkerEnv {
   X_TWITTER_SCRAPER_API_KEY: string;
+  EXPORT_TRIGGER_SECRET: string;
   X_TWITTER_SCRAPER_BASE_URL?: string;
   POST_MONITOR_ID?: string;
   TRACKED_HANDLES?: string;
   ANALYTICS_BUCKET: R2WritableBucket;
   EXPORT_STATE: KvCheckpointStore;
+}
+
+const encoder = new TextEncoder();
+const VALID_HANDLE = /^[A-Za-z0-9_]{1,15}$/u;
+
+async function verifyBearerSecret(
+  authHeader: string | null,
+  expectedSecret: string | undefined,
+): Promise<boolean> {
+  if (!expectedSecret || expectedSecret.trim().length === 0) return false;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
+  const presented = authHeader.slice("Bearer ".length).trim();
+  if (presented.length === 0) return false;
+
+  const [leftDigest, rightDigest] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(presented)),
+    crypto.subtle.digest("SHA-256", encoder.encode(expectedSecret)),
+  ]);
+  const left = new Uint8Array(leftDigest);
+  const right = new Uint8Array(rightDigest);
+  let diff = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    diff |= (left[index] ?? 0) ^ (right[index] ?? 0);
+  }
+  return diff === 0;
 }
 
 function createSdkClient(env: WorkerEnv): XTwitterScraper {
@@ -447,10 +588,22 @@ export default {
       return Response.json({ error: "not_found" }, { status: 404 });
     }
 
+    const authorized = await verifyBearerSecret(
+      request.headers.get("authorization"),
+      env.EXPORT_TRIGGER_SECRET,
+    );
+    if (!authorized) {
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    }
+
+    const handle = (url.searchParams.get("handle") ?? "NASA").replace(/^@/u, "").trim();
+    if (!VALID_HANDLE.test(handle)) {
+      return Response.json({ error: "invalid_handle" }, { status: 400 });
+    }
+
     const client = createSdkClient(env);
     try {
       const account = await client.account.retrieve();
-      const handle = url.searchParams.get("handle") ?? "NASA";
       const summary = await exportAccountInsightsToR2(client, env.ANALYTICS_BUCKET, [handle]);
       return Response.json({
         ok: true,
