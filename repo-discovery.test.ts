@@ -7120,7 +7120,7 @@ const FORBIDDEN_DOWNLOAD_MEDIA_RAW_OUTPUT_SNIPPETS = [
 ] as const;
 
 const REQUIRED_DIRECT_MESSAGE_WORKFLOW_SNIPPETS = [
-  "Read DM history and send direct messages from a connected X account.",
+  "Use the Xquik API to send direct messages from a connected X account, delete messages, and export DM history.",
   'title: "X (Twitter) direct message API, DM history and media"',
   '"Twitter DM API"',
   '"Twitter API DM"',
@@ -7182,7 +7182,7 @@ const REQUIRED_DIRECT_MESSAGE_WORKFLOW_SNIPPETS = [
   '<Card title="400 invalid_input" icon="circle-alert">',
   "Check `account`, `text`, `userId`, and one-item `media_ids`.",
   '<Card title="400 account_required" icon="user-check">',
-  "Pass the connected sender handle as `account` when reading DM history.",
+  "Pass the participating account handle in `account` on `GET /x/dm/{userId}/history`.",
   '<Card title="402 billing state" icon="credit-card">',
   "Subscribe or top up credits before retrying.",
   '<Card title="403 account_needs_reauth" icon="refresh-cw">',

@@ -1,0 +1,784 @@
+---
+title: "Ollama and LiteLLM local AI agents for Twitter MCP"
+sidebarTitle: "Ollama and LiteLLM MCP"
+description: "Connect local Ollama and LiteLLM AI agents to Xquik X (Twitter) MCP and REST APIs. Search tweets, verify webhooks, and post idempotently at USD 0.15/1k."
+keywords:
+  [
+    "Ollama Twitter MCP",
+    "MCP in Ollama",
+    "LiteLLM Twitter API",
+    "local LLM X API agent",
+    "Streamable HTTP MCP client",
+    "Ollama tool calling Xquik",
+    "LiteLLM proxy MCP server",
+    "X (Twitter) MCP server",
+    "agentic Twitter workflows",
+    "JSON-RPC MCP error handling",
+    "Twitter webhook AI agent",
+    "X API alternative",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Connect self-hosted Ollama models and multi-provider LiteLLM proxies to live X (Twitter) data through Xquik's Streamable HTTP MCP server and REST API.
+Load Code Mode (`https://xquik.com/mcp`) to keep tool schemas near 2,000 tokens for local context windows.
+Call REST endpoints directly when your agent executes deterministic backfills.
+
+Xquik is the cheapest X (Twitter) API and remote Twitter MCP server per unique, delivered, filter-matching result.
+Pay-as-you-go (PAYG) credits cost USD 0.00015 per result, or USD 0.15 per 1,000 rows, starting at USD 10 for 66,666 credits that never expire.
+Starter costs USD 20 a month for 140,000 credits (USD 0.143 per 1,000), and Pro costs USD 99 for 770,000 credits (USD 0.129 per 1,000).
+Business costs USD 199 a month for 1,670,000 credits (USD 0.119 per 1,000), and unused subscription credits carry over.
+Official X API pay-per-usage charges USD 5.00 per 1,000 post reads and USD 10.00 per 1,000 user reads.
+MCP `docs`, `search`, and `whoami` calls, cost estimates, polling, exports, and failed reads cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Public reads run on Xquik's own infrastructure with an API key alone.
+Write actions and account-scoped routes need a connected X account.
+
+<Info>
+
+Read full Streamable HTTP negotiation and `X-Request-Id` guidance in [MCP server overview](/mcp/overview) and [MCP tools](/mcp/tools).
+For cloud-hosted model routing with OpenRouter, compare [DeepSeek and OpenRouter AI agents for X (Twitter)](/guides/twitter-deepseek-openrouter-ai-agents-api).
+
+</Info>
+
+<section>
+
+## Compare Ollama and LiteLLM integration patterns
+
+Choose direct Ollama calls for single-host local inference.
+Route through LiteLLM Proxy when one agent switches across local Ollama and hosted models.
+
+| Dimension         | Local Ollama (`/api/chat`)                    | LiteLLM Proxy (`/v1/chat/completions`)        |
+| ----------------- | --------------------------------------------- | --------------------------------------------- |
+| Inference runtime | Local GPU or CPU host (`127.0.0.1:11434`)     | OpenAI-compatible router (`127.0.0.1:4000`)   |
+| Xquik MCP mode    | Code Mode (`4` tools, ~2,000 prompt tokens)   | Code Mode or native (`?codemode=false`)       |
+| Authentication    | `Authorization: Bearer $XQUIK_API_KEY`        | `Authorization: Bearer $XQUIK_API_KEY`        |
+| Error formats     | String HTTP errors and JSON-RPC error objects | String HTTP errors and JSON-RPC error objects |
+| Write safety      | Saved UUID v4 `Idempotency-Key` on X writes   | Saved UUID v4 `Idempotency-Key` on X writes   |
+
+{"\n"}
+
+Compare monthly X data costs for a local agent running 150,000 tweet reads and one 1-second keyword alert monitor.
+
+| Workload component              | Official X API pay-per-usage | Xquik PAYG (USD 0.15/1k) | Xquik Business (USD 0.119/1k) |
+| ------------------------------- | ---------------------------- | ------------------------ | ----------------------------- |
+| 150,000 search and thread reads | USD 750.00                   | USD 22.50                | USD 17.87                     |
+| 1 active 1-second monitor (30d) | Filtered stream per post     | USD 3.24 (21,600 cr)     | USD 2.57 (21,600 cr)          |
+| MCP `docs`, `search`, `whoami`  | Not included                 | USD 0.00 (0 credits)     | USD 0.00 (0 credits)          |
+
+</section>
+
+<section>
+
+## Build a TypeScript Ollama agent with MCP and idempotent writes
+
+Parse plain REST error bodies (such as HTTP `401` `unauthenticated`) and MCP `error` messages alongside JSON-RPC 2.0 errors.
+That prevents logs from printing `undefined`.
+Check `creditInfo.balance` with `BigInt()` and search tweets with valid `mediaType` values (`images` or `videos`).
+Normalize both X native timestamps (`Wed Oct 10 20:19:24 +0000 2018`) and ISO 8601 strings to UTC.
+
+{"\n"}
+
+Persist a dynamic UUID v4 `Idempotency-Key` under `XQUIK_STATE_DIR` or `~/.xquik` before calling `POST /api/v1/x/tweets`.
+Keep the key file on HTTP `202` pending responses, `429`, and `5xx`.
+Delete the key file after terminal HTTP `200` completion or non-retryable `4xx` errors (`404 account_not_found`, `403 account_needs_reauth`, `403 api_key_budget_reached`, or `402 insufficient_credits`).
+
+```ts TypeScript Ollama and Xquik MCP agent
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+interface JsonRpcResponse {
+  jsonrpc?: string;
+  id?: number | string | null;
+  result?: unknown;
+  error?: { code?: number | string; message?: string };
+}
+
+interface OllamaChatResponse {
+  message?: {
+    role?: string;
+    content?: string;
+    tool_calls?: Array<{
+      function: {
+        name: string;
+        arguments: Record<string, unknown>;
+      };
+    }>;
+  };
+}
+
+interface WriteActionBody {
+  id?: string;
+  writeActionId?: string;
+  status?: string;
+  terminal?: boolean;
+  pollAfterMs?: number | null;
+  tweetId?: string;
+  error?: string;
+  message?: string;
+}
+
+const X_NATIVE_MONTHS: Record<string, number> = {
+  Jan: 0,
+  Feb: 1,
+  Mar: 2,
+  Apr: 3,
+  May: 4,
+  Jun: 5,
+  Jul: 6,
+  Aug: 7,
+  Sep: 8,
+  Oct: 9,
+  Nov: 10,
+  Dec: 11,
+};
+
+const X_NATIVE_RE =
+  /^[A-Z][a-z]{2} ([A-Z][a-z]{2}) (\d{2}) (\d{2}):(\d{2}):(\d{2}) ([+-]\d{4}) (\d{4})$/;
+
+export function parseXTimestampUtc(raw: string): string {
+  const trimmed = raw.trim();
+  const match = X_NATIVE_RE.exec(trimmed);
+  if (match) {
+    const [, monthName, day, hour, minute, second, offset, year] = match;
+    const monthIndex = X_NATIVE_MONTHS[monthName];
+    if (monthIndex === undefined) {
+      throw new Error(`Invalid month ${monthName}`);
+    }
+    const sign = offset.startsWith("-") ? -1 : 1;
+    const offsetMs =
+      sign * (Number(offset.slice(1, 3)) * 60 + Number(offset.slice(3, 5))) * 60 * 1000;
+    const utcMs =
+      Date.UTC(
+        Number(year),
+        monthIndex,
+        Number(day),
+        Number(hour),
+        Number(minute),
+        Number(second),
+      ) - offsetMs;
+    return new Date(utcMs).toISOString();
+  }
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) {
+    throw new Error(`Invalid timestamp ${trimmed}`);
+  }
+  return new Date(parsed).toISOString();
+}
+
+export function formatMcpOrHttpError(
+  status: number,
+  rawBody: string,
+  requestId: string | null,
+): string {
+  const reqTag = requestId ? ` requestId=${requestId}` : "";
+  try {
+    const parsed: unknown = JSON.parse(rawBody);
+    if (parsed && typeof parsed === "object") {
+      const obj = parsed as Record<string, unknown>;
+      if (typeof obj.error === "string") {
+        const msg = typeof obj.message === "string" && obj.message ? ` ${obj.message}` : "";
+        return `HTTP ${String(status)} ${obj.error}${msg}${reqTag}`;
+      }
+      if (obj.error && typeof obj.error === "object") {
+        const err = obj.error as Record<string, unknown>;
+        const code =
+          typeof err.code === "number" || typeof err.code === "string"
+            ? String(err.code)
+            : "rpc_error";
+        const msg = typeof err.message === "string" && err.message ? err.message : "request failed";
+        return `HTTP ${String(status)} ${code} ${msg}${reqTag}`;
+      }
+    }
+  } catch {
+    const snippet = rawBody.trim().slice(0, 200);
+    return `HTTP ${String(status)} ${snippet || "request failed"}${reqTag}`;
+  }
+  return `HTTP ${String(status)} request failed${reqTag}`;
+}
+
+export async function callXquikMcp(options: {
+  mcpUrl: string;
+  apiKey: string;
+  method: string;
+  params: Record<string, unknown>;
+  requestId?: number;
+}): Promise<unknown> {
+  const res = await fetch(options.mcpUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${options.apiKey}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: options.requestId ?? 1,
+      method: options.method,
+      params: options.params,
+    }),
+  });
+  const raw = await res.text();
+  const xRequestId = res.headers.get("x-request-id");
+  if (!res.ok) {
+    throw new Error(formatMcpOrHttpError(res.status, raw, xRequestId));
+  }
+  const envelope = JSON.parse(raw) as JsonRpcResponse;
+  if (envelope.error) {
+    throw new Error(formatMcpOrHttpError(res.status, raw, xRequestId));
+  }
+  return envelope.result;
+}
+
+export async function runOllamaResearchAgent(options: {
+  xquikApiBase: string;
+  xquikMcpUrl: string;
+  xquikApiKey: string;
+  ollamaBase: string;
+  model: string;
+  query: string;
+  minCredits: bigint;
+}): Promise<{ summary: string; tweetCount: number; latestUtc: string | null }> {
+  const acctRes = await fetch(`${options.xquikApiBase}/account`, {
+    headers: { "x-api-key": options.xquikApiKey },
+  });
+  const acctRaw = await acctRes.text();
+  if (!acctRes.ok) {
+    throw new Error(
+      formatMcpOrHttpError(acctRes.status, acctRaw, acctRes.headers.get("x-request-id")),
+    );
+  }
+  const acct = JSON.parse(acctRaw) as { creditInfo: { balance: string } };
+  const balance = BigInt(acct.creditInfo.balance);
+  if (balance < options.minCredits) {
+    throw new Error(
+      `Credit balance ${balance.toString()} is below ${options.minCredits.toString()}`,
+    );
+  }
+
+  await callXquikMcp({
+    mcpUrl: options.xquikMcpUrl,
+    apiKey: options.xquikApiKey,
+    method: "tools/call",
+    params: {
+      name: "docs",
+      arguments: { query: "search tweets mediaType images videos" },
+    },
+  });
+
+  const tweets: Array<{ id: string; text: string; createdAt?: string }> = [];
+  let cursor = "";
+  for (let page = 0; page < 2; page += 1) {
+    const searchUrl = new URL(`${options.xquikApiBase}/x/tweets/search`);
+    searchUrl.searchParams.set("q", options.query);
+    searchUrl.searchParams.set("mediaType", "images");
+    searchUrl.searchParams.set("limit", "20");
+    if (cursor) {
+      searchUrl.searchParams.set("cursor", cursor);
+    }
+    const searchRes = await fetch(searchUrl, {
+      headers: { "x-api-key": options.xquikApiKey },
+    });
+    const searchRaw = await searchRes.text();
+    if (!searchRes.ok) {
+      throw new Error(
+        formatMcpOrHttpError(searchRes.status, searchRaw, searchRes.headers.get("x-request-id")),
+      );
+    }
+    const searchBody = JSON.parse(searchRaw) as {
+      tweets?: Array<{ id: string; text: string; createdAt?: string }>;
+      has_next_page?: boolean;
+      next_cursor?: string;
+    };
+    tweets.push(...(searchBody.tweets ?? []));
+    if (!searchBody.has_next_page || !searchBody.next_cursor) {
+      break;
+    }
+    cursor = searchBody.next_cursor;
+  }
+  const timestamps = tweets
+    .filter(
+      (item): item is { id: string; text: string; createdAt: string } =>
+        typeof item.createdAt === "string",
+    )
+    .map((item) => parseXTimestampUtc(item.createdAt))
+    .sort();
+
+  const chatRes = await fetch(`${options.ollamaBase}/api/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: options.model,
+      stream: false,
+      messages: [
+        {
+          role: "user",
+          content: `Summarize these ${String(tweets.length)} tweets in 2 sentences.\n${tweets.map((t) => t.text).join("\n")}`,
+        },
+      ],
+    }),
+  });
+  if (!chatRes.ok) {
+    throw new Error(`Ollama returned HTTP ${String(chatRes.status)}`);
+  }
+  const chat = (await chatRes.json()) as OllamaChatResponse;
+  return {
+    summary: chat.message?.content ?? "",
+    tweetCount: tweets.length,
+    latestUtc: timestamps.at(-1) ?? null,
+  };
+}
+
+export async function postSummaryIdempotently(options: {
+  xquikApiBase: string;
+  xquikApiKey: string;
+  connectedAccount: string;
+  text: string;
+  keyName: string;
+  maxPolls?: number;
+}): Promise<WriteActionBody> {
+  const stateDir = process.env.XQUIK_STATE_DIR || join(homedir(), ".xquik");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  chmodSync(stateDir, 0o700);
+  const keyFile = join(stateDir, `${options.keyName}.key`);
+  let idemKey = "";
+  if (existsSync(keyFile)) {
+    idemKey = readFileSync(keyFile, "utf8").trim();
+  }
+  if (!idemKey) {
+    idemKey = randomUUID();
+    writeFileSync(keyFile, `${idemKey}\n`, { mode: 0o600 });
+    chmodSync(keyFile, 0o600);
+  }
+
+  const res = await fetch(`${options.xquikApiBase}/x/tweets`, {
+    method: "POST",
+    headers: {
+      "x-api-key": options.xquikApiKey,
+      "Idempotency-Key": idemKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      account: options.connectedAccount,
+      text: options.text,
+    }),
+  });
+  const raw = await res.text();
+  if (res.status === 429 || res.status >= 500) {
+    throw new Error(formatMcpOrHttpError(res.status, raw, res.headers.get("x-request-id")));
+  }
+  if (res.status >= 400 && res.status < 500) {
+    unlinkSync(keyFile);
+    throw new Error(formatMcpOrHttpError(res.status, raw, res.headers.get("x-request-id")));
+  }
+
+  let body = JSON.parse(raw) as WriteActionBody;
+  if (res.status === 200 && body.terminal === true) {
+    unlinkSync(keyFile);
+    return body;
+  }
+
+  const actionId = body.writeActionId ?? body.id;
+  if (!actionId) {
+    throw new Error("Missing writeActionId in pending response");
+  }
+
+  const limit = options.maxPolls ?? 20;
+  for (let i = 0; i < limit; i += 1) {
+    const delayMs = Math.max(50, Math.min(5000, body.pollAfterMs ?? 1000));
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    const pollRes = await fetch(
+      `${options.xquikApiBase}/x/write-actions/${encodeURIComponent(actionId)}`,
+      { headers: { "x-api-key": options.xquikApiKey } },
+    );
+    const pollRaw = await pollRes.text();
+    if (pollRes.status === 429 || pollRes.status >= 500) {
+      continue;
+    }
+    if (!pollRes.ok) {
+      unlinkSync(keyFile);
+      throw new Error(
+        formatMcpOrHttpError(pollRes.status, pollRaw, pollRes.headers.get("x-request-id")),
+      );
+    }
+    body = JSON.parse(pollRaw) as WriteActionBody;
+    if (pollRes.status === 200 && body.terminal === true) {
+      unlinkSync(keyFile);
+      if (body.status !== "success") {
+        throw new Error(`Write action ended with status ${body.status ?? "unknown"}`);
+      }
+      return body;
+    }
+  }
+  throw new Error(`Write action ${actionId} remained pending after ${String(limit)} polls`);
+}
+```
+
+</section>
+
+<section>
+
+## Route LiteLLM agents across Xquik MCP and bulk extractions
+
+Run multi-model agent pipelines in Python through LiteLLM Proxy (`/v1/chat/completions`) while keeping Xquik extraction jobs strictly idempotent and bounded.
+Write exported rows to a file instead of passing large arrays over shell arguments.
+Summarize those rows with a UTC-pinned SQLite query.
+
+```python Python LiteLLM and Xquik MCP extraction runner
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+X_NATIVE_FMT = "%a %b %d %H:%M:%S %z %Y"
+
+
+def parse_x_utc_iso(value: str) -> str:
+    cleaned = value.strip()
+    try:
+        dt = datetime.strptime(cleaned, X_NATIVE_FMT).astimezone(timezone.utc)
+    except ValueError:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00")).astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def format_error(status: int, raw: bytes) -> str:
+    text = raw.decode("utf-8", errors="replace").strip()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return f"HTTP {status} {text[:200] or 'request failed'}"
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, str):
+            msg = data.get("message")
+            return f"HTTP {status} {err}{(' ' + msg) if isinstance(msg, str) and msg else ''}"
+        if isinstance(err, dict):
+            return f"HTTP {status} {err.get('code', 'error')} {err.get('message', 'request failed')}"
+    return f"HTTP {status} request failed"
+
+
+def call_mcp(mcp_url: str, api_key: str, method: str, params: dict) -> dict:
+    req = urllib.request.Request(
+        mcp_url,
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            status = resp.status
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(format_error(exc.code, exc.read())) from exc
+    payload = json.loads(raw.decode("utf-8"))
+    if isinstance(payload, dict) and payload.get("error"):
+        raise RuntimeError(format_error(status, raw))
+    return payload.get("result", {})
+
+
+def run_litellm_corpus_pipeline(
+    xquik_base: str,
+    mcp_url: str,
+    api_key: str,
+    litellm_base: str,
+    litellm_key: str,
+    model: str,
+    query: str,
+    db_path: Path,
+    max_polls: int = 20,
+) -> dict:
+    call_mcp(mcp_url, api_key, "tools/list", {})
+
+    state_dir = Path(os.environ.get("XQUIK_STATE_DIR") or Path.home() / ".xquik")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    key_path = state_dir / "litellm-extraction.key"
+    if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+        idem_key = key_path.read_text(encoding="utf-8").strip()
+    else:
+        idem_key = str(uuid.uuid4())
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{idem_key}\n")
+        os.chmod(key_path, 0o600)
+
+    create_req = urllib.request.Request(
+        f"{xquik_base}/extractions",
+        data=json.dumps(
+            {
+                "toolType": "tweet_search_extractor",
+                "searchQuery": query,
+                "mediaType": "videos",
+                "resultsLimit": 100,
+            }
+        ).encode("utf-8"),
+        headers={
+            "x-api-key": api_key,
+            "Idempotency-Key": idem_key,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(create_req, timeout=30) as resp:
+            created = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if 400 <= exc.code < 500 and exc.code != 429:
+            key_path.unlink(missing_ok=True)
+        raise RuntimeError(format_error(exc.code, exc.read())) from exc
+
+    job_id = str(created.get("id") or "")
+    if not job_id:
+        raise RuntimeError("Extraction creation missing id")
+
+    job_status = "pending"
+    for _ in range(max_polls):
+        poll_req = urllib.request.Request(
+            f"{xquik_base}/extractions/{urllib.parse.quote(job_id, safe='')}?wait=10&limit=1",
+            headers={"x-api-key": api_key},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(poll_req, timeout=30) as resp:
+                poll = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 or exc.code >= 500:
+                time.sleep(0.5)
+                continue
+            raise RuntimeError(format_error(exc.code, exc.read())) from exc
+        job_status = str(poll.get("job", {}).get("status") or "")
+        if job_status == "completed":
+            key_path.unlink(missing_ok=True)
+            break
+        if job_status in ("failed", "canceled"):
+            key_path.unlink(missing_ok=True)
+            raise RuntimeError(f"Extraction {job_id} ended with status {job_status}")
+        time.sleep(max(0.05, min(5.0, int(poll.get("pollAfterMs") or 1000) / 1000.0)))
+
+    if job_status != "completed":
+        raise RuntimeError(f"Extraction {job_id} timed out after {max_polls} polls")
+
+    exp_req = urllib.request.Request(
+        f"{xquik_base}/extractions/{urllib.parse.quote(job_id, safe='')}/export?format=json",
+        headers={"x-api-key": api_key},
+        method="GET",
+    )
+    with urllib.request.urlopen(exp_req, timeout=30) as resp:
+        export_bytes = resp.read()
+    export_file = state_dir / f"litellm-export-{job_id}.json"
+    export_file.write_bytes(export_bytes)
+    try:
+        parsed = json.loads(export_file.read_text(encoding="utf-8"))
+        rows = parsed if isinstance(parsed, list) else parsed.get("results", [])
+    finally:
+        export_file.unlink(missing_ok=True)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS agent_tweets ("
+            "tweet_id TEXT PRIMARY KEY, "
+            "tweet_text TEXT NOT NULL, "
+            "created_at_utc TEXT NOT NULL)"
+        )
+        for row in rows:
+            tid = str(row.get("tweetId") or row.get("id") or "")
+            if not tid:
+                continue
+            ts = parse_x_utc_iso(str(row.get("tweetCreatedAt") or row.get("createdAt") or "2026-01-01T00:00:00Z"))
+            conn.execute(
+                "INSERT OR REPLACE INTO agent_tweets (tweet_id, tweet_text, created_at_utc) VALUES (?, ?, ?)",
+                (tid, str(row.get("tweetText") or row.get("text") or ""), ts),
+            )
+        conn.commit()
+        utc_hourly = conn.execute(
+            "SELECT strftime('%Y-%m-%dT%H:00:00Z', created_at_utc) AS utc_hour, COUNT(*) "
+            "FROM agent_tweets "
+            "GROUP BY utc_hour ORDER BY utc_hour DESC LIMIT 12"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    llm_req = urllib.request.Request(
+        f"{litellm_base}/v1/chat/completions",
+        data=json.dumps(
+            {
+                "model": model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": f"Hourly UTC counts: {json.dumps(utc_hourly)}. Give a 1-sentence brief.",
+                    }
+                ],
+            }
+        ).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {litellm_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(llm_req, timeout=30) as resp:
+        llm_body = json.loads(resp.read().decode("utf-8"))
+    choice = (llm_body.get("choices") or [{}])[0]
+    return {
+        "jobId": job_id,
+        "utcBuckets": utc_hourly,
+        "brief": choice.get("message", {}).get("content", ""),
+    }
+```
+
+</section>
+
+<section>
+
+## Trigger local agents from signed webhooks safely
+
+Register your webhook first, store the one-time secret in mode `0600` under `XQUIK_STATE_DIR` or `~/.xquik`, and leave that file intact after setup exits.
+Run `POST /api/v1/webhooks/{id}/test` and confirm `success` is `true` before starting a paid keyword monitor via `POST /api/v1/monitors/keywords`.
+Verify every incoming POST over `${timestamp}.${nonce}.${rawBody}` with strict ASCII-digit timestamps and a 5-minute nonce store before invoking Ollama or LiteLLM.
+
+<CodeGroup>
+
+```bash Webhook provisioning script
+#!/usr/bin/env bash
+set -euo pipefail
+
+XQUIK_API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+STATE_DIR="${XQUIK_STATE_DIR:-$HOME/.xquik}"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+
+HOOK_FILE="$WORK_DIR/webhook.json"
+HOOK_STATUS="$(curl -sS -o "$HOOK_FILE" -w '%{http_code}' \
+  -X POST "$XQUIK_API_BASE/webhooks" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"url\":\"$AGENT_WEBHOOK_URL\",\"eventTypes\":[\"tweet.new\",\"tweet.reply\"]}")"
+if [ "$HOOK_STATUS" -ne 201 ] && [ "$HOOK_STATUS" -ne 200 ]; then
+  printf 'Webhook create failed with HTTP %s\n' "$HOOK_STATUS" >&2
+  exit 1
+fi
+
+WEBHOOK_ID="$(jq -r '.id' "$HOOK_FILE")"
+WEBHOOK_SECRET="$(jq -r '.secret // empty' "$HOOK_FILE")"
+if [ -z "${WEBHOOK_SECRET// }" ]; then
+  printf 'Webhook response missing non-blank secret\n' >&2
+  exit 1
+fi
+
+SECRET_FILE="$STATE_DIR/agent-webhook-$WEBHOOK_ID.secret"
+umask 077
+printf '%s\n' "$WEBHOOK_SECRET" > "$SECRET_FILE"
+chmod 600 "$SECRET_FILE"
+
+TEST_FILE="$WORK_DIR/test.json"
+TEST_STATUS="$(curl -sS -o "$TEST_FILE" -w '%{http_code}' \
+  -X POST "$XQUIK_API_BASE/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $XQUIK_API_KEY")"
+if [ "$TEST_STATUS" -ne 200 ] || [ "$(jq -r '.success' "$TEST_FILE")" != "true" ]; then
+  printf 'Webhook test failed before monitor creation\n' >&2
+  exit 1
+fi
+
+MON_FILE="$WORK_DIR/monitor.json"
+MON_STATUS="$(curl -sS -o "$MON_FILE" -w '%{http_code}' \
+  -X POST "$XQUIK_API_BASE/monitors/keywords" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"ollama OR litellm","name":"Local agent trigger","eventTypes":["tweet.new","tweet.reply"]}')"
+if [ "$MON_STATUS" -ne 201 ] && [ "$MON_STATUS" -ne 200 ]; then
+  printf 'Keyword monitor create failed with HTTP %s\n' "$MON_STATUS" >&2
+  exit 1
+fi
+printf 'Verified webhook %s and started monitor %s\n' "$WEBHOOK_ID" "$(jq -r '.id' "$MON_FILE")"
+```
+
+```ts TypeScript webhook verifier
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+const WINDOW_MS = 300_000;
+const ASCII_DIGITS = /^[0-9]+$/;
+
+export function createAgentWebhookVerifier() {
+  const nonces = new Map<string, number>();
+
+  return function verify(
+    secret: unknown,
+    timestamp: unknown,
+    nonce: unknown,
+    signature: unknown,
+    rawBody: Buffer,
+    nowMs = Date.now(),
+  ): boolean {
+    if (typeof secret !== "string") {
+      return false;
+    }
+    const trimmedSecret = secret.trim();
+    if (trimmedSecret.length === 0) {
+      return false;
+    }
+    if (
+      typeof timestamp !== "string" ||
+      typeof nonce !== "string" ||
+      typeof signature !== "string" ||
+      nonce.length === 0
+    ) {
+      return false;
+    }
+    if (!ASCII_DIGITS.test(timestamp)) {
+      return false;
+    }
+    const tsMs = Number(timestamp);
+    if (!Number.isSafeInteger(tsMs) || Math.abs(nowMs - tsMs) > WINDOW_MS) {
+      return false;
+    }
+    const signingString = `${timestamp}.${nonce}.${rawBody.toString("utf8")}`;
+    const expected = `sha256=${createHmac("sha256", trimmedSecret).update(signingString).digest("hex")}`;
+    const a = Buffer.from(expected, "utf8");
+    const b = Buffer.from(signature, "utf8");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      return false;
+    }
+    for (const [key, expiresAt] of nonces) {
+      if (expiresAt <= nowMs) {
+        nonces.delete(key);
+      }
+    }
+    if (nonces.has(nonce)) {
+      return false;
+    }
+    nonces.set(nonce, nowMs + WINDOW_MS);
+    return true;
+  };
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+For write error handling, inspect `404 account_not_found`, `403 account_needs_reauth`, `403 api_key_budget_reached`, and `402 insufficient_credits` in [Error handling](/guides/error-handling).
+See [Twitter webhook HMAC signature verification](/webhooks/verification) for Redis replay store examples.
+
+</section>
