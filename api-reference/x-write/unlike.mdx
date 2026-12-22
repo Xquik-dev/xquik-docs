@@ -317,169 +317,80 @@ Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or 
 
 ## Run a production unlike workflow with polling and key cleanup
 
-Verify your credit balance with `BigInt` before submitting the write.
-Persist a mode `0600` UUID v4 `Idempotency-Key` file before calling `DELETE /api/v1/x/tweets/{id}/like`.
-Reuse that saved key across interrupted network retries, then poll `statusUrl` until `terminal` is `true`.
-Delete the key file only on confirmed `success`, or on `failed` when `safeToRetry` is `true`.
-Keep the key file and exit non-zero on `failed` with `safeToRetry: false`, on `expired`, or on timeout.
-If the connected account is missing, Xquik returns `404 account_not_found`.
-
-<CodeGroup>
-
-```bash cURL
-set -euo pipefail
-
-BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
-TWEET_ID="${XQUIK_TWEET_ID:-1895432178065391234}"
-ACCOUNT="${XQUIK_ACCOUNT:-NASA}"
-KEY_FILE="${XQUIK_UNLIKE_KEY_FILE:-./unlike-${TWEET_ID}.idempotency-key}"
-
-umask 077
-if [ -s "$KEY_FILE" ]; then
-  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
-else
-  IDEMPOTENCY_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
-  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
-  chmod 600 "$KEY_FILE"
-fi
-
-ACTION=$(curl --fail-with-body -sS -X DELETE "${BASE_URL}/api/v1/x/tweets/${TWEET_ID}/like" \
-  -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
-  -H "Prefer: wait=30" \
-  -H "Content-Type: application/json" \
-  -d "{\"account\":\"${ACCOUNT}\"}")
-
-STATUS_URL=$(jq -r '.statusUrl' <<<"$ACTION")
-TERMINAL=$(jq -r '.terminal' <<<"$ACTION")
-
-for _ in $(seq 1 30); do
-  if [ "$TERMINAL" = "true" ]; then
-    break
-  fi
-  sleep "${XQUIK_POLL_SLEEP_SECONDS:-1}"
-  ACTION=$(curl --fail-with-body -sS "${BASE_URL}${STATUS_URL}" \
-    -H "x-api-key: $XQUIK_API_KEY")
-  TERMINAL=$(jq -r '.terminal' <<<"$ACTION")
-done
-
-STATUS=$(jq -r '.status' <<<"$ACTION")
-SAFE_TO_RETRY=$(jq -r '.safeToRetry // false' <<<"$ACTION")
-
-if [ "$TERMINAL" = "true" ] && [ "$STATUS" = "success" ]; then
-  rm -f "$KEY_FILE"
-  jq '{writeActionId: .id, status, terminal, chargedCredits: (.billing.chargedCredits // .chargedCredits // "0")}' <<<"$ACTION"
-  exit 0
-fi
-
-if [ "$TERMINAL" = "true" ] && [ "$STATUS" = "failed" ] && [ "$SAFE_TO_RETRY" = "true" ]; then
-  rm -f "$KEY_FILE"
-fi
-
-printf 'Unlike action did not succeed (terminal=%s status=%s safeToRetry=%s)\n' "$TERMINAL" "$STATUS" "$SAFE_TO_RETRY" >&2
-exit 1
-```
+Verify your credit balance with `BigInt` first.
+Persist a mode `0600` UUID v4 `Idempotency-Key` before calling `DELETE /api/v1/x/tweets/{id}/like`.
+Poll `statusUrl` until `terminal` is `true`, and delete the key file only on `success` or `failed` with `safeToRetry: true`.
+Missing connected accounts return `404 account_not_found`.
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
 import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 
-interface WriteActionPayload {
+interface WriteAction {
   readonly id: string;
   readonly status: string;
   readonly terminal: boolean;
   readonly safeToRetry?: boolean;
   readonly statusUrl: string;
-  readonly pollAfterMs?: number | null;
   readonly chargedCredits?: string;
   readonly billing?: { readonly chargedCredits?: string };
 }
 
-const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
-const apiKey = process.env.XQUIK_API_KEY ?? "";
-const tweetId = process.env.XQUIK_TWEET_ID ?? "1895432178065391234";
-const account = process.env.XQUIK_ACCOUNT ?? "NASA";
-const keyFile = process.env.XQUIK_UNLIKE_KEY_FILE ?? `./unlike-${tweetId}.idempotency-key`;
+const base = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
+const key = process.env.XQUIK_API_KEY ?? "";
+const tid = process.env.XQUIK_TWEET_ID ?? "1895432178065391234";
+const keyFile = process.env.XQUIK_UNLIKE_KEY_FILE ?? `./unlike-${tid}.idempotency-key`;
 
-async function loadOrCreateKey(path: string): Promise<string> {
-  try {
-    const saved = (await readFile(path, "utf8")).trim();
-    if (saved) return saved;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  const fresh = randomUUID();
-  await writeFile(path, `${fresh}\n`, { mode: 0o600 });
-  await chmod(path, 0o600);
-  return fresh;
+const credits = (await (
+  await fetch(`${base}/api/v1/credits`, { headers: { "x-api-key": key } })
+).json()) as { balance?: string };
+if (BigInt(credits.balance ?? "0") < 10n) throw new Error("Insufficient credits");
+
+let idem = "";
+try {
+  idem = (await readFile(keyFile, "utf8")).trim();
+} catch (e) {
+  if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+}
+if (!idem) {
+  idem = randomUUID();
+  await writeFile(keyFile, `${idem}\n`, { mode: 0o600 });
+  await chmod(keyFile, 0o600);
 }
 
-const creditsRes = await fetch(`${baseUrl}/api/v1/credits`, {
-  headers: { "x-api-key": apiKey },
-  signal: AbortSignal.timeout(15_000),
-});
-const creditsBody = (await creditsRes.json()) as { balance?: string };
-if (!creditsRes.ok || BigInt(creditsBody.balance ?? "0") < 10n) {
-  throw new Error(`Insufficient credits for unlike (${creditsBody.balance ?? "0"})`);
-}
-
-const idempotencyKey = await loadOrCreateKey(keyFile);
-const submitRes = await fetch(`${baseUrl}/api/v1/x/tweets/${encodeURIComponent(tweetId)}/like`, {
+const res = await fetch(`${base}/api/v1/x/tweets/${encodeURIComponent(tid)}/like`, {
   method: "DELETE",
   headers: {
-    "x-api-key": apiKey,
-    "Idempotency-Key": idempotencyKey,
+    "x-api-key": key,
+    "Idempotency-Key": idem,
     Prefer: "wait=30",
     "Content-Type": "application/json",
   },
-  body: JSON.stringify({ account }),
-  signal: AbortSignal.timeout(45_000),
+  body: JSON.stringify({ account: process.env.XQUIK_ACCOUNT ?? "NASA" }),
 });
-let action = (await submitRes.json()) as WriteActionPayload & { error?: string };
-if (!submitRes.ok) {
-  throw new Error(`HTTP ${String(submitRes.status)} ${action.error ?? "unlike_failed"}`);
-}
+let act = (await res.json()) as WriteAction & { error?: string };
+if (!res.ok) throw new Error(`HTTP ${String(res.status)} ${act.error ?? "unlike_failed"}`);
 
-const deadline = Date.now() + Number(process.env.XQUIK_POLL_TIMEOUT_MS ?? "30000");
-while (!action.terminal) {
-  if (Date.now() >= deadline) {
-    throw new Error(`Unlike action ${action.id} timed out before reaching a terminal state`);
-  }
-  const waitMs = Math.min(action.pollAfterMs ?? 500, 2000);
-  await new Promise((resolve) =>
-    setTimeout(resolve, Number(process.env.XQUIK_POLL_MS ?? String(waitMs))),
-  );
-  const pollRes = await fetch(`${baseUrl}${action.statusUrl}`, {
-    headers: { "x-api-key": apiKey },
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (pollRes.status === 429 || pollRes.status === 503) {
-    const retrySec = Math.max(1, Number(pollRes.headers.get("retry-after") ?? "1") || 1);
-    await new Promise((resolve) => setTimeout(resolve, Math.min(retrySec, 3) * 1000));
-    continue;
-  }
-  const polled = (await pollRes.json()) as WriteActionPayload;
-  if (!pollRes.ok) {
-    throw new Error(`Poll failed with HTTP ${String(pollRes.status)}`);
-  }
-  action = polled;
+const end = Date.now() + Number(process.env.XQUIK_POLL_TIMEOUT_MS ?? "30000");
+while (!act.terminal) {
+  if (Date.now() >= end) throw new Error(`Unlike action ${act.id} timed out`);
+  await new Promise((r) => setTimeout(r, Number(process.env.XQUIK_POLL_MS ?? "500")));
+  const p = await fetch(`${base}${act.statusUrl}`, { headers: { "x-api-key": key } });
+  if (p.status === 429 || p.status === 503) continue;
+  if (!p.ok) throw new Error(`Poll HTTP ${String(p.status)}`);
+  act = (await p.json()) as WriteAction;
 }
-
-if (action.status === "success") {
+if (act.status === "success") {
   await rm(keyFile, { force: true });
-  const charged = BigInt(action.billing?.chargedCredits ?? action.chargedCredits ?? "0");
+  const charged = BigInt(act.billing?.chargedCredits ?? act.chargedCredits ?? "0");
   process.stdout.write(
-    `${JSON.stringify({ writeActionId: action.id, status: action.status, chargedCredits: charged.toString() })}\n`,
+    `${JSON.stringify({ id: act.id, status: act.status, chargedCredits: charged.toString() })}\n`,
   );
 } else {
-  if (action.status === "failed" && action.safeToRetry === true) {
-    await rm(keyFile, { force: true });
-  }
-  throw new Error(`Unlike action ${action.id} ended with status ${action.status}`);
+  if (act.status === "failed" && act.safeToRetry === true) await rm(keyFile, { force: true });
+  throw new Error(`Unlike ended: ${act.status}`);
 }
 ```
-
-</CodeGroup>
 
 </section>
 
