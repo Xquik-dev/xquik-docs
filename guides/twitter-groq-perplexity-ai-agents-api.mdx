@@ -48,16 +48,17 @@ Create a key on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) or com
 
 ## Why pair Groq and Perplexity models with Xquik REST API
 
-Groq delivers low-latency OpenAI-compatible tool calling for high-frequency triage, while Perplexity Sonar synthesizes web citations alongside fresh X (Twitter) posts.
+Groq delivers low-latency OpenAI-compatible tool calling for high-frequency triage.
+Perplexity's Agent API (which replaced Sonar Chat Completions in September 2026) adds web citations alongside fresh X (Twitter) posts.
 Perplexity web search alone misses unindexed replies, live cashtag velocity, and exact tweet IDs, which Xquik supplies via REST and remote MCP at `https://xquik.com/mcp`.
 
-| Workflow stage          | Best model or API                | Xquik endpoint used                      | Xquik PAYG cost             |
-| ----------------------- | -------------------------------- | ---------------------------------------- | --------------------------- |
-| Real-time tweet search  | Groq tool-calling loop           | `GET /api/v1/x/tweets/search`            | 1 credit (USD 0.00015)      |
-| Market signal scoring   | Groq + structured JSON synthesis | `POST /api/v1/x/analysis/market-signals` | 2 credits per analyzed post |
-| Deep web + X brief      | Perplexity Sonar + Xquik context | `GET /api/v1/x/tweets/search` + news     | 1 or 2 credits per post     |
-| 1-second mention alerts | Xquik keyword monitor + webhook  | `POST /api/v1/monitors/keywords`         | 30 credits per monitor hour |
-| Approval-gated reply    | Human review + idempotent worker | `POST /api/v1/x/tweets`                  | 30 credits text-only        |
+| Workflow stage          | Best model or API                    | Xquik endpoint used                      | Xquik PAYG cost             |
+| ----------------------- | ------------------------------------ | ---------------------------------------- | --------------------------- |
+| Real-time tweet search  | Groq tool-calling loop               | `GET /api/v1/x/tweets/search`            | 1 credit (USD 0.00015)      |
+| Market signal scoring   | Groq + structured JSON synthesis     | `POST /api/v1/x/analysis/market-signals` | 2 credits per analyzed post |
+| Deep web + X brief      | Perplexity Agent API + Xquik context | `GET /api/v1/x/tweets/search` + news     | 1 or 2 credits per post     |
+| 1-second mention alerts | Xquik keyword monitor + webhook      | `POST /api/v1/monitors/keywords`         | 30 credits per monitor hour |
+| Approval-gated reply    | Human review + idempotent worker     | `POST /api/v1/x/tweets`                  | 30 credits text-only        |
 
 Verify your Xquik credit balance and run a quick market-signals check from the shell with `curl -fsS`.
 
@@ -75,7 +76,7 @@ curl -fsS -X POST "https://xquik.com/api/v1/x/analysis/market-signals" \
     "query": "$NVDA lang:en",
     "limit": 10,
     "analysis": { "targets": [{ "name": "NVIDIA", "aliases": ["$NVDA"] }] }
-  }' | jq '{count: (.results | length), summary}'
+  }' | jq '{count: (.results | length), analysisSummary}'
 ```
 
 For accountless read-only pipelines, fund a prepaid [guest wallet](/guides/guest-wallets) covering all 93 paid-read routes after user confirmation of USD 10 to 250.
@@ -87,7 +88,8 @@ Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` Tempo payments cover onl
 
 ## Install Python dependencies and export keys
 
-Both Groq (`https://api.groq.com/openai/v1`) and Perplexity (`https://api.perplexity.ai`) work with the standard `openai` Python client alongside `httpx`.
+Groq (`https://api.groq.com/openai/v1`) works with the standard `openai` Python client.
+Perplexity Agent API (`https://api.perplexity.ai/v1/agent`) accepts plain JSON requests over `httpx`.
 Keep API keys in environment variables and never commit `.env` files to source control.
 
 ```bash
@@ -103,7 +105,7 @@ export PERPLEXITY_API_KEY="pplx_your_perplexity_key"
 
 ## Build a Groq tool-calling and Perplexity research worker in Python
 
-This worker paginates `GET /api/v1/x/tweets/search` cleanly before handing grounded tweet records to Groq for fast triage and Perplexity Sonar for web-cited synthesis.
+This worker paginates `GET /api/v1/x/tweets/search` through a Groq tool call on `openai/gpt-oss-120b`, then cross-checks claims with the Perplexity Agent API.
 It checks every HTTP status code and writes each deduplicated page to JSONL before updating the cursor.
 The loop continues across empty pages while `has_next_page` is `true` and `next_cursor` is present.
 
@@ -189,46 +191,122 @@ def search_x_with_checkpoint(
     return collected
 
 
-def triage_with_groq(tweets: list[dict[str, Any]], groq_api_key: str) -> str:
-    client = OpenAI(api_key=groq_api_key, base_url="https://api.groq.com/openai/v1")
-    compact = [
-        {"id": t["id"], "text": t.get("text", ""), "likes": t.get("likeCount", 0)}
-        for t in tweets[:20]
+GROQ_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_x_tweets",
+            "description": "Search recent public X (Twitter) posts through Xquik.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "X search query string"},
+                    "max_pages": {"type": "integer", "minimum": 1, "maximum": 5},
+                },
+                "required": ["query"],
+            },
+        },
+    }
+]
+
+
+def triage_with_groq(
+    topic_query: str,
+    groq_api_key: str,
+    xquik_base_url: str,
+    xquik_api_key: str,
+    output_jsonl: Path,
+    checkpoint_path: Path,
+    groq_base_url: str = "https://api.groq.com/openai/v1",
+) -> str:
+    client = OpenAI(api_key=groq_api_key, base_url=groq_base_url)
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": "Call search_x_tweets to gather posts, then summarize key signals and cite exact tweet IDs.",
+        },
+        {"role": "user", "content": f"Collect and summarize recent X posts for: {topic_query}"},
     ]
     completion = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model="openai/gpt-oss-120b",
         temperature=0.0,
-        messages=[
-            {
-                "role": "system",
-                "content": "Summarize key signals from these X posts. Cite exact tweet IDs.",
-            },
-            {"role": "user", "content": json.dumps(compact)},
-        ],
+        tools=GROQ_TOOLS,
+        tool_choice="auto",
+        messages=messages,
     )
-    return completion.choices[0].message.content or ""
+    assistant_msg = completion.choices[0].message
+    if not assistant_msg.tool_calls:
+        return assistant_msg.content or ""
+
+    messages.append(assistant_msg.model_dump(exclude_none=True))
+    for call in assistant_msg.tool_calls:
+        args = json.loads(call.function.arguments or "{}")
+        tweets = search_x_with_checkpoint(
+            base_url=xquik_base_url,
+            api_key=xquik_api_key,
+            query=str(args.get("query") or topic_query),
+            max_pages=min(max(int(args.get("max_pages") or 2), 1), 5),
+            output_jsonl=output_jsonl,
+            checkpoint_path=checkpoint_path,
+        )
+        compact = [
+            {"id": t["id"], "text": t.get("text", ""), "likes": t.get("likeCount", 0)}
+            for t in tweets[:20]
+        ]
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": json.dumps(compact),
+            }
+        )
+
+    followup = client.chat.completions.create(
+        model="openai/gpt-oss-120b",
+        temperature=0.0,
+        messages=messages,
+    )
+    return followup.choices[0].message.content or ""
 
 
 def cross_check_with_perplexity(
     groq_summary: str,
     topic: str,
     perplexity_api_key: str,
+    perplexity_url: str = "https://api.perplexity.ai/v1/agent",
 ) -> str:
-    client = OpenAI(api_key=perplexity_api_key, base_url="https://api.perplexity.ai")
-    completion = client.chat.completions.create(
-        model="sonar",
-        messages=[
-            {
-                "role": "system",
-                "content": "Verify claims from X posts against current public web sources.",
+    with httpx.Client(timeout=60.0) as client:
+        response = client.post(
+            perplexity_url,
+            headers={
+                "Authorization": f"Bearer {perplexity_api_key}",
+                "Content-Type": "application/json",
             },
-            {
-                "role": "user",
-                "content": f"Topic: {topic}\n\nX summary:\n{groq_summary}",
+            json={
+                "effort": "fast",
+                "input": (
+                    "Verify claims from these X posts against current public web sources.\n\n"
+                    f"Topic: {topic}\n\nX summary:\n{groq_summary}"
+                ),
             },
-        ],
-    )
-    return completion.choices[0].message.content or ""
+        )
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Perplexity Agent API failed with HTTP {response.status_code}: {response.text}"
+            )
+        body = response.json()
+
+    if isinstance(body.get("output_text"), str) and body["output_text"]:
+        return body["output_text"]
+
+    chunks: list[str] = []
+    for item in body.get("output") or []:
+        if item.get("type") != "message":
+            continue
+        for part in item.get("content") or []:
+            if part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                chunks.append(part["text"])
+    return "\n".join(chunks)
 ```
 
 Keep each Groq prompt to 20 compact rows so calls stay under per-minute token limits.
@@ -244,21 +322,27 @@ Run `POST /api/v1/webhooks/{id}/test` before turning on 1-second keyword monitor
 If your receiver rejects an invalid signature with `401`, `POST /api/v1/webhooks/{id}/test` returns HTTP `200` with `success: false` and `statusCode: 401`, leaving active monitors unaffected.
 
 ```bash
-curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "url": "https://signals.example.com/hooks/xquik",
-    "eventTypes": ["tweet.new"]
-  }' | jq '{id, url, eventTypes}'
+(
+  umask 077
+  curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
+    -H "x-api-key: ${XQUIK_API_KEY}" \
+    -H "Content-Type: application/json" \
+    -d '{
+      "url": "https://signals.example.com/hooks/xquik",
+      "eventTypes": ["tweet.new"]
+    }' > webhook-created.json
+)
+jq '{id, url, eventTypes}' webhook-created.json
+WEBHOOK_ID=$(jq -r '.id' webhook-created.json)
+# Store .secret from webhook-created.json in your secret manager and receiver, then delete webhook-created.json.
 
-curl -fsS -X POST "https://xquik.com/api/v1/webhooks/42/test" \
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/${WEBHOOK_ID}/test" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   | jq '{success, statusCode, error: (.error // null)}'
 ```
 
 Verify `X-Xquik-Signature` over raw UTF-8 body bytes using `<timestamp>.<nonce>.<rawBody>` within 5 minutes (300,000 ms).
-Compare digests with `hmac.compare_digest` and record the nonce only after verification passes.
+Reject blank secrets first, compare digests with `hmac.compare_digest`, and record the nonce only after verification passes.
 
 ```python webhook_verify.py
 import hashlib
@@ -275,6 +359,9 @@ def verify_xquik_webhook(
     seen_nonces: dict[str, int],
     now_ms: int | None = None,
 ) -> tuple[bool, str | None]:
+    if not secret or not secret.strip():
+        return False, "missing_secret"
+
     lowered = {k.lower(): v for k, v in headers.items()}
     timestamp = lowered.get("x-xquik-timestamp", "")
     nonce = lowered.get("x-xquik-nonce", "")
@@ -426,8 +513,8 @@ def publish_approved_summary(
 
 ### Does Perplexity API already return live X (Twitter) posts?
 
-Perplexity Sonar searches indexed web pages, which misses unindexed replies, live cashtag timelines, and complete thread trees.
-Pairing Xquik with Perplexity supplies complete tweet IDs, metrics, and cursor pagination at USD 0.00015 per result on PAYG.
+Perplexity's web search reads indexed web pages, which misses unindexed replies, live cashtag timelines, and complete thread trees.
+Pairing Xquik with the Perplexity Agent API supplies complete tweet IDs, metrics, and cursor pagination at USD 0.00015 per result on PAYG.
 
 ### Can Groq call Xquik remote MCP directly?
 
