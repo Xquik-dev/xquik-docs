@@ -322,22 +322,18 @@ def provision_talent_monitors(target_username: str) -> str:
 
 <section>
 
-## Step 3. Score candidate fit, export CSV, and draft outreach
+## Step 3. Score candidate fit and export CSV
 
-Use a Full access API key because `GET /api/v1/account` and `POST /api/v1/drafts` return `403 insufficient_scope` on scoped keys.
-Set `RECIPIENT_USER_ID` before running cURL.
-Persist UUID v4 keys before extraction and DM calls, and delete each key file on completion.
+Use a Full access API key because `GET /api/v1/account` returns `403 insufficient_scope` on scoped keys.
+Persist 1 UUID v4 `Idempotency-Key` mode-0600 before calling `POST /api/v1/extractions` so retries never pay twice.
+Keep CSV export separate from outreach DMs so a DM retry never starts another 200-row extraction.
 
 <CodeGroup>
 
 ```bash cURL
 set -euo pipefail
 BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
-RECIPIENT_ID="${RECIPIENT_USER_ID:-}"
-[ -n "${RECIPIENT_ID//[[:space:]]/}" ] || { echo "Set RECIPIENT_USER_ID" >&2; exit 1; }
-SENDER="${X_CONNECTED_ACCOUNT:-recruitinghandle}"
 EXT_KF="${EXTRACTION_IDEM_KEY_FILE:-./recruiting-extraction.idem-key}"
-DM_KF="${DM_IDEM_KEY_FILE:-./recruiting-dm-$RECIPIENT_ID.idem-key}"
 OUT_CSV="${CANDIDATES_CSV:-./rust-candidates.csv}"
 
 curl -fsS "$BASE/account" -H "x-api-key: $XQUIK_API_KEY" >/dev/null
@@ -365,24 +361,6 @@ if [ "$STATUS" != "completed" ]; then rm -f "$EXT_KF"; echo "Job $JOB_ID ended $
 curl -fsS "$BASE/extractions/$JOB_ID/export?format=csv" -H "x-api-key: $XQUIK_API_KEY" -o "${OUT_CSV}.tmp"
 mv "${OUT_CSV}.tmp" "$OUT_CSV"
 rm -f "$EXT_KF"
-
-curl -fsS -X POST "$BASE/drafts" -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
-  -d '{"text":"Saw your Rust parser benchmark thread. Open to a quick chat about our runtime role?","topic":"systems-recruiting","goal":"conversation"}' | jq '{id, topic, goal}'
-
-if [ -s "$DM_KF" ]; then DM_KEY=$(tr -d '\r\n' < "$DM_KF"); else
-  DM_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  (umask 077; printf '%s' "$DM_KEY" > "$DM_KF")
-fi
-DM=$(curl -fsS -X POST "$BASE/x/dm/$RECIPIENT_ID" -H "x-api-key: $XQUIK_API_KEY" -H "Idempotency-Key: $DM_KEY" -H "Content-Type: application/json" \
-  -d "$(jq -n --arg a "$SENDER" '{account:$a, text:"Saw your Rust parser benchmark thread. Open to a brief chat about our runtime team?"}')")
-ACT_ID=$(printf '%s' "$DM" | jq -r '.id')
-while [ "$(printf '%s' "$DM" | jq -r '.terminal')" != "true" ]; do
-  python3 -c 'import sys,time; time.sleep(max(int(sys.argv[1]), 1)/1000)' "$(printf '%s' "$DM" | jq -r '.pollAfterMs // 2000')"
-  DM=$(curl -fsS "$BASE/x/write-actions/$ACT_ID" -H "x-api-key: $XQUIK_API_KEY")
-done
-rm -f "$DM_KF"
-[ "$(printf '%s' "$DM" | jq -r '.status')" = "success" ] || { echo "DM failed: $DM" >&2; exit 1; }
-printf '%s\n' "$DM" | jq '{id, status, terminal, safeToRetry}'
 ```
 
 ```typescript TypeScript
@@ -401,15 +379,9 @@ function idemKey(path: string): string {
   return k;
 }
 
-export async function exportTalentAndSendApprovedDm(
-  recipientUserId: string,
-  connectedAccount: string,
-  messageText: string,
-  outputCsvPath: string,
-) {
+export async function exportTalentRosterCsv(outputCsvPath: string): Promise<string> {
   const h = { "x-api-key": KEY, "Content-Type": "application/json" };
   const extKf = process.env.EXTRACTION_IDEM_KEY_FILE ?? "./recruiting-extraction.idem-key";
-  const dmKf = process.env.DM_IDEM_KEY_FILE ?? `./recruiting-dm-${recipientUserId}.idem-key`;
 
   const acc = await fetch(`${BASE}/account`, { headers: { "x-api-key": KEY } });
   if (!acc.ok) throw new Error(`Account check failed (${acc.status})`);
@@ -462,38 +434,7 @@ export async function exportTalentAndSendApprovedDm(
   if (!csv.ok) throw new Error(`Export failed (${csv.status})`);
   writeFileSync(outputCsvPath, await csv.text(), "utf8");
   rmSync(extKf, { force: true });
-
-  const dr = await fetch(`${BASE}/drafts`, {
-    method: "POST",
-    headers: h,
-    body: JSON.stringify({ text: messageText, topic: "systems-recruiting", goal: "conversation" }),
-  });
-  if (!dr.ok) throw new Error(`Draft failed (${dr.status})`);
-
-  const dm = await fetch(`${BASE}/x/dm/${recipientUserId}`, {
-    method: "POST",
-    headers: { ...h, "Idempotency-Key": idemKey(dmKf) },
-    body: JSON.stringify({ account: connectedAccount, text: messageText }),
-  });
-  if (!dm.ok) throw new Error(`DM failed (${dm.status})`);
-  let act = (await dm.json()) as {
-    id: string;
-    status: string;
-    terminal: boolean;
-    safeToRetry: boolean;
-    pollAfterMs?: number | null;
-  };
-  while (!act.terminal) {
-    await new Promise((r) =>
-      setTimeout(r, act.pollAfterMs && act.pollAfterMs > 0 ? act.pollAfterMs : 2000),
-    );
-    const sr = await fetch(`${BASE}/x/write-actions/${act.id}`, { headers: { "x-api-key": KEY } });
-    if (!sr.ok) throw new Error(`Write poll failed (${sr.status})`);
-    act = (await sr.json()) as typeof act;
-  }
-  rmSync(dmKf, { force: true });
-  if (act.status !== "success") throw new Error(`DM ended with status ${act.status}`);
-  return act;
+  return created.id;
 }
 ```
 
@@ -515,10 +456,9 @@ def idem_key(path: pathlib.Path) -> str:
     return k
 
 
-def export_talent_and_send_approved_dm(recipient_user_id: str, connected_account: str, message_text: str, output_csv_path: str) -> dict:
+def export_talent_roster_csv(output_csv_path: str) -> str:
     h = {"x-api-key": KEY, "Content-Type": "application/json"}
     ext_kf = pathlib.Path(os.environ.get("EXTRACTION_IDEM_KEY_FILE", "./recruiting-extraction.idem-key"))
-    dm_kf = pathlib.Path(os.environ.get("DM_IDEM_KEY_FILE", f"./recruiting-dm-{recipient_user_id}.idem-key"))
     requests.get(f"{BASE}/account", headers={"x-api-key": KEY}, timeout=30).raise_for_status()
 
     ext = requests.post(f"{BASE}/extractions", headers={**h, "Idempotency-Key": idem_key(ext_kf)}, json={"toolType": "people_search", "searchQuery": "rust systems engineer", "hasWebsite": True, "resultsLimit": 200}, timeout=30)
@@ -546,11 +486,169 @@ def export_talent_and_send_approved_dm(recipient_user_id: str, connected_account
     with open(output_csv_path, "w", encoding="utf-8") as f:
         f.write(csv_res.text)
     ext_kf.unlink(missing_ok=True)
+    return job_id
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 4. Draft and send approved outreach DMs
+
+Use a Full access API key because `POST /api/v1/drafts` returns `403 insufficient_scope` on scoped keys.
+Set `RECIPIENT_USER_ID` before running cURL, and save 1 UUID v4 `Idempotency-Key` mode-0600 before calling `POST /api/v1/x/dm/{userId}`.
+Delete the key file whenever the response or error body reports `terminal: true`, including a stored `422` refusal.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+RECIPIENT_ID="${RECIPIENT_USER_ID:-}"
+[ -n "${RECIPIENT_ID//[[:space:]]/}" ] || { echo "Set RECIPIENT_USER_ID" >&2; exit 1; }
+SENDER="${X_CONNECTED_ACCOUNT:-recruitinghandle}"
+DM_KF="${DM_IDEM_KEY_FILE:-./recruiting-dm-$RECIPIENT_ID.idem-key}"
+
+curl -fsS -X POST "$BASE/drafts" -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+  -d '{"text":"Saw your Rust parser benchmark thread. Open to a quick chat about our runtime role?","topic":"systems-recruiting","goal":"conversation"}' | jq '{id, topic, goal}'
+
+if [ -s "$DM_KF" ]; then DM_KEY=$(tr -d '\r\n' < "$DM_KF"); else
+  DM_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  (umask 077; printf '%s' "$DM_KEY" > "$DM_KF")
+fi
+RAW=$(curl -sS -w '\n%{http_code}' -X POST "$BASE/x/dm/$RECIPIENT_ID" -H "x-api-key: $XQUIK_API_KEY" -H "Idempotency-Key: $DM_KEY" -H "Content-Type: application/json" \
+  -d "$(jq -n --arg a "$SENDER" '{account:$a, text:"Saw your Rust parser benchmark thread. Open to a brief chat about our runtime team?"}')")
+CODE="${RAW##*$'\n'}"
+DM="${RAW%$'\n'*}"
+if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then
+  if printf '%s' "$DM" | jq -e '.terminal == true or .nextAction.requiresNewIdempotencyKey == true' >/dev/null 2>&1; then
+    rm -f "$DM_KF"
+  fi
+  echo "DM HTTP $CODE: $DM" >&2
+  exit 1
+fi
+ACT_ID=$(printf '%s' "$DM" | jq -r '.id')
+while [ "$(printf '%s' "$DM" | jq -r '.terminal')" != "true" ]; do
+  python3 -c 'import sys,time; time.sleep(max(int(sys.argv[1]), 1)/1000)' "$(printf '%s' "$DM" | jq -r '.pollAfterMs // 2000')"
+  DM=$(curl -fsS "$BASE/x/write-actions/$ACT_ID" -H "x-api-key: $XQUIK_API_KEY")
+done
+rm -f "$DM_KF"
+[ "$(printf '%s' "$DM" | jq -r '.status')" = "success" ] || { echo "DM failed: $DM" >&2; exit 1; }
+printf '%s\n' "$DM" | jq '{id, status, terminal, safeToRetry}'
+```
+
+```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+const BASE = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const KEY = process.env.XQUIK_API_KEY ?? "";
+
+function idemKey(path: string): string {
+  const cur = existsSync(path) ? readFileSync(path, "utf8").trim() : "";
+  if (cur !== "") return cur;
+  const k = randomUUID();
+  writeFileSync(path, `${k}\n`, { mode: 0o600 });
+  chmodSync(path, 0o600);
+  return k;
+}
+
+export async function sendApprovedCandidateDm(
+  recipientUserId: string,
+  connectedAccount: string,
+  messageText: string,
+) {
+  const h = { "x-api-key": KEY, "Content-Type": "application/json" };
+  const dmKf = process.env.DM_IDEM_KEY_FILE ?? `./recruiting-dm-${recipientUserId}.idem-key`;
+
+  const dr = await fetch(`${BASE}/drafts`, {
+    method: "POST",
+    headers: h,
+    body: JSON.stringify({ text: messageText, topic: "systems-recruiting", goal: "conversation" }),
+  });
+  if (!dr.ok) throw new Error(`Draft failed (${dr.status})`);
+
+  const dm = await fetch(`${BASE}/x/dm/${recipientUserId}`, {
+    method: "POST",
+    headers: { ...h, "Idempotency-Key": idemKey(dmKf) },
+    body: JSON.stringify({ account: connectedAccount, text: messageText }),
+  });
+  const raw = await dm.text();
+  let body: {
+    id?: string;
+    status?: string;
+    terminal?: boolean;
+    safeToRetry?: boolean;
+    pollAfterMs?: number | null;
+    nextAction?: { requiresNewIdempotencyKey?: boolean };
+  } = {};
+  try {
+    body = JSON.parse(raw) as typeof body;
+  } catch {
+    body = {};
+  }
+  if (!dm.ok) {
+    if (body.terminal === true || body.nextAction?.requiresNewIdempotencyKey === true) {
+      rmSync(dmKf, { force: true });
+    }
+    throw new Error(`DM failed (${dm.status}): ${raw}`);
+  }
+  let act = body as {
+    id: string;
+    status: string;
+    terminal: boolean;
+    safeToRetry: boolean;
+    pollAfterMs?: number | null;
+  };
+  while (!act.terminal) {
+    await new Promise((r) =>
+      setTimeout(r, act.pollAfterMs && act.pollAfterMs > 0 ? act.pollAfterMs : 2000),
+    );
+    const sr = await fetch(`${BASE}/x/write-actions/${act.id}`, { headers: { "x-api-key": KEY } });
+    if (!sr.ok) throw new Error(`Write poll failed (${sr.status})`);
+    act = (await sr.json()) as typeof act;
+  }
+  rmSync(dmKf, { force: true });
+  if (act.status !== "success") throw new Error(`DM ended with status ${act.status}`);
+  return act;
+}
+```
+
+```python Python
+import os, pathlib, time, uuid, requests
+
+BASE = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+KEY = os.environ.get("XQUIK_API_KEY", "")
+
+
+def idem_key(path: pathlib.Path) -> str:
+    cur = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+    if cur:
+        return cur
+    k = str(uuid.uuid4())
+    with os.fdopen(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        f.write(f"{k}\n")
+    os.chmod(path, 0o600)
+    return k
+
+
+def send_approved_candidate_dm(recipient_user_id: str, connected_account: str, message_text: str) -> dict:
+    h = {"x-api-key": KEY, "Content-Type": "application/json"}
+    dm_kf = pathlib.Path(os.environ.get("DM_IDEM_KEY_FILE", f"./recruiting-dm-{recipient_user_id}.idem-key"))
 
     requests.post(f"{BASE}/drafts", headers=h, json={"text": message_text, "topic": "systems-recruiting", "goal": "conversation"}, timeout=30).raise_for_status()
     dm = requests.post(f"{BASE}/x/dm/{recipient_user_id}", headers={**h, "Idempotency-Key": idem_key(dm_kf)}, json={"account": connected_account, "text": message_text}, timeout=90)
-    dm.raise_for_status()
-    act = dm.json()
+    try:
+        body = dm.json()
+    except ValueError:
+        body = {}
+    if not dm.ok:
+        if body.get("terminal") is True or (body.get("nextAction") or {}).get("requiresNewIdempotencyKey") is True:
+            dm_kf.unlink(missing_ok=True)
+        dm.raise_for_status()
+    act = body
     while not act.get("terminal", False):
         time.sleep(max(act.get("pollAfterMs") or 2000, 1) / 1000)
         sr = requests.get(f"{BASE}/x/write-actions/{act['id']}", headers={"x-api-key": KEY}, timeout=30)
@@ -567,7 +665,7 @@ def export_talent_and_send_approved_dm(recipient_user_id: str, connected_account
 {"\n"}
 
 If `POST /api/v1/x/dm/{userId}` returns `202` or `terminal: false`, poll `GET /api/v1/x/write-actions/{id}` before retrying.
-Reuse the saved `Idempotency-Key` only when retrying that exact same message after a timeout or `5xx` error.
+Keep the saved key on network errors or `503` responses, and delete it once the write or error body reports `terminal: true`.
 
 </section>
 
