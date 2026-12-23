@@ -69,7 +69,7 @@ Checked on 2026-12-21. See each number with its date & source on [xquik.com/en/b
 ## What the docs cover
 
 The pages explain tweet search, user lookup, follower exports & media uploads.
-Others cover direct messages, 1-second tweet monitors & signed webhooks.
+Others cover direct messages, 1-second account monitors & signed webhooks.
 SDK clients and X (Twitter) automation guides sit beside them.
 
 - **REST API.** Operations span X (Twitter) data, monitors, webhooks, extractions, draws, writes & accounts.
