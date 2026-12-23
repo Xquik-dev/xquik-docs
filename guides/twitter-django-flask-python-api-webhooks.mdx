@@ -118,7 +118,7 @@ Parse `creditInfo["balance"]` with `int()` so large decimal string balances keep
 
 Keep `q` and `limit` identical on every search page.
 Continue pagination when `tweets` is empty if `has_next_page` is `True` and `next_cursor` is non-empty.
-Persist a UUID v4 `Idempotency-Key` before the first request, pass that saved key into extractions or writes, and delete it after terminal completion.
+Persist a UUID v4 `Idempotency-Key` before the first request, and pass that saved key into extractions or writes.
 
 ```python Save as xquik_client.py
 import hashlib
@@ -398,11 +398,9 @@ In production Django apps, back `SqliteReplayStore` with a Django model using `o
 
 Flask exposes unparsed POST bytes via `request.get_data(cache=False)`.
 Verify the signature before calling `json.loads`, and store each write intent's UUID v4 `Idempotency-Key` in SQLite before calling `POST /api/v1/x/tweets`.
-Delete the saved key once `terminal` is `true`, unless `nextAction.type` is `verify_result`.
 Retries reuse that key across restarts, while later posts generate fresh keys.
 
 ```python Flask webhook and write app
-import hashlib
 import json
 import sqlite3
 import time
@@ -416,7 +414,7 @@ from xquik_client import AccountRequiredError, FIVE_MINUTES_MS, XquikApiError, X
 class SqliteWriteKeyStore:
     def __init__(self, db_path: str = "xquik_write_keys.sqlite3") -> None:
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
-        self.conn.execute("CREATE TABLE IF NOT EXISTS write_idempotency_keys (intent_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL)")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS write_idempotency_keys (intent_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL, post TEXT)")
         self.conn.commit()
 
     def get_or_create(self, intent_id: str) -> str:
@@ -429,6 +427,14 @@ class SqliteWriteKeyStore:
         saved = self.conn.execute("SELECT idempotency_key FROM write_idempotency_keys WHERE intent_id = ?", (intent_id,)).fetchone()
         return str(saved[0])
 
+    def published_post(self, intent_id: str) -> dict | None:
+        row = self.conn.execute("SELECT post FROM write_idempotency_keys WHERE intent_id = ?", (intent_id,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
+
+    def save_post(self, intent_id: str, post: dict) -> None:
+        self.conn.execute("UPDATE write_idempotency_keys SET post = ? WHERE intent_id = ?", (json.dumps(post), intent_id))
+        self.conn.commit()
+
     def delete(self, intent_id: str) -> None:
         self.conn.execute("DELETE FROM write_idempotency_keys WHERE intent_id = ?", (intent_id,))
         self.conn.commit()
@@ -439,6 +445,9 @@ def create_flask_app(client: XquikPythonClient, webhook_secret: str, key_store: 
     seen_nonces: dict[str, int] = {}
     seen_events: set[str] = set()
     store = key_store or SqliteWriteKeyStore()
+
+    def api_error(exc: XquikApiError):
+        return jsonify({"error": exc.payload.get("error") or "x_write_failed", "message": exc.payload.get("message") or str(exc), "terminal": exc.terminal, "safeToRetry": exc.payload.get("safeToRetry"), "nextAction": exc.payload.get("nextAction")}), exc.status_code
 
     @app.post("/webhooks/xquik")
     def webhook_receiver():
@@ -469,23 +478,34 @@ def create_flask_app(client: XquikPythonClient, webhook_secret: str, key_store: 
     def publish_post():
         body = request.get_json(silent=True) or {}
         account, text = str(body.get("account") or "").strip(), str(body.get("text") or "").strip()
-        intent_id = str(body.get("intentId") or "").strip() or f"{account}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}"
-        if not account or not text:
-            return jsonify({"error": "invalid_input"}), 400
+        intent_id = str(body.get("intentId") or "").strip()
+        if not account or not text or not intent_id:
+            return jsonify({"error": "invalid_input", "message": "Send account, text, and an intentId that is unique to this post."}), 400
+        published = store.published_post(intent_id)
+        if published:
+            if (published["account"], published["text"]) != (account, text):
+                return jsonify({"error": "intent_conflict", "message": "This intentId already published another post."}), 409
+            return jsonify(published), 200
         idempotency_key = store.get_or_create(intent_id)
         try:
             client.assert_credit_balance(30)
             act = client.publish_tweet(account, text, idempotency_key)
-            if (act.get("nextAction") or {}).get("type") != "verify_result":
+            post = {"writeActionId": act["writeActionId"], "status": act["status"], "tweetId": (act.get("result") or {}).get("id") or act.get("tweetId"), "account": account, "text": text}
+            if act["status"] == "success":
+                store.save_post(intent_id, post)
+            elif (act.get("nextAction") or {}).get("type") != "verify_result":
                 store.delete(intent_id)
-            return jsonify({"writeActionId": act["writeActionId"], "status": act["status"], "tweetId": (act.get("result") or {}).get("id") or act.get("tweetId")}), 200
+            return jsonify(post), 200
         except AccountRequiredError:
-            link = client.request_json("POST", "/x/account-connection-links", json_body={"reference": account})
+            try:
+                link = client.request_json("POST", "/x/account-connection-links", json_body={"reference": account})
+            except XquikApiError as exc:
+                return api_error(exc)
             return jsonify({"error": "account_not_connected", "connectUrl": link["url"]}), 424
         except XquikApiError as exc:
             if exc.key_spent:
                 store.delete(intent_id)
-            return jsonify({"error": exc.payload.get("error") or "x_write_failed", "message": exc.payload.get("message") or str(exc), "terminal": exc.terminal, "safeToRetry": exc.payload.get("safeToRetry"), "nextAction": exc.payload.get("nextAction")}), exc.status_code
+            return api_error(exc)
 
     return app
 ```
