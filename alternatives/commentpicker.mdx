@@ -126,57 +126,29 @@ Connected X accounts serve only posting and write actions.
 
 ```bash Giveaway draw and winner CSV export (cURL)
 set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
 KEY_FILE="${XQUIK_DRAW_KEY_FILE:-./draw-idem.key}"
 
-umask 077
-if [ ! -f "$KEY_FILE" ]; then
-  if [ -r /proc/sys/kernel/random/uuid ]; then
-    cat /proc/sys/kernel/random/uuid > "$KEY_FILE"
-  else
-    python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE"
-  fi
-  chmod 600 "$KEY_FILE"
+if [ ! -s "$KEY_FILE" ]; then
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 fi
-IDEM_KEY="$(tr -d '\r\n' < "$KEY_FILE")"
 
-ACC_OUT="$(mktemp)"
-ACC_CODE="$(curl -sS -o "$ACC_OUT" -w '%{http_code}' "${BASE}/account" \
-  -H "x-api-key: ${XQUIK_API_KEY}")"
-if [ "$ACC_CODE" -ne 200 ]; then
-  cat "$ACC_OUT" >&2
-  rm -f "$ACC_OUT"
-  exit 1
-fi
-rm -f "$ACC_OUT"
-
-DRAW_OUT="$(mktemp)"
-DRAW_CODE="$(curl -sS --max-time 120 -o "$DRAW_OUT" -w '%{http_code}' \
-  -X POST "${BASE}/draws" \
+DRAW_ID=$(curl -sS --max-time 120 "${BASE}/draws" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Idempotency-Key: ${IDEM_KEY}" \
+  -H "Idempotency-Key: $(cat "$KEY_FILE")" \
   -H "Content-Type: application/json" \
-  -d '{"tweetUrl":"https://x.com/NASA/status/2102882545427714266","winnerCount":3,"backupCount":2,"mustRetweet":true,"filterMinFollowers":10,"uniqueAuthorsOnly":true}')"
-if [ "$DRAW_CODE" -eq 201 ] || [ "$DRAW_CODE" -eq 200 ]; then
-  rm -f "$KEY_FILE"
-else
-  if [ "$DRAW_CODE" -ge 400 ] && [ "$DRAW_CODE" -lt 500 ] && [ "$DRAW_CODE" -ne 409 ] && [ "$DRAW_CODE" -ne 429 ]; then
-    rm -f "$KEY_FILE"
-  fi
-  cat "$DRAW_OUT" >&2
-  rm -f "$DRAW_OUT"
-  exit 1
-fi
-
-DRAW_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$DRAW_OUT")"
-rm -f "$DRAW_OUT"
+  -d '{"tweetUrl":"https://x.com/NASA/status/2102882545427714266","winnerCount":3,"backupCount":2,"mustRetweet":true,"filterMinFollowers":10,"uniqueAuthorsOnly":true}' \
+  | jq -r '.id // halt_error')
 
 curl -fsS "${BASE}/draws/${DRAW_ID}/export?format=csv&type=winners" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   --output giveaway-winners.csv
+rm -f "$KEY_FILE"
 ```
 
 ```python Python (Draw and reposter extraction)
+from pathlib import Path
 import json
 import os
 import sys
@@ -187,134 +159,91 @@ import urllib.request
 import uuid
 
 base = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
-api_key = os.environ["XQUIK_API_KEY"]
-headers = {"x-api-key": api_key}
+headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+key_path = Path(os.environ.get("XQUIK_EXT_KEY_FILE", "./repost-idem.key"))
 
 
-def load_or_create_key(path: str) -> str:
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        key = str(uuid.uuid4())
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(key)
-        return key
-    except FileExistsError:
-        with open(path, "r", encoding="utf-8") as handle:
-            return handle.read().strip()
-
-
-def request_json(method: str, url: str, payload=None, extra_headers=None):
-    req_headers = dict(headers)
-    if extra_headers:
-        req_headers.update(extra_headers)
-    data = None
-    if payload is not None:
-        req_headers["Content-Type"] = "application/json"
-        data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+def request_json(method: str, path: str, payload=None, extra_headers=None):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}{path}",
+        data=data,
+        headers={**headers, "Content-Type": "application/json", **(extra_headers or {})},
+        method=method,
+    )
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+            return json.load(resp)
     except urllib.error.HTTPError as err:
-        raw = err.read().decode("utf-8", errors="replace")
-        body = json.loads(raw) if raw.startswith("{") else {"error": raw}
-        return err.code, body
+        sys.exit(f"{method} {path} failed: {err.code} {err.read().decode('utf-8', 'replace')}")
 
 
-acc_status, acc = request_json("GET", f"{base}/account")
-if acc_status != 200:
-    sys.exit(f"account check failed: {acc_status} {acc.get('error')}")
-balance = int(acc["creditInfo"]["balance"])
-if balance < 10:
-    sys.exit(f"insufficient balance: {balance}")
+balance = int(request_json("GET", "/account")["creditInfo"]["balance"])
+if not key_path.exists():
+    if balance < 10:
+        sys.exit(f"insufficient balance: {balance}")
+    key_path.touch(0o600)
+    key_path.write_text(str(uuid.uuid4()), encoding="utf-8")
 
-ext_key_path = os.environ.get("XQUIK_EXT_KEY_FILE", "./repost-idem.key")
-ext_key = load_or_create_key(ext_key_path)
-ext_status, job = request_json(
+job = request_json(
     "POST",
-    f"{base}/extractions",
+    "/extractions",
     payload={
         "toolType": "repost_extractor",
         "targetTweetId": "2102882545427714266",
         "resultsLimit": 5000,
     },
-    extra_headers={"Idempotency-Key": ext_key},
+    extra_headers={"Idempotency-Key": key_path.read_text(encoding="utf-8").strip()},
 )
-if ext_status in (200, 202):
-    os.unlink(ext_key_path)
-elif 400 <= ext_status < 500 and ext_status not in (409, 429):
-    os.unlink(ext_key_path)
-    sys.exit(f"extraction rejected: {ext_status} {job.get('error')}")
-else:
-    sys.exit(f"extraction retryable failure: {ext_status} {job.get('error')}")
-
 job_id = job["id"]
+status = job["status"]
 deadline = time.monotonic() + 300
-final_status = job["status"]
-while final_status in ("pending", "running"):
+while status in ("pending", "running"):
     if time.monotonic() >= deadline:
         sys.exit(f"extraction timed out: {job_id}")
-    st, page = request_json("GET", f"{base}/extractions/{job_id}?wait=10&limit=1")
-    if st != 200:
-        sys.exit(f"poll failed: {st} {page.get('error')}")
-    final_status = page["job"]["status"]
-    if final_status in ("pending", "running"):
-        time.sleep(max(page.get("pollAfterMs", 1000), 1000) / 1000)
-
-if final_status != "completed":
-    sys.exit(f"extraction ended with status {final_status}")
+    time.sleep(1)
+    status = request_json("GET", f"/extractions/{job_id}?wait=10&limit=1")["job"]["status"]
+if status in ("failed", "canceled"):
+    key_path.unlink()
+if status != "completed":
+    sys.exit(f"extraction ended with status {status}")
 
 collected = []
-cursor = None
+params = {"limit": 100}
 while True:
-    params = {"limit": 100}
-    if cursor:
-        params["cursor"] = cursor
-    qs = urllib.parse.urlencode(params)
-    st, page = request_json("GET", f"{base}/extractions/{job_id}?{qs}")
-    if st != 200:
-        sys.exit(f"pagination failed: {st}")
+    page = request_json("GET", f"/extractions/{job_id}?{urllib.parse.urlencode(params)}")
     collected.extend(page["results"])
     if not page.get("hasMore") or not page.get("nextCursor"):
         break
-    cursor = page["nextCursor"]
+    params["cursor"] = page["nextCursor"]
 
 exp_req = urllib.request.Request(f"{base}/extractions/{job_id}/export?format=csv", headers=headers)
 with urllib.request.urlopen(exp_req, timeout=60) as resp:
     csv_bytes = resp.read()
 print(balance, len(collected), len(csv_bytes))
+key_path.unlink()
 ```
 
 ```js Node.js (Draw and CSV export)
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import crypto from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const base = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "" };
 const keyPath = process.env.XQUIK_DRAW_NODE_KEY_FILE ?? "./draw-node-idem.key";
-
-function loadOrCreateKey(path) {
-  try {
-    const key = crypto.randomUUID();
-    writeFileSync(path, key, { mode: 0o600, flag: "wx" });
-    return key;
-  } catch (err) {
-    if (err?.code === "EEXIST") return readFileSync(path, "utf8").trim();
-    throw err;
-  }
-}
 
 const accRes = await fetch(`${base}/account`, { headers });
 const acc = await accRes.json();
 if (!accRes.ok) throw new Error(`account ${accRes.status} ${acc.error}`);
 const balance = BigInt(acc.creditInfo.balance);
 
-const idemKey = loadOrCreateKey(keyPath);
+if (!existsSync(keyPath)) {
+  writeFileSync(keyPath, crypto.randomUUID(), { mode: 0o600, flag: "wx" });
+}
 const drawRes = await fetch(`${base}/draws`, {
   method: "POST",
   headers: {
     ...headers,
-    "Idempotency-Key": idemKey,
+    "Idempotency-Key": readFileSync(keyPath, "utf8").trim(),
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -329,19 +258,7 @@ const drawRes = await fetch(`${base}/draws`, {
   signal: AbortSignal.timeout(120_000),
 });
 const draw = await drawRes.json();
-if (drawRes.ok) {
-  unlinkSync(keyPath);
-} else {
-  if (
-    drawRes.status >= 400 &&
-    drawRes.status < 500 &&
-    drawRes.status !== 409 &&
-    drawRes.status !== 429
-  ) {
-    unlinkSync(keyPath);
-  }
-  throw new Error(`draw ${drawRes.status} ${draw.error}`);
-}
+if (!drawRes.ok) throw new Error(`draw ${drawRes.status} ${draw.error}`);
 
 const exportRes = await fetch(`${base}/draws/${draw.id}/export?format=csv&type=winners`, {
   headers,
@@ -349,6 +266,7 @@ const exportRes = await fetch(`${base}/draws/${draw.id}/export?format=csv&type=w
 if (!exportRes.ok) throw new Error(`export ${exportRes.status}`);
 const csvText = await exportRes.text();
 console.log(balance.toString(), draw.id, draw.winners.length, csvText.length);
+rmSync(keyPath);
 ```
 
 </CodeGroup>

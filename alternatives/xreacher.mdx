@@ -129,19 +129,18 @@ Connected X accounts serve only posting and write actions.
 -  -H "Authorization: Bearer ${XREACHER_API_KEY}" \
 -  -H "Content-Type: application/json" \
 -  -d '{"name":"@NASA followers","scrapedFrom":"followers","profiles":["NASA"],"maxLeads":100}'
-+curl -fsS -G "https://xquik.com/api/v1/x/tweets/search" \
-+  -H "x-api-key: ${XQUIK_API_KEY}" \
-+  --data-urlencode "q=from:NASA" \
-+  --data-urlencode "mediaType=images" \
-+  --data-urlencode "limit=20"
++curl -fsS "https://xquik.com/api/v1/x/users/NASA/followers?pageSize=100" \
++  -H "x-api-key: ${XQUIK_API_KEY}"
 ```
 
 ```python Python (Public search, draft, and DM)
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 import datetime
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -149,18 +148,7 @@ import uuid
 
 base = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
 headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
-
-
-def load_or_create_key(path: str) -> str:
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        key = str(uuid.uuid4())
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(key)
-        return key
-    except FileExistsError:
-        with open(path, "r", encoding="utf-8") as handle:
-            return handle.read().strip()
+key_path = Path(os.environ.get("XQUIK_DM_KEY_FILE", "./dm-idem.key"))
 
 
 def parse_x_created_at(value: str) -> datetime.datetime:
@@ -170,38 +158,35 @@ def parse_x_created_at(value: str) -> datetime.datetime:
         return parsedate_to_datetime(value)
 
 
-def request_json(method: str, url: str, payload=None, extra_headers=None):
-    req_headers = dict(headers)
-    if extra_headers:
-        req_headers.update(extra_headers)
-    data = None
-    if payload is not None:
-        req_headers["Content-Type"] = "application/json"
-        data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+def request_json(method: str, path: str, payload=None, extra_headers=None):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}{path}",
+        data=data,
+        headers={**headers, "Content-Type": "application/json", **(extra_headers or {})},
+        method=method,
+    )
     try:
         with urllib.request.urlopen(req, timeout=90) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+            return resp.status, json.load(resp)
     except urllib.error.HTTPError as err:
-        raw = err.read().decode("utf-8", errors="replace")
-        body = json.loads(raw) if raw.startswith("{") else {"error": raw}
-        return err.code, body
+        return err.code, json.load(err)
 
 
-acc_st, acc = request_json("GET", f"{base}/account")
+acc_st, acc = request_json("GET", "/account")
 if acc_st != 200:
     sys.exit(f"account failed: {acc_st} {acc.get('error')}")
 balance = int(acc["creditInfo"]["balance"])
 
 qs = urllib.parse.urlencode({"q": "from:NASA", "mediaType": "videos", "limit": 10})
-sr_st, search = request_json("GET", f"{base}/x/tweets/search?{qs}")
+sr_st, search = request_json("GET", f"/x/tweets/search?{qs}")
 if sr_st != 200:
     sys.exit(f"search failed: {sr_st} {search.get('error')}")
 timestamps = [parse_x_created_at(t["createdAt"]).isoformat() for t in search["tweets"]]
 
 draft_st, draft = request_json(
     "POST",
-    f"{base}/drafts",
+    "/drafts",
     payload={
         "text": "Thanks for asking about the release notes. Here is the link.",
         "topic": "release follow-up",
@@ -211,51 +196,38 @@ draft_st, draft = request_json(
 if draft_st != 201:
     sys.exit(f"draft failed: {draft_st} {draft.get('error')}")
 
-key_path = os.environ.get("XQUIK_DM_KEY_FILE", "./dm-idem.key")
-idem_key = load_or_create_key(key_path)
-dm_st, dm = request_json(
+if not key_path.exists():
+    key_path.touch(0o600)
+    key_path.write_text(str(uuid.uuid4()), encoding="utf-8")
+_, dm = request_json(
     "POST",
-    f"{base}/x/dm/44196397",
+    "/x/dm/44196397",
     payload={"account": "myxaccount", "text": draft["text"]},
-    extra_headers={"Idempotency-Key": idem_key, "Prefer": "wait=30"},
+    extra_headers={
+        "Idempotency-Key": key_path.read_text(encoding="utf-8").strip(),
+        "Prefer": "wait=30",
+    },
 )
-terminal_errors = {
-    (404, "account_not_found"),
-    (403, "account_needs_reauth"),
-    (403, "api_key_budget_reached"),
-    (422, "x_dm_not_allowed"),
-}
-if dm_st in (200, 201) and dm.get("terminal") is True:
-    os.unlink(key_path)
-elif (dm_st, dm.get("error")) in terminal_errors:
-    os.unlink(key_path)
-    sys.exit(f"dm terminal error: {dm_st} {dm.get('error')}")
-elif dm_st == 202:
-    print("pending", dm["statusUrl"])
-else:
-    sys.exit(f"dm retryable error: {dm_st} {dm.get('error')}")
+for _ in range(30):
+    if dm.get("terminal") is not False:
+        break
+    time.sleep((dm.get("pollAfterMs") or 2000) / 1000)
+    _, dm = request_json("GET", f"/x/write-actions/{dm['id']}")
 
+next_step = (dm.get("nextAction") or {}).get("type")
+if dm.get("terminal") is True and next_step != "verify_result":
+    key_path.unlink()
+if dm.get("status") != "success":
+    sys.exit(f"dm failed: {json.dumps(dm)}")
 print(balance, len(timestamps), draft["id"], dm["id"])
 ```
 
 ```js Node.js (Followers, draft, and DM)
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import crypto from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const base = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "" };
 const keyPath = process.env.XQUIK_DM_NODE_KEY_FILE ?? "./dm-node-idem.key";
-
-function loadOrCreateKey(path) {
-  try {
-    const key = crypto.randomUUID();
-    writeFileSync(path, key, { mode: 0o600, flag: "wx" });
-    return key;
-  } catch (err) {
-    if (err?.code === "EEXIST") return readFileSync(path, "utf8").trim();
-    throw err;
-  }
-}
 
 const accRes = await fetch(`${base}/account`, { headers });
 const acc = await accRes.json();
@@ -278,32 +250,28 @@ const draftRes = await fetch(`${base}/drafts`, {
 const draft = await draftRes.json();
 if (!draftRes.ok) throw new Error(`draft ${draftRes.status} ${draft.error}`);
 
-const idemKey = loadOrCreateKey(keyPath);
+if (!existsSync(keyPath)) {
+  writeFileSync(keyPath, crypto.randomUUID(), { mode: 0o600, flag: "wx" });
+}
 const dmRes = await fetch(`${base}/x/dm/44196397`, {
   method: "POST",
   headers: {
     ...headers,
-    "Idempotency-Key": idemKey,
+    "Idempotency-Key": readFileSync(keyPath, "utf8").trim(),
     "Content-Type": "application/json",
     Prefer: "wait=30",
   },
   body: JSON.stringify({ account: "myxaccount", text: draft.text }),
 });
-const dm = await dmRes.json();
-if (dmRes.ok && dm.terminal === true) {
-  unlinkSync(keyPath);
-} else if (
-  (dmRes.status === 404 && dm.error === "account_not_found") ||
-  (dmRes.status === 403 &&
-    (dm.error === "account_needs_reauth" || dm.error === "api_key_budget_reached")) ||
-  (dmRes.status === 422 && dm.error === "x_dm_not_allowed")
-) {
-  unlinkSync(keyPath);
-  throw new Error(`dm terminal ${dmRes.status} ${dm.error}`);
-} else if (dmRes.status !== 202) {
-  throw new Error(`dm retryable ${dmRes.status} ${dm.error}`);
+let dm = await dmRes.json();
+for (let polls = 0; dm.terminal === false && polls < 30; polls += 1) {
+  await new Promise((r) => setTimeout(r, dm.pollAfterMs ?? 2000));
+  const pollRes = await fetch(`${base}/x/write-actions/${dm.id}`, { headers });
+  dm = await pollRes.json();
 }
 
+if (dm.terminal === true && dm.nextAction?.type !== "verify_result") rmSync(keyPath);
+if (dm.status !== "success") throw new Error(`dm failed ${JSON.stringify(dm)}`);
 console.log(balance.toString(), parsedDates.length, draft.id, dm.id);
 ```
 

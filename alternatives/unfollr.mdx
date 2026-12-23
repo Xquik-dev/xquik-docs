@@ -130,34 +130,27 @@ Connected X accounts serve only posting and write actions.
 
 ```bash Test webhook before starting monitor (cURL)
 set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
-SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./webhook.secret}"
-
-WH_JSON="$(curl -fsS -X POST "${BASE}/webhooks" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"url":"https://example.com/webhooks/xquik","eventTypes":["follower.added","follower.removed","profile.followers.changed"]}')"
-
-WH_ID="$(printf '%s' "$WH_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
-WH_SECRET="$(printf '%s' "$WH_JSON" | python3 -c 'import json,sys; s=json.load(sys.stdin).get("secret",""); sys.exit(1) if not isinstance(s,str) or not s.strip() else print(s)')"
+WEBHOOK_FILE="${XQUIK_WEBHOOK_FILE:-./webhook.json}"
+EVENTS='["follower.added","follower.removed","profile.followers.changed"]'
+post() { curl -sS -X POST -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" "$@"; }
 
 umask 077
-printf '%s\n' "$WH_SECRET" > "$SECRET_FILE"
-chmod 600 "$SECRET_FILE"
+if [ ! -s "$WEBHOOK_FILE" ]; then
+  post "${BASE}/webhooks" -d "{\"url\":\"https://example.com/webhooks/xquik\",\"eventTypes\":${EVENTS}}" \
+    | jq 'if (.secret // "") | test("\\S") then . else halt_error end' > "$WEBHOOK_FILE"
+fi
 
-TEST_JSON="$(curl -fsS -X POST "${BASE}/webhooks/${WH_ID}/test" \
-  -H "x-api-key: ${XQUIK_API_KEY}")"
-printf '%s' "$TEST_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("success") is True else 1)'
+post "${BASE}/webhooks/$(jq -r '.id' "$WEBHOOK_FILE")/test" \
+  | jq 'if .success == true then . else halt_error end'
 
-curl -fsS -X POST "${BASE}/monitors" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"username":"NASA","eventTypes":["follower.added","follower.removed","profile.followers.changed"]}'
+post "${BASE}/monitors" -d "{\"username\":\"NASA\",\"eventTypes\":${EVENTS}}" \
+  | jq 'if .id or .error == "monitor_already_exists" then . else halt_error end'
 ```
 
 ```python Python (Webhook test, monitor, and snapshot diff)
-from email.utils import parsedate_to_datetime
-import datetime
+from pathlib import Path
 import json
 import os
 import sys
@@ -169,156 +162,106 @@ import uuid
 
 base = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
 headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+key_path = Path(os.environ.get("XQUIK_SNAP_KEY_FILE", "./snap-idem.key"))
+webhook_path = Path(os.environ.get("XQUIK_WEBHOOK_FILE", "./webhook.json"))
 
 
-def load_or_create_key(path: str) -> str:
+def request_json(method: str, path: str, payload=None, extra_headers=None, allowed_error=0):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}{path}",
+        data=data,
+        headers={**headers, "Content-Type": "application/json", **(extra_headers or {})},
+        method=method,
+    )
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        key = str(uuid.uuid4())
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(key)
-        return key
-    except FileExistsError:
-        with open(path, "r", encoding="utf-8") as handle:
-            return handle.read().strip()
-
-
-def parse_x_created_at(value: str) -> datetime.datetime:
-    try:
-        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return parsedate_to_datetime(value)
-
-
-def request_json(method: str, url: str, payload=None, extra_headers=None):
-    req_headers = dict(headers)
-    if extra_headers:
-        req_headers.update(extra_headers)
-    data = None
-    if payload is not None:
-        req_headers["Content-Type"] = "application/json"
-        data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return json.load(resp)
     except urllib.error.HTTPError as err:
-        raw = err.read().decode("utf-8", errors="replace")
-        body = json.loads(raw) if raw.startswith("{") else {"error": raw}
-        return err.code, body
+        if err.code == allowed_error:
+            return json.load(err)
+        sys.exit(f"{method} {path} failed: {err.code} {err.read().decode('utf-8', 'replace')}")
 
 
-acc_st, acc = request_json("GET", f"{base}/account")
-if acc_st != 200:
-    sys.exit(f"account failed: {acc_st} {acc.get('error')}")
-balance = int(acc["creditInfo"]["balance"])
+def save_private(path: Path, text: str) -> None:
+    path.touch(0o600)
+    path.write_text(text, encoding="utf-8")
+
+
+balance = int(request_json("GET", "/account")["creditInfo"]["balance"])
 
 events = ["follower.added", "follower.removed", "profile.followers.changed"]
-wh_st, wh = request_json(
-    "POST",
-    f"{base}/webhooks",
-    payload={"url": "https://example.com/webhooks/xquik", "eventTypes": events},
+if not webhook_path.exists():
+    created = request_json(
+        "POST",
+        "/webhooks",
+        payload={"url": "https://example.com/webhooks/xquik", "eventTypes": events},
+    )
+    if not (created.get("secret") or "").strip():
+        sys.exit("webhook returned blank secret")
+    save_private(webhook_path, json.dumps(created))
+webhook = json.loads(webhook_path.read_text(encoding="utf-8"))
+
+probe = request_json("POST", f"/webhooks/{webhook['id']}/test")
+if probe.get("success") is not True:
+    sys.exit(f"webhook probe failed: {probe}")
+
+request_json(
+    "POST", "/monitors", payload={"username": "NASA", "eventTypes": events}, allowed_error=409
 )
-if wh_st != 201:
-    sys.exit(f"webhook failed: {wh_st} {wh.get('error')}")
-secret = wh.get("secret")
-if not isinstance(secret, str) or not secret.strip():
-    sys.exit("webhook returned blank secret")
 
-test_st, probe = request_json("POST", f"{base}/webhooks/{wh['id']}/test")
-if test_st != 200 or probe.get("success") is not True:
-    sys.exit(f"webhook probe failed: {test_st} {probe}")
-
-mon_st, monitor = request_json(
+if not key_path.exists():
+    save_private(key_path, str(uuid.uuid4()))
+job = request_json(
     "POST",
-    f"{base}/monitors",
-    payload={"username": "NASA", "eventTypes": events},
-)
-if mon_st not in (200, 201, 409):
-    sys.exit(f"monitor failed: {mon_st} {monitor.get('error')}")
-
-key_path = os.environ.get("XQUIK_SNAP_KEY_FILE", "./snap-idem.key")
-idem_key = load_or_create_key(key_path)
-ext_st, job = request_json(
-    "POST",
-    f"{base}/extractions",
+    "/extractions",
     payload={
         "toolType": "follower_explorer",
         "targetUsername": "NASA",
         "resultsLimit": 1000,
     },
-    extra_headers={"Idempotency-Key": idem_key},
+    extra_headers={"Idempotency-Key": key_path.read_text(encoding="utf-8").strip()},
 )
-if ext_st in (200, 202):
-    os.unlink(key_path)
-elif 400 <= ext_st < 500 and ext_st not in (409, 429):
-    os.unlink(key_path)
-    sys.exit(f"extraction rejected: {ext_st} {job.get('error')}")
-else:
-    sys.exit(f"extraction retryable error: {ext_st} {job.get('error')}")
-
 job_id = job["id"]
-deadline = time.monotonic() + 300
 status = job["status"]
+deadline = time.monotonic() + 300
 while status in ("pending", "running"):
     if time.monotonic() >= deadline:
         sys.exit(f"extraction timed out: {job_id}")
-    st, page = request_json("GET", f"{base}/extractions/{job_id}?wait=10&limit=1")
-    if st != 200:
-        sys.exit(f"poll failed: {st}")
-    status = page["job"]["status"]
-    if status in ("pending", "running"):
-        time.sleep(max(page.get("pollAfterMs", 1000), 1000) / 1000)
-
+    time.sleep(1)
+    status = request_json("GET", f"/extractions/{job_id}?wait=10&limit=1")["job"]["status"]
+if status in ("failed", "canceled"):
+    key_path.unlink()
 if status != "completed":
     sys.exit(f"extraction ended with status {status}")
 
 rows = []
-cursor = None
+params = {"limit": 100}
 while True:
-    params = {"limit": 100}
-    if cursor:
-        params["cursor"] = cursor
-    st, page = request_json(
-        "GET", f"{base}/extractions/{job_id}?{urllib.parse.urlencode(params)}"
-    )
-    if st != 200:
-        sys.exit(f"pagination failed: {st}")
-    for row in page["results"]:
-        parse_x_created_at(row["createdAt"])
-        rows.append(row)
+    page = request_json("GET", f"/extractions/{job_id}?{urllib.parse.urlencode(params)}")
+    rows.extend(page["results"])
     if not page.get("hasMore") or not page.get("nextCursor"):
         break
-    cursor = page["nextCursor"]
+    params["cursor"] = page["nextCursor"]
 
-prev_id = os.environ.get("XQUIK_PREV_EXTRACTION_ID", "")
 export_params = {"format": "csv"}
+prev_id = os.environ.get("XQUIK_PREV_EXTRACTION_ID", "")
 if prev_id:
     export_params.update({"compare": prev_id, "change": "removed"})
 exp_url = f"{base}/extractions/{job_id}/export?{urllib.parse.urlencode(export_params)}"
 with urllib.request.urlopen(urllib.request.Request(exp_url, headers=headers), timeout=60) as resp:
     csv_bytes = resp.read()
-print(balance, wh["id"], len(rows), len(csv_bytes))
+print(balance, webhook["id"], len(rows), len(csv_bytes))
+key_path.unlink()
 ```
 
 ```js Node.js (Webhook test, monitor, and snapshot diff)
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import crypto from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const base = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "" };
 const keyPath = process.env.XQUIK_SNAP_NODE_KEY_FILE ?? "./snap-node-idem.key";
-
-function loadOrCreateKey(path) {
-  try {
-    const key = crypto.randomUUID();
-    writeFileSync(path, key, { mode: 0o600, flag: "wx" });
-    return key;
-  } catch (err) {
-    if (err?.code === "EEXIST") return readFileSync(path, "utf8").trim();
-    throw err;
-  }
-}
+const webhookPath = process.env.XQUIK_WEBHOOK_NODE_FILE ?? "./webhook-node.json";
 
 const accRes = await fetch(`${base}/account`, { headers });
 const acc = await accRes.json();
@@ -326,16 +269,18 @@ if (!accRes.ok) throw new Error(`account ${accRes.status} ${acc.error}`);
 const balance = BigInt(acc.creditInfo.balance);
 
 const eventTypes = ["follower.added", "follower.removed", "profile.followers.changed"];
-const whRes = await fetch(`${base}/webhooks`, {
-  method: "POST",
-  headers: { ...headers, "Content-Type": "application/json" },
-  body: JSON.stringify({ url: "https://example.com/webhooks/xquik", eventTypes }),
-});
-const wh = await whRes.json();
-if (!whRes.ok) throw new Error(`webhook ${whRes.status} ${wh.error}`);
-if (typeof wh.secret !== "string" || wh.secret.trim() === "") {
-  throw new Error("webhook returned blank secret");
+if (!existsSync(webhookPath)) {
+  const whRes = await fetch(`${base}/webhooks`, {
+    method: "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ url: "https://example.com/webhooks/xquik", eventTypes }),
+  });
+  const created = await whRes.json();
+  if (!whRes.ok) throw new Error(`webhook ${whRes.status} ${created.error}`);
+  if (!created.secret?.trim()) throw new Error("webhook returned blank secret");
+  writeFileSync(webhookPath, JSON.stringify(created), { mode: 0o600, flag: "wx" });
 }
+const wh = JSON.parse(readFileSync(webhookPath, "utf8"));
 
 const testRes = await fetch(`${base}/webhooks/${wh.id}/test`, { method: "POST", headers });
 const probe = await testRes.json();
@@ -352,12 +297,14 @@ if (!monRes.ok && monRes.status !== 409) {
   throw new Error(`monitor ${monRes.status}`);
 }
 
-const idemKey = loadOrCreateKey(keyPath);
+if (!existsSync(keyPath)) {
+  writeFileSync(keyPath, crypto.randomUUID(), { mode: 0o600, flag: "wx" });
+}
 const extRes = await fetch(`${base}/extractions`, {
   method: "POST",
   headers: {
     ...headers,
-    "Idempotency-Key": idemKey,
+    "Idempotency-Key": readFileSync(keyPath, "utf8").trim(),
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -367,19 +314,7 @@ const extRes = await fetch(`${base}/extractions`, {
   }),
 });
 const job = await extRes.json();
-if (extRes.ok) {
-  unlinkSync(keyPath);
-} else {
-  if (
-    extRes.status >= 400 &&
-    extRes.status < 500 &&
-    extRes.status !== 409 &&
-    extRes.status !== 429
-  ) {
-    unlinkSync(keyPath);
-  }
-  throw new Error(`extraction ${extRes.status} ${job.error}`);
-}
+if (!extRes.ok) throw new Error(`extraction ${extRes.status} ${job.error}`);
 
 const deadline = Date.now() + 300_000;
 let status = job.status;
@@ -393,6 +328,7 @@ while (status === "pending" || status === "running") {
     await new Promise((r) => setTimeout(r, Math.max(poll.pollAfterMs ?? 1000, 1000)));
   }
 }
+if (status === "failed" || status === "canceled") rmSync(keyPath);
 if (status !== "completed") {
   throw new Error(`extraction ended ${status}`);
 }
@@ -413,6 +349,7 @@ const expRes = await fetch(`${base}/extractions/${job.id}/export?format=csv`, { 
 if (!expRes.ok) throw new Error(`export ${expRes.status}`);
 const csvText = await expRes.text();
 console.log(balance.toString(), wh.id, rows.length, csvText.length);
+rmSync(keyPath);
 ```
 
 </CodeGroup>
