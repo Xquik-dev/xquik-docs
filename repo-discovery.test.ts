@@ -8260,7 +8260,7 @@ const REQUIRED_WORKFLOW_OVERVIEW_SNIPPETS = [
   "Hand off proof exports",
   "- **Direct messages.** `GET /x/dm/{userId}/history`.",
   "outbound `messageId`, and success",
-  "- **1-second monitoring.** `POST /monitors` or `POST /monitors/keywords`.",
+  "- **Account and keyword monitoring.** `POST /monitors` or `POST /monitors/keywords`.",
   "signed payloads and delivery IDs",
   "- **AI agent handoff.** `xquik.request(...)`.",
   "- **Saved file exports.** `GET /extractions/{id}/export`.",
