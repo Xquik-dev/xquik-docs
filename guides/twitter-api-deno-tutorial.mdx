@@ -1,0 +1,648 @@
+---
+title: "Deno 2 X (Twitter) API collector and SSE tutorial"
+sidebarTitle: "Deno 2 API tutorial"
+description: "Build a Deno 2 X (Twitter) API collector with Web Crypto HMAC webhooks, SSE monitor streams, search pagination, and async exports at USD 0.00015 a result."
+keywords:
+  [
+    "Deno Twitter API",
+    "Deno 2 X API",
+    "Deno Twitter scraper",
+    "Deno Web Crypto HMAC webhook",
+    "Deno SSE stream Twitter",
+    "Twitter API TypeScript",
+    "X API TypeScript",
+    "Twitter webhook API",
+    "Twitter monitor",
+    "scrape tweets",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a Deno 2 X (Twitter) API collector and scraper with standard `fetch`, Web Crypto HMAC webhooks, and SSE monitor streams.
+You need no X account for public tweet reads, searches, timelines, extractions, or streams.
+Write actions and account-scoped routes need a connected X account.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+PAYG top-ups start at USD 10 for 66,666 never-expiring credits (USD 0.00015 each).
+Starter is USD 20/month (140,000 credits, USD 0.000143), Pro is USD 99 (770,000, USD 0.000129), and Business is USD 199 (1,670,000, USD 0.000119), with rollover.
+1-second monitors cost 30 credits/hour (720/day), AI analysis costs 2, and X Articles cost 5.
+Standard writes cost 10 credits, and tweets cost 30 plus 2 per started MB of media.
+Failed calls, empty searches, estimates, polls, exports, webhooks, and SSE streams cost 0 credits, with no free tier on xquik.com or marketplaces.
+Manage keys at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and plans at [Xquik billing](https://dashboard.xquik.com/en/billing).
+
+<section>
+
+## Architecture and endpoint map for Deno 2
+
+Deno 2 runs TypeScript natively with `--allow-net=xquik.com` and `--allow-env` using Web APIs and `Deno.serve`.
+This tutorial wires `GET /api/v1/account`, `GET /api/v1/x/tweets/search`, `GET /api/v1/x/users/{id}/tweets`, `POST /api/v1/extractions`, `POST /api/v1/webhooks`, `GET /api/v1/events/stream`, and `POST /api/v1/x/tweets`.
+For accountless reads, see [guest wallets](/guides/guest-wallets) (93 read routes) or [MPP](/mpp/machine-payments-protocol) (21 fixed-price `402` GET routes, excluding search and timelines).
+
+</section>
+
+<section>
+
+## Deno 2 permissions and credit balance preflight
+
+Set `X_TWITTER_SCRAPER_API_KEY` and run scripts with `--allow-env` and `--allow-net=xquik.com,127.0.0.1,localhost`.
+Parse `creditInfo.balance` with `BigInt` so large decimal string balances stay exact.
+
+```ts src/xquik_client.ts
+export interface AccountResponse {
+  plan: string;
+  creditInfo?: { balance: string };
+}
+export interface SearchTweet {
+  id: string;
+  text: string;
+  createdAt?: string;
+  likeCount?: number;
+  author?: { id: string; username: string };
+}
+export interface PaginatedTweets {
+  tweets: SearchTweet[];
+  has_next_page: boolean;
+  next_cursor: string;
+}
+
+export const getBaseUrl = (): string =>
+  (Deno.env.get("XQUIK_BASE_URL") ?? "https://xquik.com/api/v1").replace(/\/+$/, "");
+
+export function getApiKey(): string {
+  const key = (Deno.env.get("X_TWITTER_SCRAPER_API_KEY") ?? "").trim();
+  if (!key) throw new Error("Set X_TWITTER_SCRAPER_API_KEY before calling Xquik.");
+  return key;
+}
+
+export async function xquikRequest<T>(
+  path: string,
+  init: RequestInit = {},
+  maxAttempts = 3,
+): Promise<{ status: number; data: T | null; raw: string }> {
+  const apiKey = getApiKey();
+  const baseUrl = getBaseUrl();
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const res = await fetch(`${baseUrl}${path}`, {
+      ...init,
+      headers: { "x-api-key": apiKey, Accept: "application/json", ...init.headers },
+      signal: AbortSignal.timeout(30_000),
+    });
+    const raw = await res.text();
+    if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < maxAttempts) {
+      const ra = Number(res.headers.get("Retry-After") ?? "0");
+      await new Promise((r) =>
+        setTimeout(r, (Number.isFinite(ra) && ra > 0 ? ra : attempt * 2) * 1000),
+      );
+      continue;
+    }
+    let data: T | null = null;
+    try {
+      data = JSON.parse(raw) as T;
+    } catch {
+      data = null;
+    }
+    return { status: res.status, data, raw };
+  }
+  throw new Error("Xquik request exhausted retries.");
+}
+
+export async function assertMinimumCredits(minimumCredits: bigint): Promise<bigint> {
+  const { status, data, raw } = await xquikRequest<AccountResponse>("/account");
+  if (status < 200 || status >= 300 || !data) throw new Error(`Account HTTP ${status}: ${raw}`);
+  const balance = BigInt(data.creditInfo?.balance ?? "0");
+  if (balance < minimumCredits) throw new Error(`Need ${minimumCredits}, found ${balance}.`);
+  return balance;
+}
+```
+
+</section>
+
+<section>
+
+## Paginate tweet search and video timelines
+
+Use `limit` on `GET /api/v1/x/tweets/search`, `pageSize` on `GET /api/v1/x/users/{id}/tweets`, and `mediaType=videos` for native video tweets.
+Keep filters fixed across cursor pages and stop when `has_next_page` is `false` or `next_cursor` is empty.
+
+```ts src/collectors.ts
+import { type PaginatedTweets, type SearchTweet, xquikRequest } from "./xquik_client.ts";
+
+export async function collectVideoSearch(
+  query: string,
+  limit = 50,
+  maxPages = 3,
+): Promise<{ tweets: SearchTweet[]; nextCursor: string }> {
+  const seen = new Set<string>();
+  const collected: SearchTweet[] = [];
+  let cursor = "";
+  for (let i = 0; i < maxPages; i += 1) {
+    const p = new URLSearchParams({
+      q: query,
+      queryType: "Latest",
+      mediaType: "videos",
+      limit: String(limit),
+    });
+    if (cursor) p.set("cursor", cursor);
+    const { status, data, raw } = await xquikRequest<PaginatedTweets>(`/x/tweets/search?${p}`);
+    if (status < 200 || status >= 300 || !data) throw new Error(`Search HTTP ${status}: ${raw}`);
+    for (const t of data.tweets ?? []) {
+      if (!t.id || seen.has(t.id)) continue;
+      seen.add(t.id);
+      collected.push(t);
+    }
+    if (!data.has_next_page || !data.next_cursor || data.next_cursor === cursor) {
+      cursor = "";
+      break;
+    }
+    cursor = data.next_cursor;
+  }
+  return { tweets: collected, nextCursor: cursor };
+}
+
+export async function fetchUserVideoTimeline(
+  usernameOrId: string,
+  pageSize = 25,
+): Promise<SearchTweet[]> {
+  const p = new URLSearchParams({
+    pageSize: String(pageSize),
+    includeReplies: "false",
+    mediaType: "videos",
+  });
+  const { status, data, raw } = await xquikRequest<PaginatedTweets>(
+    `/x/users/${encodeURIComponent(usernameOrId)}/tweets?${p}`,
+  );
+  if (status < 200 || status >= 300 || !data) throw new Error(`Timeline HTTP ${status}: ${raw}`);
+  return data.tweets ?? [];
+}
+```
+
+See [Search tweets](/api-reference/x/search-tweets) and [Get user timeline](/api-reference/x/user-tweets) for all filters.
+
+</section>
+
+<section>
+
+## Run async extractions and export CSV files
+
+Estimate credits via `POST /api/v1/extractions/estimate` at 0 credits, persist one UUID v4 `Idempotency-Key` before `POST /api/v1/extractions`, and poll until `"completed"`.
+Throw if the job fails, cancels, or exceeds the poll budget so partial CSV files are never written.
+
+```ts src/extraction_worker.ts
+import { getApiKey, getBaseUrl, xquikRequest } from "./xquik_client.ts";
+
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+interface EstimateResponse {
+  allowed: boolean;
+  creditsAvailable: string;
+  creditsRequired: string;
+}
+interface StartResponse {
+  id: string;
+  status: string;
+}
+interface PollResponse {
+  job: {
+    id: string;
+    status: "pending" | "running" | "canceled" | "completed" | "failed";
+    totalResults: number;
+  };
+  pollAfterMs?: number;
+}
+
+export const createExtractionIdempotencyKey = (): string => crypto.randomUUID().toLowerCase();
+
+export async function loadOrCreateExtractionKey(keyFilePath: string): Promise<string> {
+  try {
+    const existing = (await Deno.readTextFile(keyFilePath)).trim().toLowerCase();
+    if (UUID_V4_RE.test(existing)) return existing;
+  } catch (err) {
+    if (!(err instanceof Deno.errors.NotFound)) throw err;
+  }
+  const fresh = createExtractionIdempotencyKey();
+  await Deno.writeTextFile(keyFilePath, `${fresh}\n`, { mode: 0o600 });
+  return fresh;
+}
+
+export async function runSearchExtractionCsv(
+  searchQuery: string,
+  idempotencyKey: string,
+  resultsLimit = 250,
+  maxPolls = 120,
+): Promise<{ jobId: string; idempotencyKey: string; totalResults: number; csv: string }> {
+  const key = idempotencyKey.trim().toLowerCase();
+  if (!UUID_V4_RE.test(key)) throw new Error("Pass a persisted lowercase UUID v4 idempotencyKey.");
+  const body = JSON.stringify({ toolType: "tweet_search_extractor", searchQuery, resultsLimit });
+  const est = await xquikRequest<EstimateResponse>("/extractions/estimate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+  });
+  if (est.status < 200 || est.status >= 300 || !est.data)
+    throw new Error(`Estimate HTTP ${est.status}: ${est.raw}`);
+  if (!est.data.allowed || BigInt(est.data.creditsAvailable) < BigInt(est.data.creditsRequired)) {
+    throw new Error(`Need ${est.data.creditsRequired} credits, have ${est.data.creditsAvailable}.`);
+  }
+  const started = await xquikRequest<StartResponse>("/extractions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+    body,
+  });
+  if ((started.status !== 200 && started.status !== 202) || !started.data?.id) {
+    throw new Error(`Extraction start HTTP ${started.status}: ${started.raw}`);
+  }
+  const jobId = started.data.id;
+  let totalResults = 0,
+    completed = false,
+    lastStatus = started.data.status || "pending";
+  for (let i = 0; i < maxPolls; i += 1) {
+    const poll = await xquikRequest<PollResponse>(
+      `/extractions/${encodeURIComponent(jobId)}?limit=1&wait=10`,
+    );
+    if (poll.status < 200 || poll.status >= 300 || !poll.data)
+      throw new Error(`Poll HTTP ${poll.status}: ${poll.raw}`);
+    lastStatus = poll.data.job.status;
+    if (lastStatus === "completed") {
+      totalResults = poll.data.job.totalResults;
+      completed = true;
+      break;
+    }
+    if (lastStatus === "failed" || lastStatus === "canceled")
+      throw new Error(`Extraction ${jobId} ${lastStatus}.`);
+    await new Promise((r) => setTimeout(r, Math.max(1000, poll.data?.pollAfterMs ?? 2000)));
+  }
+  if (!completed) throw new Error(`Extraction ${jobId} timed out (${lastStatus}).`);
+  const exp = await fetch(
+    `${getBaseUrl()}/extractions/${encodeURIComponent(jobId)}/export?format=csv`,
+    {
+      headers: { "x-api-key": getApiKey() },
+      signal: AbortSignal.timeout(120_000),
+    },
+  );
+  if (!exp.ok) throw new Error(`CSV export HTTP ${exp.status}.`);
+  return { jobId, idempotencyKey: key, totalResults, csv: await exp.text() };
+}
+```
+
+Exports support `csv`, `json`, `xlsx`, `md`, `md-document`, `pdf`, and `txt` at 0 extra credits.
+Delete the saved extraction key file once the job reaches `completed`, `failed`, or `canceled`.
+See [Extraction workflow](/guides/extraction-workflow).
+
+</section>
+
+<section>
+
+## Verify HMAC webhooks and consume SSE streams
+
+Reject empty secrets, verify `X-Xquik-Signature` in constant time over `<timestamp>.<nonce>.<rawBody>`, enforce the 5-minute window, and claim nonces only after the digest matches.
+
+```ts src/webhook_server.ts
+const WINDOW_MS = 5 * 60 * 1000;
+const encoder = new TextEncoder();
+
+function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+export async function verifyXquikSignature(
+  rawBody: Uint8Array,
+  timestamp: string,
+  nonce: string,
+  signature: string,
+  secret: string,
+  seenNonces: Map<string, number>,
+  nowMs = Date.now(),
+): Promise<boolean> {
+  if (!secret.trim() || !timestamp || !nonce.trim() || !signature.startsWith("sha256="))
+    return false;
+  const tsMs = Number(timestamp);
+  if (!Number.isSafeInteger(tsMs) || Math.abs(nowMs - tsMs) > WINDOW_MS) return false;
+  const prefix = encoder.encode(`${timestamp}.${nonce}.`);
+  const payload = new Uint8Array(prefix.length + rawBody.length);
+  payload.set(prefix, 0);
+  payload.set(rawBody, prefix.length);
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, payload));
+  const hex = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+  if (!timingSafeEqualBytes(encoder.encode(`sha256=${hex}`), encoder.encode(signature)))
+    return false;
+  for (const [k, exp] of seenNonces) if (exp <= nowMs) seenNonces.delete(k);
+  if (seenNonces.has(nonce)) return false;
+  seenNonces.set(nonce, nowMs + WINDOW_MS);
+  return true;
+}
+
+export function createWebhookHandler(secret: string) {
+  const seenNonces = new Map<string, number>(),
+    seenDeliveries = new Set<string>(),
+    seenEvents = new Set<string>();
+  return async (request: Request): Promise<Response> => {
+    if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
+    const rawBody = new Uint8Array(await request.arrayBuffer());
+    const ok = await verifyXquikSignature(
+      rawBody,
+      request.headers.get("x-xquik-timestamp") ?? "",
+      request.headers.get("x-xquik-nonce") ?? "",
+      request.headers.get("x-xquik-signature") ?? "",
+      secret,
+      seenNonces,
+    );
+    if (!ok) return Response.json({ error: "invalid_signature" }, { status: 401 });
+    const ev = JSON.parse(new TextDecoder().decode(rawBody)) as {
+      eventType?: string;
+      deliveryId?: string;
+      streamEventId?: string;
+    };
+    if (ev.eventType === "webhook.test") return Response.json({ ok: true, mode: "test" });
+    if (ev.deliveryId && seenDeliveries.has(ev.deliveryId))
+      return Response.json({ ok: true, duplicate: "delivery" });
+    if (ev.streamEventId && seenEvents.has(ev.streamEventId))
+      return Response.json({ ok: true, duplicate: "event" });
+    if (ev.deliveryId) seenDeliveries.add(ev.deliveryId);
+    if (ev.streamEventId) seenEvents.add(ev.streamEventId);
+    return Response.json({ ok: true, eventType: ev.eventType ?? "" });
+  };
+}
+
+if (import.meta.main) {
+  const secret = (Deno.env.get("XQUIK_WEBHOOK_SECRET") ?? "").trim();
+  if (!secret) {
+    console.error("Set XQUIK_WEBHOOK_SECRET before starting the webhook server.");
+    Deno.exit(1);
+  }
+  Deno.serve(
+    { hostname: "0.0.0.0", port: Number(Deno.env.get("PORT") ?? "8787") },
+    createWebhookHandler(secret),
+  );
+}
+```
+
+{"\n"}
+
+Register the webhook, save the one-time `secret` to a mode `0600` file, deploy it to `XQUIK_WEBHOOK_SECRET`, and pass the signed probe before creating a monitor.
+
+```bash
+set -euo pipefail
+umask 077
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-webhook.secret}"
+WEBHOOK=$(curl -fsS -X POST "$BASE/webhooks" -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://collector.example.com/hooks/xquik","eventTypes":["tweet.new","tweet.reply"]}')
+WEBHOOK_ID=$(printf '%s\n' "$WEBHOOK" | jq -r '.id // empty')
+WEBHOOK_SECRET=$(printf '%s\n' "$WEBHOOK" | jq -r '.secret // empty')
+[ -n "${WEBHOOK_ID//[[:space:]]/}" ] && [ -n "${WEBHOOK_SECRET//[[:space:]]/}" ] || { echo "Missing id or secret." >&2; exit 1; }
+install -m 0600 /dev/null "$SECRET_FILE" && printf '%s\n' "$WEBHOOK_SECRET" > "$SECRET_FILE" && chmod 0600 "$SECRET_FILE"
+PROBE=$(curl -fsS -X POST "$BASE/webhooks/$WEBHOOK_ID/test" -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY")
+printf '%s\n' "$PROBE" | jq -e '.success == true' > /dev/null
+curl -fsS -X POST "$BASE/monitors" -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" -d '{"username":"NASA","eventTypes":["tweet.new","tweet.reply"]}' \
+  | jq '{id, username, xUserId, isActive, nextBillingAt}'
+```
+
+### Consume monitor events with SSE and Last-Event-ID
+
+Behind a firewall, stream stored monitor events over `GET /api/v1/events/stream` at 0 extra credits without a short timeout.
+Reconnect with `Last-Event-ID` and `lookBack=true`, seeding `seenIds` so replayed IDs never duplicate or move backward.
+
+```ts src/sse_collector.ts
+import { getApiKey, getBaseUrl } from "./xquik_client.ts";
+
+export interface StreamEventRecord {
+  id: string;
+  type: string;
+  monitorId?: string;
+  occurredAt?: string;
+  data?: Record<string, unknown>;
+}
+export interface StreamOptions {
+  signal?: AbortSignal;
+  maxReconnects?: number;
+  initialBackoffMs?: number;
+}
+
+const isAbortError = (err: unknown, s?: AbortSignal) =>
+  Boolean(s?.aborted) ||
+  (err instanceof Error && err.name === "AbortError") ||
+  (err instanceof DOMException && err.name === "AbortError");
+const isNewerEventId = (candidate: string, current: string) =>
+  !current ||
+  (/^\d+$/.test(candidate) && /^\d+$/.test(current) ? BigInt(candidate) > BigInt(current) : true);
+const sleepWithAbort = (ms: number, s?: AbortSignal) =>
+  s?.aborted
+    ? Promise.resolve()
+    : new Promise<void>((resolve) => {
+        const t = setTimeout(() => {
+          s?.removeEventListener("abort", done);
+          resolve();
+        }, ms);
+        const done = () => {
+          clearTimeout(t);
+          resolve();
+        };
+        s?.addEventListener("abort", done, { once: true });
+      });
+
+export async function consumeMonitorStream(
+  onEvent: (event: StreamEventRecord) => void,
+  initialLastEventId = "",
+  maxEvents = Number.POSITIVE_INFINITY,
+  options: StreamOptions = {},
+): Promise<string> {
+  const { signal, maxReconnects = 5, initialBackoffMs = 1000 } = options;
+  let lastEventId = initialLastEventId,
+    processed = 0,
+    reconnects = 0,
+    backoffMs = initialBackoffMs;
+  const seenIds = new Set<string>(initialLastEventId ? [initialLastEventId] : []);
+  const pauseRetry = async (delay = backoffMs) => {
+    reconnects += 1;
+    await sleepWithAbort(delay, signal);
+    backoffMs = Math.min(backoffMs * 2, 30_000);
+  };
+
+  while (processed < maxEvents && !signal?.aborted) {
+    const headers: Record<string, string> = {
+      "x-api-key": getApiKey(),
+      Accept: "text/event-stream",
+    };
+    if (lastEventId) headers["Last-Event-ID"] = lastEventId;
+    let res: Response;
+    try {
+      res = await fetch(`${getBaseUrl()}/events/stream?include=post_metrics&lookBack=true`, {
+        headers,
+        signal,
+      });
+    } catch (err) {
+      if (isAbortError(err, signal)) break;
+      if (reconnects >= maxReconnects) throw err;
+      await pauseRetry();
+      continue;
+    }
+    if (!res.ok || !res.body) {
+      if ([429, 502, 503].includes(res.status) && reconnects < maxReconnects) {
+        const retry = Number(res.headers.get("Retry-After") ?? "0");
+        await pauseRetry(Number.isFinite(retry) && retry > 0 ? retry * 1000 : backoffMs);
+        continue;
+      }
+      throw new Error(`Stream refused with HTTP ${res.status}.`);
+    }
+    backoffMs = initialBackoffMs;
+    const reader = res.body.getReader(),
+      decoder = new TextDecoder();
+    let buffer = "",
+      receivedData = false;
+    try {
+      while (processed < maxEvents && !signal?.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.length > 0) {
+          receivedData = true;
+          reconnects = 0;
+          backoffMs = initialBackoffMs;
+        }
+        buffer += decoder.decode(value, { stream: true }).replaceAll("\r\n", "\n");
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() ?? "";
+        for (const frame of frames) {
+          let frameId = "";
+          const dataLines: string[] = [];
+          for (const line of frame.split("\n")) {
+            const sep = !line || line.startsWith(":") ? -1 : line.indexOf(":");
+            if (sep === -1) continue;
+            const k = line.slice(0, sep),
+              v = line.slice(sep + 1).replace(/^ /, "");
+            if (k === "id") frameId = v;
+            else if (k === "data") dataLines.push(v);
+          }
+          if (!dataLines.length) continue;
+          const parsed = JSON.parse(dataLines.join("\n")) as StreamEventRecord;
+          const eventId = frameId || parsed.id;
+          if (eventId && seenIds.has(eventId)) continue;
+          if (eventId) {
+            seenIds.add(eventId);
+            if (isNewerEventId(eventId, lastEventId)) lastEventId = eventId;
+          }
+          onEvent(parsed);
+          processed += 1;
+          if (processed >= maxEvents) {
+            await reader.cancel();
+            break;
+          }
+        }
+      }
+    } catch (err) {
+      receivedData = false;
+      if (isAbortError(err, signal)) break;
+      if (reconnects >= maxReconnects) throw err;
+    }
+    if (processed >= maxEvents || signal?.aborted) break;
+    if (receivedData) {
+      await sleepWithAbort(initialBackoffMs, signal);
+      continue;
+    }
+    if (reconnects >= maxReconnects) break;
+    await pauseRetry();
+  }
+  return lastEventId;
+}
+```
+
+</section>
+
+<section>
+
+## Publish tweets with dynamic UUID idempotency
+
+Write actions and account-scoped routes need a connected X account.
+Persist one lowercase UUID v4 `Idempotency-Key` before calling `POST /api/v1/x/tweets` and reuse it only when retrying that exact post.
+Poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`, and throw if polling finishes before a terminal state.
+
+```ts src/write_tweet.ts
+import { xquikRequest } from "./xquik_client.ts";
+
+export interface WriteActionResponse {
+  id?: string;
+  writeActionId?: string;
+  status?: string;
+  terminal?: boolean;
+  success?: boolean;
+  safeToRetry?: boolean;
+  pollAfterMs?: number;
+  tweetId?: string;
+  error?: string;
+}
+
+export async function publishTweetSafely(
+  account: string,
+  text: string,
+  idempotencyKey: string,
+): Promise<WriteActionResponse> {
+  const key = idempotencyKey.trim();
+  if (!key) throw new Error("Provide a saved UUID v4 idempotencyKey.");
+  const create = await xquikRequest<WriteActionResponse>("/x/tweets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+    body: JSON.stringify({ account, text }),
+  });
+  if ((create.status !== 200 && create.status !== 202) || !create.data) {
+    throw new Error(`Tweet publish HTTP ${create.status}: ${create.raw}`);
+  }
+  let action = create.data;
+  const actionId = action.writeActionId ?? action.id ?? "";
+  for (let i = 0; i < 15 && action.terminal !== true; i += 1) {
+    await new Promise((r) => setTimeout(r, Math.max(1000, action.pollAfterMs ?? 2000)));
+    const poll = await xquikRequest<WriteActionResponse>(
+      `/x/write-actions/${encodeURIComponent(actionId)}`,
+    );
+    if ((poll.status !== 200 && poll.status !== 202) || !poll.data) {
+      throw new Error(`Write poll HTTP ${poll.status}: ${poll.raw}`);
+    }
+    action = poll.data;
+  }
+  if (action.terminal !== true) {
+    throw new Error(`Write action ${actionId} did not finish after 15 polls.`);
+  }
+  return action;
+}
+```
+
+</section>
+
+<section>
+
+## FAQ
+
+### Does Deno 2 need an npm package to verify Xquik webhooks?
+
+No. Deno 2 verifies raw-body HMAC-SHA256 using built-in `crypto.subtle` and `request.arrayBuffer()`.
+
+### Why must I parse creditInfo.balance with BigInt?
+
+`GET /api/v1/account` returns `creditInfo.balance` as a decimal string so `BigInt` keeps exact integer precision.
+
+### Should I pass limit or pageSize on user timelines?
+
+Pass `limit` on `GET /api/v1/x/tweets/search`, `pageSize` on `GET /api/v1/x/users/{id}/tweets`, and `mediaType=videos` for video posts.
+
+## Next steps
+
+- [Stream events API](/api-reference/events/stream) for 30-day replay and keep-alive frames.
+- [Webhook verification](/webhooks/verification) for Redis nonce stores.
+- [Extraction workflow](/guides/extraction-workflow) for all 24 extraction types.
+- [Pricing and billing](/guides/billing) for PAYG, plans, guest wallets, and MPP.
+
+</section>
