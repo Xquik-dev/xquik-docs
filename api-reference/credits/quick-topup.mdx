@@ -54,7 +54,7 @@ complete payment authentication. `declined` means the saved method failed.
 
 Never print or store `clientSecret`. Pass it directly to the payment
 confirmation flow. Log only the outcome, added credits, and resulting balance
-after a successful charge.
+after a successful charge. Parse `balance` and `credits` with arbitrary-precision integers (`BigInt`, Python `int`, or Go `math/big.Int`) so large balances stay exact.
 
 {"\n"}
 
@@ -71,23 +71,44 @@ payment outcome for the saved payment method.
 <CodeGroup>
 
 ```bash cURL
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
+: "${XQUIK_SESSION_COOKIE:?Set XQUIK_SESSION_COOKIE}"
+key_file="${XQUIK_TOPUP_KEY_FILE:-.xquik-quick-topup.key}"
+
+umask 077
+if [ ! -s "$key_file" ]; then
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid > "$key_file"
+  else
+    python3 -c 'import uuid; print(uuid.uuid4())' > "$key_file"
+  fi
+fi
+idempotency_key=$(tr -d '\r\n' < "$key_file")
+
 response=$(curl -fsS -X POST https://dashboard.xquik.com/api/v1/credits/quick-topup \
-  -H "Cookie: __Host-xquik_session=YOUR_SESSION_COOKIE" \
+  -H "Cookie: __Host-xquik_session=$XQUIK_SESSION_COOKIE" \
   -H "Origin: https://dashboard.xquik.com" \
   -H "Sec-Fetch-Site: same-origin" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $idempotency_key" \
   -d '{"dollars": 25}')
+
+outcome=$(jq -r '.outcome' <<<"$response")
+if [ "$outcome" = "charged" ] || [ "$outcome" = "declined" ] || [ "$outcome" = "no_payment_method" ]; then
+  rm -f "$key_file"
+fi
 jq '{outcome, credits: (.credits // null), balance: (.balance // null)}' <<<"$response"
 ```
 
 ```javascript Dashboard browser
+const keyStorage = "xquik_pending_quick_topup_key";
+const idempotencyKey = sessionStorage.getItem(keyStorage) ?? crypto.randomUUID();
+sessionStorage.setItem(keyStorage, idempotencyKey);
+
 const response = await fetch("/api/v1/credits/quick-topup", {
   method: "POST",
   headers: {
     "Content-Type": "application/json",
-    "Idempotency-Key": crypto.randomUUID(),
+    "Idempotency-Key": idempotencyKey,
   },
   body: JSON.stringify({ dollars: 25 }),
 });
@@ -97,43 +118,69 @@ if (!response.ok) {
 }
 
 if (result.outcome === "charged") {
+  sessionStorage.removeItem(keyStorage);
+  const newBalance = BigInt(String(result.balance));
+  void newBalance;
   window.location.reload();
 } else if (result.outcome === "requires_action") {
   await confirmSavedPayment(result.clientSecret);
+  sessionStorage.removeItem(keyStorage);
 } else {
+  sessionStorage.removeItem(keyStorage);
   window.location.assign("/account/subscription");
 }
 ```
 
 ```python Python
 import json
+import os
 import uuid
 import requests
 
+session_cookie = os.environ["XQUIK_SESSION_COOKIE"]
+key_file = os.environ.get("XQUIK_TOPUP_KEY_FILE", ".xquik-quick-topup.key")
+
+if os.path.exists(key_file):
+    with open(key_file, encoding="utf-8") as fh:
+        idem_key = fh.read().strip()
+else:
+    idem_key = str(uuid.uuid4())
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(f"{idem_key}\n")
+
 response = requests.post(
     "https://dashboard.xquik.com/api/v1/credits/quick-topup",
-    cookies={"__Host-xquik_session": "YOUR_SESSION_COOKIE"},
+    cookies={"__Host-xquik_session": session_cookie},
     headers={
         "Origin": "https://dashboard.xquik.com",
         "Sec-Fetch-Site": "same-origin",
-        "Idempotency-Key": str(uuid.uuid4()),
+        "Idempotency-Key": idem_key,
     },
     json={"dollars": 25},
     timeout=30,
 )
 result = response.json()
 if not response.ok:
-    raise RuntimeError(
-        f'{response.status_code} {result["error"]}: {result["message"]}'
-    )
+    raise RuntimeError(f'{response.status_code} {result["error"]}: {result["message"]}')
 
-summary = {
-    "outcome": result["outcome"],
-    "credits": result.get("credits"),
-    "balance": result.get("balance"),
-    "charged_currency": result.get("chargedCurrency"),
-}
-print(json.dumps(summary, indent=2))
+outcome = result["outcome"]
+if outcome in {"charged", "declined", "no_payment_method"} and os.path.exists(key_file):
+    os.unlink(key_file)
+
+balance = int(result["balance"]) if result.get("balance") is not None else None
+credits = int(result["credits"]) if result.get("credits") is not None else None
+print(
+    json.dumps(
+        {
+            "outcome": outcome,
+            "credits": None if credits is None else str(credits),
+            "balance": None if balance is None else str(balance),
+            "charged_currency": result.get("chargedCurrency"),
+        },
+        indent=2,
+    )
+)
 ```
 
 ```go Go
@@ -141,14 +188,41 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"log"
+	"math/big"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
+func loadOrCreateKey(path string) string {
+	if raw, err := os.ReadFile(path); err == nil {
+		if key := strings.TrimSpace(string(raw)); key != "" {
+			return key
+		}
+	}
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		log.Fatal(err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	key := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
+		log.Fatal(err)
+	}
+	return key
+}
+
 func main() {
+	keyFile := os.Getenv("XQUIK_TOPUP_KEY_FILE")
+	if keyFile == "" {
+		keyFile = ".xquik-quick-topup.key"
+	}
 	payload, err := json.Marshal(map[string]any{"dollars": 25})
 	if err != nil {
 		log.Fatal(err)
@@ -160,8 +234,8 @@ func main() {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", "https://dashboard.xquik.com")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
-	req.Header.Set("Idempotency-Key", "topup-2026-12-21-0001")
-	req.AddCookie(&http.Cookie{Name: "__Host-xquik_session", Value: "YOUR_SESSION_COOKIE"})
+	req.Header.Set("Idempotency-Key", loadOrCreateKey(keyFile))
+	req.AddCookie(&http.Cookie{Name: "__Host-xquik_session", Value: os.Getenv("XQUIK_SESSION_COOKIE")})
 
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
@@ -190,6 +264,14 @@ func main() {
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		log.Fatal(err)
 	}
+	if result.Outcome == "charged" || result.Outcome == "declined" || result.Outcome == "no_payment_method" {
+		_ = os.Remove(keyFile)
+	}
+	if result.Balance != "" {
+		if _, ok := new(big.Int).SetString(result.Balance, 10); !ok {
+			log.Fatalf("invalid bigint balance: %s", result.Balance)
+		}
+	}
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		log.Fatal(err)
 	}
@@ -208,6 +290,19 @@ func main() {
 | Updated balance         | `balance`                      | Check it before the next tweet, follower, or monitor job. |
 | Confirmation secret     | `clientSecret`                 | Send it only to the billing confirmation flow.            |
 
+## Handle currency conversion and payment authentication
+
+Pass `currency` and `chargedMinorUnits` when showing a non-USD total to the payer.
+Xquik converts your USD `dollars` value using the latest daily ECB reference rate.
+If the live ECB conversion changed or the rate is older than 3 ECB working days, Xquik charges nothing and returns `409 price_changed`.
+Read `chargedCurrency` and `chargedMinorUnits` from the `409` body, show the updated quote to the user, and confirm before resending.
+
+{"\n"}
+
+When `outcome` equals `requires_action`, your dashboard client passes `clientSecret` to the billing confirmation flow for 3D Secure verification.
+Never log `clientSecret` to stdout, analytics, or error trackers.
+After the user finishes authentication, poll `GET /api/v1/credits` and compare the returned decimal `balance` string with `BigInt` before starting queued read or write jobs.
+
 </section>
 
 <section>
@@ -216,18 +311,20 @@ func main() {
 
 This route requires a signed-in dashboard session cookie with `Origin` and `Sec-Fetch-Site` headers.
 API keys and OAuth 2.1 bearer tokens receive `403 session_required`.
+Missing or mismatched same-origin headers return `403 forbidden`.
 Guest wallet keys and direct MPP do not cover saved-card top-ups.
 
 {"\n"}
 
-Generate a fresh `Idempotency-Key` for each confirmed purchase and reuse it within 24 hours only for exact retries.
+Persist a fresh UUID v4 `Idempotency-Key` in mode `0600` for each confirmed purchase and reuse it within 24 hours only for exact retries.
+Delete the stored key once quick top-up finishes with `charged`, `declined`, or `no_payment_method`.
 Changing `dollars` or `currency` with the same key returns `409 idempotency_conflict` without charging the card.
 
 {"\n"}
 
 This route uses the change rate-limit tier of 6,000 changes per minute per account.
 Calling quick top-up costs 0 credits and needs no connected X account.
-Connected X accounts serve only posting and write actions.
+Write actions and account-scoped routes need a connected X account.
 Xquik is the cheapest X (Twitter) API option, with paid credit pricing and no free tier on xquik.com or marketplaces.
 
 </section>
@@ -334,62 +431,20 @@ The saved method failed. Open hosted checkout so the user can choose another.
 }
 ```
 
-### 400 Invalid input
+### Error status codes
 
-`{ "error": "invalid_input", "message": "Maximum quick top-up is $500" }`
-
-{"\n"}
-
-Xquik charges nothing. The `message` names the field to fix.
-
-- `dollars` is missing, below USD 10, above USD 500 or has over 2 decimals.
-- `currency` is not 1 of the 32 supported codes.
-- `chargedMinorUnits` is not a positive whole number.
-
-### 401 Unauthenticated
-
-Missing or expired dashboard session. This route does not accept API keys.
-
-### 403 forbidden
-
-API keys and OAuth bearer tokens receive `403 session_required`. Sign in at the dashboard.
-
-### 409 Conflict
-
-Xquik charged nothing for this request.
-
-{"\n"}
-
-`{ "error": "price_changed", "message": "The price changed. Resend with this chargedCurrency & chargedMinorUnits to pay.", "chargedCurrency": "USD", "chargedMinorUnits": 2500 }`
-
-{"\n"}
-
-`price_changed` means the charge differs from the one you sent. Show the payer the new charge. To pay it, resend with `currency` set to `chargedCurrency` and the new `chargedMinorUnits`.
-
-| Field               | Type      | Description                                                     |
-| ------------------- | --------- | --------------------------------------------------------------- |
-| `chargedCurrency`   | `string`  | Currency Xquik would charge now, such as `USD`.                 |
-| `chargedMinorUnits` | `integer` | Amount Xquik would charge now, in the currency's smallest unit. |
-
-`idempotency_conflict` means an `Idempotency-Key` came back with another amount or currency. Send a new key to buy again.
-
-{"\n"}
-
-`topup_in_progress` means another top-up for this account is still running. Check your balance before you try again.
-
-### 429 Rate limited
-
-Too many requests. Wait for the `Retry-After` header before retrying.
-
-| HTTP status | `error` code           | Card charged | Recovery action                                                                                  |
-| ----------- | ---------------------- | ------------ | ------------------------------------------------------------------------------------------------ |
-| `400`       | `invalid_input`        | No           | Set `dollars` between 10 and 500 and use one of the 32 currency codes.                           |
-| `401`       | `unauthenticated`      | No           | Sign in again to refresh `__Host-xquik_session`.                                                 |
-| `403`       | `session_required`     | No           | Call from a same-origin dashboard session or use [Top Up Credits](/api-reference/credits/topup). |
-| `409`       | `price_changed`        | No           | Show the returned `chargedCurrency` and `chargedMinorUnits`, then confirm again.                 |
-| `409`       | `idempotency_conflict` | No           | Generate a new `Idempotency-Key` for a changed amount or currency.                               |
-| `409`       | `topup_in_progress`    | No           | Wait and check [Get Credits](/api-reference/credits/get) before retrying.                        |
-| `429`       | `rate_limit_exceeded`  | No           | Wait for `Retry-After` seconds, then replay with the same `Idempotency-Key`.                     |
+| HTTP status | `error` code              | Card charged | Recovery action                                                                                  |
+| ----------- | ------------------------- | ------------ | ------------------------------------------------------------------------------------------------ |
+| `400`       | `missing_idempotency_key` | No           | Send a persisted `Idempotency-Key` header before calling quick top-up.                           |
+| `400`       | `invalid_idempotency_key` | No           | Use 1 to 255 visible ASCII characters in `Idempotency-Key`.                                      |
+| `400`       | `invalid_input`           | No           | Set `dollars` between 10 and 500 (at most 2 decimals) and use one of the 32 currency codes.      |
+| `401`       | `unauthenticated`         | No           | Sign in again to refresh `__Host-xquik_session`.                                                 |
+| `403`       | `session_required`        | No           | Call from a same-origin dashboard session or use [Top Up Credits](/api-reference/credits/topup). |
+| `403`       | `forbidden`               | No           | Send matching `Origin` and `Sec-Fetch-Site: same-origin` headers with your session cookie.       |
+| `409`       | `price_changed`           | No           | Show the returned `chargedCurrency` and `chargedMinorUnits`, then confirm again.                 |
+| `409`       | `idempotency_conflict`    | No           | Generate a new `Idempotency-Key` for a changed amount or currency.                               |
+| `409`       | `topup_in_progress`       | No           | Wait and check [Get Credits](/api-reference/credits/get) before retrying.                        |
+| `429`       | `rate_limit_exceeded`     | No           | Wait for `Retry-After` seconds, then replay with the same `Idempotency-Key`.                     |
 
 Never log `clientSecret` or auto-retry after `declined` or `no_payment_method`.
 
@@ -412,6 +467,10 @@ No. Quick top-up requires a signed-in dashboard session and returns `403 session
 ### How much can I purchase in one quick top-up call?
 
 You can add between USD 10 and USD 500 per call. Check `outcome` in the response before retrying or opening fallback checkout.
+
+### Why should clients parse `balance` and `credits` as big integers?
+
+Both `balance` and `credits` arrive as decimal strings that can exceed JavaScript's 53-bit integer precision. Parsing them with `BigInt`, Python `int`, or Go `big.Int` keeps balance checks exact.
 
 </section>
 

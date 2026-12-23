@@ -90,8 +90,10 @@ That hourly rate includes stored events, SSE streaming, and signed webhook deliv
 <CodeGroup>
 
 ```bash cURL
-curl -s -X POST "https://xquik.com/api/v1/monitors" \
-  -H "x-api-key: xq_your_api_key_here" \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+
+curl -sS --fail-with-body -X POST "${BASE_URL}/monitors" \
+  -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
     "username": "nasa",
@@ -102,26 +104,32 @@ curl -s -X POST "https://xquik.com/api/v1/monitors" \
       "profile.followers.changed"
     ],
     "name": "Unfollower watch"
-  }' | jq
+  }' | jq '{id, username, isActive, nextBillingAt}'
 
-curl -s -X POST "https://xquik.com/api/v1/webhooks" \
-  -H "x-api-key: xq_your_api_key_here" \
+umask 077
+curl -sS --fail-with-body -X POST "${BASE_URL}/webhooks" \
+  -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://your-server.com/webhooks/unfollowers",
     "eventTypes": ["follower.removed", "follower.added"]
-  }' | jq
+  }' > unfollowers-webhook.json
+chmod 600 unfollowers-webhook.json
+jq '{id, url, eventTypes}' unfollowers-webhook.json
 ```
 
 ```python Python
 import os
 import requests
 
-API_KEY = os.environ["XQUIK_API_KEY"]
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+API_KEY = os.environ["XQUIK_API_KEY"].strip()
+if not API_KEY:
+    raise RuntimeError("Set XQUIK_API_KEY before creating monitors.")
 HEADERS = {"x-api-key": API_KEY, "Content-Type": "application/json"}
 
-monitor = requests.post(
-    "https://xquik.com/api/v1/monitors",
+monitor_res = requests.post(
+    f"{BASE_URL}/monitors",
     headers=HEADERS,
     json={
         "username": "nasa",
@@ -134,17 +142,21 @@ monitor = requests.post(
         "name": "Unfollower watch",
     },
     timeout=30,
-).json()
+)
+monitor_res.raise_for_status()
+monitor = monitor_res.json()
 
-webhook = requests.post(
-    "https://xquik.com/api/v1/webhooks",
+webhook_res = requests.post(
+    f"{BASE_URL}/webhooks",
     headers=HEADERS,
     json={
         "url": "https://your-server.com/webhooks/unfollowers",
         "eventTypes": ["follower.removed", "follower.added"],
     },
     timeout=30,
-).json()
+)
+webhook_res.raise_for_status()
+webhook = webhook_res.json()
 
 print(f"monitor_id={monitor['id']} webhook_id={webhook['id']}")
 ```
@@ -285,42 +297,46 @@ Generate and persist one UUID v4 `Idempotency-Key` per target user ID before sen
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, readFile, rename, writeFile } from "node:fs/promises";
 
 interface ActionRecord {
   id: string;
-  status: string;
+  status: "accepted" | "dispatching" | "pending_confirmation" | "success" | "failed" | "expired";
   terminal: boolean;
   safeToRetry: boolean;
   pollAfterMs: number | null;
   billing: { chargedCredits: string };
 }
 
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+if (!API_KEY.trim()) throw new Error("Set XQUIK_API_KEY before running unfollows.");
 const TRANSIENT_STATUSES = new Set([429, 502, 503, 504]);
 
 async function saveJsonAtomically(filePath: string, data: unknown): Promise<void> {
   const tmpPath = `${filePath}.${process.pid}.tmp`;
-  await writeFile(tmpPath, JSON.stringify(data, null, 2), "utf8");
+  await writeFile(tmpPath, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 });
+  await chmod(tmpPath, 0o600);
   await rename(tmpPath, filePath);
 }
 
-async function loadOrCreateKey(storePath: string, targetId: string): Promise<string> {
+async function readStore(storePath: string): Promise<Record<string, string>> {
   let raw: string | null = null;
   try {
     raw = await readFile(storePath, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
-
-  let store: Record<string, string> = {};
-  if (raw !== null) {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new Error(`Invalid idempotency key store in ${storePath}.`);
-    }
-    store = parsed as Record<string, string>;
+  if (raw === null) return {};
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`Invalid idempotency key store in ${storePath}.`);
   }
+  return parsed as Record<string, string>;
+}
 
+async function loadOrCreateKey(storePath: string, targetId: string): Promise<string> {
+  const store = await readStore(storePath);
   if (!store[targetId]) {
     store[targetId] = randomUUID();
     await saveJsonAtomically(storePath, store);
@@ -328,32 +344,59 @@ async function loadOrCreateKey(storePath: string, targetId: string): Promise<str
   return store[targetId];
 }
 
-async function unfollowSafely(account: string, targetUserId: string): Promise<ActionRecord> {
-  const idempotencyKey = await loadOrCreateKey("unfollow-keys.json", targetUserId);
-  const apiKey = process.env.XQUIK_API_KEY ?? "";
+async function removeKey(storePath: string, targetId: string): Promise<void> {
+  const store = await readStore(storePath);
+  if (!(targetId in store)) return;
+  delete store[targetId];
+  await saveJsonAtomically(storePath, store);
+}
+
+async function unfollowSafely(
+  account: string,
+  targetUserId: string,
+): Promise<{ action: ActionRecord; chargedCredits: bigint }> {
+  const storePath = "unfollow-keys.json";
+  const idempotencyKey = await loadOrCreateKey(storePath, targetUserId);
   const headers = {
-    "x-api-key": apiKey,
+    "x-api-key": API_KEY,
     "Idempotency-Key": idempotencyKey,
     "Content-Type": "application/json",
   };
 
-  const res = await fetch(`https://xquik.com/api/v1/x/users/${targetUserId}/follow`, {
+  const res = await fetch(`${BASE_URL}/x/users/${encodeURIComponent(targetUserId)}/follow`, {
     method: "DELETE",
     headers,
     body: JSON.stringify({ account }),
+    signal: AbortSignal.timeout(45_000),
   });
-  if (!res.ok) {
-    throw new Error(`Unfollow failed (${res.status}): ${await res.text()}`);
+  const rawBody = await res.text();
+  let parsed: Partial<ActionRecord> = {};
+  try {
+    parsed = JSON.parse(rawBody) as Partial<ActionRecord>;
+  } catch {
+    parsed = {};
   }
-  let action = (await res.json()) as ActionRecord;
+  if (!res.ok && res.status !== 202) {
+    if (
+      res.status < 500 &&
+      (parsed.safeToRetry === true ||
+        ((res.status === 402 || res.status === 403) && parsed.safeToRetry !== false))
+    ) {
+      await removeKey(storePath, targetUserId);
+    }
+    throw new Error(`Unfollow failed (${res.status}) ${rawBody}`);
+  }
+  let action = parsed as ActionRecord;
   const actionId = action.id;
   if (!actionId) throw new Error("Write action response missing id.");
 
+  const maxPolls = Number(process.env.XQUIK_MAX_POLLS ?? "30");
   let transientFailures = 0;
-  for (let attempt = 0; !action.terminal && attempt < 30; attempt += 1) {
+  for (let attempt = 0; !action.terminal && attempt < maxPolls; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, action.pollAfterMs ?? 2000));
-    const pollRes = await fetch(`https://xquik.com/api/v1/x/write-actions/${actionId}`, {
-      headers: { "x-api-key": apiKey },
+    const pollRes = await fetch(`${BASE_URL}/x/write-actions/${encodeURIComponent(actionId)}`, {
+      headers: { "x-api-key": API_KEY },
+      signal: AbortSignal.timeout(30_000),
     });
     if (!pollRes.ok) {
       const body = await pollRes.text();
@@ -367,7 +410,7 @@ async function unfollowSafely(account: string, targetUserId: string): Promise<Ac
         await new Promise((resolve) => setTimeout(resolve, delayMs));
         continue;
       }
-      throw new Error(`Poll failed (${pollRes.status}) for action ${actionId}: ${body}`);
+      throw new Error(`Poll failed (${pollRes.status}) for action ${actionId} ${body}`);
     }
     transientFailures = 0;
     action = (await pollRes.json()) as ActionRecord;
@@ -376,32 +419,89 @@ async function unfollowSafely(account: string, targetUserId: string): Promise<Ac
   if (!action.terminal) {
     throw new Error(`Write action ${actionId} did not reach a terminal state.`);
   }
-  return action;
+  if (action.status === "success") {
+    await removeKey(storePath, targetUserId);
+    return { action, chargedCredits: BigInt(action.billing?.chargedCredits ?? "0") };
+  }
+  if (action.status === "failed" && action.safeToRetry) {
+    await removeKey(storePath, targetUserId);
+  }
+  throw new Error(
+    `Write action ${actionId} ended as ${action.status} safeToRetry=${String(action.safeToRetry)}`,
+  );
 }
 
+const paceMs = Number(process.env.XQUIK_PACE_MS ?? "3500");
 const targets = ["44196397", "783214"];
 for (const targetId of targets) {
-  const receipt = await unfollowSafely("myxaccount", targetId);
-  process.stdout.write(`${JSON.stringify({ targetId, status: receipt.status })}\n`);
-  await new Promise((resolve) => setTimeout(resolve, 3500));
+  const { action, chargedCredits } = await unfollowSafely("myxaccount", targetId);
+  process.stdout.write(
+    `${JSON.stringify({ targetId, status: action.status, chargedCredits: chargedCredits.toString() })}\n`,
+  );
+  if (paceMs > 0) await new Promise((resolve) => setTimeout(resolve, paceMs));
 }
 ```
 
 ```bash cURL
-KEY_FILE="unfollow-44196397.idempotency-key"
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+TARGET_ID="44196397"
+KEY_FILE="unfollow-${TARGET_ID}.idempotency-key"
+
+umask 077
 if [ -e "$KEY_FILE" ]; then
   IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
   [ -n "$IDEMPOTENCY_KEY" ] || { echo "Empty or corrupt $KEY_FILE" >&2; exit 1; }
 else
-  IDEMPOTENCY_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
-  printf '%s\n' "$IDEMPOTENCY_KEY" > "${KEY_FILE}.tmp" && mv "${KEY_FILE}.tmp" "$KEY_FILE"
+  IDEMPOTENCY_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
+  [ -n "$IDEMPOTENCY_KEY" ] || { echo "Failed to generate UUID" >&2; exit 1; }
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "${KEY_FILE}.tmp"
+  chmod 600 "${KEY_FILE}.tmp"
+  mv "${KEY_FILE}.tmp" "$KEY_FILE"
 fi
 
-curl -s -X DELETE "https://xquik.com/api/v1/x/users/44196397/follow" \
-  -H "x-api-key: xq_your_api_key_here" \
-  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+TMP_BODY=$(mktemp)
+trap 'rm -f "$TMP_BODY"' EXIT
+HTTP_CODE=$(curl -sS -o "$TMP_BODY" -w '%{http_code}' -X DELETE "${BASE_URL}/x/users/${TARGET_ID}/follow" \
+  -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" \
+  -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"account": "myxaccount"}' | jq
+  -d '{"account": "myxaccount"}')
+ACTION=$(cat "$TMP_BODY")
+if [ "$HTTP_CODE" -ge 400 ]; then
+  SAFE=$(jq -r 'if has("safeToRetry") then .safeToRetry else "" end' <<<"$ACTION" 2>/dev/null || true)
+  if [ "$HTTP_CODE" -lt 500 ] && { [ "$SAFE" = "true" ] || { [ "$HTTP_CODE" = "402" -o "$HTTP_CODE" = "403" ] && [ "$SAFE" != "false" ]; }; }; then
+    rm -f "$KEY_FILE"
+  fi
+  printf '%s\n' "$ACTION" >&2
+  exit 1
+fi
+
+ACTION_ID=$(jq -r '.id // empty' <<<"$ACTION")
+[ -n "$ACTION_ID" ] || { echo "Missing write action id" >&2; exit 1; }
+
+MAX_POLLS="${XQUIK_MAX_POLLS:-30}"
+for _ in $(seq 1 "$MAX_POLLS"); do
+  [ "$(jq -r '.terminal' <<<"$ACTION")" = "true" ] && break
+  DELAY_MS=$(jq -r '.pollAfterMs // 2000' <<<"$ACTION")
+  sleep "$(( (DELAY_MS + 999) / 1000 ))"
+  ACTION=$(curl -sS --fail --retry 3 --retry-all-errors \
+    "${BASE_URL}/x/write-actions/${ACTION_ID}" \
+    -H "x-api-key: ${XQUIK_API_KEY}")
+done
+
+TERMINAL=$(jq -r '.terminal' <<<"$ACTION")
+STATUS=$(jq -r '.status' <<<"$ACTION")
+SAFE=$(jq -r '.safeToRetry' <<<"$ACTION")
+[ "$TERMINAL" = "true" ] || { echo "Timed out polling ${ACTION_ID}" >&2; exit 1; }
+
+if [ "$STATUS" = "success" ]; then
+  rm -f "$KEY_FILE"
+  jq '{id, status, terminal, chargedCredits: .billing.chargedCredits}' <<<"$ACTION"
+else
+  [ "$SAFE" = "true" ] && rm -f "$KEY_FILE"
+  echo "Unfollow ${ACTION_ID} ended as ${STATUS} safeToRetry=${SAFE}" >&2
+  exit 1
+fi
 ```
 
 </CodeGroup>
@@ -411,6 +511,24 @@ curl -s -X DELETE "https://xquik.com/api/v1/x/users/44196397/follow" \
 Pace loops to at most 18 unfollows per minute and pause for 24 hours if you approach 400 daily follow actions or receive `429 x_daily_limit`.
 Never send a fresh `Idempotency-Key` unless `GET /api/v1/x/write-actions/{id}` reports `terminal: true` and `safeToRetry: true`.
 To score suspicious followers for bot signals before cleaning them up, read [Twitter follower audit API](/guides/twitter-follower-audit-api).
+
+### Handle unfollower tracking and cleanup errors
+
+Check HTTP status and `error` codes before retrying.
+Failed reads, monitor errors, and failed writes consume 0 credits.
+
+| HTTP status   | Common Xquik `error` code  | Cause                                               | Safe recovery step                                                           |
+| ------------- | -------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `400`         | `missing_idempotency_key`  | Missing or invalid `Idempotency-Key` or bad user ID | Persist one mode `0600` UUID v4 key before sending `DELETE /follow`.         |
+| `401`         | `unauthenticated`          | Missing or revoked API key or OAuth token           | Verify `x-api-key` in [API keys](https://dashboard.xquik.com/en/api-keys).   |
+| `402`         | `insufficient_credits`     | Balance cannot cover reads, monitor, or 10 credits  | Top up via `POST /api/v1/credits/topup` before resuming.                     |
+| `403`         | `account_needs_reauth`     | Connected X account session needs re-authentication | Run [Re-authenticate](/api-reference/x-accounts/reauth) for that account.    |
+| `403`         | `x_account_protected`      | Target public profile is protected on X             | Skip protected profiles during public ID snapshots.                          |
+| `404`         | `account_not_found`        | Named connected X account is missing in Xquik       | Connect the account via `POST /api/v1/x/accounts` before sending writes.     |
+| `404`         | `user_not_found`           | Target handle or user ID does not exist on X        | Drop the missing handle from the snapshot diff list.                         |
+| `409`         | `idempotency_conflict`     | Saved key already used for another target user      | Keep separate keys per target ID and poll the existing `statusUrl`.          |
+| `429`         | `x_daily_limit` / throttle | Hit 20/min, 400/day follow cap, or read bucket      | Wait `Retry-After` seconds, or halt writes 24 hours on `x_daily_limit`.      |
+| `502` / `503` | `x_write_ambiguous` / busy | Transient lookup outage or unconfirmed write        | Retry only `GET` reads. Poll `statusUrl` on writes before deciding to retry. |
 
 </section>
 
