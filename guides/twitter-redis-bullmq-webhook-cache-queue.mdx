@@ -110,19 +110,13 @@ local nonceKey = KEYS[1]
 local deliveryKey = KEYS[2]
 local eventKey = KEYS[3]
 local nonceTtlSec = tonumber(ARGV[1])
-local inboxTtlSec = tonumber(ARGV[2])
 
-if redis.call("EXISTS", nonceKey) == 1 then
+if not redis.call("SET", nonceKey, "1", "NX", "EX", nonceTtlSec) then
   return "REPLAYED_NONCE"
 end
-redis.call("SET", nonceKey, "1", "EX", nonceTtlSec)
-
-if redis.call("EXISTS", deliveryKey) == 1 or redis.call("EXISTS", eventKey) == 1 then
+if redis.call("EXISTS", deliveryKey, eventKey) > 0 then
   return "DUPLICATE_EVENT"
 end
-
-redis.call("SET", deliveryKey, "1", "EX", inboxTtlSec)
-redis.call("SET", eventKey, "1", "EX", inboxTtlSec)
 return "ACCEPTED"
 ```
 
@@ -161,13 +155,14 @@ export interface QueueAdapter {
 }
 
 export interface DedupeStore {
-  claim(
+  check(
     webhookId: string,
     nonce: string,
     deliveryId: string,
     streamEventId: string,
   ): Promise<"ACCEPTED" | "DUPLICATE_EVENT" | "REPLAYED_NONCE">;
   claimNonceOnly(webhookId: string, nonce: string): Promise<boolean>;
+  markQueued(webhookId: string, deliveryId: string, streamEventId: string): Promise<void>;
 }
 
 export class MemoryDedupeStore implements DedupeStore {
@@ -184,7 +179,7 @@ export class MemoryDedupeStore implements DedupeStore {
     return true;
   }
 
-  async claim(
+  async check(
     webhookId: string,
     nonce: string,
     deliveryId: string,
@@ -192,13 +187,14 @@ export class MemoryDedupeStore implements DedupeStore {
   ): Promise<"ACCEPTED" | "DUPLICATE_EVENT" | "REPLAYED_NONCE"> {
     const freshNonce = await this.claimNonceOnly(webhookId, nonce);
     if (!freshNonce) return "REPLAYED_NONCE";
-    const deliveryKey = `${webhookId}:${deliveryId}`;
-    if (this.deliveries.has(deliveryKey) || this.events.has(streamEventId)) {
-      return "DUPLICATE_EVENT";
-    }
-    this.deliveries.add(deliveryKey);
+    return this.deliveries.has(`${webhookId}:${deliveryId}`) || this.events.has(streamEventId)
+      ? "DUPLICATE_EVENT"
+      : "ACCEPTED";
+  }
+
+  async markQueued(webhookId: string, deliveryId: string, streamEventId: string): Promise<void> {
+    this.deliveries.add(`${webhookId}:${deliveryId}`);
     this.events.add(streamEventId);
-    return "ACCEPTED";
   }
 }
 
@@ -214,7 +210,8 @@ export function verifyXquikSignature(
   secret: string,
   nowMs: number = Date.now(),
 ): boolean {
-  if (!secret || secret.trim() === "") return false;
+  const signingKey = secret?.trim();
+  if (!signingKey) return false;
   if (!/^\d+$/u.test(timestamp) || !HEX_NONCE.test(nonce) || !HEX_SIG.test(signature)) {
     return false;
   }
@@ -223,7 +220,7 @@ export function verifyXquikSignature(
     return false;
   }
   const prefix = Buffer.from(`${timestamp}.${nonce}.`, "utf8");
-  const expected = `sha256=${createHmac("sha256", secret).update(prefix).update(rawBody).digest("hex")}`;
+  const expected = `sha256=${createHmac("sha256", signingKey).update(prefix).update(rawBody).digest("hex")}`;
   const left = Buffer.from(expected, "utf8");
   const right = Buffer.from(signature, "utf8");
   return left.length === right.length && timingSafeEqual(left, right);
@@ -248,51 +245,60 @@ export function createWebhookServer(
       res.writeHead(405).end("Method not allowed");
       return;
     }
-    const rawBody = await readRawBody(req);
-    const timestamp = singleHeader(req.headers["x-xquik-timestamp"]);
-    const nonce = singleHeader(req.headers["x-xquik-nonce"]);
-    const signature = singleHeader(req.headers["x-xquik-signature"]);
+    try {
+      const rawBody = await readRawBody(req);
+      const timestamp = singleHeader(req.headers["x-xquik-timestamp"]);
+      const nonce = singleHeader(req.headers["x-xquik-nonce"]);
+      const signature = singleHeader(req.headers["x-xquik-signature"]);
 
-    if (!verifyXquikSignature(rawBody, timestamp, nonce, signature, secret)) {
-      res.writeHead(401).end("Invalid signature");
-      return;
+      if (!verifyXquikSignature(rawBody, timestamp, nonce, signature, secret)) {
+        res.writeHead(401).end("Invalid signature");
+        return;
+      }
+
+      const payload = JSON.parse(rawBody.toString("utf8")) as WebhookPayload;
+      if (payload.eventType === "webhook.test") {
+        const ok = await store.claimNonceOnly(webhookId, nonce);
+        res.writeHead(ok ? 200 : 401).end(ok ? "Test verified" : "Replayed nonce");
+        return;
+      }
+
+      if (!payload.deliveryId || !payload.streamEventId) {
+        res.writeHead(400).end("Missing deliveryId or streamEventId");
+        return;
+      }
+
+      const decision = await store.check(
+        webhookId,
+        nonce,
+        payload.deliveryId,
+        payload.streamEventId,
+      );
+      if (decision === "REPLAYED_NONCE") {
+        res.writeHead(401).end("Replayed nonce");
+        return;
+      }
+      if (decision === "DUPLICATE_EVENT") {
+        res.writeHead(200).end("Duplicate accepted");
+        return;
+      }
+
+      await queue.add(
+        "enrich-event",
+        {
+          deliveryId: payload.deliveryId,
+          streamEventId: payload.streamEventId,
+          eventType: payload.eventType,
+          tweetId: typeof payload.data?.id === "string" ? payload.data.id : null,
+          authorId: typeof payload.data?.authorId === "string" ? payload.data.authorId : null,
+        },
+        { jobId: `evt-${payload.streamEventId}` },
+      );
+      await store.markQueued(webhookId, payload.deliveryId, payload.streamEventId);
+      res.writeHead(202).end("Queued");
+    } catch {
+      res.writeHead(503).end("Retry later");
     }
-
-    const payload = JSON.parse(rawBody.toString("utf8")) as WebhookPayload;
-    if (payload.eventType === "webhook.test") {
-      const ok = await store.claimNonceOnly(webhookId, nonce);
-      res.writeHead(ok ? 200 : 401).end(ok ? "Test verified" : "Replayed nonce");
-      return;
-    }
-
-    if (!payload.deliveryId || !payload.streamEventId) {
-      res.writeHead(400).end("Missing deliveryId or streamEventId");
-      return;
-    }
-
-    const decision = await store.claim(webhookId, nonce, payload.deliveryId, payload.streamEventId);
-    if (decision === "REPLAYED_NONCE") {
-      res.writeHead(401).end("Replayed nonce");
-      return;
-    }
-    if (decision === "DUPLICATE_EVENT") {
-      res.writeHead(200).end("Duplicate accepted");
-      return;
-    }
-
-    await queue.add(
-      "enrich-event",
-      {
-        deliveryId: payload.deliveryId,
-        streamEventId: payload.streamEventId,
-        eventType: payload.eventType,
-        tweetId: typeof payload.data?.id === "string" ? payload.data.id : null,
-        authorId: typeof payload.data?.authorId === "string" ? payload.data.authorId : null,
-      },
-      { jobId: payload.streamEventId },
-    );
-
-    res.writeHead(202).end("Queued");
   });
 }
 ```
@@ -471,8 +477,7 @@ def cached_search(query: str, limit: int = 20, ttl_seconds: int = 60) -> dict:
                 return {"cacheHit": False, "payload": payload}
         except HTTPError as err:
             if err.code in (429, 502, 503) and attempt < 2:
-                retry_after = float(err.headers.get("Retry-After", "1"))
-                time.sleep(min(retry_after, 5.0))
+                time.sleep(float(err.headers.get("Retry-After", "1")))
                 continue
             raise
     raise RuntimeError("Search retries exhausted")
@@ -590,48 +595,35 @@ set -euo pipefail
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
 API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 KEY_FILE="${XQUIK_KEY_FILE:-./backfill-extraction.key}"
+BODY='{"toolType":"tweet_search_extractor","searchQuery":"from:NASA lang:en","resultsLimit":100}'
+call() { curl -fsS -H "x-api-key: $API_KEY" -H "Content-Type: application/json" "$@"; }
 
-if [ -s "$KEY_FILE" ]; then
-  chmod 600 "$KEY_FILE"
-  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
-else
-  IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  (umask 077 && printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE")
-  chmod 600 "$KEY_FILE"
+if [ ! -s "$KEY_FILE" ]; then
+  call "$BASE_URL/extractions/estimate" -d "$BODY" \
+    | jq 'if .allowed then {allowed, creditsAvailable, creditsRequired, estimatedResults} else halt_error end'
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 fi
 
-curl -fsS -X POST "$BASE_URL/extractions/estimate" \
-  -H "x-api-key: $API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"toolType":"tweet_search_extractor","searchQuery":"from:NASA lang:en","resultsLimit":100}' \
-  | jq '{allowed, creditsAvailable, creditsRequired, estimatedResults}'
-
-JOB_ID=$(curl -fsS -X POST "$BASE_URL/extractions" \
-  -H "x-api-key: $API_KEY" \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
-  -d '{"toolType":"tweet_search_extractor","searchQuery":"from:NASA lang:en","resultsLimit":100}' \
-  | jq -r '.id')
-
-while true; do
-  PAGE=$(curl -fsS "$BASE_URL/extractions/$JOB_ID?wait=10&limit=10000&fieldStyle=snake_case" \
-    -H "x-api-key: $API_KEY")
-  STATUS=$(printf '%s' "$PAGE" | jq -r '.job.status')
-  if [ "$STATUS" = "completed" ]; then
-    printf '%s' "$PAGE" | jq '{jobId: .job.id, status: .job.status, rows: (.results | length)}'
-    break
-  fi
-  if [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then
-    echo "Extraction $JOB_ID ended with status $STATUS" >&2
-    exit 1
-  fi
+JOB_ID=$(call "$BASE_URL/extractions" -H "Idempotency-Key: $(cat "$KEY_FILE")" -d "$BODY" | jq -r '.id')
+STATUS=pending
+while [ "$STATUS" = "pending" ] || [ "$STATUS" = "running" ]; do
   sleep 2
+  PAGE=$(call "$BASE_URL/extractions/$JOB_ID?wait=10&limit=10000&fieldStyle=snake_case")
+  STATUS=$(jq -r '.job.status' <<< "$PAGE")
 done
+
+case "$STATUS" in
+  completed) jq '{jobId: .job.id, status: .job.status, rows: (.results | length)}' <<< "$PAGE" ;;
+  failed | canceled) echo "Extraction $JOB_ID ended with status $STATUS" >&2 ;;
+  *) exit 1 ;;
+esac
+rm -f "$KEY_FILE"
+[ "$STATUS" = "completed" ]
 ```
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
@@ -647,77 +639,56 @@ interface ExtractionPage {
   readonly nextCursor?: string;
 }
 
-export async function loadOrCreateIdempotencyKey(filePath: string): Promise<string> {
-  try {
-    const existing = (await readFile(filePath, "utf8")).trim();
-    if (existing.length > 0) {
-      await chmod(filePath, 0o600);
-      return existing;
-    }
-  } catch {}
-  const fresh = randomUUID();
-  await writeFile(filePath, `${fresh}\n`, { mode: 0o600 });
-  await chmod(filePath, 0o600);
-  return fresh;
+async function call<T>(path: string, body?: object, key?: string): Promise<T> {
+  const res = await fetch(`${BASE_URL}/extractions${path}`, {
+    method: body ? "POST" : "GET",
+    headers: {
+      "x-api-key": API_KEY,
+      "Content-Type": "application/json",
+      ...(key ? { "Idempotency-Key": key } : {}),
+    },
+    body: body && JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`${String(res.status)} ${await res.text()}`);
+  return (await res.json()) as T;
 }
 
 export async function runBackfillExtraction(
   keyFile: string,
-): Promise<readonly Record<string, unknown>[]> {
+  saveRows: (rows: ExtractionPage["results"]) => Promise<void>,
+): Promise<number> {
   if (!API_KEY) throw new Error("Set XQUIK_API_KEY before running extractions.");
-  const idempotencyKey = await loadOrCreateIdempotencyKey(keyFile);
-  const body = JSON.stringify({
+  const request = {
     toolType: "tweet_search_extractor",
     searchQuery: "from:NASA lang:en",
     resultsLimit: 100,
-  });
+  };
+  if (!existsSync(keyFile)) {
+    const estimate = await call<{ readonly allowed: boolean }>("/estimate", request);
+    if (!estimate.allowed) throw new Error("Insufficient credits for planned extraction.");
+    writeFileSync(keyFile, randomUUID(), { mode: 0o600, flag: "wx" });
+  }
+  const { id } = await call<{ id: string }>("", request, readFileSync(keyFile, "utf8").trim());
 
-  const estRes = await fetch(`${BASE_URL}/extractions/estimate`, {
-    method: "POST",
-    headers: { "x-api-key": API_KEY, "Content-Type": "application/json" },
-    body,
-  });
-  if (!estRes.ok) throw new Error(`Estimate failed with ${String(estRes.status)}`);
-  const estimate = (await estRes.json()) as { readonly allowed: boolean };
-  if (!estimate.allowed) throw new Error("Insufficient credits for planned extraction.");
-
-  const createRes = await fetch(`${BASE_URL}/extractions`, {
-    method: "POST",
-    headers: {
-      "x-api-key": API_KEY,
-      "Content-Type": "application/json",
-      "Idempotency-Key": idempotencyKey,
-    },
-    body,
-  });
-  if (!createRes.ok) throw new Error(`Extraction create failed with ${String(createRes.status)}`);
-  const created = (await createRes.json()) as { readonly id: string };
-
-  let cursor: string | undefined;
-  const collected: Record<string, unknown>[] = [];
+  const params = new URLSearchParams({ limit: "10000", wait: "10", fieldStyle: "snake_case" });
+  let saved = 0;
   for (;;) {
-    const params = new URLSearchParams({ limit: "10000", wait: "10", fieldStyle: "snake_case" });
-    if (cursor) params.set("cursor", cursor);
-    const pageRes = await fetch(
-      `${BASE_URL}/extractions/${encodeURIComponent(created.id)}?${params.toString()}`,
-      {
-        headers: { "x-api-key": API_KEY },
-      },
-    );
-    if (!pageRes.ok) throw new Error(`Extraction poll failed with ${String(pageRes.status)}`);
-    const page = (await pageRes.json()) as ExtractionPage;
+    const page = await call<ExtractionPage>(`/${id}?${params.toString()}`);
     if (page.job.status === "failed" || page.job.status === "canceled") {
-      throw new Error(`Extraction ${page.job.id} ended in terminal state ${page.job.status}`);
+      rmSync(keyFile);
+      throw new Error(`Extraction ${id} ended in terminal state ${page.job.status}`);
     }
-    if (page.job.status === "pending" || page.job.status === "running") {
+    if (page.job.status !== "completed") {
       await new Promise((resolve) => setTimeout(resolve, 1000));
       continue;
     }
-    collected.push(...page.results);
+    await saveRows(page.results);
+    saved += page.results.length;
     if (!page.hasMore || !page.nextCursor) break;
-    cursor = page.nextCursor;
+    params.set("cursor", page.nextCursor);
   }
-  return collected;
+  rmSync(keyFile);
+  return saved;
 }
 ```
 

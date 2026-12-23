@@ -422,7 +422,8 @@ export class WebhookSubscriptionHub {
     webhookId: string,
     nowMs: number = Date.now(),
   ): { readonly status: number; readonly body: string } {
-    if (!secret || secret.trim() === "") return { status: 401, body: "Blank secret rejected" };
+    const signingKey = secret?.trim();
+    if (!signingKey) return { status: 401, body: "Blank secret rejected" };
     if (!/^\d+$/u.test(timestamp) || !NONCE_HEX.test(nonce) || !SIG_HEX.test(signature)) {
       return { status: 401, body: "Malformed signature headers" };
     }
@@ -432,7 +433,7 @@ export class WebhookSubscriptionHub {
     }
 
     const prefix = Buffer.from(`${timestamp}.${nonce}.`, "utf8");
-    const expected = `sha256=${createHmac("sha256", secret).update(prefix).update(rawBody).digest("hex")}`;
+    const expected = `sha256=${createHmac("sha256", signingKey).update(prefix).update(rawBody).digest("hex")}`;
     const a = Buffer.from(expected, "utf8");
     const b = Buffer.from(signature, "utf8");
     if (a.length !== b.length || !timingSafeEqual(a, b)) {
@@ -496,9 +497,10 @@ def verify_and_project_event(
     secret: str,
     now_ms: int | None = None,
 ) -> tuple[int, dict | None]:
-    if not secret or not secret.strip():
+    signing_key = (secret or "").strip().encode("utf-8")
+    if not signing_key:
         return 401, None
-    if not timestamp.isdigit() or len(nonce) != 32 or not signature.startswith("sha256="):
+    if not (timestamp.isascii() and timestamp.isdigit()) or len(nonce) != 32 or not signature.startswith("sha256="):
         return 401, None
     ts_ms = int(timestamp)
     current_ms = int(time.time() * 1000) if now_ms is None else now_ms
@@ -506,11 +508,11 @@ def verify_and_project_event(
         return 401, None
 
     digest = hmac.new(
-        secret.encode("utf-8"),
+        signing_key,
         f"{timestamp}.{nonce}.".encode("utf-8") + raw_body,
         hashlib.sha256,
     ).hexdigest()
-    if not hmac.compare_digest(f"sha256={digest}", signature):
+    if not hmac.compare_digest(f"sha256={digest}".encode("utf-8"), signature.encode("utf-8")):
         return 401, None
 
     payload = json.loads(raw_body.decode("utf-8"))
@@ -545,114 +547,72 @@ For extractions, throw on `failed` or `canceled`, delete the key file only after
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
 
-async function persistUuidKey(filePath: string): Promise<string> {
-  try {
-    const saved = (await readFile(filePath, "utf8")).trim();
-    if (saved.length > 0) {
-      await chmod(filePath, 0o600);
-      return saved;
-    }
-  } catch {}
-  const key = randomUUID();
-  await writeFile(filePath, `${key}\n`, { mode: 0o600 });
-  await chmod(filePath, 0o600);
-  return key;
+async function call<T>(path: string, body?: object, keyFile?: string): Promise<T> {
+  if (!API_KEY) throw new Error("Set XQUIK_API_KEY before calling mutations.");
+  if (keyFile && !existsSync(keyFile)) writeFileSync(keyFile, randomUUID(), { mode: 0o600 });
+  const res = await fetch(`${BASE_URL}${path}`, {
+    method: body ? "POST" : "GET",
+    headers: {
+      "x-api-key": API_KEY,
+      "Content-Type": "application/json",
+      ...(keyFile ? { "Idempotency-Key": readFileSync(keyFile, "utf8").trim() } : {}),
+    },
+    body: body && JSON.stringify(body),
+  });
+  return (await res.json()) as T;
 }
 
 export async function runExtractionMutation(
   keyFile: string,
   query: string,
 ): Promise<{ readonly jobId: string; readonly rowCount: number }> {
-  if (!API_KEY) throw new Error("Set XQUIK_API_KEY before calling mutations.");
-  const idempotencyKey = await persistUuidKey(keyFile);
-  const createRes = await fetch(`${BASE_URL}/extractions`, {
-    method: "POST",
-    headers: {
-      "x-api-key": API_KEY,
-      "Content-Type": "application/json",
-      "Idempotency-Key": idempotencyKey,
-    },
-    body: JSON.stringify({
-      toolType: "tweet_search_extractor",
-      searchQuery: query,
-      resultsLimit: 50,
-    }),
-  });
-  if (!createRes.ok) throw new Error(`POST /extractions failed with ${String(createRes.status)}`);
-  const created = (await createRes.json()) as { readonly id: string };
+  const request = { toolType: "tweet_search_extractor", searchQuery: query, resultsLimit: 50 };
+  const created = await call<{ readonly id?: string }>("/extractions", request, keyFile);
+  if (!created.id) throw new Error(`POST /extractions failed ${JSON.stringify(created)}`);
 
   for (;;) {
-    const res = await fetch(
-      `${BASE_URL}/extractions/${encodeURIComponent(created.id)}?wait=10&limit=10000`,
-      {
-        headers: { "x-api-key": API_KEY },
-      },
-    );
-    if (!res.ok) throw new Error(`GET /extractions failed with ${String(res.status)}`);
-    const page = (await res.json()) as {
-      readonly job: { readonly id: string; readonly status: string; readonly totalResults: number };
-    };
-    if (page.job.status === "failed" || page.job.status === "canceled") {
-      throw new Error(`Extraction ${page.job.id} failed with status ${page.job.status}`);
+    const page = await call<{
+      readonly job?: { readonly status: string; readonly totalResults: number };
+    }>(`/extractions/${created.id}?wait=10&limit=1`);
+    if (!page.job) throw new Error(`GET /extractions failed ${JSON.stringify(page)}`);
+    const { status, totalResults } = page.job;
+    if (status === "pending" || status === "running") {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      continue;
     }
-    if (page.job.status === "completed") {
-      return { jobId: String(page.job.id), rowCount: page.job.totalResults };
-    }
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    rmSync(keyFile);
+    if (status !== "completed") throw new Error(`Extraction ${created.id} ended ${status}`);
+    return { jobId: created.id, rowCount: totalResults };
   }
+}
+
+interface WriteAction {
+  readonly id: string;
+  readonly status?: string;
+  readonly terminal?: boolean;
+  readonly tweetId?: string;
+  readonly pollAfterMs?: number | null;
+  readonly nextAction?: { readonly type: string } | null;
 }
 
 export async function publishTweetMutation(
   keyFile: string,
   account: string,
   text: string,
-): Promise<{
-  readonly writeActionId: string;
-  readonly status: string;
-  readonly tweetId: string | null;
-}> {
-  if (!API_KEY) throw new Error("Set XQUIK_API_KEY before calling writes.");
-  const idempotencyKey = await persistUuidKey(keyFile);
-  const res = await fetch(`${BASE_URL}/x/tweets`, {
-    method: "POST",
-    headers: {
-      "x-api-key": API_KEY,
-      "Content-Type": "application/json",
-      "Idempotency-Key": idempotencyKey,
-    },
-    body: JSON.stringify({ account, text }),
-  });
-  if (!res.ok && res.status !== 202) {
-    throw new Error(`POST /x/tweets failed with ${String(res.status)}`);
+): Promise<{ readonly writeActionId: string; readonly tweetId: string | null }> {
+  let action = await call<WriteAction>("/x/tweets", { account, text }, keyFile);
+  for (let polls = 0; action.terminal === false && polls < 30; polls += 1) {
+    await new Promise((resolve) => setTimeout(resolve, action.pollAfterMs ?? 2000));
+    action = await call<WriteAction>(`/x/write-actions/${action.id}`);
   }
-  let action = (await res.json()) as {
-    readonly id: string;
-    readonly status: string;
-    readonly terminal: boolean;
-    readonly safeToRetry?: boolean;
-    readonly tweetId?: string;
-    readonly pollAfterMs?: number;
-  };
-
-  while (!action.terminal) {
-    await new Promise((resolve) => setTimeout(resolve, Math.min(action.pollAfterMs ?? 1000, 3000)));
-    const pollRes = await fetch(`${BASE_URL}/x/write-actions/${encodeURIComponent(action.id)}`, {
-      headers: { "x-api-key": API_KEY },
-    });
-    if (!pollRes.ok) throw new Error(`Write status poll failed with ${String(pollRes.status)}`);
-    action = (await pollRes.json()) as typeof action;
-  }
-
-  return {
-    writeActionId: String(action.id),
-    status: action.status,
-    tweetId: typeof action.tweetId === "string" ? action.tweetId : null,
-  };
+  if (action.terminal === true && action.nextAction?.type !== "verify_result") rmSync(keyFile);
+  if (action.status !== "success") throw new Error(`POST /x/tweets ${JSON.stringify(action)}`);
+  return { writeActionId: action.id, tweetId: action.tweetId ?? null };
 }
 ```
 
@@ -661,26 +621,26 @@ set -euo pipefail
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
 API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 KEY_FILE="${XQUIK_WRITE_KEY_FILE:-./trpc-write.key}"
+call() { curl -sS -H "x-api-key: $API_KEY" "$@"; }
 
-if [ -s "$KEY_FILE" ]; then
-  chmod 600 "$KEY_FILE"
-  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
-else
-  IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  (umask 077 && printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE")
-  chmod 600 "$KEY_FILE"
+if [ ! -s "$KEY_FILE" ]; then
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 fi
 
-ACTION_ID=$(curl -fsS -X POST "$BASE_URL/x/tweets" \
-  -H "x-api-key: $API_KEY" \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
-  -d '{"account":"@your_connected_handle","text":"Gateway release check."}' \
-  | jq -r '.id')
+ACTION=$(call "$BASE_URL/x/tweets" \
+  -H "Idempotency-Key: $(cat "$KEY_FILE")" -H "Content-Type: application/json" \
+  -d '{"account":"@your_connected_handle","text":"Gateway release check."}')
+for _ in {1..30}; do
+  jq -e '.terminal == false' <<< "$ACTION" > /dev/null || break
+  sleep 2
+  ACTION=$(call "$BASE_URL/x/write-actions/$(jq -r '.id' <<< "$ACTION")")
+done
 
-curl -fsS "$BASE_URL/x/write-actions/$ACTION_ID" \
-  -H "x-api-key: $API_KEY" \
-  | jq '{id, status, terminal, safeToRetry, tweetId}'
+printf '%s\n' "$ACTION"
+if jq -e '.terminal == true and .nextAction.type != "verify_result"' <<< "$ACTION" > /dev/null; then
+  rm -f "$KEY_FILE"
+fi
+jq -e '.status == "success"' <<< "$ACTION" > /dev/null
 ```
 
 </CodeGroup>

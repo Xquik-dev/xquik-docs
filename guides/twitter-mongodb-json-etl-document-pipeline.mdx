@@ -145,48 +145,38 @@ set -euo pipefail
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
 API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 KEY_FILE="${XQUIK_KEY_FILE:-./mongo-etl-extraction.key}"
+BODY='{"toolType":"tweet_search_extractor","searchQuery":"from:SpaceX lang:en","resultsLimit":200}'
+call() { curl -fsS -H "x-api-key: $API_KEY" -H "Content-Type: application/json" "$@"; }
 
-if [ -s "$KEY_FILE" ]; then
-  chmod 600 "$KEY_FILE"
-  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
-else
-  IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  (umask 077 && printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE")
-  chmod 600 "$KEY_FILE"
+if [ ! -s "$KEY_FILE" ]; then
+  call "$BASE_URL/extractions/estimate" -d "$BODY" \
+    | jq 'if .allowed then {allowed, creditsRequired, estimatedResults} else halt_error end'
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 fi
 
-curl -fsS -X POST "$BASE_URL/extractions/estimate" \
-  -H "x-api-key: $API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"toolType":"tweet_search_extractor","searchQuery":"from:SpaceX lang:en","resultsLimit":200}' \
-  | jq '{allowed, creditsRequired, estimatedResults}'
-
-JOB_ID=$(curl -fsS -X POST "$BASE_URL/extractions" \
-  -H "x-api-key: $API_KEY" \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
-  -d '{"toolType":"tweet_search_extractor","searchQuery":"from:SpaceX lang:en","resultsLimit":200}' \
-  | jq -r '.id')
-
-while true; do
-  PAGE=$(curl -fsS "$BASE_URL/extractions/$JOB_ID?wait=10&limit=10000&fieldStyle=snake_case" \
-    -H "x-api-key: $API_KEY")
-  STATUS=$(printf '%s' "$PAGE" | jq -r '.job.status')
-  if [ "$STATUS" = "completed" ]; then
-    printf '%s' "$PAGE" | jq -c '.results[] | { _id: (.tweet_id // .id | tostring), authorId: (.x_user_id | tostring), username: .x_username, text: .tweet_text, createdAt: .tweet_created_at }' | head -n 5
-    break
-  fi
-  if [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then
-    echo "Extraction $JOB_ID failed with status $STATUS" >&2
-    exit 1
-  fi
+JOB_ID=$(call "$BASE_URL/extractions" -H "Idempotency-Key: $(cat "$KEY_FILE")" -d "$BODY" | jq -r '.id')
+STATUS=pending
+while [ "$STATUS" = "pending" ] || [ "$STATUS" = "running" ]; do
   sleep 2
+  PAGE=$(call "$BASE_URL/extractions/$JOB_ID?wait=10&limit=10000&fieldStyle=snake_case&outputPreset=flat")
+  STATUS=$(jq -r '.job.status' <<< "$PAGE")
 done
+
+case "$STATUS" in
+  completed) jq -c '.results[:5][] | {
+    _id: (.tweet_id // .id), authorId: .x_user_id, username: .x_username, text: .tweet_text,
+    likeCount: .like_count, retweetCount: .retweet_count, createdAt: .tweet_created_at
+  }' <<< "$PAGE" ;;
+  failed | canceled) echo "Extraction $JOB_ID ended with status $STATUS" >&2 ;;
+  *) exit 1 ;;
+esac
+rm -f "$KEY_FILE"
+[ "$STATUS" = "completed" ]
 ```
 
 ```ts TypeScript
 import { randomUUID } from "node:crypto";
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
@@ -198,6 +188,7 @@ export interface MongoTweetDoc {
   readonly text: string | null;
   readonly likeCount: number | null;
   readonly retweetCount: number | null;
+  readonly createdAt: string | null;
   readonly extractionId: string;
   readonly ingestedAt: string;
 }
@@ -223,6 +214,7 @@ interface SnakeExtractionRow {
   readonly x_user_id: string;
   readonly x_username?: string;
   readonly tweet_text?: string;
+  readonly tweet_created_at?: string;
   readonly like_count?: number;
   readonly retweet_count?: number;
 }
@@ -238,18 +230,18 @@ interface ExtractionPageResponse {
   readonly nextCursor?: string;
 }
 
-export async function ensureKeyFile(keyFile: string): Promise<string> {
-  try {
-    const existing = (await readFile(keyFile, "utf8")).trim();
-    if (existing.length > 0) {
-      await chmod(keyFile, 0o600);
-      return existing;
-    }
-  } catch {}
-  const key = randomUUID();
-  await writeFile(keyFile, `${key}\n`, { mode: 0o600 });
-  await chmod(keyFile, 0o600);
-  return key;
+async function call<T>(path: string, body?: object, key?: string): Promise<T> {
+  const res = await fetch(`${BASE_URL}/extractions${path}`, {
+    method: body ? "POST" : "GET",
+    headers: {
+      "x-api-key": API_KEY,
+      "Content-Type": "application/json",
+      ...(key ? { "Idempotency-Key": key } : {}),
+    },
+    body: body && JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`${String(res.status)} ${await res.text()}`);
+  return (await res.json()) as T;
 }
 
 export async function syncExtractionToMongo(
@@ -258,51 +250,28 @@ export async function syncExtractionToMongo(
   searchQuery: string,
 ): Promise<number> {
   if (!API_KEY) throw new Error("Set XQUIK_API_KEY before running ETL.");
-  const idempotencyKey = await ensureKeyFile(keyFile);
-  const payload = JSON.stringify({
-    toolType: "tweet_search_extractor",
-    searchQuery,
-    resultsLimit: 200,
-  });
+  const request = { toolType: "tweet_search_extractor", searchQuery, resultsLimit: 200 };
+  if (!existsSync(keyFile)) {
+    const estimate = await call<{ readonly allowed: boolean }>("/estimate", request);
+    if (!estimate.allowed) throw new Error("Account credits below extraction estimate.");
+    writeFileSync(keyFile, randomUUID(), { mode: 0o600, flag: "wx" });
+  }
+  const { id } = await call<{ id: string }>("", request, readFileSync(keyFile, "utf8").trim());
 
-  const estRes = await fetch(`${BASE_URL}/extractions/estimate`, {
-    method: "POST",
-    headers: { "x-api-key": API_KEY, "Content-Type": "application/json" },
-    body: payload,
+  const params = new URLSearchParams({
+    limit: "10000",
+    wait: "10",
+    fieldStyle: "snake_case",
+    outputPreset: "flat",
   });
-  if (!estRes.ok) throw new Error(`Estimate failed with ${String(estRes.status)}`);
-  const est = (await estRes.json()) as { readonly allowed: boolean };
-  if (!est.allowed) throw new Error("Account credits below extraction estimate.");
-
-  const createRes = await fetch(`${BASE_URL}/extractions`, {
-    method: "POST",
-    headers: {
-      "x-api-key": API_KEY,
-      "Content-Type": "application/json",
-      "Idempotency-Key": idempotencyKey,
-    },
-    body: payload,
-  });
-  if (!createRes.ok) throw new Error(`Create failed with ${String(createRes.status)}`);
-  const created = (await createRes.json()) as { readonly id: string };
-
-  let cursor: string | undefined;
   let totalUpserted = 0;
   for (;;) {
-    const params = new URLSearchParams({ limit: "10000", wait: "10", fieldStyle: "snake_case" });
-    if (cursor) params.set("cursor", cursor);
-    const res = await fetch(
-      `${BASE_URL}/extractions/${encodeURIComponent(created.id)}?${params.toString()}`,
-      {
-        headers: { "x-api-key": API_KEY },
-      },
-    );
-    if (!res.ok) throw new Error(`Poll failed with ${String(res.status)}`);
-    const page = (await res.json()) as ExtractionPageResponse;
+    const page = await call<ExtractionPageResponse>(`/${id}?${params.toString()}`);
     if (page.job.status === "failed" || page.job.status === "canceled") {
-      throw new Error(`Extraction ${page.job.id} ended as ${page.job.status}`);
+      rmSync(keyFile);
+      throw new Error(`Extraction ${id} ended as ${page.job.status}`);
     }
-    if (page.job.status === "pending" || page.job.status === "running") {
+    if (page.job.status !== "completed") {
       await new Promise((resolve) => setTimeout(resolve, 1000));
       continue;
     }
@@ -321,6 +290,7 @@ export async function syncExtractionToMongo(
               text: row.tweet_text ?? null,
               likeCount: typeof row.like_count === "number" ? row.like_count : null,
               retweetCount: typeof row.retweet_count === "number" ? row.retweet_count : null,
+              createdAt: row.tweet_created_at ?? null,
               extractionId: page.job.id,
               ingestedAt: nowIso,
             },
@@ -335,13 +305,15 @@ export async function syncExtractionToMongo(
       totalUpserted += writeResult.upsertedCount;
     }
     if (!page.hasMore || !page.nextCursor) break;
-    cursor = page.nextCursor;
+    params.set("cursor", page.nextCursor);
   }
+  rmSync(keyFile);
   return totalUpserted;
 }
 ```
 
 ```python Python
+from pathlib import Path
 import json
 import os
 import sys
@@ -352,20 +324,7 @@ import uuid
 
 BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
 API_KEY = os.environ["XQUIK_API_KEY"]
-KEY_FILE = os.environ.get("XQUIK_KEY_FILE", "./mongo-python-extraction.key")
-
-
-def load_or_create_key(path: str) -> str:
-    if os.path.exists(path) and os.path.getsize(path) > 0:
-        os.chmod(path, 0o600)
-        with open(path, "r", encoding="utf-8") as handle:
-            return handle.read().strip()
-    key = str(uuid.uuid4())
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(f"{key}\n")
-    os.chmod(path, 0o600)
-    return key
+KEY_FILE = Path(os.environ.get("XQUIK_KEY_FILE", "./mongo-python-extraction.key"))
 
 
 def api_json(method: str, path: str, body: dict | None = None, extra_headers: dict | None = None) -> dict:
@@ -382,31 +341,37 @@ def api_json(method: str, path: str, body: dict | None = None, extra_headers: di
 
 
 def run_etl() -> None:
-    idempotency_key = load_or_create_key(KEY_FILE)
     payload = {
         "toolType": "tweet_search_extractor",
         "searchQuery": "from:NASA lang:en",
         "resultsLimit": 50,
     }
-    estimate = api_json("POST", "/extractions/estimate", payload)
-    if not estimate.get("allowed"):
-        print("Insufficient credits for extraction.", file=sys.stderr)
-        sys.exit(1)
+    if not KEY_FILE.exists():
+        if not api_json("POST", "/extractions/estimate", payload).get("allowed"):
+            sys.exit("Insufficient credits for extraction.")
+        KEY_FILE.touch(0o600)
+        KEY_FILE.write_text(str(uuid.uuid4()), encoding="utf-8")
 
-    job = api_json("POST", "/extractions", payload, {"Idempotency-Key": idempotency_key})
+    key = KEY_FILE.read_text(encoding="utf-8").strip()
+    job = api_json("POST", "/extractions", payload, {"Idempotency-Key": key})
     job_id = str(job["id"])
     docs = []
     cursor = None
 
     while True:
-        params = {"limit": "10000", "wait": "10", "fieldStyle": "snake_case"}
+        params = {
+            "limit": "10000",
+            "wait": "10",
+            "fieldStyle": "snake_case",
+            "outputPreset": "flat",
+        }
         if cursor:
             params["cursor"] = cursor
         page = api_json("GET", f"/extractions/{urllib.parse.quote(job_id)}?{urllib.parse.urlencode(params)}")
         status = page["job"]["status"]
         if status in ("failed", "canceled"):
-            print(f"Extraction {job_id} ended with status {status}", file=sys.stderr)
-            sys.exit(1)
+            KEY_FILE.unlink()
+            sys.exit(f"Extraction {job_id} ended with status {status}")
         if status in ("pending", "running"):
             time.sleep(1)
             continue
@@ -418,6 +383,9 @@ def run_etl() -> None:
                     "authorId": str(row["x_user_id"]),
                     "authorUsername": row.get("x_username"),
                     "text": row.get("tweet_text"),
+                    "likeCount": row.get("like_count"),
+                    "retweetCount": row.get("retweet_count"),
+                    "createdAt": row.get("tweet_created_at"),
                     "extractionId": job_id,
                 }
             )
@@ -426,6 +394,7 @@ def run_etl() -> None:
         cursor = str(page["nextCursor"])
 
     print(json.dumps({"jobId": job_id, "documentsReady": len(docs)}))
+    KEY_FILE.unlink()
 
 
 if __name__ == "__main__":
@@ -581,9 +550,10 @@ def verify_xquik_webhook(
     secret: str,
     now_ms: int | None = None,
 ) -> bool:
-    if not secret or not secret.strip():
+    signing_key = (secret or "").strip().encode("utf-8")
+    if not signing_key:
         return False
-    if not timestamp.isdigit() or len(nonce) != 32 or not signature.startswith("sha256="):
+    if not (timestamp.isascii() and timestamp.isdigit()) or len(nonce) != 32 or not signature.startswith("sha256="):
         return False
     ts_ms = int(timestamp)
     current_ms = int(time.time() * 1000) if now_ms is None else now_ms
@@ -591,8 +561,8 @@ def verify_xquik_webhook(
         return False
 
     signing_input = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
-    expected = "sha256=" + hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)
+    expected = "sha256=" + hmac.new(signing_key, signing_input, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8"))
 
 
 def handle_mongo_webhook(
@@ -631,9 +601,6 @@ def handle_mongo_webhook(
     if delivery_key in seen_deliveries or stream_event_id in seen_events:
         return 200, "Duplicate accepted"
 
-    seen_deliveries.add(delivery_key)
-    seen_events.add(stream_event_id)
-
     data = event.get("data") or {}
     tweet_id = str(data.get("id") or "")
     if tweet_id:
@@ -643,6 +610,8 @@ def handle_mongo_webhook(
             "text": data.get("text"),
             "streamEventId": stream_event_id,
         }
+    seen_deliveries.add(delivery_key)
+    seen_events.add(stream_event_id)
     return 202, "Accepted"
 ```
 
