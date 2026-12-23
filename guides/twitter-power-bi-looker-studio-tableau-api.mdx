@@ -110,7 +110,9 @@ Handle terminal `canceled` and `failed` states explicitly before calling `/expor
 <CodeGroup>
 
 ```bash cURL
-IDEMPOTENCY_KEY=$(uuidgen | tr '[:upper:]' '[:lower:]')
+KEY_FILE="bi-refresh.idempotency-key"
+[ -s "$KEY_FILE" ] || uuidgen | tr '[:upper:]' '[:lower:]' > "$KEY_FILE"
+IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
 
 JOB=$(curl -fsS -X POST "https://xquik.com/api/v1/extractions" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
@@ -136,21 +138,23 @@ for _ in $(seq 1 15); do
 done
 
 if [ "$STATUS" != "completed" ]; then
+  if [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then rm -f "$KEY_FILE"; fi
   printf 'Extraction %s ended with status %s\n' "$JOB_ID" "$STATUS" >&2
   exit 1
 fi
 
 curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
-  -o fact_tweets.csv
+  -o fact_tweets.csv || exit 1
 
 curl -fsS "https://xquik.com/api/v1/monitors/posts/${POST_MONITOR_ID}/metrics?hours=168" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
-  | jq '{hours, bucketCount: (.buckets | length), latest: .buckets[-1]}'
+  | jq -e '{hours, bucketCount: (.buckets | length), latest: .buckets[-1]}' && rm -f "$KEY_FILE"
 ```
 
 ```ts TypeScript
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 interface ExtractionJobStatus {
   job: {
@@ -194,7 +198,9 @@ async function runBiRefresh(usernames: string[], postMonitorId: string) {
   };
   if (!dimRes.ok) throw new Error(JSON.stringify(dimBody));
 
-  const idempotencyKey = randomUUID();
+  const keyFile = `extraction-${createHash("sha256").update(usernames.join(",")).digest("hex").slice(0, 16)}.idempotency-key`;
+  if (!existsSync(keyFile)) writeFileSync(keyFile, randomUUID(), { mode: 0o600 });
+  const idempotencyKey = readFileSync(keyFile, "utf8");
   const createRes = await fetch(`${API_BASE}/extractions`, {
     method: "POST",
     headers: { ...headers, "Idempotency-Key": idempotencyKey },
@@ -221,6 +227,7 @@ async function runBiRefresh(usernames: string[], postMonitorId: string) {
     totalResults = pollBody.job.totalResults;
   }
   if (status !== "completed") {
+    if (status === "failed" || status === "canceled") rmSync(keyFile);
     throw new Error(`Extraction ${created.id} ended in terminal status ${status}`);
   }
 
@@ -244,6 +251,7 @@ async function runBiRefresh(usernames: string[], postMonitorId: string) {
     likesGain: bucket.metrics.likes.gain,
   }));
 
+  rmSync(keyFile);
   return {
     accounts: dimBody.users.length,
     extractionId: created.id,
@@ -259,9 +267,11 @@ process.stdout.write(`${JSON.stringify(summary)}\n`);
 
 ```python Python
 import csv
+import hashlib
 import io
 import json
 import os
+from pathlib import Path
 import uuid
 import requests
 
@@ -279,9 +289,13 @@ def refresh_bi_tables(usernames: list[str], post_monitor_id: str) -> dict:
     dim_res.raise_for_status()
     accounts = dim_res.json()["users"]
 
+    digest = hashlib.sha256(",".join(usernames).encode()).hexdigest()[:16]
+    key_file = Path(f"extraction-{digest}.idempotency-key")
+    if not key_file.exists():
+        key_file.write_text(str(uuid.uuid4()), encoding="utf-8")
     create_res = requests.post(
         f"{API_BASE}/extractions",
-        headers={**HEADERS, "Idempotency-Key": str(uuid.uuid4())},
+        headers={**HEADERS, "Idempotency-Key": key_file.read_text(encoding="utf-8")},
         json={
             "toolType": "tweet_search_extractor",
             "searchQuery": " OR ".join(f"from:{u}" for u in usernames) + " -filter:nativeretweets",
@@ -309,6 +323,8 @@ def refresh_bi_tables(usernames: list[str], post_monitor_id: str) -> dict:
         total_results = job["totalResults"]
 
     if status != "completed":
+        if status in {"failed", "canceled"}:
+            key_file.unlink()
         raise RuntimeError(f"Extraction {job_id} ended with status {status}")
 
     export_res = requests.get(
@@ -329,6 +345,7 @@ def refresh_bi_tables(usernames: list[str], post_monitor_id: str) -> dict:
     metrics_res.raise_for_status()
     buckets = metrics_res.json()["buckets"]
 
+    key_file.unlink()
     return {
         "accounts": len(accounts),
         "extraction_id": job_id,
