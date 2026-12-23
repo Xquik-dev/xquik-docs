@@ -1,0 +1,707 @@
+---
+title: "Next.js app router Twitter webhook HMAC receiver"
+sidebarTitle: "Next.js webhook receiver"
+description: "Build a Next.js App Router X (Twitter) webhook receiver with raw-body HMAC-SHA256 verification, Redis nonce locks, dual-secret rotation, and async queues."
+keywords:
+  [
+    "twitter webhook",
+    "x webhooks",
+    "x webhook",
+    "twitter webhooks",
+    "Next.js App Router webhook",
+    "Next.js Twitter webhook HMAC",
+    "HMAC-SHA256 webhook verification",
+    "twitter alerts for keywords",
+    "twitter keyword alerts",
+    "twitter monitor",
+    "twitter reactjs",
+    "twitter api typescript",
+    "twitter api node",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a production Next.js App Router webhook receiver for real-time X (Twitter) monitor alerts from `https://xquik.com/api/v1`.
+Your route handler verifies `X-Xquik-Signature` over raw request bytes, rejects replayed nonces in Redis, and enqueues work inside 10 seconds.
+Public reads, 1-second monitors, and webhook deliveries need only an API key.
+Write actions and account-scoped routes need a connected X account.
+
+Xquik is the cheapest X (Twitter) monitoring and data API per unique, delivered, filter-matching result.
+Webhook endpoints, signed test pings, delivery logs, replays, and 30-day failed delivery retries cost 0 credits.
+Active 1-second account, keyword, and post monitors cost 30 credits per active monitor hour (720 credits per day).
+That rate equals USD 0.108 per day on pay-as-you-go (PAYG) top-ups or USD 0.086 per day on Business.
+PAYG top-ups start at USD 10 for 66,666 credits (USD 0.00015 per credit) and never expire.
+Starter costs USD 20 per month for 140,000 credits, Pro costs USD 99 for 770,000, and Business costs USD 199 for 1,670,000.
+Unused subscription credits carry over between billing periods, and failed or empty calls cost 0 credits.
+Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
+Manage keys on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and endpoints on [Xquik webhooks](https://dashboard.xquik.com/en/webhooks).
+
+<section>
+
+## Route handler architecture and credit map
+
+App Router routes skip Next.js Pages Router body parsers, so `request.arrayBuffer()` returns exact unparsed bytes.
+Always verify the signature over those raw bytes before calling `JSON.parse()` or touching Redis.
+Pair your webhook route with an atomic Redis script so nonce checks, deduplication, and queue insertion run in one round trip.
+
+| Integration stage                | Xquik REST endpoint                    | TypeScript SDK method             | Credit cost                 |
+| -------------------------------- | -------------------------------------- | --------------------------------- | --------------------------- |
+| Check account credit balance     | `GET /api/v1/account`                  | `client.account.retrieve`         | 0 credits                   |
+| Register HTTPS webhook endpoint  | `POST /api/v1/webhooks`                | `client.webhooks.create`          | 0 credits                   |
+| Send signed test delivery        | `POST /api/v1/webhooks/{id}/test`      | `client.webhooks.test`            | 0 credits                   |
+| Start 1-second account monitor   | `POST /api/v1/monitors`                | `client.monitors.create`          | 30 credits per monitor hour |
+| Start 1-second keyword monitor   | `POST /api/v1/monitors/keywords`       | `client.monitors.keywords.create` | 30 credits per monitor hour |
+| Inspect delivery attempt history | `GET /api/v1/webhooks/{id}/deliveries` | `client.webhooks.listDeliveries`  | 0 credits                   |
+| Resume a paused webhook          | `POST /api/v1/webhooks/{id}/resume`    | `client.webhooks.resume`          | 0 credits                   |
+| Replay missed 30-day deliveries  | `POST /api/v1/webhooks/{id}/replay`    | Direct REST `fetch` or `curl`     | 0 credits                   |
+
+{"\n"}
+
+Monitors and webhooks require an Xquik account API key with the `monitors` or `full` scope.
+Guest wallets and direct MPP cover read routes only, not monitors or webhooks.
+For a full React search and write app walkthrough, read [Use the Twitter API in React and Next.js](/guides/twitter-api-nextjs-react-tutorial).
+
+</section>
+
+<section>
+
+## Step 1. Verify raw bytes with dual-secret rotation
+
+Xquik signs `<timestamp>.<nonce>.<rawBody>` with HMAC-SHA256 and sends `sha256=<64-lowercase-hex>` in `X-Xquik-Signature`.
+Check the timestamp window (300,000 ms), strict hex signature format, and constant-time digest match before claiming any nonce.
+Support comma-separated secrets in `XQUIK_WEBHOOK_SECRETS` so secret rotation causes zero dropped events.
+
+<CodeGroup>
+
+```ts src/webhook-verify.ts
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const HEX_SIGNATURE = /^sha256=[0-9a-f]{64}$/u;
+
+export interface VerifiedWebhookHeaders {
+  timestamp: string;
+  nonce: string;
+  nonceHash: string;
+}
+
+export function parseConfiguredSecrets(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+export function verifyXquikSignatureNode(
+  rawBody: Buffer,
+  headers: Headers,
+  secrets: readonly string[],
+  nowMs: number = Date.now(),
+): VerifiedWebhookHeaders | null {
+  if (secrets.length === 0) return null;
+
+  const timestamp = headers.get("x-xquik-timestamp")?.trim() ?? "";
+  const nonce = headers.get("x-xquik-nonce")?.trim() ?? "";
+  const signature = headers.get("x-xquik-signature")?.trim() ?? "";
+  if (!timestamp || !nonce || !HEX_SIGNATURE.test(signature)) {
+    return null;
+  }
+
+  const parsedTimestamp = Number(timestamp);
+  if (!Number.isSafeInteger(parsedTimestamp)) return null;
+  if (Math.abs(nowMs - parsedTimestamp) > FIVE_MINUTES_MS) {
+    return null;
+  }
+
+  const prefix = Buffer.from(`${timestamp}.${nonce}.`, "utf8");
+  const receivedBuffer = Buffer.from(signature, "utf8");
+  let matched = false;
+
+  for (const secret of secrets) {
+    if (secret.length === 0) continue;
+    const digest = createHmac("sha256", secret).update(prefix).update(rawBody).digest("hex");
+    const expectedBuffer = Buffer.from(`sha256=${digest}`, "utf8");
+    if (
+      expectedBuffer.length === receivedBuffer.length &&
+      timingSafeEqual(expectedBuffer, receivedBuffer)
+    ) {
+      matched = true;
+    }
+  }
+
+  if (!matched) return null;
+
+  const nonceHash = createHash("sha256").update(nonce, "utf8").digest("hex");
+  return { timestamp, nonce, nonceHash };
+}
+```
+
+```ts src/webhook-verify-edge.ts
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const HEX_SIGNATURE = /^sha256=[0-9a-f]{64}$/u;
+const encoder = new TextEncoder();
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function timingSafeStringEqual(left: string, right: string): boolean {
+  const leftBytes = encoder.encode(left);
+  const rightBytes = encoder.encode(right);
+  if (leftBytes.length !== rightBytes.length) return false;
+  let diff = 0;
+  for (let index = 0; index < leftBytes.length; index += 1) {
+    diff |= (leftBytes[index] ?? 0) ^ (rightBytes[index] ?? 0);
+  }
+  return diff === 0;
+}
+
+export async function verifyXquikSignatureEdge(
+  rawBody: Uint8Array,
+  headers: Headers,
+  secrets: readonly string[],
+  nowMs: number = Date.now(),
+): Promise<{ timestamp: string; nonce: string; nonceHash: string } | null> {
+  if (secrets.length === 0) return null;
+
+  const timestamp = headers.get("x-xquik-timestamp")?.trim() ?? "";
+  const nonce = headers.get("x-xquik-nonce")?.trim() ?? "";
+  const signature = headers.get("x-xquik-signature")?.trim() ?? "";
+  if (!timestamp || !nonce || !HEX_SIGNATURE.test(signature)) {
+    return null;
+  }
+
+  const parsedTimestamp = Number(timestamp);
+  if (!Number.isSafeInteger(parsedTimestamp)) return null;
+  if (Math.abs(nowMs - parsedTimestamp) > FIVE_MINUTES_MS) {
+    return null;
+  }
+
+  const prefixBytes = encoder.encode(`${timestamp}.${nonce}.`);
+  const payload = new Uint8Array(prefixBytes.length + rawBody.length);
+  payload.set(prefixBytes, 0);
+  payload.set(rawBody, prefixBytes.length);
+
+  let matched = false;
+  for (const secret of secrets) {
+    if (secret.length === 0) continue;
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, payload));
+    if (timingSafeStringEqual(`sha256=${toHex(mac)}`, signature)) {
+      matched = true;
+    }
+  }
+
+  if (!matched) return null;
+
+  const nonceDigest = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(nonce)));
+  return { timestamp, nonce, nonceHash: toHex(nonceDigest) };
+}
+```
+
+</CodeGroup>
+
+The loop checks every configured secret without returning early on the first match.
+Empty secret strings are rejected explicitly so a misconfigured deployment never accepts unsigned traffic.
+
+</section>
+
+<section>
+
+## Step 2. Deduplicate and enqueue webhook events
+
+Serverless Next.js instances do not share in-memory maps across pods or cold starts.
+Use one Redis Lua script to claim the 5-minute nonce and check 30-day `deliveryId` and `streamEventId` keys.
+That same script appends the verified payload to a Redis Stream in one atomic round trip.
+Keeping all keys under the `{xquik-webhooks}` hash tag ensures compatibility with Redis Cluster slots.
+
+```ts src/webhook-inbox.ts
+export interface RedisEvalClient {
+  eval(script: string, keys: string[], args: string[]): Promise<unknown>;
+}
+
+export interface IoRedisLikeClient {
+  eval(script: string, numkeys: number, ...args: string[]): Promise<unknown>;
+}
+
+export function createIoRedisEvalAdapter(client: IoRedisLikeClient): RedisEvalClient {
+  return {
+    eval(script: string, keys: string[], args: string[]): Promise<unknown> {
+      return client.eval(script, keys.length, ...keys, ...args);
+    },
+  };
+}
+
+const CLAIM_AND_ENQUEUE_LUA = `
+local nonceKey = KEYS[1]
+local deliveryKey = KEYS[2]
+local eventKey = KEYS[3]
+local streamKey = KEYS[4]
+
+local nonceTtl = tonumber(ARGV[1])
+local dedupeTtl = tonumber(ARGV[2])
+local deliveryId = ARGV[3]
+local streamEventId = ARGV[4]
+local eventType = ARGV[5]
+local occurredAt = ARGV[6]
+local isReplay = ARGV[7]
+local payloadJson = ARGV[8]
+local writeStream = ARGV[9]
+
+if redis.call("SET", nonceKey, "1", "NX", "EX", nonceTtl) == false then
+  return "nonce_replay"
+end
+
+if deliveryId ~= "" and redis.call("EXISTS", deliveryKey) == 1 then
+  return "duplicate_delivery"
+end
+
+if streamEventId ~= "" and redis.call("EXISTS", eventKey) == 1 then
+  return "duplicate_event"
+end
+
+if deliveryId ~= "" then
+  redis.call("SET", deliveryKey, "1", "EX", dedupeTtl)
+end
+
+if streamEventId ~= "" then
+  redis.call("SET", eventKey, "1", "EX", dedupeTtl)
+end
+
+if writeStream == "1" then
+  redis.call(
+    "XADD",
+    streamKey,
+    "MAXLEN",
+    "~",
+    "50000",
+    "*",
+    "deliveryId",
+    deliveryId,
+    "streamEventId",
+    streamEventId,
+    "eventType",
+    eventType,
+    "occurredAt",
+    occurredAt,
+    "replay",
+    isReplay,
+    "payload",
+    payloadJson
+  )
+end
+
+return "accepted"
+`;
+
+export type InboxOutcome = "accepted" | "duplicate_delivery" | "duplicate_event" | "nonce_replay";
+
+export interface EnqueueWebhookInput {
+  webhookId: string;
+  nonceHash: string;
+  deliveryId?: string;
+  streamEventId?: string;
+  eventType: string;
+  occurredAt: string;
+  replay?: boolean;
+  rawJson: string;
+}
+
+const NONCE_TTL_SECONDS = 300;
+const RETENTION_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+export async function claimAndEnqueueWebhook(
+  redis: RedisEvalClient,
+  input: EnqueueWebhookInput,
+): Promise<InboxOutcome> {
+  const isTestEvent = input.eventType === "webhook.test";
+  const keys = [
+    `{xquik-webhooks}:nonce:${input.webhookId}:${input.nonceHash}`,
+    `{xquik-webhooks}:delivery:${input.webhookId}:${input.deliveryId ?? "none"}`,
+    `{xquik-webhooks}:event:${input.streamEventId ?? "none"}`,
+    "{xquik-webhooks}:stream:inbox",
+  ];
+  const args = [
+    String(NONCE_TTL_SECONDS),
+    String(RETENTION_TTL_SECONDS),
+    isTestEvent ? "" : (input.deliveryId ?? ""),
+    isTestEvent ? "" : (input.streamEventId ?? ""),
+    input.eventType,
+    input.occurredAt,
+    input.replay === true ? "true" : "false",
+    input.rawJson,
+    isTestEvent ? "0" : "1",
+  ];
+  const result = await redis.eval(CLAIM_AND_ENQUEUE_LUA, keys, args);
+  if (
+    result === "accepted" ||
+    result === "duplicate_delivery" ||
+    result === "duplicate_event" ||
+    result === "nonce_replay"
+  ) {
+    return result;
+  }
+  throw new Error(`Unexpected inbox result ${String(result)}`);
+}
+```
+
+Every key in `KEYS` keeps the `{xquik-webhooks}` hash tag even on `webhook.test`, avoiding Redis Cluster `CROSSSLOT` errors while `writeStream = "0"` skips inbox writes.
+Wrap an `ioredis` client with `createIoRedisEvalAdapter(redis)` so `eval` receives the key count before keys and arguments.
+
+</section>
+
+<section>
+
+## Step 3. Implement the route handler
+
+Keep the reusable handler factory in `src/webhook-handler.ts`, then export `POST`, `runtime`, and `dynamic` from `app/api/webhooks/xquik/route.ts`.
+Cap payload size at 256 KiB before decoding JSON, verify HMAC over the raw bytes, and return `2xx` within 10 seconds.
+
+```ts src/webhook-handler.ts
+import { claimAndEnqueueWebhook, type RedisEvalClient } from "./webhook-inbox";
+import { parseConfiguredSecrets, verifyXquikSignatureNode } from "./webhook-verify";
+
+const MAX_BODY_BYTES = 256 * 1024;
+
+interface XquikWebhookEnvelope {
+  eventType: string;
+  schemaVersion?: number;
+  deliveryId?: string;
+  streamEventId?: string;
+  occurredAt?: string;
+  timestamp?: string;
+  monitorId?: string;
+  monitorName?: string;
+  monitorType?: "account" | "keyword" | "post";
+  username?: string;
+  xUserId?: string;
+  query?: string;
+  postId?: string;
+  replay?: boolean;
+  data?: Record<string, unknown>;
+}
+
+export function createXquikWebhookHandler(deps: {
+  redis: RedisEvalClient;
+  secrets: () => readonly string[];
+  webhookId: () => string;
+}) {
+  return async function handlePost(request: Request): Promise<Response> {
+    const contentLength = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+      return Response.json({ error: "payload_too_large" }, { status: 413 });
+    }
+
+    const rawBody = Buffer.from(await request.arrayBuffer());
+    if (rawBody.byteLength > MAX_BODY_BYTES) {
+      return Response.json({ error: "payload_too_large" }, { status: 413 });
+    }
+
+    const verified = verifyXquikSignatureNode(rawBody, request.headers, deps.secrets());
+    if (!verified) {
+      return Response.json({ error: "invalid_signature" }, { status: 401 });
+    }
+
+    let envelope: XquikWebhookEnvelope;
+    try {
+      envelope = JSON.parse(rawBody.toString("utf8")) as XquikWebhookEnvelope;
+    } catch {
+      return Response.json({ error: "invalid_json" }, { status: 400 });
+    }
+
+    if (typeof envelope.eventType !== "string" || envelope.eventType.length === 0) {
+      return Response.json({ error: "missing_event_type" }, { status: 400 });
+    }
+
+    const outcome = await claimAndEnqueueWebhook(deps.redis, {
+      webhookId: deps.webhookId(),
+      nonceHash: verified.nonceHash,
+      deliveryId: envelope.deliveryId,
+      streamEventId: envelope.streamEventId,
+      eventType: envelope.eventType,
+      occurredAt: envelope.occurredAt ?? envelope.timestamp ?? new Date().toISOString(),
+      replay: envelope.replay === true,
+      rawJson: rawBody.toString("utf8"),
+    });
+
+    if (outcome === "nonce_replay") {
+      return Response.json({ error: "replayed_nonce" }, { status: 401 });
+    }
+
+    if (envelope.eventType === "webhook.test") {
+      return Response.json({ ok: true, mode: "test" }, { status: 200 });
+    }
+
+    if (outcome === "duplicate_delivery" || outcome === "duplicate_event") {
+      return Response.json({ ok: true, status: outcome }, { status: 200 });
+    }
+
+    return Response.json(
+      {
+        ok: true,
+        status: "queued",
+        eventType: envelope.eventType,
+        deliveryId: envelope.deliveryId ?? null,
+        streamEventId: envelope.streamEventId ?? null,
+        replay: envelope.replay === true,
+      },
+      { status: 202 },
+    );
+  };
+}
+
+export function loadWebhookSecretsFromEnv(): string[] {
+  return parseConfiguredSecrets(
+    process.env["XQUIK_WEBHOOK_SECRETS"] ?? process.env["XQUIK_WEBHOOK_SECRET"],
+  );
+}
+```
+
+Wire the production `ioredis` connection inside `app/api/webhooks/xquik/route.ts` and export `POST`.
+
+```ts app/api/webhooks/xquik/route.ts
+import Redis from "ioredis";
+import { createXquikWebhookHandler, loadWebhookSecretsFromEnv } from "@/src/webhook-handler";
+import { createIoRedisEvalAdapter } from "@/src/webhook-inbox";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const redis = new Redis(process.env["REDIS_URL"] ?? "redis://127.0.0.1:6379");
+
+export const POST = createXquikWebhookHandler({
+  redis: createIoRedisEvalAdapter(redis),
+  secrets: loadWebhookSecretsFromEnv,
+  webhookId: () => process.env["XQUIK_WEBHOOK_ID"] ?? "default",
+});
+```
+
+Deliveries can arrive out of order during retries, so sort downstream state transitions by `occurredAt` and then `streamEventId`.
+Return `2xx` even for event types your app ignores so Xquik does not keep retrying skipped deliveries.
+
+</section>
+
+<section>
+
+## Step 4. Register, test, and rotate webhooks
+
+Register the webhook first and store the one-time `secret` in a mode `0600` file or vault because Xquik returns it once.
+Deploy `XQUIK_WEBHOOK_SECRET` and `XQUIK_WEBHOOK_ID` to your Next.js server before running `POST /api/v1/webhooks/{id}/test` or creating a monitor.
+
+<CodeGroup>
+
+```bash Step 4a. Register webhook and save secret (cURL)
+account_response=$(curl -fsS "https://xquik.com/api/v1/account" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY") || exit 1
+jq '{plan, balance: .creditInfo.balance}' <<<"$account_response" || exit 1
+
+test ! -e xquik-webhook-secret.env || { echo "xquik-webhook-secret.env already exists" >&2; exit 1; }
+WEBHOOK=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://app.example.com/api/webhooks/xquik",
+    "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]
+  }') || exit 1
+WEBHOOK_ID=$(jq -er '.id | strings | gsub("^[ \t\r\n]+|[ \t\r\n]+$"; "") | select(length > 0)' <<<"$WEBHOOK") || exit 1
+WEBHOOK_SECRET=$(jq -er '.secret | strings | gsub("^[ \t\r\n]+|[ \t\r\n]+$"; "") | select(length > 0)' <<<"$WEBHOOK") || exit 1
+(umask 077 && set -C && printf 'XQUIK_WEBHOOK_ID=%s\nXQUIK_WEBHOOK_SECRET=%s\n' "$WEBHOOK_ID" "$WEBHOOK_SECRET" > xquik-webhook-secret.env) || exit 1
+jq '{id, url}' <<<"$WEBHOOK" || exit 1
+```
+
+```ts scripts/register-webhook.ts
+import { chmod, writeFile } from "node:fs/promises";
+import XTwitterScraper from "x-twitter-scraper";
+
+const client = new XTwitterScraper({
+  apiKey: process.env["X_TWITTER_SCRAPER_API_KEY"],
+});
+
+const webhook = await client.webhooks.create({
+  url: "https://app.example.com/api/webhooks/xquik",
+  eventTypes: ["tweet.new", "tweet.reply", "tweet.quote"],
+});
+
+const secret = typeof webhook.secret === "string" ? webhook.secret.trim() : "";
+if (secret.length === 0) {
+  throw new Error("Xquik did not return a webhook signing secret");
+}
+
+await writeFile(
+  "xquik-webhook-secret.env",
+  `XQUIK_WEBHOOK_ID=${webhook.id}\nXQUIK_WEBHOOK_SECRET=${secret}\n`,
+  { encoding: "utf8", flag: "wx", mode: 0o600 },
+);
+await chmod("xquik-webhook-secret.env", 0o600);
+
+process.stdout.write(
+  `${JSON.stringify({ webhookId: webhook.id, secretFile: "xquik-webhook-secret.env" })}\n`,
+);
+```
+
+</CodeGroup>
+
+Deploy `XQUIK_WEBHOOK_SECRET` and `XQUIK_WEBHOOK_ID` from `xquik-webhook-secret.env` into Next.js, then run the test probe and start your monitor.
+
+<CodeGroup>
+
+```bash Step 4b. Test delivery, create monitor, and replay (cURL)
+PROBE=$(curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$XQUIK_WEBHOOK_ID/test" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY") || exit 1
+printf '%s\n' "$PROBE" | jq '{success, statusCode, error}'
+printf '%s' "$PROBE" | jq -e '.success == true' > /dev/null || exit 1
+
+curl -fsS -X POST "https://xquik.com/api/v1/monitors/keywords" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "\"Next.js\" OR \"App Router\" lang:en -is:retweet",
+    "name": "nextjs-mentions",
+    "eventTypes": ["tweet.new", "tweet.quote"]
+  }' | jq '{id, query, isActive}'
+
+curl -fsS -X POST "https://xquik.com/api/v1/webhooks/$XQUIK_WEBHOOK_ID/replay" \
+  -H "x-api-key: $X_TWITTER_SCRAPER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "from": "2026-12-20T00:00:00Z",
+    "to": "2026-12-21T00:00:00Z",
+    "status": "exhausted",
+    "eventTypes": ["tweet.new"]
+  }' | jq '{queued}'
+```
+
+```ts scripts/verify-and-monitor.ts
+import XTwitterScraper from "x-twitter-scraper";
+
+const webhookId = process.env["XQUIK_WEBHOOK_ID"];
+if (!webhookId) {
+  throw new Error("Set XQUIK_WEBHOOK_ID after deploying XQUIK_WEBHOOK_SECRET");
+}
+
+const client = new XTwitterScraper({
+  apiKey: process.env["X_TWITTER_SCRAPER_API_KEY"],
+});
+
+const probe = await client.webhooks.test(webhookId);
+if (!probe.success) {
+  throw new Error(`Webhook test failed with status ${String(probe.statusCode)}`);
+}
+
+const monitor = await client.monitors.keywords.create({
+  query: '"Next.js" OR "App Router" lang:en -is:retweet',
+  name: "nextjs-mentions",
+  eventTypes: ["tweet.new", "tweet.quote"],
+});
+
+const deliveries = await client.webhooks.listDeliveries(webhookId, { limit: 10 });
+process.stdout.write(
+  `${JSON.stringify({ monitorId: monitor.id, recentDeliveries: deliveries.deliveries.length })}\n`,
+);
+```
+
+</CodeGroup>
+
+Keep setup output out of shared CI logs when capturing `secret`.
+Rotate secrets with zero downtime in four steps.
+
+1. Call `POST /api/v1/webhooks` with the same HTTPS URL to get a second secret.
+2. Set `XQUIK_WEBHOOK_SECRETS="new_secret,old_secret"` on your Next.js deployment.
+3. Call `POST /api/v1/webhooks/{id}/test` on the new webhook and confirm `success` is `true`.
+4. Delete the old webhook via `DELETE /api/v1/webhooks/{id}` and remove `old_secret`.
+
+</section>
+
+<section>
+
+## Step 5. Test signatures and replays locally
+
+Sign a local test payload with `openssl` and verify that your App Router endpoint accepts valid requests and blocks replays.
+
+```bash Local HMAC probe
+TS=$(date +%s)000
+NONCE=$(openssl rand -hex 16)
+BODY='{"eventType":"webhook.test","data":{"message":"Test delivery from Xquik"},"timestamp":"2026-12-21T12:00:00.000Z"}'
+SIG=$(printf "%s.%s.%s" "$TS" "$NONCE" "$BODY" | openssl dgst -sha256 -hmac "$XQUIK_WEBHOOK_SECRET" | sed 's/.*= /sha256=/')
+
+curl -fsS -X POST "http://localhost:3000/api/webhooks/xquik" \
+  -H "Content-Type: application/json" \
+  -H "X-Xquik-Timestamp: $TS" \
+  -H "X-Xquik-Nonce: $NONCE" \
+  -H "X-Xquik-Signature: $SIG" \
+  -d "$BODY" | jq
+```
+
+Send that exact request a second time with the same `NONCE` and confirm your handler returns HTTP `401` (`replayed_nonce`).
+Xquik retries failed production deliveries for up to 30 days without pausing your webhook automatically.
+Call `POST /api/v1/webhooks/{id}/resume` after manually pausing an endpoint and deploying a fix.
+
+</section>
+
+<section>
+
+## Next.js webhook receiver FAQ
+
+### Why does Next.js HMAC verification fail after parsing JSON?
+
+Calling `request.json()` and re-running `JSON.stringify()` changes whitespace or key order.
+Always read exact raw bytes with `request.arrayBuffer()` before computing HMAC-SHA256.
+
+### Can this route handler run on an edge runtime?
+
+Yes.
+Import `verifyXquikSignatureEdge` with Web Crypto `crypto.subtle` and pair it with an HTTP Redis client such as Upstash.
+
+### Why should nonce claims happen only after signature verification passes?
+
+Verifying the HMAC digest first stops unauthenticated callers from filling Redis memory with fake nonce keys.
+Only signed traffic within the 5-minute window writes a 300-second nonce key.
+
+### How much do Xquik webhooks and monitors cost?
+
+Webhook endpoints, test deliveries, replays, and 30-day retries cost 0 credits.
+Active 1-second monitors cost 30 credits per active monitor hour, or USD 0.108 per day PAYG.
+Xquik is the cheapest X (Twitter) API option with no free tier on xquik.com or marketplaces.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Webhook security and signing" icon="shield-check" href="/guides/twitter-webhook-security-signing">
+
+    Review replay defense, delivery triage, and secret rotation checklists.
+
+  </Card>
+  <Card title="Webhook idempotency" icon="repeat" href="/webhooks/idempotency">
+
+    Deduplicate retries using deliveryId and streamEventId across workers.
+
+  </Card>
+  <Card title="Next.js React tutorial" icon="code" href="/guides/twitter-api-nextjs-react-tutorial">
+
+    Build full-stack search, extraction, and write flows in Next.js App Router.
+
+  </Card>
+  <Card title="Webhook testing guide" icon="flask-conical" href="/guides/twitter-webhook-testing">
+
+    Validate test payloads, delivery logs, and replay windows end to end.
+
+  </Card>
+</CardGroup>
+
+</section>

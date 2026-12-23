@@ -1,0 +1,634 @@
+---
+title: "Twitter supply chain and logistics disruption API"
+sidebarTitle: "Supply chain alerts API"
+description: "Track port congestion, freight strikes, and supply chain disruptions on X (Twitter) with 1-second monitors, free SSE streams, and AI triage at USD 0.00015."
+keywords:
+  [
+    "Twitter supply chain API",
+    "Twitter logistics disruption alerts",
+    "port congestion monitoring API",
+    "freight disruption Twitter alerts",
+    "maritime chokepoint alerts API",
+    "Twitter keyword alerts",
+    "Twitter SSE stream API",
+    "t.co link resolver API",
+    "Twitter AI classification API",
+    "signed webhook ERP alerts",
+    "supply chain alternative data API",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Monitor X (Twitter) for port congestion, maritime delays, rail strikes, customs bottlenecks, and carrier advisories over REST, SSE, and signed webhooks.
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+PAYG starts at USD 10 for 66,666 non-expiring credits (USD 0.00015 each, versus USD 0.005/post and USD 0.010/user on official X API).
+Starter is USD 20/month (140,000 credits) and Pro is USD 99 (770,000 credits).
+Business is USD 199/month (1,670,000 credits, USD 0.000119 each), and unused subscription credits carry over.
+Active 1-second monitors cost 30 credits per active monitor-hour (720/day), including stored events, SSE streams (`GET /api/v1/events/stream`), and webhooks.
+Bad input, failed calls, empty searches, and unresolved `t.co` links cost 0 credits.
+No free tier exists on xquik.com, Apify, or RapidAPI.
+You need no X account for public reads, while write actions and account-scoped routes need a connected X account.
+Official X API pricing was verified on 2026-12-22 at [docs.x.com/x-api/getting-started/pricing](https://docs.x.com/x-api/getting-started/pricing). See [pricing and billing](/guides/billing).
+
+<section>
+
+## Official X API, freight feeds, and Xquik endpoints compared
+
+| Logistics capability         | Official X API        | Xquik endpoint, cost, and scope                                |
+| ---------------------------- | --------------------- | -------------------------------------------------------------- |
+| Check credit balance         | Console portal        | `GET /api/v1/account` (0 cr, Full access key)                  |
+| Watch port & freight terms   | Filtered stream setup | `POST /api/v1/monitors/keywords` (30 cr/active hr, `monitors`) |
+| Track port or carrier handle | Repeated polling      | `POST /api/v1/monitors` (30 cr/active hr, `monitors`)          |
+| Replayable live SSE stream   | Drop loses backlog    | `GET /api/v1/events/stream` (0 cr, 30-day replay)              |
+| Expand carrier `t.co` URLs   | Manual redirect crawl | `GET /api/v1/x/links/resolve` (1 cr/resolved URL)              |
+| Score disruption severity    | External LLM pipeline | `POST /api/v1/x/analysis/classify` (2 cr/post)                 |
+| Search route history         | USD 0.005/post read   | `GET /api/v1/x/tweets/search` (1 cr/post, 93 guest routes)     |
+| Register & test ERP webhook  | Custom relay          | `/webhooks` + `/webhooks/{id}/test` (0 cr, 30-day retries)     |
+| Export incident archive      | Custom paginator      | `POST /api/v1/extractions` (1 cr/row, `exports`)               |
+
+{"\n"}
+
+`GET /api/v1/account` requires a Full access API key (`403 insufficient_scope` on scoped keys). Use `GET /api/v1/credits` for `billing`-scoped balance checks.
+Parse `creditInfo.balance` with `BigInt()` or `int()` because it is a decimal string.
+`POST /api/v1/monitors` returns `id`, `username`, `xUserId`, `eventTypes`, `isActive`, `createdAt`, and `nextBillingAt` without `name`, while events carry `monitorName`.
+
+</section>
+
+<section>
+
+## Create 1-second corridor monitors and stream free SSE alerts
+
+Use a Full access API key for `GET /api/v1/account` to check at least 60 credits before starting 2 monitors.
+Run the one-time cURL monitor setup block below first so later SSE reconnect runs never hit `409 monitor_already_exists`.
+
+```bash cURL setup
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+
+BAL=$(curl -fsS "$BASE/account" -H "x-api-key: $XQUIK_API_KEY" | jq -r '.creditInfo.balance')
+python3 -c 'import sys; assert int(sys.argv[1]) >= 60' "$BAL"
+
+curl -fsS -X POST "$BASE/monitors/keywords" -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"(\"port congestion\" OR \"berth delay\" OR \"rail strike\") (Rotterdam OR Suez) -filter:nativeretweets","name":"Freight chokepoints","eventTypes":["tweet.new","tweet.link"]}' | jq '{id, name, isActive}'
+curl -fsS -X POST "$BASE/monitors" -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+  -d '{"username":"PortOfLA","name":"Port of LA","eventTypes":["tweet.new","tweet.link"]}' | jq '{id, username, xUserId, isActive}'
+```
+
+{"\n"}
+
+`lookBack=true` can resend events from the prior 30 seconds after a reconnect, so skip event IDs already seen.
+Parse SSE lines on raw UTF-8 bytes across `CRLF`, `LF`, and `CR` endings so posts with `U+2028`, `U+2029`, or `U+0085` stay valid JSON.
+
+<CodeGroup>
+
+```bash cURL stream
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+LAST_FILE="${LAST_EVENT_ID_FILE:-./last-event-id.txt}"
+SEEN_FILE="${SEEN_EVENT_IDS_FILE:-./seen-event-ids.txt}"
+touch "$SEEN_FILE"
+HDR=(-H "x-api-key: $XQUIK_API_KEY")
+[ -s "$LAST_FILE" ] && HDR+=(-H "Last-Event-ID: $(tr -d '\r\n' < "$LAST_FILE")")
+
+EID=""; DATA=""
+while IFS= read -r line; do
+  line="${line%$'\r'}"
+  if [ -z "$line" ]; then
+    if [ -n "$DATA" ]; then
+      ID="${EID:-$(printf '%s' "$DATA" | jq -r '.id // ""')}"
+      if [ -z "$ID" ] || ! grep -Fqx "$ID" "$SEEN_FILE"; then
+        [ -n "$ID" ] && printf '%s\n' "$ID" >> "$SEEN_FILE"
+        [ -n "$EID" ] && printf '%s' "$EID" > "$LAST_FILE"
+        printf '%s\n' "$DATA" | jq -c '{id, type, monitorName}'
+      fi
+    fi
+    EID=""; DATA=""
+  elif [[ "$line" == id:* ]]; then v="${line#id:}"; EID="${v# }"
+  elif [[ "$line" == data:* ]]; then v="${line#data:}"; DATA="${DATA:+${DATA}$'\n'}${v# }"
+  fi
+done < <(curl -fsS -N --max-time "${STREAM_MAX_SECONDS:-20}" "$BASE/events/stream?lookBack=true" "${HDR[@]}" || { rc=$?; [ "$rc" -eq 28 ] || exit "$rc"; })
+wait "$!"
+```
+
+```typescript TypeScript
+interface StreamEvent {
+  id: string;
+  type: string;
+  monitorName?: string | null;
+}
+
+const BASE = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const KEY = process.env.XQUIK_API_KEY ?? "";
+if (KEY.trim() === "") throw new Error("XQUIK_API_KEY is required");
+
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    ...init,
+    headers: { "x-api-key": KEY, "Content-Type": "application/json", ...(init?.headers ?? {}) },
+  });
+  if (!res.ok) throw new Error(`HTTP ${String(res.status)} on ${path}`);
+  return (await res.json()) as T;
+}
+
+const acct = await api<{ creditInfo: { balance: string } }>("/account");
+if (BigInt(acct.creditInfo.balance) < 60n) throw new Error("Insufficient credits");
+
+const kw = await api<{ id: string }>("/monitors/keywords", {
+  method: "POST",
+  body: JSON.stringify({
+    query:
+      '("port congestion" OR "berth delay" OR "rail strike") (Rotterdam OR Suez) -filter:nativeretweets',
+    name: "Freight chokepoints",
+    eventTypes: ["tweet.new", "tweet.link"],
+  }),
+});
+const mon = await api<{ id: string; xUserId: string }>("/monitors", {
+  method: "POST",
+  body: JSON.stringify({
+    username: "PortOfLA",
+    name: "Port of LA",
+    eventTypes: ["tweet.new", "tweet.link"],
+  }),
+});
+
+let lastEventId: string | undefined;
+const seenIds = new Set<string>();
+const events: StreamEvent[] = [];
+
+for (let i = 0; i < Number(process.env.MAX_RECONNECTS ?? "1"); i += 1) {
+  const headers: Record<string, string> = { "x-api-key": KEY };
+  if (lastEventId !== undefined) headers["Last-Event-ID"] = lastEventId;
+  const res = await fetch(`${BASE}/events/stream?lookBack=true`, { headers });
+  if (!res.ok || !res.body) throw new Error(`Stream HTTP ${String(res.status)}`);
+  const reader = res.body.getReader();
+  let buf = Buffer.alloc(0);
+  let fid: string | undefined;
+  let data: string[] = [];
+
+  const handleLine = (line: string): void => {
+    if (line === "") {
+      if (data.length > 0) {
+        const evt = JSON.parse(data.join("\n")) as StreamEvent;
+        const eid = fid ?? evt.id;
+        if (fid !== undefined) lastEventId = fid;
+        if (!seenIds.has(eid)) {
+          seenIds.add(eid);
+          events.push(evt);
+        }
+      }
+      fid = undefined;
+      data = [];
+      return;
+    }
+    if (line.startsWith(":")) return;
+    const idx = line.indexOf(":");
+    const k = idx === -1 ? line : line.slice(0, idx);
+    const v = (idx === -1 ? "" : line.slice(idx + 1)).replace(/^ /, "");
+    if (k === "id") fid = v;
+    if (k === "data") data.push(v);
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (value) buf = Buffer.concat([buf, Buffer.from(value)]);
+    while (true) {
+      let sep = -1;
+      for (let j = 0; j < buf.length; j += 1) {
+        if (buf[j] === 10 || buf[j] === 13) {
+          sep = j;
+          break;
+        }
+      }
+      if (sep === -1 || (buf[sep] === 13 && sep + 1 === buf.length && !done)) break;
+      const line = buf.subarray(0, sep).toString("utf8");
+      buf = buf.subarray(sep + (buf[sep] === 13 && buf[sep + 1] === 10 ? 2 : 1));
+      handleLine(line);
+    }
+    if (done) break;
+  }
+}
+process.stdout.write(
+  `${JSON.stringify({ kwId: kw.id, xUserId: mon.xUserId, received: events.length })}\n`,
+);
+```
+
+```python Python
+import json, os, re, time, requests
+
+BASE = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+KEY = os.environ["XQUIK_API_KEY"].strip()
+if not KEY:
+    raise RuntimeError("XQUIK_API_KEY is required")
+H = {"x-api-key": KEY}
+
+acct = requests.get(f"{BASE}/account", headers=H, timeout=30)
+acct.raise_for_status()
+if int(acct.json()["creditInfo"]["balance"]) < 60:
+    raise RuntimeError("Insufficient credits")
+
+kw = requests.post(
+    f"{BASE}/monitors/keywords", headers=H,
+    json={"query": '("port congestion" OR "berth delay" OR "rail strike") (Rotterdam OR Suez) -filter:nativeretweets', "name": "Freight chokepoints", "eventTypes": ["tweet.new", "tweet.link"]},
+    timeout=30,
+)
+kw.raise_for_status()
+mon = requests.post(f"{BASE}/monitors", headers=H, json={"username": "PortOfLA", "name": "Port of LA", "eventTypes": ["tweet.new", "tweet.link"]}, timeout=30)
+mon.raise_for_status()
+
+last_id: str | None = None
+seen_ids: set[str] = set()
+events: list[dict] = []
+max_runs = int(os.environ.get("MAX_RECONNECTS", "1"))
+EOL = re.compile(rb"\r\n|\r|\n")
+
+
+def sse_lines(resp: requests.Response):
+    buf = b""
+    for chunk in resp.iter_content(chunk_size=4096):
+        buf += chunk
+        while (m := EOL.search(buf)) and not (m.group(0) == b"\r" and m.end() == len(buf)):
+            yield buf[: m.start()].decode("utf-8")
+            buf = buf[m.end() :]
+    while m := EOL.search(buf):
+        yield buf[: m.start()].decode("utf-8")
+        buf = buf[m.end() :]
+
+
+for attempt in range(max_runs):
+    sh = {**H, **({"Last-Event-ID": last_id} if last_id else {})}
+    with requests.get(f"{BASE}/events/stream", params={"lookBack": "true"}, headers=sh, stream=True, timeout=(10, 60)) as r:
+        r.raise_for_status()
+        fid, data = None, []
+        for line in sse_lines(r):
+            if line == "":
+                if data:
+                    evt = json.loads("\n".join(data))
+                    eid = fid or str(evt.get("id", ""))
+                    if fid is not None:
+                        last_id = fid
+                    if not eid or eid not in seen_ids:
+                        if eid:
+                            seen_ids.add(eid)
+                        events.append(evt)
+                fid, data = None, []
+            elif not line.startswith(":"):
+                k, _, v = line.partition(":")
+                v = v[1:] if v.startswith(" ") else v
+                if k == "id":
+                    fid = v
+                elif k == "data":
+                    data.append(v)
+    if attempt + 1 < max_runs:
+        time.sleep(3)
+
+print(json.dumps({"kw_id": kw.json()["id"], "x_user_id": mon.json()["xUserId"], "received": len(events)}))
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Xquik sends `retry: 3000`, sends `: keep-alive` every 15 seconds, and closes streams at 30 minutes.
+Pass `Last-Event-ID` on reconnect, and skip seen event IDs when `lookBack=true` replays recent rows.
+Accounts may hold up to 200 concurrent SSE connections before HTTP `429` (`too_many_streams`).
+
+</section>
+
+<section>
+
+## Resolve carrier advisory t.co links and score disruption severity with AI
+
+Expand `t.co` carrier advisories with `GET /api/v1/x/links/resolve` without opening destination hosts, then classify urgency with `POST /api/v1/x/analysis/classify` at 2 credits per post.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+
+curl -fsS -G "$BASE/x/links/resolve" -H "x-api-key: $XQUIK_API_KEY" \
+  --data-urlencode "urls=https://t.co/Xe1nm2pkSX,https://t.co/QQGjcE6KKq" \
+  | jq '{resolved: [.links[] | select(.resolvedUrl != null)], unprocessed: .unprocessedUrls}'
+
+curl -fsS -X POST "$BASE/x/analysis/classify" -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"(\"terminal closed\" OR \"port congestion\" OR \"berth delay\") lang:en -filter:nativeretweets","limit":25,"analysis":{"questions":[{"id":"type","type":"choice","version":"1","instructions":"Logistics disruption type.","categories":{"port_congestion":"Berth backlog.","labor_strike":"Port or rail strike.","customs_hold":"Border hold.","other":"Non-disruption."}},{"id":"severity","type":"score","version":"1","instructions":"Transit delay impact.","levels":["Minor.","Multi-hour.","Multi-day."]},{"id":"active","type":"probability","version":"1","instructions":"Active cargo delay?"}]}}' \
+  | jq '{urgent: [.results[] | select(.answers.severity >= 2 and .answers.active >= 0.7) | .tweet.id]}'
+```
+
+```typescript TypeScript
+const BASE = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const KEY = process.env.XQUIK_API_KEY ?? "";
+if (KEY.trim() === "") throw new Error("XQUIK_API_KEY is required");
+
+const qs = new URLSearchParams({ urls: "https://t.co/Xe1nm2pkSX,https://t.co/QQGjcE6KKq" });
+const lr = await fetch(`${BASE}/x/links/resolve?${qs}`, { headers: { "x-api-key": KEY } });
+if (!lr.ok) throw new Error(`Resolve HTTP ${String(lr.status)}`);
+const links = (await lr.json()) as { links: Array<{ url: string; resolvedUrl?: string }> };
+
+const cr = await fetch(`${BASE}/x/analysis/classify`, {
+  method: "POST",
+  headers: { "x-api-key": KEY, "Content-Type": "application/json" },
+  body: JSON.stringify({
+    query:
+      '("terminal closed" OR "port congestion" OR "berth delay") lang:en -filter:nativeretweets',
+    limit: 25,
+    analysis: {
+      questions: [
+        {
+          id: "type",
+          type: "choice",
+          version: "1",
+          instructions: "Logistics disruption type.",
+          categories: {
+            port_congestion: "Berth backlog.",
+            labor_strike: "Port or rail strike.",
+            customs_hold: "Border hold.",
+            other: "Non-disruption.",
+          },
+        },
+        {
+          id: "severity",
+          type: "score",
+          version: "1",
+          instructions: "Transit delay impact.",
+          levels: ["Minor.", "Multi-hour.", "Multi-day."],
+        },
+        { id: "active", type: "probability", version: "1", instructions: "Active cargo delay?" },
+      ],
+    },
+  }),
+});
+if (!cr.ok) throw new Error(`Classify HTTP ${String(cr.status)}`);
+const cls = (await cr.json()) as {
+  results: Array<{ tweet: { id: string }; answers: { severity: number; active: number } }>;
+};
+const urgent = cls.results.filter((r) => r.answers.severity >= 2 && r.answers.active >= 0.7);
+process.stdout.write(
+  `${JSON.stringify({ resolved: links.links.filter((l) => l.resolvedUrl).length, urgent: urgent.length })}\n`,
+);
+```
+
+```python Python
+import json, os, requests
+
+BASE = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+KEY = os.environ["XQUIK_API_KEY"].strip()
+if not KEY:
+    raise RuntimeError("XQUIK_API_KEY is required")
+H = {"x-api-key": KEY}
+
+lr = requests.get(f"{BASE}/x/links/resolve", params={"urls": "https://t.co/Xe1nm2pkSX,https://t.co/QQGjcE6KKq"}, headers=H, timeout=30)
+lr.raise_for_status()
+links = lr.json()
+
+cr = requests.post(
+    f"{BASE}/x/analysis/classify", headers=H,
+    json={"query": '("terminal closed" OR "port congestion" OR "berth delay") lang:en -filter:nativeretweets', "limit": 25, "analysis": {"questions": [{"id": "type", "type": "choice", "version": "1", "instructions": "Logistics disruption type.", "categories": {"port_congestion": "Berth backlog.", "labor_strike": "Port or rail strike.", "customs_hold": "Border hold.", "other": "Non-disruption."}}, {"id": "severity", "type": "score", "version": "1", "instructions": "Transit delay impact.", "levels": ["Minor.", "Multi-hour.", "Multi-day."]}, {"id": "active", "type": "probability", "version": "1", "instructions": "Active cargo delay?"}]}},
+    timeout=120,
+)
+cr.raise_for_status()
+urgent = [r for r in cr.json()["results"] if r["answers"]["severity"] >= 2 and r["answers"]["active"] >= 0.7]
+print(json.dumps({"resolved": sum(1 for x in links["links"] if x.get("resolvedUrl")), "urgent": len(urgent)}))
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Unknown `t.co` codes omit `resolvedUrl`, and timed-out links return in `unprocessedUrls` at 0 credits.
+
+</section>
+
+<section>
+
+## Ingest signed webhooks into ERP, TMS, or SIEM pipelines
+
+Register your HTTPS receiver with `POST /api/v1/webhooks` and write `secret` to a mode-0600 file before calling `POST /api/v1/webhooks/{id}/test`.
+Require `success: true` from the test response, and reject blank or whitespace-only secrets before verifying HMAC-SHA256.
+Enforce a 300,000 ms timestamp window, claim nonces only after signature checks, and skip duplicate `streamEventId` retries.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+SECRET_FILE="${WEBHOOK_SECRET_FILE:-./xquik-webhook.secret}"
+
+WH=$(curl -fsS -X POST "$BASE/webhooks" -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+  -d '{"url":"https://tms.example.com/webhooks/xquik","eventTypes":["tweet.new","tweet.link"]}')
+WH_ID=$(printf '%s' "$WH" | jq -r '.id // ""')
+WH_SECRET=$(printf '%s' "$WH" | jq -r '.secret // ""')
+[ -n "$WH_ID" ] && [ -n "${WH_SECRET//[[:space:]]/}" ] || { echo "Blank secret" >&2; exit 1; }
+(umask 077; printf '%s' "$WH_SECRET" > "$SECRET_FILE")
+chmod 600 "$SECRET_FILE"
+
+TEST=$(curl -fsS -X POST "$BASE/webhooks/$WH_ID/test" -H "x-api-key: $XQUIK_API_KEY")
+printf '%s' "$TEST" | jq -e '.success == true' >/dev/null || { echo "Webhook test failed: $TEST" >&2; exit 1; }
+printf '%s\n' "$TEST" | jq '{success, statusCode}'
+```
+
+```typescript TypeScript
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { chmodSync, writeFileSync } from "node:fs";
+
+interface WebhookPayload {
+  deliveryId?: string;
+  streamEventId?: string;
+  eventType?: string;
+}
+
+const BASE = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const KEY = process.env.XQUIK_API_KEY ?? "";
+if (KEY.trim() === "") throw new Error("XQUIK_API_KEY is required");
+const seenNonces = new Map<string, number>();
+const seenEvents = new Set<string>();
+
+export function verifyWebhook(
+  raw: Buffer,
+  ts: string,
+  nonce: string,
+  sig: string,
+  secret: string,
+): WebhookPayload | null {
+  if (secret.trim() === "") throw new Error("Blank secret");
+  if (!/^\d+$/u.test(ts) || Math.abs(Date.now() - Number(ts)) > 300_000)
+    throw new Error("Stale timestamp");
+  const exp = `sha256=${createHmac("sha256", secret).update(`${ts}.${nonce}.`).update(raw).digest("hex")}`;
+  const a = Buffer.from(exp, "utf8");
+  const b = Buffer.from(sig, "utf8");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) throw new Error("Invalid signature");
+  const now = Date.now();
+  for (const [k, expAt] of seenNonces) if (expAt <= now) seenNonces.delete(k);
+  if (seenNonces.has(nonce)) throw new Error("Replayed nonce");
+  seenNonces.set(nonce, now + 300_000);
+  const body = JSON.parse(raw.toString("utf8")) as WebhookPayload;
+  if (body.streamEventId !== undefined) {
+    if (seenEvents.has(body.streamEventId)) return null;
+    seenEvents.add(body.streamEventId);
+  }
+  return body;
+}
+
+const cr = await fetch(`${BASE}/webhooks`, {
+  method: "POST",
+  headers: { "x-api-key": KEY, "Content-Type": "application/json" },
+  body: JSON.stringify({
+    url: "https://tms.example.com/webhooks/xquik",
+    eventTypes: ["tweet.new", "tweet.link"],
+  }),
+});
+if (!cr.ok) throw new Error(`Create HTTP ${String(cr.status)}`);
+const wh = (await cr.json()) as { id: string; secret: string };
+if (wh.secret.trim() === "") throw new Error("Blank secret");
+const secretPath = process.env.WEBHOOK_SECRET_FILE ?? "./xquik-webhook.secret";
+writeFileSync(secretPath, wh.secret, { mode: 0o600 });
+chmodSync(secretPath, 0o600);
+
+const tr = await fetch(`${BASE}/webhooks/${wh.id}/test`, {
+  method: "POST",
+  headers: { "x-api-key": KEY },
+});
+if (!tr.ok) throw new Error(`Test HTTP ${String(tr.status)}`);
+const test = (await tr.json()) as { success: boolean; error?: string | null };
+if (test.success !== true) throw new Error(`Webhook test failed: ${test.error ?? "unknown"}`);
+
+const ts = String(Date.now());
+const nonce = "0123456789abcdef0123456789abcdef";
+const raw = Buffer.from(
+  '{"eventType":"tweet.new","deliveryId":"del_1","streamEventId":"evt_1"}',
+  "utf8",
+);
+const sig = `sha256=${createHmac("sha256", wh.secret).update(`${ts}.${nonce}.`).update(raw).digest("hex")}`;
+process.stdout.write(
+  `${JSON.stringify({ verified: verifyWebhook(raw, ts, nonce, sig, wh.secret) })}\n`,
+);
+```
+
+```python Python
+import hashlib, hmac, json, os, time, requests
+
+BASE = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+KEY = os.environ["XQUIK_API_KEY"].strip()
+if not KEY:
+    raise RuntimeError("XQUIK_API_KEY is required")
+H = {"x-api-key": KEY}
+seen_nonces: dict[str, int] = {}
+seen_events: set[str] = set()
+
+
+def verify_webhook(raw: bytes, ts: str, nonce: str, sig: str, secret: str) -> dict | None:
+    if not secret or not secret.strip():
+        raise ValueError("Blank secret")
+    now = int(time.time() * 1000)
+    if not ts.isdigit() or abs(now - int(ts)) > 300_000:
+        raise ValueError("Stale timestamp")
+    exp = "sha256=" + hmac.new(secret.encode(), f"{ts}.{nonce}.".encode() + raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(exp, sig):
+        raise ValueError("Invalid signature")
+    for k in [k for k, v in seen_nonces.items() if v <= now]:
+        del seen_nonces[k]
+    if nonce in seen_nonces:
+        raise ValueError("Replayed nonce")
+    seen_nonces[nonce] = now + 300_000
+    body = json.loads(raw.decode("utf-8"))
+    eid = body.get("streamEventId")
+    if eid is not None:
+        if eid in seen_events:
+            return None
+        seen_events.add(eid)
+    return body
+
+
+wh = requests.post(f"{BASE}/webhooks", headers=H, json={"url": "https://tms.example.com/webhooks/xquik", "eventTypes": ["tweet.new", "tweet.link"]}, timeout=30)
+wh.raise_for_status()
+created = wh.json()
+secret = str(created.get("secret") or "")
+if not secret.strip():
+    raise RuntimeError("Blank secret")
+path = os.environ.get("WEBHOOK_SECRET_FILE", "./xquik-webhook.secret")
+with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+    f.write(secret)
+os.chmod(path, 0o600)
+
+tr = requests.post(f"{BASE}/webhooks/{created['id']}/test", headers=H, timeout=30)
+tr.raise_for_status()
+if tr.json().get("success") is not True:
+    raise RuntimeError(f"Webhook test failed: {tr.json().get('error')}")
+ts, nonce = str(int(time.time() * 1000)), "0123456789abcdef0123456789abcdef"
+raw = b'{"eventType":"tweet.new","deliveryId":"del_1","streamEventId":"evt_1"}'
+sig = "sha256=" + hmac.new(secret.encode(), f"{ts}.{nonce}.".encode() + raw, hashlib.sha256).hexdigest()
+print(json.dumps({"verified": verify_webhook(raw, ts, nonce, sig, secret)}))
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Move `seenNonces` and `streamEventId` tracking into Redis or Postgres across multi-instance receivers.
+Read [webhook verification](/webhooks/verification) and [webhook idempotency](/webhooks/idempotency) for replay recovery.
+
+</section>
+
+<section>
+
+## Cost sizing, guest wallets, and MCP access
+
+| Daily logistics workload              | Credits/day | PAYG (USD 0.00015/cr) | Business (USD 0.000119/cr) |
+| ------------------------------------- | ----------- | --------------------- | -------------------------- |
+| 5 active 1-second monitors (24 hours) | 3,600       | USD 0.54              | USD 0.43                   |
+| Live SSE stream plus signed webhooks  | 0           | USD 0.00              | USD 0.00                   |
+| Resolve 500 `t.co` advisory links     | 500         | USD 0.075             | USD 0.060                  |
+| AI classify 250 disruption posts      | 500         | USD 0.075             | USD 0.060                  |
+| Total daily budget                    | 4,600       | USD 0.69              | USD 0.55                   |
+
+{"\n"}
+
+For accountless scripts, fund a [guest wallet](/guides/guest-wallets) covering 93 paid-read routes, or use [MPP HTTP 402](/mpp/machine-payments-protocol) across 21 fixed-price GET routes.
+Connect logistics agents to Remote MCP at `https://xquik.com/mcp`.
+
+</section>
+
+<section>
+
+## FAQ
+
+### Do supply chain monitors on X require a connected X account?
+
+No. You need no X account for public reads, monitors, SSE streaming, link resolution, or AI classification.
+Write actions and account-scoped routes need a connected X account.
+
+### Does streaming events on `GET /api/v1/events/stream` consume extra credits?
+
+No. Live SSE streaming and signed webhooks cost 0 credits.
+Each active 1-second monitor costs 30 credits per active monitor-hour (720 credits or USD 0.108 PAYG a day).
+
+### Does `POST /api/v1/monitors` return the `name` field in its response?
+
+No. `POST /api/v1/monitors` returns `id`, `username`, `xUserId`, `eventTypes`, `isActive`, `createdAt`, and `nextBillingAt`.
+Events carry your label in `monitorName`.
+
+### Does `GET /api/v1/x/links/resolve` open destination advisory pages?
+
+No. Xquik reads the target URL stored behind the `t.co` link without opening the destination page.
+Unknown or unprocessed links cost 0 credits.
+
+### How should my code parse `creditInfo.balance` from `GET /api/v1/account`?
+
+Parse `creditInfo.balance` with `BigInt()` in TypeScript or `int()` in Python because balances serialize as decimal strings.
+
+</section>
+
+<section>
+
+## Next steps
+
+- Read [Stream events reference](/api-reference/events/stream) for SSE headers, `lookBack`, `Last-Event-ID` replay, and 30-minute reconnects.
+- Read [Resolve links reference](/api-reference/x/resolve-links) for batch `t.co` expansion, `resolvedUrl`, and `unprocessedUrls`.
+- Read [Classify posts reference](/api-reference/x/classify-tweets) for custom `choice`, `score`, and `probability` questions.
+- Read [Webhook verification guide](/webhooks/verification) for HMAC-SHA256 verification with raw body bytes and 5-minute nonces.
+
+</section>

@@ -49,43 +49,87 @@ It does not remove likes, follows, replies, bookmarks, or original tweets.
 Compare X's separate [Unrepost Post endpoint](https://docs.x.com/x-api/users/unrepost-post).
 X also publishes a [Retweet management guide](https://docs.x.com/x-api/posts/retweets/quickstart/manage-retweets).
 
+Check `GET /api/v1/credits` with arbitrary-precision integers before sending a write.
+Persist one UUID v4 `Idempotency-Key` in a mode-`0600` file before sending the request, reuse it on network retries, and delete it after `terminal` becomes `true`.
+
 <CodeGroup>
 
 ```bash cURL
-curl -sS --fail-with-body -X DELETE \
-  https://xquik.com/api/v1/x/tweets/1895432178065391234/retweet \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: unretweet-1895432178065391234" \
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+tweet_id="1895432178065391234"
+key_file="${XQUIK_IDEM_KEY_FILE:-.xquik-unretweet-${tweet_id}.key}"
+
+umask 077
+if [ ! -s "$key_file" ]; then
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid > "$key_file"
+  else
+    python3 -c 'import uuid; print(uuid.uuid4())' > "$key_file"
+  fi
+fi
+idempotency_key=$(tr -d '\r\n' < "$key_file")
+
+receipt=$(curl -fsS -X DELETE \
+  "https://xquik.com/api/v1/x/tweets/${tweet_id}/retweet" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Idempotency-Key: $idempotency_key" \
   -H "Prefer: wait=30" \
   -H "Content-Type: application/json" \
-  -d '{
-    "account": "elonmusk"
-  }' | jq '{
-    write_action_id: .id,
-    status,
-    terminal,
-    status_url: .statusUrl,
-    charged_credits: .chargedCredits
-  }'
+  -d '{"account": "elonmusk"}')
+
+if [ "$(jq -r '.terminal' <<<"$receipt")" = "true" ]; then
+  rm -f "$key_file"
+fi
+
+jq '{
+  write_action_id: .id,
+  status,
+  terminal,
+  status_url: .statusUrl,
+  charged_credits: (.billing.chargedCredits // .chargedCredits // null)
+}' <<<"$receipt"
 ```
 
 ```javascript Node.js
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+
+const apiKey = process.env.XQUIK_API_KEY ?? "";
 const tweetId = "1895432178065391234";
+const keyFile = process.env.XQUIK_IDEM_KEY_FILE ?? `.xquik-unretweet-${tweetId}.key`;
+
+const creditRes = await fetch("https://xquik.com/api/v1/credits", {
+  headers: { "x-api-key": apiKey },
+});
+const credits = await creditRes.json();
+if (!creditRes.ok || BigInt(String(credits.balance)) < 10n) {
+  throw new Error(`Insufficient credits: ${credits.balance ?? creditRes.status}`);
+}
+
+const idempotencyKey = existsSync(keyFile)
+  ? readFileSync(keyFile, "utf8").trim()
+  : (() => {
+      const fresh = randomUUID();
+      writeFileSync(keyFile, `${fresh}\n`, { mode: 0o600 });
+      return fresh;
+    })();
+
 const response = await fetch(`https://xquik.com/api/v1/x/tweets/${tweetId}/retweet`, {
   method: "DELETE",
   headers: {
-    "x-api-key": "xq_YOUR_KEY_HERE",
-    "Idempotency-Key": `unretweet-${tweetId}`,
+    "x-api-key": apiKey,
+    "Idempotency-Key": idempotencyKey,
     Prefer: "wait=30",
     "Content-Type": "application/json",
   },
-  body: JSON.stringify({
-    account: "elonmusk",
-  }),
+  body: JSON.stringify({ account: "elonmusk" }),
 });
 const unretweetReceipt = await response.json();
 if (!response.ok) {
   throw new Error(`${response.status} ${unretweetReceipt.error}: ${unretweetReceipt.message}`);
+}
+if (unretweetReceipt.terminal === true && existsSync(keyFile)) {
+  unlinkSync(keyFile);
 }
 process.stdout.write(
   `${JSON.stringify({
@@ -99,23 +143,46 @@ process.stdout.write(
 
 ```python Python
 import json
+import os
+import uuid
 import requests
 
+api_key = os.environ["XQUIK_API_KEY"]
 tweet_id = "1895432178065391234"
+key_file = os.environ.get("XQUIK_IDEM_KEY_FILE", f".xquik-unretweet-{tweet_id}.key")
+
+credits_res = requests.get(
+    "https://xquik.com/api/v1/credits",
+    headers={"x-api-key": api_key},
+    timeout=15,
+)
+credits_res.raise_for_status()
+if int(credits_res.json()["balance"]) < 10:
+    raise RuntimeError("Insufficient credits for unretweet.")
+
+if os.path.exists(key_file):
+    with open(key_file, encoding="utf-8") as fh:
+        idem_key = fh.read().strip()
+else:
+    idem_key = str(uuid.uuid4())
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(f"{idem_key}\n")
+
 response = requests.delete(
     f"https://xquik.com/api/v1/x/tweets/{tweet_id}/retweet",
     headers={
-        "x-api-key": "xq_YOUR_KEY_HERE",
-        "Idempotency-Key": f"unretweet-{tweet_id}",
+        "x-api-key": api_key,
+        "Idempotency-Key": idem_key,
         "Prefer": "wait=30",
     },
-    json={
-        "account": "elonmusk",
-    },
+    json={"account": "elonmusk"},
     timeout=45,
 )
 response.raise_for_status()
 unretweet_receipt = response.json()
+if unretweet_receipt.get("terminal") is True and os.path.exists(key_file):
+    os.unlink(key_file)
 print(
     json.dumps(
         {
@@ -132,47 +199,62 @@ print(
 package main
 
 import (
-  "bytes"
-  "encoding/json"
-  "log"
-  "net/http"
-  "os"
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"log"
+	"math/big"
+	"net/http"
+	"os"
+	"strings"
 )
 
+func loadOrCreateKey(path string) string {
+	if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) != "" {
+		return strings.TrimSpace(string(raw))
+	}
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil { log.Fatal(err) }
+	b[6], b[8] = (b[6]&0x0f)|0x40, (b[8]&0x3f)|0x80
+	key := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil { log.Fatal(err) }
+	return key
+}
+
 func main() {
-  tweetID := "1895432178065391234"
-  body, err := json.Marshal(map[string]string{
-    "account": "elonmusk",
-  })
-  if err != nil {
-    log.Fatal(err)
-  }
+	apiKey, tweetID := os.Getenv("XQUIK_API_KEY"), "1895432178065391234"
+	keyFile := os.Getenv("XQUIK_IDEM_KEY_FILE")
+	if keyFile == "" { keyFile = ".xquik-unretweet-" + tweetID + ".key" }
 
-  req, err := http.NewRequest("DELETE", "https://xquik.com/api/v1/x/tweets/"+tweetID+"/retweet", bytes.NewReader(body))
-  if err != nil {
-    log.Fatal(err)
-  }
-  req.Header.Set("x-api-key", "xq_YOUR_KEY_HERE")
-  req.Header.Set("Idempotency-Key", "unretweet-"+tweetID)
-  req.Header.Set("Prefer", "wait=30")
-  req.Header.Set("Content-Type", "application/json")
+	credReq, _ := http.NewRequest("GET", "https://xquik.com/api/v1/credits", nil)
+	credReq.Header.Set("x-api-key", apiKey)
+	credResp, err := http.DefaultClient.Do(credReq)
+	if err != nil { log.Fatal(err) }
+	var credBody struct{ Balance string `json:"balance"` }
+	_ = json.NewDecoder(credResp.Body).Decode(&credBody)
+	credResp.Body.Close()
+	bal, ok := new(big.Int).SetString(credBody.Balance, 10)
+	if credResp.StatusCode >= 400 || !ok || bal.Cmp(big.NewInt(10)) < 0 {
+		log.Fatalf("insufficient credits: %s", credBody.Balance)
+	}
 
-  resp, err := http.DefaultClient.Do(req)
-  if err != nil {
-    log.Fatal(err)
-  }
-  defer resp.Body.Close()
-  if resp.StatusCode >= 400 {
-    log.Fatalf("unretweet failed with HTTP %d", resp.StatusCode)
-  }
+	body, _ := json.Marshal(map[string]string{"account": "elonmusk"})
+	req, _ := http.NewRequest("DELETE", "https://xquik.com/api/v1/x/tweets/"+tweetID+"/retweet", bytes.NewReader(body))
+	req.Header.Set("x-api-key", apiKey)
+	req.Header.Set("Idempotency-Key", loadOrCreateKey(keyFile))
+	req.Header.Set("Prefer", "wait=30")
+	req.Header.Set("Content-Type", "application/json")
 
-  var unretweetReceipt map[string]interface{}
-  if err := json.NewDecoder(resp.Body).Decode(&unretweetReceipt); err != nil {
-    log.Fatal(err)
-  }
-  if err := json.NewEncoder(os.Stdout).Encode(unretweetReceipt); err != nil {
-    log.Fatal(err)
-  }
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil { log.Fatal(err) }
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 { log.Fatalf("unretweet failed with HTTP %d", resp.StatusCode) }
+
+	var unretweetReceipt map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&unretweetReceipt); err != nil { log.Fatal(err) }
+	if terminal, ok := unretweetReceipt["terminal"].(bool); ok && terminal { _ = os.Remove(keyFile) }
+	_ = json.NewEncoder(os.Stdout).Encode(unretweetReceipt)
 }
 ```
 
@@ -182,9 +264,10 @@ func main() {
 
 ## Authenticate and approve the reposting account
 
-Send an Xquik API key or OAuth 2.1 bearer token.
+Send an Xquik API key with the `write` scope, a full access key, or an OAuth 2.1 bearer token.
 Name 1 connected X account in the request body.
 Never send an X password or session cookie.
+Guest wallet `paid_reads` keys cannot call write routes and receive `403 insufficient_scope` with `requiredScope` set to `write`.
 
 {"\n"}
 
@@ -272,25 +355,31 @@ Use `nextAction` to choose the next step.
 
 {"\n"}
 
-Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or marketplaces. Each unretweet call costs 10 credits (USD 0.0015 PAYG or USD 0.0012 on Business). A fresh X sign-in adds 10 credits only when needed, up to 2 per write, and refunds if sign-in fails.
+Preflight `GET /api/v1/credits` before queueing automated unretweets.
+Parse the returned `balance` string with `BigInt`, Python `int`, or Go `big.Int` so large balances stay exact.
+Keep your mode-`0600` UUID v4 `Idempotency-Key` file across timeouts and 5xx retries.
+Delete the key file only after `terminal` becomes `true` or after a non-retryable `400`, `403`, or `404` failure.
 
-| HTTP status | Common error code         | Meaning                                                    | Recovery action                                                                      |
-| ----------- | ------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `400`       | `missing_idempotency_key` | Missing `Idempotency-Key` header                           | Pass a unique `Idempotency-Key` for this unretweet and retry.                        |
-| `400`       | `invalid_idempotency_key` | `Idempotency-Key` is not 1 to 255 visible ASCII characters | Send a valid `Idempotency-Key` of 1 to 255 visible ASCII characters.                 |
-| `400`       | `invalid_tweet_id`        | Path `{id}` is not a valid source Tweet ID or post URL     | Pass a valid string Tweet ID or post URL.                                            |
-| `400`       | `invalid_input`           | Missing `account` or invalid JSON body                     | Send a JSON object with a non-empty `account` field.                                 |
-| `402`       | `insufficient_credits`    | Balance cannot cover 10 credits plus any sign-in fee       | Add credits at [Top Up Credits](/api-reference/credits/topup).                       |
-| `403`       | `insufficient_scope`      | API key lacks the `write` scope                            | Add the `write` scope at dashboard.xquik.com/en/api-keys.                            |
-| `403`       | `api_key_paused`          | API key is paused                                          | Resume the key at dashboard.xquik.com/en/api-keys.                                   |
-| `403`       | `ip_not_allowed`          | Caller IP is not on the API key allowlist                  | Add the caller IP at dashboard.xquik.com/en/api-keys.                                |
-| `403`       | `account_needs_reauth`    | Connected X account needs re-authentication                | Run [Re-authenticate](/api-reference/x-accounts/reauth) for that account.            |
-| `403`       | `account_restricted`      | Connected X account is locked, suspended, or cooling down  | Resolve the restriction on X or wait out the cooldown.                               |
-| `404`       | `account_not_found`       | Connected X account does not exist on your Xquik account   | Connect the account first at [Connect X Account](/api-reference/x-accounts/connect). |
-| `409`       | `idempotency_conflict`    | Key was already used with a different tweet or body        | Poll `statusUrl` or create a fresh key for the new tweet.                            |
-| `429`       | `rate_limit_exceeded`     | Exceeded Xquik's 120 X actions per minute limit            | Wait `Retry-After` seconds before sending another unretweet.                         |
-| `429`       | `x_rate_limited`          | X temporarily rate-limited the connected account           | Wait `Retry-After` seconds before sending another unretweet.                         |
-| `429`       | `x_daily_limit`           | Connected account reached X's daily action limit           | Wait `Retry-After` seconds before sending another unretweet.                         |
+{"\n"}
+
+Guest `paid_reads` keys cannot call write routes and return `403 insufficient_scope` with `requiredScope` set to `write`.
+Keys that hit `monthlyBudgetCredits` return `403 api_key_budget_reached` before deducting credits.
+Expired sessions return `403 account_needs_reauth`, and unknown handles return `404 account_not_found`.
+Write actions and account-scoped routes need a connected X account. Public X reads need only an API key.
+
+{"\n"}
+
+Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or marketplaces. Each unretweet call costs 10 credits (USD 0.0015 PAYG or USD 0.00119 on Business). A fresh X sign-in adds 10 credits only when needed, up to 2 per write, and refunds if sign-in fails.
+
+| HTTP status | Error codes                                                                               | Recovery action                                                                       |
+| ----------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `400`       | `missing_idempotency_key`, `invalid_idempotency_key`, `invalid_tweet_id`, `invalid_input` | Send a 1 to 255 char visible ASCII key, valid Tweet ID, and non-empty `account`.      |
+| `402`       | `insufficient_credits`                                                                    | Top up credits for the 10-credit action plus any sign-in fee.                         |
+| `403`       | `insufficient_scope`, `api_key_budget_reached`, `api_key_paused`, `ip_not_allowed`        | Grant `write` scope, raise key budget, resume the key, or update the IP allowlist.    |
+| `403`       | `account_needs_reauth`, `account_restricted`                                              | Run [Re-authenticate](/api-reference/x-accounts/reauth) or resolve the X restriction. |
+| `404`       | `account_not_found`                                                                       | Connect the account first at [Connect X Account](/api-reference/x-accounts/connect).  |
+| `409`       | `idempotency_conflict`                                                                    | Poll `statusUrl` or create a new key for a different Tweet ID or body.                |
+| `429`       | `rate_limit_exceeded`, `x_rate_limited`, `x_daily_limit`                                  | Wait `Retry-After` seconds before sending another unretweet.                          |
 
 </section>
 
@@ -301,7 +390,7 @@ Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or 
 ### How do I undo a retweet on Twitter with an API?
 
 Approve the account and source Tweet ID.
-Send this DELETE request. Poll until terminal.
+Send this DELETE request with a persisted `Idempotency-Key`. Poll until terminal.
 
 ### Can I undo recent, old, or several retweets?
 
@@ -310,7 +399,7 @@ The X Premium Undo Post window does not limit this endpoint.
 
 ### Why can't I undo a retweet on Twitter?
 
-Check authentication, credits, account connection, and the source tweet.
+Check authentication, `write` scope, monthly key budget, credits, account connection, and the source tweet.
 
 ### What happens to the tweet, engagement, and notifications?
 

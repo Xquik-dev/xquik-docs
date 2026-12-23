@@ -33,6 +33,176 @@ You and your AI agent can always [open a support ticket](/api-reference/support/
 Use REST or API MCP with account write access.
 Report missing results, slow requests, confusing instructions, or any other problem.
 If you cannot sign in, email [support@xquik.com](mailto:support@xquik.com).
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result, with zero charge on failed calls.
+No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
+
+<section>
+
+## Preflight and status triage matrix
+
+Run `GET /api/v1/account` and `GET /api/v1/credits` first to separate auth, scope, and credit faults from endpoint errors.
+Record `x-request-id` from every failed HTTP response before retrying or opening a ticket.
+
+| HTTP status | Error code               | Credit cost | Root cause                                                   | Immediate recovery action                                                              |
+| ----------- | ------------------------ | ----------- | ------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`          | 0 credits   | Malformed query, body field, or invalid Tweet or user ID     | Fix the named field and issue a new `Idempotency-Key` for writes                       |
+| `401`       | `unauthenticated`        | 0 credits   | Missing, malformed, expired, or revoked key or OAuth token   | Send `x-api-key` or `Authorization`, never both, or reissue the key                    |
+| `402`       | `insufficient_credits`   | 0 credits   | Balance cannot cover requested read rows or write + reserve  | Ask user to choose top-up or plan amount before creating checkout                      |
+| `403`       | `api_key_paused`         | 0 credits   | Key was paused in dashboard or via bulk pause                | Resume the key on the API keys page                                                    |
+| `403`       | `insufficient_scope`     | 0 credits   | Key lacks `requiredScope` for this route                     | Add `requiredScope` on the API keys page and retry                                     |
+| `403`       | `ip_not_allowed`         | 0 credits   | Calling IP is missing from the key's `allowedIps` allowlist  | Add the reported IP or call from an allowlisted egress IP                              |
+| `403`       | `api_key_budget_reached` | 0 credits   | Key hit its UTC monthly `monthlyBudgetCredits` cap           | Raise or clear `monthlyBudgetCredits`, or wait for next UTC month                      |
+| `403`       | `session_required`       | 0 credits   | API key or OAuth token called a `/api/v1/api-keys` route     | Run key lifecycle edits from a signed-in dashboard session                             |
+| `403`       | `account_needs_reauth`   | 0 credits   | Connected X account session expired or hit a challenge       | Reconnect the handle via [Re-authenticate](/api-reference/x-accounts/reauth)           |
+| `404`       | `account_not_found`      | 0 credits   | Write request named an X account not connected on Xquik      | Connect the handle first at [Connect X account](/api-reference/x-accounts/connect)     |
+| `409`       | `idempotency_conflict`   | 0 credits   | Same `Idempotency-Key` reused with a different payload       | Poll the original action or generate a new UUID v4 key for a new write                 |
+| `422`       | `x_rejected`             | 0 credits   | X rejected the write target, text, or account state          | Fix the rejected payload or verify account eligibility on x.com                        |
+| `424`       | `account_required`       | 0 credits   | Account-scoped read such as user likes lacks an X connection | Connect the owning X account before calling account-scoped reads                       |
+| `429`       | `rate_limit_exceeded`    | 0 credits   | Caller exceeded read, change, or X action fixed-window rate  | Wait `Retry-After` seconds, add jitter, and retry `GET` calls up to 3 times            |
+| `502`/`503` | `x_api_unavailable`      | 0 credits   | Read or write tracking service is temporarily busy           | Wait `Retry-After` seconds. Check `safeToRetry` and `terminal` before replaying writes |
+
+{"\n"}
+
+Never retry non-idempotent `POST`, `PATCH`, or `DELETE` requests blindly after a timeout.
+Retry only idempotent `GET` calls automatically, and poll `statusUrl` on writes before deciding whether to replay.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+
+get_with_retry() {
+  local url="$1"
+  local attempt=0
+  while [ "$attempt" -lt 4 ]; do
+    attempt=$((attempt + 1))
+    local headers_file body_file status req_id retry_after
+    headers_file=$(mktemp)
+    body_file=$(mktemp)
+    status=$(curl -sS -D "$headers_file" -o "$body_file" -w '%{http_code}' \
+      "$url" -H "x-api-key: $XQUIK_API_KEY")
+    req_id=$(awk 'tolower($1)=="x-request-id:" {gsub(/\r/,"",$2); print $2; exit}' "$headers_file")
+    if [ "$status" -ge 200 ] && [ "$status" -lt 300 ]; then
+      cat "$body_file"
+      rm -f "$headers_file" "$body_file"
+      return 0
+    fi
+    if [ "$attempt" -lt 4 ] && { [ "$status" = "429" ] || [ "$status" = "502" ] || [ "$status" = "503" ]; }; then
+      retry_after=$(awk 'tolower($1)=="retry-after:" {gsub(/\r/,"",$2); print $2; exit}' "$headers_file")
+      rm -f "$headers_file" "$body_file"
+      python3 -c "import time; time.sleep(max(1, int('${retry_after:-1}')))"
+      continue
+    fi
+    printf 'HTTP %s (x-request-id=%s): %s\n' "$status" "${req_id:-none}" "$(cat "$body_file")" >&2
+    rm -f "$headers_file" "$body_file"
+    return 1
+  done
+}
+
+ACCOUNT=$(get_with_retry "${BASE_URL}/api/v1/account")
+CREDITS=$(get_with_retry "${BASE_URL}/api/v1/credits")
+BALANCE=$(printf '%s' "$CREDITS" | jq -r '.balance // "0"')
+
+python3 - "$BALANCE" <<'PY'
+import sys
+balance = int(sys.argv[1])
+if balance <= 0:
+    raise SystemExit("Zero credits available. Ask the user to confirm a top-up amount.")
+PY
+
+printf '%s\n' "$ACCOUNT" | jq -c --arg bal "$BALANCE" '{plan, monitorsUsed, balance: $bal}'
+```
+
+```ts TypeScript
+const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY before running.");
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+const headers = { "x-api-key": apiKey };
+
+async function getJsonWithRetry(url: string) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const response = await fetch(url, { headers });
+    const requestId = response.headers.get("x-request-id") ?? "none";
+    if (response.ok) return response.json();
+    if (attempt < 3 && [429, 502, 503].includes(response.status)) {
+      const retryAfter = Number.parseInt(response.headers.get("retry-after") ?? "1", 10);
+      const waitMs = Math.max(1000, (Number.isFinite(retryAfter) ? retryAfter : 1) * 1000);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
+    }
+    const body = await response.text();
+    throw new Error(`HTTP ${response.status} (x-request-id=${requestId}): ${body}`);
+  }
+  throw new Error("GET retries exhausted.");
+}
+
+const [account, credits] = await Promise.all([
+  getJsonWithRetry(`${baseUrl}/api/v1/account`),
+  getJsonWithRetry(`${baseUrl}/api/v1/credits`),
+]);
+const balance = BigInt(credits.balance ?? "0");
+if (balance <= 0n) {
+  throw new Error("Balance is 0 credits. Ask the user to confirm a top-up before checkout.");
+}
+
+process.stdout.write(
+  `${JSON.stringify({
+    plan: account.plan,
+    monitorsUsed: account.monitorsUsed,
+    balance: balance.toString(),
+  })}\n`,
+);
+```
+
+```python Python
+import json
+import os
+import time
+import requests
+
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise SystemExit("Set XQUIK_API_KEY before running.")
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+headers = {"x-api-key": api_key}
+
+
+def get_json_with_retry(url: str) -> dict:
+    for attempt in range(4):
+        response = requests.get(url, headers=headers, timeout=30)
+        request_id = response.headers.get("x-request-id", "none")
+        if response.ok:
+            return response.json()
+        if attempt < 3 and response.status_code in (429, 502, 503):
+            retry_after = int(response.headers.get("Retry-After") or "1")
+            time.sleep(max(1, retry_after))
+            continue
+        raise RuntimeError(f"HTTP {response.status_code} (x-request-id={request_id}): {response.text}")
+    raise RuntimeError("GET retries exhausted.")
+
+
+account = get_json_with_retry(f"{base_url}/api/v1/account")
+credits = get_json_with_retry(f"{base_url}/api/v1/credits")
+balance = int(credits.get("balance", "0"))
+if balance <= 0:
+    raise SystemExit("Balance is 0 credits. Ask the user to confirm a top-up before checkout.")
+
+print(
+    json.dumps(
+        {
+            "plan": account.get("plan"),
+            "monitorsUsed": account.get("monitorsUsed"),
+            "balance": str(balance),
+        }
+    )
+)
+```
+
+</CodeGroup>
+
+</section>
 
 <section>
 
@@ -51,12 +221,10 @@ following items.
 - **API key management auth.** Listing, creating, pausing, and revoking keys require a same-origin dashboard session. API keys and OAuth bearer tokens cannot manage keys.
 
 ```bash
-# Correct
-curl https://xquik.com/api/v1/account \
-  -H "x-api-key: xq_your_api_key_here"
-
-# Wrong - missing header
-curl https://xquik.com/api/v1/account
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+curl -sS --fail-with-body "https://xquik.com/api/v1/account" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{plan, monitorsUsed, balance: .creditInfo.balance}'
 ```
 
 ### 403 paused API key
@@ -207,6 +375,7 @@ If your monitor is active but no events appear, check these items.
 Call `GET /api/v1/events?monitorId={id}&limit=50` for account monitors, or
 `GET /api/v1/events?keywordMonitorId={id}&limit=50` for keyword monitors. Then
 process each event once. If `hasMore` is `true`, store `nextCursor` and pass it as `cursor` next time. Add `eventType` when you need to separate tweets, replies, quotes, or profile changes.
+You can also requeue webhook deliveries over a window with [Replay Webhook](/api-reference/webhooks/replay).
 
 ### Write action still pending?
 
@@ -322,6 +491,167 @@ Exports work like this.
 - Available formats are CSV, JSON, Markdown, Markdown Document, PDF, TXT, and XLSX
 
 See [Export Extraction](/api-reference/extractions/export) for column details and code examples.
+
+</section>
+
+<section>
+
+## Poll pending writes and file a support ticket
+
+When a write returns `202`, poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`.
+If a failure persists after checks, open a support ticket with `POST /api/v1/support/tickets` and a persisted mode `0600` UUID v4 `Idempotency-Key`.
+Include the sanitized endpoint path, HTTP status, and `x-request-id` without any API keys or secrets.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+ACTION_ID="${XQUIK_WRITE_ACTION_ID:-12346}"
+TICKET_KEY_FILE="${XQUIK_TICKET_KEY_FILE:-support-ticket-${ACTION_ID}.key}"
+
+ACTION=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/x/write-actions/${ACTION_ID}" \
+  -H "x-api-key: $XQUIK_API_KEY")
+POLLS=0
+while [ "$(printf '%s' "$ACTION" | jq -r '.terminal')" != "true" ]; do
+  POLLS=$((POLLS + 1))
+  if [ "$POLLS" -gt 30 ]; then
+    printf 'Write action %s still pending after 30 polls\n' "$ACTION_ID" >&2
+    exit 1
+  fi
+  POLL_MS=$(printf '%s' "$ACTION" | jq -r '.pollAfterMs // 2000')
+  python3 -c "import time; time.sleep(max(0.2, int('${POLL_MS}') / 1000.0))"
+  ACTION=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/x/write-actions/${ACTION_ID}" \
+    -H "x-api-key: $XQUIK_API_KEY")
+done
+
+STATUS=$(printf '%s' "$ACTION" | jq -r '.status')
+printf '%s\n' "$ACTION" | jq -c '{id, status, terminal, safeToRetry, error}'
+
+if [ "$STATUS" != "success" ]; then
+  if [ -s "$TICKET_KEY_FILE" ]; then
+    TICKET_KEY=$(tr -d '\r\n' < "$TICKET_KEY_FILE")
+  else
+    umask 077
+    TICKET_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    printf '%s\n' "$TICKET_KEY" > "$TICKET_KEY_FILE"
+  fi
+  TICKET=$(curl -sS --fail-with-body -X POST "${BASE_URL}/api/v1/support/tickets" \
+    -H "x-api-key: $XQUIK_API_KEY" \
+    -H "Idempotency-Key: $TICKET_KEY" \
+    -H "Content-Type: application/json" \
+    -d "{\"subject\":\"Write action ${ACTION_ID} ended with ${STATUS}\",\"body\":\"Action ${ACTION_ID} reached terminal status ${STATUS}. Check write logs.\"}")
+  rm -f "$TICKET_KEY_FILE"
+  printf '%s\n' "$TICKET" | jq -c '{publicId}'
+  exit 1
+fi
+```
+
+```ts TypeScript
+import { randomUUID } from "node:crypto";
+import { readFile, rm, writeFile } from "node:fs/promises";
+
+const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY before running.");
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+const actionId = process.env.XQUIK_WRITE_ACTION_ID?.trim() || "12346";
+const ticketKeyFile = process.env.XQUIK_TICKET_KEY_FILE?.trim() || `support-ticket-${actionId}.key`;
+const headers = { "x-api-key": apiKey };
+
+let action: Record<string, unknown> = {};
+for (let polls = 0; polls < 30; polls += 1) {
+  const res = await fetch(`${baseUrl}/api/v1/x/write-actions/${actionId}`, { headers });
+  action = await res.json();
+  if (!res.ok) throw new Error(`${res.status} ${String(action.error)}: ${String(action.message)}`);
+  if (action.terminal === true) break;
+  const pollMs = typeof action.pollAfterMs === "number" ? action.pollAfterMs : 2000;
+  await new Promise((resolve) => setTimeout(resolve, Math.max(200, pollMs)));
+}
+if (action.terminal !== true) {
+  throw new Error(`Write action ${actionId} timed out before terminal status.`);
+}
+
+if (action.status !== "success") {
+  let ticketKey = "";
+  try {
+    ticketKey = (await readFile(ticketKeyFile, "utf8")).trim();
+  } catch {
+    ticketKey = randomUUID();
+    await writeFile(ticketKeyFile, `${ticketKey}\n`, { mode: 0o600 });
+  }
+  const ticketRes = await fetch(`${baseUrl}/api/v1/support/tickets`, {
+    method: "POST",
+    headers: { ...headers, "Idempotency-Key": ticketKey, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      subject: `Write action ${actionId} ended with ${String(action.status)}`,
+      body: `Action ${actionId} reached terminal status ${String(action.status)}.`,
+    }),
+  });
+  const ticket = await ticketRes.json();
+  if (!ticketRes.ok) throw new Error(`${ticketRes.status} ${JSON.stringify(ticket)}`);
+  await rm(ticketKeyFile, { force: true });
+  process.stdout.write(`${JSON.stringify({ publicId: ticket.publicId, status: action.status })}\n`);
+  process.exit(1);
+}
+
+process.stdout.write(`${JSON.stringify({ id: action.id, status: action.status })}\n`);
+```
+
+```python Python
+import json
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+import requests
+
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise SystemExit("Set XQUIK_API_KEY before running.")
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+action_id = os.environ.get("XQUIK_WRITE_ACTION_ID", "12346")
+ticket_key_path = Path(os.environ.get("XQUIK_TICKET_KEY_FILE", f"support-ticket-{action_id}.key"))
+headers = {"x-api-key": api_key}
+
+action: dict = {}
+for _ in range(30):
+    res = requests.get(f"{base_url}/api/v1/x/write-actions/{action_id}", headers=headers, timeout=30)
+    res.raise_for_status()
+    action = res.json()
+    if action.get("terminal") is True:
+        break
+    time.sleep(max(0.2, (action.get("pollAfterMs") or 2000) / 1000.0))
+else:
+    raise SystemExit(f"Write action {action_id} timed out before terminal status.")
+
+if action.get("status") != "success":
+    if ticket_key_path.exists() and ticket_key_path.read_text(encoding="utf-8").strip():
+        ticket_key = ticket_key_path.read_text(encoding="utf-8").strip()
+    else:
+        ticket_key = str(uuid.uuid4())
+        fd = os.open(ticket_key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{ticket_key}\n")
+    ticket_res = requests.post(
+        f"{base_url}/api/v1/support/tickets",
+        headers={**headers, "Idempotency-Key": ticket_key},
+        json={
+            "subject": f"Write action {action_id} ended with {action.get('status')}",
+            "body": f"Action {action_id} reached terminal status {action.get('status')}.",
+        },
+        timeout=30,
+    )
+    ticket_res.raise_for_status()
+    ticket_key_path.unlink(missing_ok=True)
+    print(json.dumps({"publicId": ticket_res.json().get("publicId"), "status": action.get("status")}))
+    sys.exit(1)
+
+print(json.dumps({"id": action.get("id"), "status": action.get("status")}))
+```
+
+</CodeGroup>
 
 </section>
 
