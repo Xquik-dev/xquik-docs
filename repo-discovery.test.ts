@@ -1577,7 +1577,7 @@ const REQUIRED_TERRAFORM_PROVIDER_WORKFLOW_SNIPPETS = [
   "`tweet.new`",
   "`tweet.reply`",
   "Webhook operations are free.",
-  "Active account monitors cost 30",
+  "Active monitors cost 30",
   "credits per monitor-hour.",
   "Terraform state can contain the webhook `secret` returned at creation time.",
   "`sensitive = true`",
@@ -7821,7 +7821,7 @@ const REQUIRED_WEBHOOK_ARCHITECTURE_SNIPPETS = [
   '<Card title="Receiver timeout" icon="timer">',
   "Webhook receivers should return `2xx` within 10 seconds.",
   '<Card title="Event propagation" icon="activity">',
-  "Events usually appear within seconds to minutes",
+  "Event delay depends on the monitor type, X, and your webhook receiver.",
 ] as const;
 
 const REQUIRED_ARCHITECTURE_COMPONENT_SNIPPETS = [
