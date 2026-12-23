@@ -43,43 +43,225 @@ DELETE https://xquik.com/api/v1/x/dm/{userId}/messages/{messageId}
 
 ## Delete a direct message with the Twitter DM API
 
-This route deletes 1 DM from the connected account's side of the conversation.
-The other person still sees it.
-Xquik charges 10 credits only when X deletes the DM.
+This route deletes 1 DM from the connected X account's side of the conversation.
+The other person still sees their copy on X.
+Write actions and account-scoped routes need a connected X account. Public X reads run on Xquik's own infrastructure with zero connected X account.
 
 {"\n"}
 
-Put the other person in the path and the DM ID in `messageId`.
+Put the other participant in `userId` and the DM ID in `messageId`.
 [DM history](/api-reference/x/dm-history) and [Send DM](/api-reference/x-write/send-dm) return DM IDs.
-Send your connected account in the `account` query parameter.
+Pass your connected account handle or ID in the `account` query parameter.
+
+{"\n"}
+
+Generate a dynamic UUID v4 for `Idempotency-Key` and save it beside the delete job before sending the HTTP request. Never use a fixed or hardcoded key across different requests.
 
 <CodeGroup>
 
 ```bash cURL
-curl -X DELETE "https://xquik.com/api/v1/x/dm/44196397/messages/1893726451029384192?account=myxaccount" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
-  -H "Idempotency-Key: dm-delete-1893726451029384192" | jq
+KEY_FILE="delete-dm-idempotency.key"
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY="$(cat "$KEY_FILE")"
+else
+  IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  (umask 077 && printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE")
+fi
+chmod 600 "$KEY_FILE"
+
+BODY_FILE="$(mktemp)"
+POLL_FILE="$(mktemp)"
+trap 'rm -f -- "$BODY_FILE" "$POLL_FILE"' EXIT
+
+HTTP_STATUS="$(curl -sS -o "$BODY_FILE" -w '%{http_code}' -X DELETE \
+  "https://xquik.com/api/v1/x/dm/44196397/messages/1893726451029384192?account=myxaccount" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Prefer: wait=30")"
+
+if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+  if jq -e '.terminal == true and .safeToRetry == true' "$BODY_FILE" > /dev/null 2>&1; then
+    rm -f -- "$KEY_FILE"
+  fi
+  cat "$BODY_FILE" >&2
+  exit 1
+fi
+
+ATTEMPTS=0
+while jq -e '.terminal != true' "$BODY_FILE" > /dev/null 2>&1; do
+  ATTEMPTS=$((ATTEMPTS + 1))
+  if [ "$ATTEMPTS" -gt 30 ]; then
+    echo "Write action $(jq -r '.id // "unknown"' "$BODY_FILE") stayed non-terminal" >&2
+    exit 1
+  fi
+  WAIT_SEC="$(jq -r '(((.pollAfterMs // 2000) + 999) / 1000 | floor) | if . < 1 then 1 else . end' "$BODY_FILE")"
+  STATUS_URL="$(jq -r '.statusUrl' "$BODY_FILE")"
+  sleep "$WAIT_SEC"
+  POLL_STATUS="$(curl -sS -o "$POLL_FILE" -w '%{http_code}' "https://xquik.com${STATUS_URL}" -H "x-api-key: $XQUIK_API_KEY")"
+  if [ "$POLL_STATUS" = "429" ]; then
+    sleep 2
+    continue
+  fi
+  if [ "$POLL_STATUS" -lt 200 ] || [ "$POLL_STATUS" -ge 300 ]; then
+    cat "$POLL_FILE" >&2
+    exit 1
+  fi
+  cp "$POLL_FILE" "$BODY_FILE"
+done
+
+STATUS="$(jq -r '.status // "unknown"' "$BODY_FILE")"
+if [ "$STATUS" != "success" ]; then
+  if [ "$STATUS" = "failed" ] && jq -e '.safeToRetry == true' "$BODY_FILE" > /dev/null 2>&1; then
+    rm -f -- "$KEY_FILE"
+  fi
+  cat "$BODY_FILE" >&2
+  exit 1
+fi
+
+rm -f -- "$KEY_FILE"
+jq . "$BODY_FILE"
 ```
 
-```javascript Node.js
-const userId = "44196397";
-const messageId = "1893726451029384192";
-const url = new URL(`https://xquik.com/api/v1/x/dm/${userId}/messages/${messageId}`);
-url.searchParams.set("account", "myxaccount");
+```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { chmod, readFile, unlink, writeFile } from "node:fs/promises";
 
-const response = await fetch(url, {
-  method: "DELETE",
-  headers: {
-    "x-api-key": "xq_YOUR_KEY_HERE",
-    "Idempotency-Key": `dm-delete-${messageId}`,
-  },
-});
-const action = await response.json();
-if (!response.ok) {
-  throw new Error(action.message);
+type WriteAction = {
+  readonly id?: string;
+  readonly status?: string;
+  readonly terminal?: boolean;
+  readonly safeToRetry?: boolean;
+  readonly statusUrl?: string;
+  readonly pollAfterMs?: number | null;
+  readonly billing?: { readonly charged: boolean; readonly chargedCredits: string };
+};
+
+async function loadOrCreateKey(filePath: string): Promise<string> {
+  try {
+    const existing = (await readFile(filePath, "utf8")).trim();
+    if (existing !== "") {
+      await chmod(filePath, 0o600);
+      return existing;
+    }
+  } catch {}
+  const key = randomUUID();
+  await writeFile(filePath, `${key}\n`, { mode: 0o600 });
+  await chmod(filePath, 0o600);
+  return key;
 }
 
-process.stdout.write(`${JSON.stringify(action)}\n`);
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") throw new Error("Set XQUIK_API_KEY before running.");
+
+const keyFile = "delete-dm-idempotency.key";
+const idempotencyKey = await loadOrCreateKey(keyFile);
+const url = new URL("https://xquik.com/api/v1/x/dm/44196397/messages/1893726451029384192");
+url.searchParams.set("account", "myxaccount");
+
+const initRes = await fetch(url, {
+  method: "DELETE",
+  headers: { "x-api-key": apiKey, "Idempotency-Key": idempotencyKey, Prefer: "wait=30" },
+  signal: AbortSignal.timeout(35_000),
+});
+let action = (await initRes.json().catch(() => ({}))) as WriteAction;
+if (!initRes.ok) {
+  if (action.terminal === true && action.safeToRetry === true)
+    await unlink(keyFile).catch(() => undefined);
+  throw new Error(`HTTP ${String(initRes.status)} ${JSON.stringify(action)}`);
+}
+
+for (let attempts = 0; action.terminal !== true && attempts < 30; attempts += 1) {
+  await new Promise((r) => setTimeout(r, Math.max(action.pollAfterMs ?? 2000, 1000)));
+  const pollRes = await fetch(new URL(action.statusUrl ?? "", "https://xquik.com"), {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (pollRes.status === 429) {
+    const sec = Number(pollRes.headers.get("retry-after") ?? "2");
+    await new Promise((r) => setTimeout(r, sec * 1000));
+    continue;
+  }
+  if (!pollRes.ok)
+    throw new Error(
+      `Poll for ${action.id ?? "unknown"} failed with HTTP ${String(pollRes.status)}`,
+    );
+  action = (await pollRes.json()) as WriteAction;
+}
+
+if (action.terminal !== true) {
+  throw new Error(
+    `Write action ${action.id ?? "unknown"} stayed non-terminal (${action.status ?? "unknown"}) after 30 polls.`,
+  );
+}
+if (action.status !== "success") {
+  if (action.status === "failed" && action.safeToRetry === true)
+    await unlink(keyFile).catch(() => undefined);
+  throw new Error(
+    `Write action ${action.id ?? "unknown"} ended with ${action.status ?? "unknown"} (safeToRetry=${String(action.safeToRetry ?? false)})`,
+  );
+}
+await unlink(keyFile).catch(() => undefined);
+console.log(action.id, action.status, BigInt(action.billing?.chargedCredits ?? "0").toString());
+```
+
+```python Python
+import os, time, uuid, requests
+from pathlib import Path
+
+
+def load_or_create_key(path: Path) -> str:
+    if path.exists():
+        existing = path.read_text(encoding="utf-8").strip()
+        if existing:
+            os.chmod(path, 0o600)
+            return existing
+    key = str(uuid.uuid4())
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(f"{key}\n")
+    os.chmod(path, 0o600)
+    return key
+
+
+api_key = os.environ["XQUIK_API_KEY"]
+key_path = Path("delete-dm-idempotency.key")
+idem_key = load_or_create_key(key_path)
+
+resp = requests.delete(
+    "https://xquik.com/api/v1/x/dm/44196397/messages/1893726451029384192",
+    params={"account": "myxaccount"},
+    headers={"x-api-key": api_key, "Idempotency-Key": idem_key, "Prefer": "wait=30"},
+    timeout=35,
+)
+try:
+    action = resp.json() if resp.content else {}
+except ValueError:
+    action = {}
+if not resp.ok:
+    if action.get("terminal") is True and action.get("safeToRetry") is True:
+        key_path.unlink(missing_ok=True)
+    raise RuntimeError(f"HTTP {resp.status_code} {action}")
+
+for _ in range(30):
+    if action.get("terminal") is True:
+        break
+    time.sleep(max(action.get("pollAfterMs") or 2000, 1000) / 1000)
+    poll = requests.get(f'https://xquik.com{action["statusUrl"]}', headers={"x-api-key": api_key}, timeout=30)
+    if poll.status_code == 429:
+        time.sleep(int(poll.headers.get("Retry-After", "2")))
+        continue
+    poll.raise_for_status()
+    action = poll.json()
+
+if action.get("terminal") is not True:
+    raise RuntimeError(f'Write action {action.get("id", "unknown")} stayed non-terminal ({action.get("status")}) after 30 polls.')
+if action.get("status") != "success":
+    if action.get("status") == "failed" and action.get("safeToRetry") is True:
+        key_path.unlink(missing_ok=True)
+    raise RuntimeError(f'Write action {action.get("id", "unknown")} ended with {action.get("status")} (safeToRetry={action.get("safeToRetry")})')
+
+key_path.unlink(missing_ok=True)
+print(action["id"], action["status"], int((action.get("billing") or {}).get("chargedCredits", "0")))
 ```
 
 </CodeGroup>
@@ -88,36 +270,39 @@ process.stdout.write(`${JSON.stringify(action)}\n`);
 
 <section>
 
-## Confirm the delete
+## Pricing, confirmation, and errors
 
-Xquik confirms the DM is deleted before it reports success.
-A `200` response means the DM is gone.
-Its `result` has `type: "state_change"`, the DM `id` and `state: "deleted"`.
-
-{"\n"}
-
-A `202` response means Xquik has not confirmed the delete yet.
-Poll `statusUrl` until `terminal` is `true`.
-You pay nothing while the delete is pending.
+Xquik is the cheapest X data provider and offers no free tier on xquik.com or marketplaces.
+Confirmed DM deletions cost 10 credits (USD 0.0015 PAYG, USD 0.00119 Business).
+Pending `202` actions, refused inputs, and failed writes cost 0 credits.
+Parse `billing.chargedCredits` and `GET /credits` `balance` with `BigInt()` or `int()`.
 
 {"\n"}
 
-Deleting the same DM again also succeeds.
+A `200` response confirms `result.state` is `deleted` (`type: "state_change"`), and deleting an already deleted DM succeeds.
+Send `Prefer: wait=<seconds>` up to 85 to hold before `202`, then poll `statusUrl` after `pollAfterMs` or `Retry-After` until `terminal` is `true`.
 
-</section>
+| HTTP  | Error code                   | Credits | Next step                                                              |
+| ----- | ---------------------------- | ------- | ---------------------------------------------------------------------- |
+| `400` | `missing_idempotency_key`    | 0       | Generate a UUID v4 `Idempotency-Key` header and retry.                 |
+| `400` | `invalid_user_id`            | 0       | Pass a valid user ID, `@username`, or URL-encoded profile link.        |
+| `400` | `invalid_message_id`         | 0       | Copy the numeric DM ID from [DM history](/api-reference/x/dm-history). |
+| `400` | `account_required`           | 0       | Add `?account=` with your connected X username or account ID.          |
+| `400` | `invalid_input`              | 0       | Shorten the `account` query value to the allowed length.               |
+| `401` | `unauthenticated`            | 0       | Send a valid `x-api-key` or OAuth bearer token.                        |
+| `402` | `insufficient_credits`       | 0       | Top up credits or subscribe before retrying.                           |
+| `403` | `api_key_paused`             | 0       | Resume the paused API key in the dashboard.                            |
+| `404` | `account_not_found`          | 0       | Connect the X account at `/dashboard/x-accounts` first.                |
+| `409` | `idempotency_conflict`       | 0       | Keep the original action or generate a new UUID v4 for new inputs.     |
+| `422` | `x_target_not_found`         | 0       | Verify the conversation partner's username or numeric `userId`.        |
+| `422` | `x_dm_not_deleted`           | 0       | X still shows the DM. Retry when `safeToRetry` is `true`.              |
+| `422` | `x_rejected`                 | 0       | Inspect the account state on x.com before retrying.                    |
+| `429` | `rate_limit_exceeded`        | 0       | Wait for `Retry-After` seconds, then follow `nextAction`.              |
+| `500` | `x_write_failed`             | 0       | Check `safeToRetry` and `terminal` before retrying.                    |
+| `503` | `write_tracking_unavailable` | 0       | Wait briefly and check `safeToRetry` before retrying.                  |
 
-<section>
-
-## Handle delete DM errors
-
-- `400 invalid_message_id` means `messageId` is not a DM ID. Copy it from DM history.
-- `400 account_required` means the `account` query parameter is missing.
-- `404 account_not_found` means the account is not connected to Xquik.
-- `500` or `503` means check `safeToRetry` and `terminal` before retrying.
-- `422 x_dm_not_deleted` means X still shows the DM. You pay nothing, and `safeToRetry` is `true`.
-
-Every other status follows the write rules below.
-See [error handling](/guides/error-handling) for each code.
+Write actions use the `write` tier at 120 X actions per minute (`RateLimit-Policy: "write";q=120;w=60`).
+See [error handling](/guides/error-handling) for every public error code.
 
 </section>
 
@@ -125,12 +310,12 @@ See [error handling](/guides/error-handling) for each code.
 
 ## Headers
 
-| Header            | Type     | Required | Description                                                                                                                                |
-| ----------------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `x-api-key`       | `string` | No       | Your API key. OAuth bearer authentication is also supported. Generate a key from the [dashboard](https://dashboard.xquik.com/en/api-keys). |
-| `Authorization`   | `string` | No       | OAuth bearer token as `Bearer YOUR_TOKEN`. Send this header or `x-api-key`, not both.                                                      |
-| `Idempotency-Key` | `string` | Yes      | Unique key for this intended delete. Reuse it only for an exact network replay.                                                            |
-| `Prefer`          | `string` | No       | Send `wait=<seconds>` up to 85 to wait before `202` polling.                                                                               |
+| Header            | Type     | Required | Description                                                                    |
+| ----------------- | -------- | -------- | ------------------------------------------------------------------------------ |
+| `x-api-key`       | `string` | No       | API key from the [dashboard](https://dashboard.xquik.com/en/api-keys).         |
+| `Authorization`   | `string` | No       | OAuth `Bearer YOUR_TOKEN`. Send this header or `x-api-key`, not both.          |
+| `Idempotency-Key` | `string` | Yes      | Persisted UUID v4 key for this delete. Reuse only for an exact network replay. |
+| `Prefer`          | `string` | No       | Send `wait=<seconds>` up to 85 to wait before `202` polling.                   |
 
 </section>
 
@@ -138,10 +323,10 @@ See [error handling](/guides/error-handling) for each code.
 
 ## Path parameters
 
-| Path parameter | Type     | Required | Description                                                                                                                                                                                          |
-| -------------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `userId`       | `string` | Yes      | The other person in the conversation. Send a user ID or a username with or without `@`. A URL-encoded profile URL such as `x.com/nasa` also works. See [path IDs](/api-reference/overview#path-ids). |
-| `messageId`    | `string` | Yes      | DM ID from DM history. Anything else returns `400 invalid_message_id`.                                                                                                                               |
+| Path parameter | Type     | Required | Description                                                                                                         |
+| -------------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------- |
+| `userId`       | `string` | Yes      | Conversation partner ID, `@username`, or URL-encoded profile URL. See [path IDs](/api-reference/overview#path-ids). |
+| `messageId`    | `string` | Yes      | Numeric DM ID from DM history (`400 invalid_message_id` otherwise).                                                 |
 
 </section>
 
@@ -149,9 +334,9 @@ See [error handling](/guides/error-handling) for each code.
 
 ## Query parameters
 
-| Query parameter | Type     | Required | Description                                                                                                                         |
-| --------------- | -------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `account`       | `string` | Yes      | X (Twitter) username or account ID of the connected account that sees the DM. Without it, the route returns `400 account_required`. |
+| Query parameter | Type     | Required | Description                                                                         |
+| --------------- | -------- | -------- | ----------------------------------------------------------------------------------- |
+| `account`       | `string` | Yes      | Connected X (Twitter) username or account ID (`400 account_required` when omitted). |
 
 </section>
 
@@ -169,11 +354,17 @@ See [error handling](/guides/error-handling) for each code.
 
 ### Does deleting a DM remove it for the other X user too?
 
-No. Deletion removes the message only from your connected account's inbox view. The other participant keeps their copy.
+No. Deletion removes the DM only from your connected account's inbox view while the recipient keeps their copy.
 
 ### How do I find message IDs before deleting a direct message?
 
-Read conversation messages with [Direct Message History](/api-reference/x/dm-history). Send new messages with [Send DM](/api-reference/x-write/send-dm). Only deleted DMs bill 10 credits.
+Read messages with [Direct Message History](/api-reference/x/dm-history) or send new ones with [Send DM](/api-reference/x-write/send-dm).
+Only confirmed deletes bill 10 credits.
+
+### When should I reuse or rotate Idempotency-Key?
+
+Persist a UUID v4 before sending, and reuse it only after a lost response for the exact same account, `userId`, and `messageId`.
+Generate a new UUID v4 for another DM or when `nextAction.requiresNewIdempotencyKey` is `true`.
 
 </section>
 
