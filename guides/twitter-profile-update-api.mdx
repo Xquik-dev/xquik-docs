@@ -124,7 +124,7 @@ Animated GIF and WebP files are rejected with `415 unsupported_media_type` at 0 
 
 Preflight `GET /api/v1/credits` using arbitrary-precision integers so at least 40 credits exist for writes plus sign-in reserve.
 Persist a mode `0600` UUID v4 `Idempotency-Key` file before each `PATCH` call and reuse that saved key on retries.
-Poll `statusUrl` until `terminal` is `true`, then delete the key file only on confirmed `success` or `safeToRetry: true`.
+Poll `statusUrl` until `terminal` is `true`. After `success`, keep every key file until the last write and final profile read finish, then delete them together. If a terminal response sets `safeToRetry: true`, delete only that step's key file at once.
 Exit non-zero on `failed`, `expired`, or timeout, then verify live values with `GET /api/v1/x/users/{id}`.
 
 <CodeGroup>
@@ -152,9 +152,8 @@ settle_profile_write() {
   local http_code="$3"
   local action polls status safe_to_retry status_url poll_ms
 
-  safe_to_retry=$(jq -r 'if .safeToRetry == true then "true" else "false" end' "$RESP_FILE" 2>/dev/null || echo "false")
   if [ "$http_code" -ne 200 ] && [ "$http_code" -ne 202 ]; then
-    if [ "$http_code" -eq 402 ] || [ "$safe_to_retry" = "true" ]; then
+    if jq -e '.terminal == true and .safeToRetry == true' "$RESP_FILE" >/dev/null 2>&1; then
       rm -f "$key_file"
     fi
     cat "$RESP_FILE" >&2
@@ -179,7 +178,7 @@ settle_profile_write() {
 
   status=$(printf '%s' "$action" | jq -r '.status // empty')
   safe_to_retry=$(printf '%s' "$action" | jq -r 'if .safeToRetry == true then "true" else "false" end')
-  if [ "$status" = "success" ] || [ "$safe_to_retry" = "true" ]; then
+  if [ "$status" != "success" ] && [ "$safe_to_retry" = "true" ]; then
     rm -f "$key_file"
   fi
   printf '%s\n' "$action" | jq -c '{writeActionId: .id, action, status, terminal, safeToRetry}'
@@ -222,17 +221,23 @@ run_profile_file_write() {
   settle_profile_write "$path" "$key_file" "$http_code"
 }
 
-run_profile_json_write "/api/v1/x/profile" "profile-text-${ACCOUNT}.key" \
+TEXT_KEY_FILE="profile-text-${ACCOUNT}.key"
+BANNER_KEY_FILE="profile-banner-${ACCOUNT}.key"
+AVATAR_KEY_FILE="profile-avatar-${ACCOUNT}.key"
+
+run_profile_json_write "/api/v1/x/profile" "$TEXT_KEY_FILE" \
   "{\"account\":\"${ACCOUNT}\",\"name\":\"Acme Cloud\",\"description\":\"Fast developer tools. v4 is live.\",\"location\":\"San Francisco\",\"url\":\"https://example.com/v4\"}"
 
-run_profile_json_write "/api/v1/x/profile/banner" "profile-banner-${ACCOUNT}.key" \
+run_profile_json_write "/api/v1/x/profile/banner" "$BANNER_KEY_FILE" \
   "{\"account\":\"${ACCOUNT}\",\"url\":\"https://cdn.example.com/banners/launch-1500x500.png\"}"
 
-run_profile_file_write "/api/v1/x/profile/avatar" "profile-avatar-${ACCOUNT}.key" "$AVATAR_FILE"
+run_profile_file_write "/api/v1/x/profile/avatar" "$AVATAR_KEY_FILE" "$AVATAR_FILE"
 
 curl -sS --fail-with-body "${BASE_URL}/api/v1/x/users/${ACCOUNT}" \
   -H "x-api-key: $XQUIK_API_KEY" \
   | jq -c '{name, description, profilePictureOriginal, profileBannerUrl, coverPicture}'
+
+rm -f "$TEXT_KEY_FILE" "$BANNER_KEY_FILE" "$AVATAR_KEY_FILE"
 ```
 
 ```ts TypeScript
@@ -279,7 +284,7 @@ async function runProfileWrite(path: string, keyFile: string, body: Record<strin
     action = {};
   }
   if (!res.ok && res.status !== 202) {
-    if (res.status === 402 || action.safeToRetry === true) {
+    if (action.terminal === true && action.safeToRetry === true) {
       await rm(keyFile, { force: true });
     }
     throw new Error(`${res.status} ${action.error ?? "error"}: ${action.message ?? raw}`);
@@ -293,24 +298,23 @@ async function runProfileWrite(path: string, keyFile: string, body: Record<strin
     if (!pollRes.ok) throw new Error(`${pollRes.status} ${action.error}: ${action.message}`);
   }
 
-  if (action.status === "success" || action.safeToRetry === true) {
-    await rm(keyFile, { force: true });
-  }
   if (action.status !== "success") {
+    if (action.safeToRetry === true) await rm(keyFile, { force: true });
     throw new Error(`Profile write ${action.id} ended with status ${action.status}.`);
   }
   return action;
 }
 
-const bannerReceipt = await runProfileWrite(
-  "/api/v1/x/profile/banner",
-  process.env.XQUIK_IDEMPOTENCY_FILE?.trim() || `profile-banner-${account}.key`,
-  { account, url: "https://cdn.example.com/banners/launch-1500x500.png" },
-);
+const bannerKeyFile = process.env.XQUIK_IDEMPOTENCY_FILE?.trim() || `profile-banner-${account}.key`;
+const bannerReceipt = await runProfileWrite("/api/v1/x/profile/banner", bannerKeyFile, {
+  account,
+  url: "https://cdn.example.com/banners/launch-1500x500.png",
+});
 
 const verifyRes = await fetch(`${baseUrl}/api/v1/x/users/${account}`, { headers });
 const profile = await verifyRes.json();
 if (!verifyRes.ok) throw new Error(`${verifyRes.status} ${JSON.stringify(profile)}`);
+await rm(bannerKeyFile, { force: true });
 
 process.stdout.write(
   `${JSON.stringify({
@@ -359,7 +363,7 @@ def settle_profile_write(res: requests.Response, key_file: Path) -> dict:
     except ValueError:
         action = {}
     if not res.ok and res.status_code != 202:
-        if res.status_code == 402 or action.get("safeToRetry") is True:
+        if action.get("terminal") is True and action.get("safeToRetry") is True:
             key_file.unlink(missing_ok=True)
         res.raise_for_status()
 
@@ -373,9 +377,9 @@ def settle_profile_write(res: requests.Response, key_file: Path) -> dict:
     else:
         raise SystemExit(f"Write {action.get('id')} timed out before terminal status.")
 
-    if action.get("status") == "success" or action.get("safeToRetry") is True:
-        key_file.unlink(missing_ok=True)
     if action.get("status") != "success":
+        if action.get("safeToRetry") is True:
+            key_file.unlink(missing_ok=True)
         raise SystemExit(f"Profile write {action.get('id')} ended with status {action.get('status')}.")
     return action
 
@@ -404,9 +408,10 @@ def run_profile_file_upload(path: str, key_file: Path, image_path: Path) -> dict
     return settle_profile_write(res, key_file)
 
 
+text_key_file = Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", f"profile-text-{account}.key"))
 receipt = run_profile_write(
     "/api/v1/x/profile",
-    Path(os.environ.get("XQUIK_IDEMPOTENCY_FILE", f"profile-text-{account}.key")),
+    text_key_file,
     {
         "account": account,
         "description": "Fast developer tools. v4 is live.",
@@ -415,15 +420,18 @@ receipt = run_profile_write(
 )
 
 banner_path = Path(os.environ.get("XQUIK_BANNER_FILE", "banner-1500x500.png"))
+banner_key_file = Path(os.environ.get("XQUIK_BANNER_KEY_FILE", f"profile-banner-{account}.key"))
 banner_receipt = run_profile_file_upload(
     "/api/v1/x/profile/banner",
-    Path(os.environ.get("XQUIK_BANNER_KEY_FILE", f"profile-banner-{account}.key")),
+    banner_key_file,
     banner_path,
 )
 
 live = requests.get(f"{base_url}/api/v1/x/users/{account}", headers=headers, timeout=30)
 live.raise_for_status()
 user = live.json()
+for key_file in (text_key_file, banner_key_file):
+    key_file.unlink(missing_ok=True)
 print(
     json.dumps(
         {
