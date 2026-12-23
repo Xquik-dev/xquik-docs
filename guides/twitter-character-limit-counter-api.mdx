@@ -494,117 +494,91 @@ set -euo pipefail
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 ACCOUNT="${XQUIK_ACCOUNT:-mybrandhandle}"
 KEY_FILE="${XQUIK_POST_IDEMPOTENCY_FILE:-note-tweet-post.key}"
+call() { curl -sS -H "x-api-key: $XQUIK_API_KEY" "$@"; }
 
-BALANCE=$(curl -sS --fail-with-body "https://xquik.com/api/v1/credits" -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
-python3 - "$BALANCE" -c 'import sys; sys.exit(0 if int(sys.argv[1]) >= 40 else "Need 40 credits")'
-
-IDEMPOTENCY_KEY=""
-[ -f "$KEY_FILE" ] && IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "$KEY_FILE")
-if [ -z "$IDEMPOTENCY_KEY" ]; then
-  umask 077
-  IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+if [ ! -s "$KEY_FILE" ]; then
+  BALANCE=$(call --fail-with-body "https://xquik.com/api/v1/credits" | jq -r '.balance')
+  python3 -c 'import sys; sys.exit(0 if int(sys.argv[1]) >= 40 else "Need 40 credits")' "$BALANCE"
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 fi
 
-ACTION=$(curl -sS --fail-with-body -X POST "https://xquik.com/api/v1/x/tweets" \
-  -H "x-api-key: $XQUIK_API_KEY" -H "Idempotency-Key: $IDEMPOTENCY_KEY" -H "Prefer: wait=15" \
-  -H "Content-Type: application/json" \
+ACTION=$(call "https://xquik.com/api/v1/x/tweets" \
+  -H "Idempotency-Key: $(cat "$KEY_FILE")" -H "Prefer: wait=15" -H "Content-Type: application/json" \
   -d "{\"account\":\"${ACCOUNT}\",\"text\":\"Long-form X Premium release notes exceeding 280 weighted characters...\",\"is_note_tweet\":true}")
-
-POLLS=0
-while [ "$(printf '%s' "$ACTION" | jq -r '.terminal')" != "true" ]; do
-  POLLS=$((POLLS + 1)); [ "$POLLS" -gt 30 ] && exit 1
-  STATUS_URL=$(printf '%s' "$ACTION" | jq -r '.statusUrl // "/api/v1/x/write-actions/\(.id)"')
-  POLL_MS=$(printf '%s' "$ACTION" | jq -r '.pollAfterMs // 2000')
-  python3 -c 'import sys, time; time.sleep(max(0.2, int(sys.argv[1]) / 1000.0))' "$POLL_MS"
-  ACTION=$(curl -sS --fail-with-body "https://xquik.com${STATUS_URL}" -H "x-api-key: $XQUIK_API_KEY")
+for _ in {1..30}; do
+  jq -e '.terminal == false' <<< "$ACTION" > /dev/null || break
+  sleep 2
+  ACTION=$(call "https://xquik.com$(jq -r '.statusUrl' <<< "$ACTION")")
 done
 
-STATUS=$(printf '%s' "$ACTION" | jq -r '.status')
-SAFE=$(printf '%s' "$ACTION" | jq -r '.safeToRetry')
-if [ "$(printf '%s' "$ACTION" | jq -r '.terminal')" = "true" ] && { [ "$STATUS" = "success" ] || { [ "$STATUS" = "failed" ] && [ "$SAFE" = "true" ]; }; }; then
+printf '%s\n' "$ACTION"
+if jq -e '.terminal == true and .nextAction.type != "verify_result"' <<< "$ACTION" > /dev/null; then
   rm -f "$KEY_FILE"
 fi
-printf '%s\n' "$ACTION" | jq -c '{status, terminal, writeActionId: .id, tweetId: (.result.id // .tweetId)}'
-[ "$STATUS" = "success" ]
+jq -e '.status == "success"' <<< "$ACTION" > /dev/null
 ```
 
 ```typescript TypeScript
-import { randomUUID } from "node:crypto";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 interface WriteAction {
-  id: string;
-  status: string;
-  terminal: boolean;
-  safeToRetry: boolean;
-  pollAfterMs?: number;
-  tweetId?: string | null;
-  result?: { id?: string | null } | null;
+  status?: string;
+  terminal?: boolean;
+  statusUrl: string;
+  pollAfterMs?: number | null;
+  nextAction?: { type: string } | null;
+  tweetId?: string;
 }
 
-const API_BASE = "https://xquik.com/api/v1";
-
-async function loadOrCreateKey(keyFile: string): Promise<string> {
-  try {
-    const existing = (await readFile(keyFile, "utf8")).trim();
-    if (existing) return existing;
-  } catch {}
-  const fresh = randomUUID();
-  await writeFile(keyFile, `${fresh}\n`, { mode: 0o600 });
-  return fresh;
-}
-
-export async function publishPost(
-  account: string,
-  text: string,
-  options: { isNoteTweet?: boolean; replyToTweetId?: string; keyFile: string },
-): Promise<string> {
+async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
   if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
-
-  const creditsRes = await fetch(`${API_BASE}/credits`, { headers: { "x-api-key": apiKey } });
-  const credits = (await creditsRes.json()) as { balance?: string };
-  if (!creditsRes.ok || BigInt(credits.balance ?? "0") < 40n)
-    throw new Error("Insufficient credits.");
-
-  const key = await loadOrCreateKey(options.keyFile);
-  const payload: Record<string, unknown> = { account, text };
-  if (options.isNoteTweet) payload.is_note_tweet = true;
-  if (options.replyToTweetId) payload.reply_to_tweet_id = options.replyToTweetId;
-
-  const res = await fetch(`${API_BASE}/x/tweets`, {
-    method: "POST",
-    headers: {
-      "x-api-key": apiKey,
-      "Idempotency-Key": key,
-      Prefer: "wait=15",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
+  const res = await fetch(`https://xquik.com${path}`, {
+    ...init,
+    headers: { "x-api-key": apiKey, "Content-Type": "application/json", ...init.headers },
   });
-  let action = (await res.json()) as WriteAction;
-  if (!res.ok) throw new Error(`POST /x/tweets failed (${String(res.status)})`);
+  return (await res.json()) as T;
+}
 
-  for (let polls = 0; !action.terminal; polls += 1) {
-    if (polls >= 30) throw new Error(`Write action ${action.id} timed out.`);
-    await new Promise((r) => setTimeout(r, Math.max(200, action.pollAfterMs ?? 2000)));
-    const pollRes = await fetch(`${API_BASE}/x/write-actions/${action.id}`, {
-      headers: { "x-api-key": apiKey },
+export async function publishThread(
+  account: string,
+  texts: string[],
+  keyPrefix: string,
+  isNoteTweet = false,
+): Promise<string[]> {
+  const posts = texts.map((text, i) => ({ text, keyFile: `${keyPrefix}-${String(i + 1)}.key` }));
+  if (!posts.some(({ keyFile }) => existsSync(keyFile))) {
+    const credits = await call<{ balance?: string }>("/api/v1/credits");
+    if (BigInt(credits.balance ?? 0) < 30n * BigInt(posts.length) + 10n)
+      throw new Error(JSON.stringify(credits));
+  }
+
+  const tweetIds: string[] = [];
+  for (const { text, keyFile } of posts) {
+    if (!existsSync(keyFile)) writeFileSync(keyFile, crypto.randomUUID(), { mode: 0o600 });
+    let action = await call<WriteAction>("/api/v1/x/tweets", {
+      method: "POST",
+      headers: { "Idempotency-Key": readFileSync(keyFile, "utf8"), Prefer: "wait=15" },
+      body: JSON.stringify({
+        account,
+        text,
+        is_note_tweet: isNoteTweet,
+        reply_to_tweet_id: tweetIds.at(-1),
+      }),
     });
-    action = (await pollRes.json()) as WriteAction;
-    if (!pollRes.ok) throw new Error(`Poll failed (${String(pollRes.status)})`);
+    for (let polls = 0; action.terminal === false && polls < 30; polls += 1) {
+      await new Promise((r) => setTimeout(r, action.pollAfterMs ?? 2000));
+      action = await call<WriteAction>(action.statusUrl);
+    }
+    if (action.status !== "success" || !action.tweetId) {
+      const refused = action.terminal === true && action.status !== "success";
+      if (refused && action.nextAction?.type !== "verify_result") rmSync(keyFile);
+      throw new Error(JSON.stringify(action));
+    }
+    tweetIds.push(action.tweetId);
   }
-
-  if (
-    action.terminal === true &&
-    (action.status === "success" || (action.status === "failed" && action.safeToRetry === true))
-  ) {
-    await rm(options.keyFile, { force: true });
-  }
-  const tweetId = action.result?.id ?? action.tweetId;
-  if (action.status !== "success" || !tweetId) throw new Error(`Write status ${action.status}`);
-  return tweetId;
+  for (const { keyFile } of posts) rmSync(keyFile);
+  return tweetIds;
 }
 ```
 

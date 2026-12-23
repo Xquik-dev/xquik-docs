@@ -347,7 +347,8 @@ export function verifyProvenanceWebhook(
   headers: Record<string, string | undefined>,
   secret: string | undefined,
 ): boolean {
-  if (!secret || secret.trim().length === 0) return false;
+  const signingKey = secret?.trim();
+  if (!signingKey) return false;
 
   const lowered = Object.fromEntries(
     Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]),
@@ -363,7 +364,7 @@ export function verifyProvenanceWebhook(
     return false;
   }
 
-  const digest = createHmac("sha256", secret)
+  const digest = createHmac("sha256", signingKey)
     .update(`${timestamp}.${nonce}.`)
     .update(rawBody)
     .digest("hex");
@@ -394,7 +395,8 @@ seen_nonces: dict[str, int] = {}
 def verify_provenance_webhook(
     raw_body: bytes, headers: dict[str, str], secret: str | None
 ) -> bool:
-    if not secret or not secret.strip():
+    signing_key = (secret or "").strip().encode("utf-8")
+    if not signing_key:
         return False
 
     lowered = {k.lower(): v for k, v in headers.items()}
@@ -417,8 +419,8 @@ def verify_provenance_webhook(
         return False
 
     payload = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
-    expected = "sha256=" + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, signature):
+    expected = "sha256=" + hmac.new(signing_key, payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
         return False
 
     for key in [k for k, exp in seen_nonces.items() if exp <= now_ms]:
@@ -450,8 +452,7 @@ Keep the saved `Idempotency-Key` file until polling and any export downloads fin
 Keep the file on `402`, `409`, timeouts, or network errors because `POST /api/v1/extractions` checks billing before looking up the key.
 
 ```ts TypeScript
-import { randomUUID } from "node:crypto";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
 if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
@@ -464,66 +465,36 @@ const payload = {
   enrichProfiles: true,
 };
 
-const estRes = await fetch("https://xquik.com/api/v1/extractions/estimate", {
-  method: "POST",
-  headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
-  body: JSON.stringify(payload),
-});
-const est = (await estRes.json()) as {
-  allowed?: boolean;
-  creditsRequired?: string;
-  creditsAvailable?: string;
-};
-if (
-  !estRes.ok ||
-  !est.allowed ||
-  BigInt(est.creditsAvailable ?? "0") < BigInt(est.creditsRequired ?? "0")
-) {
-  throw new Error("Insufficient credits for extraction.");
-}
-
-let key = "";
-try {
-  key = (await readFile(keyFile, "utf8")).trim();
-} catch {}
-if (!key) {
-  key = randomUUID();
-  await writeFile(keyFile, `${key}\n`, { mode: 0o600 });
-}
-
-const createRes = await fetch("https://xquik.com/api/v1/extractions", {
-  method: "POST",
-  headers: { "x-api-key": apiKey, "Content-Type": "application/json", "Idempotency-Key": key },
-  body: JSON.stringify(payload),
-});
-const job = (await createRes.json()) as { id: string };
-if (!createRes.ok) throw new Error(JSON.stringify(job));
-
-for (let polls = 0; polls < 120; polls += 1) {
-  const res = await fetch(`https://xquik.com/api/v1/extractions/${job.id}?wait=10&limit=1`, {
-    headers: { "x-api-key": apiKey },
+async function call<T>(path: string, body?: object, key?: string): Promise<T> {
+  const res = await fetch(`https://xquik.com/api/v1/extractions${path}`, {
+    method: body ? "POST" : "GET",
+    headers: {
+      "x-api-key": apiKey,
+      "Content-Type": "application/json",
+      ...(key ? { "Idempotency-Key": key } : {}),
+    },
+    body: body && JSON.stringify(body),
   });
-  const data = (await res.json()) as {
-    pollAfterMs?: number;
-    job: { status: string; completionReason?: string | null; totalResults?: number };
-  };
-  if (!res.ok) throw new Error(JSON.stringify(data));
-  const { status } = data.job;
-  if (status === "completed") {
-    await rm(keyFile, { force: true });
-    process.stdout.write(
-      `${JSON.stringify({ jobId: job.id, status, reason: data.job.completionReason ?? null, totalResults: data.job.totalResults ?? 0 })}\n`,
-    );
-    process.exit(0);
-  }
-  if (status === "failed" || status === "canceled" || status === "expired") {
-    throw new Error(`Extraction ${job.id} stopped with status ${status}.`);
-  }
-  if ((data.pollAfterMs ?? 0) > 0) {
-    await new Promise((r) => setTimeout(r, Math.max(200, data.pollAfterMs ?? 1000)));
-  }
+  if (!res.ok) throw new Error(`${String(res.status)} ${await res.text()}`);
+  return (await res.json()) as T;
 }
-throw new Error(`Extraction ${job.id} timed out.`);
+
+if (!existsSync(keyFile)) {
+  const estimate = await call<{ allowed: boolean }>("/estimate", payload);
+  if (!estimate.allowed) throw new Error(`Insufficient credits. ${JSON.stringify(estimate)}`);
+  writeFileSync(keyFile, crypto.randomUUID(), { mode: 0o600, flag: "wx" });
+}
+const { id } = await call<{ id: string }>("", payload, readFileSync(keyFile, "utf8").trim());
+
+let job = { status: "pending" };
+for (let polls = 0; ["pending", "running"].includes(job.status); polls += 1) {
+  if (polls >= 120) throw new Error(`Extraction ${id} timed out.`);
+  if (polls > 0) await new Promise((r) => setTimeout(r, 1000));
+  ({ job } = await call<{ job: { status: string } }>(`/${id}?wait=10&limit=1`));
+}
+process.stdout.write(`${JSON.stringify(job)}\n`);
+if (["completed", "failed", "canceled"].includes(job.status)) rmSync(keyFile);
+if (job.status !== "completed") throw new Error(`Extraction ${id} ended ${job.status}.`);
 ```
 
 Pass `enrichProfiles: true` on `people_search` extractions when your workflow needs full profile metadata.

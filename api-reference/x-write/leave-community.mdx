@@ -66,44 +66,32 @@ set -euo pipefail
 COMMUNITY_ID="${XQUIK_COMMUNITY_ID:-1493446837214187523}"
 ACCOUNT="${XQUIK_ACCOUNT:-myxhandle}"
 KEY_FILE="${XQUIK_IDEMPOTENCY_FILE:-leave-community-${COMMUNITY_ID}.key}"
+call() { curl -sS -H "x-api-key: $XQUIK_API_KEY" "$@"; }
 
-CREDITS=$(curl -sS --fail-with-body "https://xquik.com/api/v1/credits" -H "x-api-key: $XQUIK_API_KEY")
-BALANCE=$(printf '%s' "$CREDITS" | jq -r '.balance // "0"')
-python3 - "$BALANCE" -c 'import sys; sys.exit(0 if int(sys.argv[1]) >= 20 else "Need 20 credits")'
-
-IDEMPOTENCY_KEY=""
-[ -f "$KEY_FILE" ] && IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "$KEY_FILE")
-if [ -z "$IDEMPOTENCY_KEY" ]; then
-  umask 077
-  IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
-  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+if [ ! -s "$KEY_FILE" ]; then
+  BALANCE=$(call --fail-with-body "https://xquik.com/api/v1/credits" | jq -r '.balance')
+  python3 -c 'import sys; sys.exit(0 if int(sys.argv[1]) >= 20 else "Need 20 credits")' "$BALANCE"
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
 fi
 
-ACTION=$(curl -sS --fail-with-body -X DELETE "https://xquik.com/api/v1/x/communities/${COMMUNITY_ID}/join" \
-  -H "x-api-key: $XQUIK_API_KEY" -H "Idempotency-Key: $IDEMPOTENCY_KEY" -H "Prefer: wait=15" \
+ACTION=$(call -X DELETE "https://xquik.com/api/v1/x/communities/${COMMUNITY_ID}/join" \
+  -H "Idempotency-Key: $(cat "$KEY_FILE")" -H "Prefer: wait=15" \
   -H "Content-Type: application/json" -d "{\"account\":\"${ACCOUNT}\"}")
-
-POLLS=0
-while [ "$(printf '%s' "$ACTION" | jq -r '.terminal')" != "true" ]; do
-  POLLS=$((POLLS + 1)); [ "$POLLS" -gt 30 ] && exit 1
-  STATUS_URL=$(printf '%s' "$ACTION" | jq -r '.statusUrl // "/api/v1/x/write-actions/\(.id)"')
-  POLL_MS=$(printf '%s' "$ACTION" | jq -r '.pollAfterMs // 2000')
-  python3 -c 'import sys, time; time.sleep(max(0.2, int(sys.argv[1]) / 1000.0))' "$POLL_MS"
-  ACTION=$(curl -sS --fail-with-body "https://xquik.com${STATUS_URL}" -H "x-api-key: $XQUIK_API_KEY")
+for _ in {1..30}; do
+  jq -e '.terminal == false' <<< "$ACTION" > /dev/null || break
+  sleep 2
+  ACTION=$(call "https://xquik.com$(jq -r '.statusUrl' <<< "$ACTION")")
 done
 
-STATUS=$(printf '%s' "$ACTION" | jq -r '.status')
-SAFE=$(printf '%s' "$ACTION" | jq -r '.safeToRetry')
-if [ "$(printf '%s' "$ACTION" | jq -r '.terminal')" = "true" ] && { [ "$STATUS" = "success" ] || { [ "$STATUS" = "failed" ] && [ "$SAFE" = "true" ]; }; }; then
+printf '%s\n' "$ACTION"
+if jq -e '.terminal == true and .nextAction.type != "verify_result"' <<< "$ACTION" > /dev/null; then
   rm -f "$KEY_FILE"
 fi
-printf '%s\n' "$ACTION" | jq -c '{writeActionId: .id, action, status, terminal, safeToRetry}'
-[ "$STATUS" = "success" ]
+jq -e '.status == "success"' <<< "$ACTION" > /dev/null
 ```
 
 ```javascript Node.js
-import { randomUUID } from "node:crypto";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
 if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
@@ -111,58 +99,33 @@ const communityId = process.env.XQUIK_COMMUNITY_ID?.trim() || "14934468372141875
 const account = process.env.XQUIK_ACCOUNT?.trim() || "myxhandle";
 const keyFile = process.env.XQUIK_IDEMPOTENCY_FILE?.trim() || `leave-community-${communityId}.key`;
 
-const creditsRes = await fetch("https://xquik.com/api/v1/credits", {
-  headers: { "x-api-key": apiKey },
-});
-const credits = await creditsRes.json();
-if (!creditsRes.ok || BigInt(credits.balance ?? "0") < 20n)
-  throw new Error("Insufficient credits.");
+const call = async (path, init = {}) => {
+  const res = await fetch(`https://xquik.com${path}`, {
+    ...init,
+    headers: { "x-api-key": apiKey, "Content-Type": "application/json", ...init.headers },
+  });
+  return res.json();
+};
 
-let key = "";
-try {
-  key = (await readFile(keyFile, "utf8")).trim();
-} catch {}
-if (!key) {
-  key = randomUUID();
-  await writeFile(keyFile, `${key}\n`, { mode: 0o600 });
+if (!existsSync(keyFile)) {
+  const credits = await call("/api/v1/credits");
+  if (BigInt(credits.balance ?? 0) < 20n) throw new Error(JSON.stringify(credits));
+  writeFileSync(keyFile, crypto.randomUUID(), { mode: 0o600, flag: "wx" });
 }
 
-const res = await fetch(`https://xquik.com/api/v1/x/communities/${communityId}/join`, {
+let action = await call(`/api/v1/x/communities/${communityId}/join`, {
   method: "DELETE",
-  headers: {
-    "x-api-key": apiKey,
-    "Idempotency-Key": key,
-    Prefer: "wait=15",
-    "Content-Type": "application/json",
-  },
+  headers: { "Idempotency-Key": readFileSync(keyFile, "utf8").trim(), Prefer: "wait=15" },
   body: JSON.stringify({ account }),
 });
-let action = await res.json();
-if (!res.ok) throw new Error(`${res.status} ${action.error}`);
-
-for (let polls = 0; !action.terminal; polls += 1) {
-  if (polls >= 30) throw new Error(`Action ${action.id} timed out.`);
-  await new Promise((r) => setTimeout(r, Math.max(200, action.pollAfterMs ?? 2000)));
-  const pollRes = await fetch(
-    `https://xquik.com${action.statusUrl || `/api/v1/x/write-actions/${action.id}`}`,
-    {
-      headers: { "x-api-key": apiKey },
-    },
-  );
-  action = await pollRes.json();
-  if (!pollRes.ok) throw new Error(`${pollRes.status} ${action.error}`);
+for (let polls = 0; action.terminal === false && polls < 30; polls += 1) {
+  await new Promise((r) => setTimeout(r, action.pollAfterMs ?? 2000));
+  action = await call(action.statusUrl);
 }
 
-if (
-  action.terminal === true &&
-  (action.status === "success" || (action.status === "failed" && action.safeToRetry === true))
-) {
-  await rm(keyFile, { force: true });
-}
-process.stdout.write(
-  `${JSON.stringify({ writeActionId: action.id, status: action.status, terminal: action.terminal })}\n`,
-);
-if (action.status !== "success") throw new Error(`Status ${action.status}`);
+process.stdout.write(`${JSON.stringify(action)}\n`);
+if (action.terminal === true && action.nextAction?.type !== "verify_result") rmSync(keyFile);
+if (action.status !== "success") throw new Error(`Status ${action.status ?? action.error}`);
 ```
 
 </CodeGroup>
