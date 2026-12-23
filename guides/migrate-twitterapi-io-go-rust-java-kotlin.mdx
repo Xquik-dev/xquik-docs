@@ -141,22 +141,25 @@ func main() {
 	if err != nil {
 		var ae *xts.Error
 		if errors.As(err, &ae) {
-			var eb struct{ Terminal bool `json:"terminal"` }
+			var eb xts.XTweetNewResponse
 			_ = json.Unmarshal([]byte(ae.RawJSON()), &eb)
-			if eb.Terminal || (ae.StatusCode >= 400 && ae.StatusCode < 500 && ae.StatusCode != 408 && ae.StatusCode != 429) { _ = os.Remove(kp) }
+			if eb.Terminal && eb.NextAction.Type != "verify_result" { _ = os.Remove(kp) }
 		}
 		panic(err)
 	}
-	id, done, ms, st, tid := w.ID, w.Terminal, w.PollAfterMs, string(w.Status), w.TweetID
+	id, done, ms, st, tid, next := w.ID, w.Terminal, w.PollAfterMs, string(w.Status), w.TweetID, w.NextAction.Type
 	for !done {
 		time.Sleep(time.Duration(max(ms, 500)) * time.Millisecond)
 		r, err := c.X.WriteActions.Get(ctx, id)
 		if err != nil { panic(err) }
-		done, ms, st, tid = r.Terminal, r.PollAfterMs, string(r.Status), r.TweetID
+		done, ms, st, tid, next = r.Terminal, r.PollAfterMs, string(r.Status), r.TweetID, r.NextAction.Type
 	}
-	_ = os.Remove(kp)
-	if st != "success" { panic(fmt.Sprintf("write %s: %s", id, st)) }
+	if st != "success" {
+		if next != "verify_result" { _ = os.Remove(kp) }
+		panic(fmt.Sprintf("write %s: %s", id, st))
+	}
 	fmt.Printf("balance=%d fetched=%d writeActionId=%s status=%s tweetId=%s\n", bal, n, id, st, tid)
+	if err := os.Remove(kp); err != nil { panic(err) }
 }
 ```
 
@@ -181,7 +184,10 @@ type wRes struct {
 	Status        string `json:"status"`
 	Terminal      bool   `json:"terminal"`
 	PollAfterMs   *int64 `json:"pollAfterMs"`
+	NextAction    struct{ Type string `json:"type"` } `json:"nextAction"`
 }
+
+func (w wRes) ended() bool { return w.Terminal && w.NextAction.Type != "verify_result" }
 
 func keyFile(p string) (string, error) {
 	if raw, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(raw)) != "" {
@@ -212,9 +218,9 @@ func run() error {
 		if err != nil { return 0, false, err }
 		defer res.Body.Close()
 		if res.StatusCode == 200 || res.StatusCode == 202 { return res.StatusCode, false, json.NewDecoder(res.Body).Decode(out) }
-		var eb struct{ Terminal bool `json:"terminal"` }
+		var eb wRes
 		_ = json.NewDecoder(res.Body).Decode(&eb)
-		return res.StatusCode, eb.Terminal, fmt.Errorf("HTTP %d", res.StatusCode)
+		return res.StatusCode, eb.ended(), fmt.Errorf("HTTP %d", res.StatusCode)
 	}
 	var acct struct{ CreditInfo struct{ Balance string `json:"balance"` } `json:"creditInfo"` }
 	if _, _, err := call("GET", base+"/account", nil, "", &acct); err != nil { return err }
@@ -242,10 +248,11 @@ func run() error {
 	var lastErr error
 	ok := false
 	for i := 0; i < 2; i++ {
-		code, term, err := call("POST", base+"/x/tweets", body, k, &wr)
+		code, ended, err := call("POST", base+"/x/tweets", body, k, &wr)
 		if err == nil { ok = true; break }
 		lastErr = err
-		if term || (code >= 400 && code < 500 && code != 408 && code != 429) { _ = os.Remove(kp); return err }
+		if ended { _ = os.Remove(kp) }
+		if ended || (code >= 400 && code < 500 && code != 408 && code != 429) { return err }
 		time.Sleep(time.Second)
 	}
 	if !ok || wr.WriteActionID == "" { return fmt.Errorf("write failed: %v", lastErr) }
@@ -255,10 +262,12 @@ func run() error {
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 		if _, _, err := call("GET", base+"/x/write-actions/"+url.PathEscape(wr.WriteActionID), nil, "", &wr); err != nil { return err }
 	}
-	_ = os.Remove(kp)
-	if wr.Status != "success" { return fmt.Errorf("write %s: %s", wr.WriteActionID, wr.Status) }
+	if wr.Status != "success" {
+		if wr.ended() { _ = os.Remove(kp) }
+		return fmt.Errorf("write %s: %s", wr.WriteActionID, wr.Status)
+	}
 	fmt.Printf("balance=%d fetched=%d writeActionId=%s status=%s\n", bal, n, wr.WriteActionID, wr.Status)
-	return nil
+	return os.Remove(kp)
 }
 
 func main() {
@@ -304,7 +313,7 @@ struct SearchPage { tweets: Vec<Value>, has_next_page: bool, #[serde(default)] n
 #[serde(rename_all = "camelCase")]
 struct WriteAction {
   write_action_id: String, status: String, terminal: bool,
-  #[serde(default)] poll_after_ms: Option<u64>, #[serde(default)] tweet_id: Option<String>,
+  #[serde(default)] poll_after_ms: Option<u64>, #[serde(default)] tweet_id: Option<String>, #[serde(default)] next_action: Value,
 }
 
 fn key_file(p: &Path) -> Result<String, Box<dyn Error>> {
@@ -351,11 +360,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let st = resp.status();
     if st.is_success() { act = Some(resp.json().await?); break; }
     let txt = resp.text().await.unwrap_or_default();
-    let term = serde_json::from_str::<Value>(&txt).ok().and_then(|v| v.get("terminal")?.as_bool()).unwrap_or(false);
-    if !term && (matches!(st.as_u16(), 408 | 429) || st.is_server_error()) {
+    let v: Value = serde_json::from_str(&txt).unwrap_or_default();
+    let ended = v["terminal"] == true && v["nextAction"]["type"] != "verify_result";
+    if !ended && (matches!(st.as_u16(), 408 | 429) || st.is_server_error()) {
       tokio::time::sleep(Duration::from_secs(1)).await; continue;
     }
-    let _ = fs::remove_file(kp);
+    if ended { let _ = fs::remove_file(kp); }
     return Err(format!("write HTTP {}: {txt}", st.as_u16()).into());
   }
 
@@ -364,9 +374,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tokio::time::sleep(Duration::from_millis(cur.poll_after_ms.unwrap_or(1000).max(500))).await;
     cur = c.get(format!("{base}/x/write-actions/{}", cur.write_action_id)).header("x-api-key", &ak).send().await?.error_for_status()?.json().await?;
   }
-  let _ = fs::remove_file(kp);
-  if cur.status != "success" { return Err(format!("write {}: {}", cur.write_action_id, cur.status).into()); }
+  if cur.status != "success" {
+    if cur.next_action["type"] != "verify_result" { let _ = fs::remove_file(kp); }
+    return Err(format!("write {}: {}", cur.write_action_id, cur.status).into());
+  }
   println!("plan={} balance={} fetched={} writeActionId={} status={} tweetId={}", acct.plan, bal, n, cur.write_action_id, cur.status, cur.tweet_id.unwrap_or_default());
+  fs::remove_file(kp)?;
   Ok(())
 }
 ```
@@ -397,6 +410,7 @@ dependencies {
 ```java Java SDK
 import com.x_twitter_scraper.api.client.okhttp.XTwitterScraperOkHttpClient;
 import com.x_twitter_scraper.api.core.JsonField;
+import com.x_twitter_scraper.api.core.JsonMissing;
 import com.x_twitter_scraper.api.errors.XTwitterScraperServiceException;
 import com.x_twitter_scraper.api.models.x.tweets.*;
 import java.nio.file.*;
@@ -404,6 +418,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.UUID;
 
 public final class TwitterApiMigration {
+  static JsonField<?> at(JsonField<?> v, String k) { return v.asObject().<JsonField<?>>map(m -> m.get(k)).orElse(JsonMissing.of()); }
   static String keyFile(Path p) throws Exception {
     if (Files.exists(p) && !Files.readString(p).isBlank()) return Files.readString(p).trim();
     String k = UUID.randomUUID().toString();
@@ -435,21 +450,25 @@ public final class TwitterApiMigration {
         w = c.x().tweets().create(TweetCreateParams.builder()
           .account("@your_connected_handle").text("Migrated Java worker to Xquik.").idempotencyKey(keyFile(kp)).build());
       } catch (XTwitterScraperServiceException e) {
-        boolean term = ((JsonField<?>) e.body()).asObject().map(m -> m.get("terminal")).flatMap(v -> ((JsonField<?>) v).asBoolean()).orElse(false);
-        int s = e.statusCode();
-        if (term || (s >= 400 && s < 500 && s != 408 && s != 429)) Files.deleteIfExists(kp);
+        boolean verify = at(at(e.body(), "nextAction"), "type").asString().orElse("").equals("verify_result");
+        if (at(e.body(), "terminal").asBoolean().orElse(false) && !verify) Files.deleteIfExists(kp);
         throw e;
       }
       String id = w.writeActionId(), st = w.status().asString();
+      String next = w.nextAction().map(a -> a.type().asString()).orElse("");
       boolean done = w.terminal(); long ms = w.pollAfterMs().orElse(1000L);
       while (!done) {
         Thread.sleep(Math.max(ms, 500L));
         var r = c.x().writeActions().retrieve(id);
         done = r.terminal(); ms = r.pollAfterMs().orElse(1000L); st = r.status().asString();
+        next = r.nextAction().map(a -> a.type().asString()).orElse("");
       }
-      Files.deleteIfExists(kp);
-      if (!"success".equals(st)) throw new IllegalStateException("write " + id + ": " + st);
+      if (!"success".equals(st)) {
+        if (!"verify_result".equals(next)) Files.deleteIfExists(kp);
+        throw new IllegalStateException("write " + id + ": " + st);
+      }
       System.out.println("balance=" + bal + " fetched=" + n + " writeActionId=" + id + " status=" + st);
+      Files.deleteIfExists(kp);
     } finally {
       c.close();
     }
@@ -495,19 +514,23 @@ fun main() {
       c.x().tweets().create(TweetCreateParams.builder()
         .account("@your_connected_handle").text("Migrated Kotlin worker to Xquik.").idempotencyKey(keyFile(kp)).build())
     } catch (e: XTwitterScraperServiceException) {
-      val term = e.body().asObject()?.get("terminal")?.asBoolean() == true
-      if (term || (e.statusCode() in 400..499 && e.statusCode() != 408 && e.statusCode() != 429)) Files.deleteIfExists(kp)
+      val b = e.body().asObject()
+      val verify = b?.get("nextAction")?.asObject()?.get("type")?.asString() == "verify_result"
+      if (b?.get("terminal")?.asBoolean() == true && !verify) Files.deleteIfExists(kp)
       throw e
     }
-    var done = w.terminal(); var ms = w.pollAfterMs() ?: 1000L; var st = w.status().asString()
+    var done = w.terminal(); var ms = w.pollAfterMs() ?: 1000L
+    var st = w.status().asString(); var next = w.nextAction()?.type()?.asString()
     while (!done) {
       Thread.sleep(maxOf(ms, 500L))
       val r = c.x().writeActions().retrieve(w.writeActionId())
-      done = r.terminal(); ms = r.pollAfterMs() ?: 1000L; st = r.status().asString()
+      done = r.terminal(); ms = r.pollAfterMs() ?: 1000L
+      st = r.status().asString(); next = r.nextAction()?.type()?.asString()
     }
-    Files.deleteIfExists(kp)
+    if (st != "success" && next != "verify_result") Files.deleteIfExists(kp)
     check(st == "success") { "write ${w.writeActionId()}: $st" }
     println("balance=$bal fetched=$n writeActionId=${w.writeActionId()} status=$st")
+    Files.deleteIfExists(kp)
   } finally {
     c.close()
   }
@@ -527,6 +550,7 @@ import java.util.regex.*;
 
 public final class XquikMigrationHttp {
   static String find(String j, String p) { Matcher m = Pattern.compile(p).matcher(j); return m.find() ? m.group(1) : ""; }
+  static boolean ended(String j) { return !find(j, "\"terminal\"\\s*:\\s*(true)").isEmpty() && find(j, "\"type\"\\s*:\\s*\"(verify_result)\"").isEmpty(); }
   static String keyFile(Path p) throws Exception {
     if (Files.exists(p) && !Files.readString(p).isBlank()) return Files.readString(p).trim();
     String k = UUID.randomUUID().toString();
@@ -560,8 +584,8 @@ public final class XquikMigrationHttp {
           .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
         int c = r.statusCode();
         if (c == 200 || c == 202) { st = r.body(); break; }
-        boolean term = "true".equals(find(r.body(), "\"terminal\"\\s*:\\s*(true|false)"));
-        if (term || (c != 408 && c != 429 && c < 500)) { Files.deleteIfExists(kp); throw new IllegalStateException("write: " + c); }
+        if (ended(r.body())) Files.deleteIfExists(kp);
+        if (ended(r.body()) || (c != 408 && c != 429 && c < 500)) throw new IllegalStateException("write: " + c);
         if (i == 1) throw new IllegalStateException("write: " + c);
       } catch (IOException e) { if (i == 1) throw e; }
       Thread.sleep(1000L);
@@ -575,9 +599,12 @@ public final class XquikMigrationHttp {
       if (p.statusCode() != 200 && p.statusCode() != 202) throw new IllegalStateException("poll: " + p.statusCode());
       st = p.body(); done = "true".equals(find(st, "\"terminal\"\\s*:\\s*(true|false)")); status = find(st, "\"status\"\\s*:\\s*\"([^\"]*)\"");
     }
-    Files.deleteIfExists(kp);
-    if (!"success".equals(status)) throw new IllegalStateException("write " + id + ": " + status);
+    if (!"success".equals(status)) {
+      if (ended(st)) Files.deleteIfExists(kp);
+      throw new IllegalStateException("write " + id + ": " + status);
+    }
     System.out.println("balance=" + bal + " writeActionId=" + id + " status=" + status);
+    Files.deleteIfExists(kp);
   }
 }
 ```
