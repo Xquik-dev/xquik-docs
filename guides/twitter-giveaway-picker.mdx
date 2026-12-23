@@ -133,14 +133,30 @@ Keep API keys and private notes outside any public result record.
 
 ### Create and export a giveaway draw
 
-Run one idempotent draw, then download winner and entry files for your audit.
+Persist one mode `0600` UUID v4 `Idempotency-Key` before calling `POST /api/v1/draws`.
+Reuse that saved key across interrupted attempts so retries never run a duplicate draw.
+Remove the key file only after `POST /api/v1/draws` returns a confirmed draw ID.
 
 <CodeGroup>
 
 ```bash cURL
-DRAW_ID=$(curl -sS -X POST https://xquik.com/api/v1/draws \
+set -euo pipefail
+
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+KEY_FILE="${XQUIK_DRAW_KEY_FILE:-./giveaway-draw.idempotency-key}"
+
+umask 077
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+else
+  IDEMPOTENCY_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid) | tr '[:upper:]' '[:lower:]')
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+  chmod 600 "$KEY_FILE"
+fi
+
+DRAW_JSON=$(curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/draws" \
   -H "x-api-key: $XQUIK_API_KEY" \
-  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -H "Content-Type: application/json" \
   --max-time 100 \
   -d '{
@@ -152,26 +168,53 @@ DRAW_ID=$(curl -sS -X POST https://xquik.com/api/v1/draws \
     "mustFollowUsername": "NASA",
     "filterMinFollowers": 10,
     "requiredHashtags": ["#giveaway"]
-  }' | jq -r '.id')
+  }')
 
-curl -sS "https://xquik.com/api/v1/draws/${DRAW_ID}/export?format=csv&type=winners" \
+DRAW_ID=$(jq -r '.id // empty' <<<"$DRAW_JSON")
+if [ -z "$DRAW_ID" ]; then
+  printf 'Missing draw id in response\n' >&2
+  exit 1
+fi
+rm -f "$KEY_FILE"
+
+curl --fail-with-body -sS "${BASE_URL}/api/v1/draws/${DRAW_ID}/export?format=csv&type=winners" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -o giveaway-winners.csv
 
-curl -sS "https://xquik.com/api/v1/draws/${DRAW_ID}/export?format=csv&type=entries" \
+curl --fail-with-body -sS "${BASE_URL}/api/v1/draws/${DRAW_ID}/export?format=csv&type=entries" \
   -H "x-api-key: $XQUIK_API_KEY" \
   -o giveaway-entries.csv
+
+jq '{drawId: .id, totalEntries, validEntries, winners: (.winners | length)}' <<<"$DRAW_JSON"
 ```
 
 ```javascript Node.js
-import { writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 
-const apiKey = process.env.XQUIK_API_KEY;
-const drawResponse = await fetch("https://xquik.com/api/v1/draws", {
+const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+const keyFile = process.env.XQUIK_DRAW_KEY_FILE ?? "./giveaway-draw.idempotency-key";
+
+async function loadOrCreateKey(path) {
+  try {
+    const saved = (await readFile(path, "utf8")).trim();
+    if (saved) return saved;
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  const fresh = randomUUID();
+  await writeFile(path, `${fresh}\n`, { mode: 0o600 });
+  await chmod(path, 0o600);
+  return fresh;
+}
+
+const idempotencyKey = await loadOrCreateKey(keyFile);
+const drawResponse = await fetch(`${baseUrl}/api/v1/draws`, {
   method: "POST",
   headers: {
     "x-api-key": apiKey,
-    "Idempotency-Key": crypto.randomUUID(),
+    "Idempotency-Key": idempotencyKey,
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -189,10 +232,11 @@ const drawResponse = await fetch("https://xquik.com/api/v1/draws", {
 
 const draw = await drawResponse.json();
 if (!drawResponse.ok) throw new Error(JSON.stringify(draw));
+await rm(keyFile, { force: true });
 
 for (const exportType of ["winners", "entries"]) {
   const fileResponse = await fetch(
-    `https://xquik.com/api/v1/draws/${draw.id}/export?format=csv&type=${exportType}`,
+    `${baseUrl}/api/v1/draws/${encodeURIComponent(draw.id)}/export?format=csv&type=${exportType}`,
     { headers: { "x-api-key": apiKey } },
   );
   if (!fileResponse.ok) throw new Error(`Export ${exportType} failed`);
@@ -204,15 +248,28 @@ console.log({ drawId: draw.id, totalEntries: draw.totalEntries, validEntries: dr
 
 ```python Python
 import os
-import requests
+from pathlib import Path
 from uuid import uuid4
+import requests
 
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
 api_key = os.environ["XQUIK_API_KEY"]
+key_path = Path(os.environ.get("XQUIK_DRAW_KEY_FILE", "./giveaway-draw.idempotency-key"))
+
+if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+    idempotency_key = key_path.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid4())
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{idempotency_key}\n")
+    os.chmod(key_path, 0o600)
+
 draw_response = requests.post(
-    "https://xquik.com/api/v1/draws",
+    f"{base_url}/api/v1/draws",
     headers={
         "x-api-key": api_key,
-        "Idempotency-Key": str(uuid4()),
+        "Idempotency-Key": idempotency_key,
     },
     json={
         "tweetUrl": "https://x.com/NASA/status/2102882545427714266",
@@ -228,10 +285,11 @@ draw_response = requests.post(
 )
 draw_response.raise_for_status()
 draw = draw_response.json()
+key_path.unlink(missing_ok=True)
 
 for export_type in ("winners", "entries"):
     export_response = requests.get(
-        f"https://xquik.com/api/v1/draws/{draw['id']}/export",
+        f"{base_url}/api/v1/draws/{draw['id']}/export",
         headers={"x-api-key": api_key},
         params={"format": "csv", "type": export_type},
         timeout=30,
@@ -393,6 +451,90 @@ Publish the closing time, winner position, and backup status when required.
 Link results to the source tweet for participant context.
 Avoid publishing rejected entry details or complete participant exports.
 Keep those records within the private campaign audit.
+
+</section>
+
+<section>
+
+## Handle giveaway draw errors and recovery
+
+Check your credit balance before running a draw on a busy post.
+Parse `balance` from `GET /api/v1/credits` with `BigInt` so large balances stay exact.
+Retry only idempotent `GET` history and export calls on `429` or `503`.
+If `POST /api/v1/draws` times out, check `GET /api/v1/draws` or replay the saved `Idempotency-Key`.
+
+| HTTP status | Common error code      | Cause                                                        | Recovery action                                                    |
+| ----------- | ---------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------ |
+| `400`       | `invalid_input`        | Invalid `tweetUrl`, negative count, or malformed filter      | Fix the request JSON and generate a new `Idempotency-Key`.         |
+| `401`       | `unauthenticated`      | Missing or invalid `x-api-key` or OAuth bearer token         | Supply an active API key from the dashboard.                       |
+| `402`       | `insufficient_credits` | Credit balance cannot cover the initial tweet and reply read | Top up credits at [Top Up Credits](/api-reference/credits/topup).  |
+| `403`       | `api_key_paused`       | Key is paused, IP-restricted, or lacks the required scope    | Resume or update key settings in the dashboard.                    |
+| `404`       | `tweet_not_found`      | Source tweet was deleted, protected, or never existed        | Confirm the public post URL before starting another draw.          |
+| `409`       | `idempotency_conflict` | Reused `Idempotency-Key` with a changed draw payload         | Inspect `GET /api/v1/draws` or use a fresh key for a new campaign. |
+| `424`       | `replies_incomplete`   | X returned an incomplete reply set for the requested draw    | Retry later with the same saved key or inspect partial records.    |
+| `429`       | `rate_limit_exceeded`  | Request exceeded the per-minute API limit                    | Wait `Retry-After` seconds before sending the next request.        |
+| `502`       | `x_api_unavailable`    | Upstream X read failed before the draw completed             | Check `GET /api/v1/draws` first, then replay with the saved key.   |
+
+### Preflight credits and recover draw history
+
+Verify available credits with `BigInt`, inspect recent draws before retrying, and retry only idempotent `GET` calls.
+
+```ts TypeScript
+interface CreditsPayload {
+  readonly balance: string;
+}
+
+interface DrawListResponse {
+  readonly draws: ReadonlyArray<{
+    readonly id: string;
+    readonly tweetUrl: string;
+    readonly status: string;
+    readonly totalEntries: number;
+    readonly validEntries: number;
+  }>;
+}
+
+const baseUrl = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
+const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "" };
+
+async function getWithRetry<T>(path: string, maxAttempts = 3): Promise<T> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const response = await fetch(`${baseUrl}${path}`, {
+      headers,
+      signal: AbortSignal.timeout(30_000),
+    });
+    if ((response.status === 429 || response.status === 503) && attempt < maxAttempts) {
+      const waitSec = Math.max(1, Number(response.headers.get("retry-after") ?? "2") || 2);
+      await new Promise((resolve) => setTimeout(resolve, Math.min(waitSec, 5) * 1000));
+      continue;
+    }
+    const body = (await response.json()) as T & { error?: string; message?: string };
+    if (!response.ok) {
+      throw new Error(`HTTP ${String(response.status)} ${body.error ?? "request_failed"}`);
+    }
+    return body;
+  }
+  throw new Error(`GET ${path} exhausted retries`);
+}
+
+const credits = await getWithRetry<CreditsPayload>("/api/v1/credits");
+const minCredits = 500n;
+if (BigInt(credits.balance) < minCredits) {
+  throw new Error(`Balance ${credits.balance} is below minimum draw buffer ${String(minCredits)}`);
+}
+
+const history = await getWithRetry<DrawListResponse>("/api/v1/draws?limit=10");
+const targetUrl = "https://x.com/NASA/status/2102882545427714266";
+const existing = history.draws.find((item) => item.tweetUrl === targetUrl);
+
+process.stdout.write(
+  `${JSON.stringify({
+    balance: credits.balance,
+    existingDrawId: existing?.id ?? null,
+    recentDraws: history.draws.length,
+  })}\n`,
+);
+```
 
 </section>
 
