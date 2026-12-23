@@ -59,7 +59,7 @@ Serve repeated tweet and profile reads from Redis so downstream dashboards never
 Xquik 1-second monitor (POST /api/v1/monitors or /monitors/keywords)
   -> HTTPS POST webhook with X-Xquik-Signature, X-Xquik-Timestamp, X-Xquik-Nonce
   -> Receiver verifies HMAC over raw bytes -> Redis Lua atomic nonce + inbox check
-  -> BullMQ Queue.add with deterministic jobId = streamEventId -> Return HTTP 202
+  -> BullMQ Queue.add with deterministic jobId = evt-<streamEventId> -> Return HTTP 202
   -> BullMQ Worker checks Redis cache -> GET /api/v1/x/tweets/{id} or /x/users/{id}
   -> Honors RateLimit, Retry-After, and X-Xquik-Page-Budget-Ms -> Stores JSON in Redis
 ```
@@ -101,7 +101,8 @@ Official X API pay-per-usage bills USD 5.00 per 1,000 post reads and USD 10.00 p
 Reject blank or whitespace secrets immediately so misconfigured deployments never accept forged deliveries.
 Validate the 5-minute timestamp window and constant-time HMAC-SHA256 digest over raw bytes before parsing JSON.
 Execute the Redis Lua script only after signature verification passes so unauthenticated requests cannot fill Redis memory.
-Claim and enqueue atomically, or release the claim and return `5xx` if `queue.add` fails so retries never drop events.
+Check for duplicates first, add the job to BullMQ, and then mark the event as seen.
+If the queue is down, return `503` without marking the event so the next delivery succeeds.
 
 <CodeGroup>
 
@@ -308,8 +309,9 @@ export function createWebhookServer(
 {"\n"}
 
 Keep every 64-bit X identifier as a string inside Redis keys and BullMQ job payloads.
-In production, pass an `ioredis` instance running the Lua script above and a BullMQ `Queue` instance to `createWebhookServer`.
-Setting `jobId` to `payload.streamEventId` adds a second deduplication lock inside BullMQ itself.
+In production, the Lua script checks for duplicates without marking them.
+After `queue.add` succeeds, `markQueued` sets the `deliveryId` and event keys for more than 30 days.
+Setting `jobId` to `evt-${payload.streamEventId}` adds a BullMQ lock because BullMQ rejects numeric-only job IDs.
 
 </section>
 
@@ -587,6 +589,8 @@ Persist one UUID v4 `Idempotency-Key` with file mode `0600` before sending `POST
 Poll `GET /api/v1/extractions/{id}` with `wait=10` and `limit=10000`, and always exit non-zero if `job.status` is `failed` or `canceled`.
 Delete the key file only after polling and pagination finish, or after a terminal `failed` or `canceled` status.
 Keep the key file on `402`, `403`, `409`, `429`, `5xx`, or network errors because balance checks precede the key lookup.
+In TypeScript, `runBackfillExtraction` passes each page to a `saveRows` callback and deletes the key file after saving the final rows.
+Because a rerun can return the same rows again, upsert each row by ID inside `saveRows`.
 
 <CodeGroup>
 
@@ -703,13 +707,13 @@ export async function runBackfillExtraction(
 Test your receiver right after registration with `POST /api/v1/webhooks/{id}/test` at 0 credits.
 Inspect delivery failures through `GET /api/v1/webhooks/{id}/deliveries` and unpause degraded receivers with `POST /api/v1/webhooks/{id}/resume`.
 
-| Operational symptom                  | Exact API or Redis check                    | Recovery action                                                    |
-| ------------------------------------ | ------------------------------------------- | ------------------------------------------------------------------ |
-| Webhook receiver returns HTTP `401`  | Confirm raw body bytes and `X-Xquik-Nonce`  | Read unparsed request bytes and reject whitespace-only secrets.    |
-| Duplicate BullMQ jobs on retries     | Check Lua `SET` on `deliveryId` and event   | Keep `jobId: streamEventId` and retain inbox keys past 30 days.    |
-| Worker spikes trigger HTTP `429`     | Read `RateLimit` and `Retry-After` headers  | Call `worker.rateLimit` for the supplied wait seconds plus jitter. |
-| Slow searches time out in Node.js    | Send `X-Xquik-Page-Budget-Ms` at timeout    | Set the header to your client socket timeout in milliseconds.      |
-| Webhook paused after receiver outage | Call `GET /api/v1/webhooks/{id}/deliveries` | Fix receiver, call `POST /api/v1/webhooks/{id}/resume`, drain gap. |
+| Operational symptom                  | Exact API or Redis check                            | Recovery action                                                       |
+| ------------------------------------ | --------------------------------------------------- | --------------------------------------------------------------------- |
+| Webhook receiver returns HTTP `401`  | Confirm raw body bytes and `X-Xquik-Nonce`          | Read unparsed request bytes and reject whitespace-only secrets.       |
+| Duplicate BullMQ jobs on retries     | Check `markQueued` writes on `deliveryId` and event | Keep `jobId: evt-<streamEventId>` and retain inbox keys past 30 days. |
+| Worker spikes trigger HTTP `429`     | Read `RateLimit` and `Retry-After` headers          | Call `worker.rateLimit` for the supplied wait seconds plus jitter.    |
+| Slow searches time out in Node.js    | Send `X-Xquik-Page-Budget-Ms` at timeout            | Set the header to your client socket timeout in milliseconds.         |
+| Webhook paused after receiver outage | Call `GET /api/v1/webhooks/{id}/deliveries`         | Fix receiver, call `POST /api/v1/webhooks/{id}/resume`, drain gap.    |
 
 {"\n"}
 
