@@ -8553,7 +8553,7 @@ const REQUIRED_TARGET_AUDIENCE_DISCOVERY_WORKFLOW_SNIPPETS = [
 const REQUIRED_BRAND_MONITORING_WORKFLOW_SNIPPETS = [
   'title: "Twitter brand monitoring with keywords and webhooks"',
   "sidebarTitle: Brand monitoring",
-  "Monitor Twitter (X) accounts, keywords, mentions, hashtags, products, and campaigns. Deliver signed webhook alerts and replay the stored events later.",
+  "Monitor Twitter accounts, keywords, mentions, hashtags, products, and campaigns. Deliver signed webhook alerts and replay the stored events when needed.",
   "## Pick the monitor path",
   '<Card title="Account monitor" icon="radio">',
   "`POST /api/v1/monitors`",
@@ -8619,7 +8619,7 @@ const REQUIRED_BRAND_MONITORING_WORKFLOW_SNIPPETS = [
   "## Maintain account and keyword monitors",
   "Compare each monitor's event types with webhook subscriptions.",
   "## Cost and retry notes",
-  "Active account monitors check every second. Keyword monitors check less often. Both cost 30 credits",
+  "Active account monitors check every second. Keyword monitors can take an hour or more between checks. Both cost 30 credits",
   "Stored event listing is free.",
   "Pause inactive monitors with `PATCH /api/v1/monitors/{id}`",
 ] as const;
@@ -8690,7 +8690,7 @@ const REQUIRED_NO_CODE_WORKFLOW_HANDOFF_SNIPPETS = [
   "automation supports code steps. An n8n Twitter node connects HTTP actions.",
   "Each guide includes pre-built HTTP patterns for complex workflows.",
   "## Cost and retry notes",
-  "Active account monitors check every second. Keyword monitors check less often. Both cost 30 credits",
+  "Active account monitors check every second. Keyword monitors can take an hour or more between checks. Both cost 30 credits",
   "Extraction jobs return `202` with `id`, `toolType`, and `status`.",
   "## Handle webhook retries and missed events",
   "Webhook deliveries retry with backoff for up to 30 days. Return `2xx` for events your workflow skips. Webhook health exposes `deliveryStatus`, `consecutiveFailures`, and `failureHardCap`. `needs_attention` does not stop retries.",
