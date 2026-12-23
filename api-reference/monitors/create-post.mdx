@@ -47,8 +47,10 @@ hour only after a read that finds the post.
 <CodeGroup>
 
 ```bash cURL
-curl -X POST https://xquik.com/api/v1/monitors/posts \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+
+curl -sS --fail-with-body -X POST "${BASE_URL}/monitors/posts" \
+  -H "x-api-key: ${XQUIK_API_KEY:?Set XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
     "post": "https://x.com/NASA/status/2102882545427714266",
@@ -69,18 +71,31 @@ curl -X POST https://xquik.com/api/v1/monitors/posts \
 ```
 
 ```javascript Node.js
-const response = await fetch("https://xquik.com/api/v1/monitors/posts", {
+const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (!apiKey.trim()) {
+  throw new Error("Set XQUIK_API_KEY before calling POST /monitors/posts.");
+}
+
+const response = await fetch(`${baseUrl}/monitors/posts`, {
   method: "POST",
   headers: {
-    "x-api-key": "xq_YOUR_KEY_HERE",
+    "x-api-key": apiKey,
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
     post: "https://x.com/NASA/status/2102882545427714266",
     name: "Launch post",
   }),
+  signal: AbortSignal.timeout(30_000),
 });
 const monitor = await response.json();
+if (!response.ok) {
+  throw new Error(
+    `HTTP ${response.status} ${monitor.error ?? "request_failed"} ${monitor.message ?? ""}`,
+  );
+}
+
 const monitorState = {
   post_monitor_id: monitor.id,
   post_id: monitor.postId,
@@ -88,7 +103,7 @@ const monitorState = {
   event_types: monitor.eventTypes,
   is_active: monitor.isActive,
   next_billing_at: monitor.nextBillingAt,
-  likes: monitor.metrics.likes.current,
+  likes: monitor.metrics?.likes?.current ?? null,
   verify_endpoint: `/api/v1/monitors/posts/${monitor.id}`,
   metrics_endpoint: `/api/v1/monitors/posts/${monitor.id}/metrics`,
   events_endpoint: `/api/v1/events?postMonitorId=${monitor.id}`,
@@ -98,16 +113,24 @@ process.stdout.write(`${JSON.stringify(monitorState)}\n`);
 
 ```python Python
 import json
+import os
 import requests
 
+base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+api_key = os.environ["XQUIK_API_KEY"].strip()
+if not api_key:
+    raise RuntimeError("Set XQUIK_API_KEY before calling POST /monitors/posts.")
+
 response = requests.post(
-    "https://xquik.com/api/v1/monitors/posts",
-    headers={"x-api-key": "xq_YOUR_KEY_HERE"},
+    f"{base_url}/monitors/posts",
+    headers={"x-api-key": api_key},
     json={
         "post": "https://x.com/NASA/status/2102882545427714266",
         "name": "Launch post",
     },
+    timeout=30,
 )
+response.raise_for_status()
 monitor = response.json()
 monitor_state = {
     "post_monitor_id": monitor["id"],
@@ -116,7 +139,7 @@ monitor_state = {
     "event_types": monitor["eventTypes"],
     "is_active": monitor["isActive"],
     "next_billing_at": monitor["nextBillingAt"],
-    "likes": monitor["metrics"]["likes"]["current"],
+    "likes": (monitor.get("metrics") or {}).get("likes", {}).get("current"),
     "verify_endpoint": f"/api/v1/monitors/posts/{monitor['id']}",
     "metrics_endpoint": f"/api/v1/monitors/posts/{monitor['id']}/metrics",
     "events_endpoint": f"/api/v1/events?postMonitorId={monitor['id']}",
@@ -338,6 +361,35 @@ Creating a monitor for a paused post again turns it back on. It keeps its
 start values & history, and takes the new name & event types.
 
 </Info>
+
+## Handle post monitor creation errors
+
+Check `error` and `reason` before retrying a failed `POST /monitors/posts` request.
+Every failed creation attempt consumes 0 credits.
+
+| HTTP status | Common `error` code      | Cause                                             | Safe recovery step                                                                    |
+| ----------- | ------------------------ | ------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`          | Bad `post` URL/ID, `name`, or unknown event type  | Pass a valid status URL or numeric ID and 1 to 10 supported post events.              |
+| `401`       | `unauthenticated`        | Missing or invalid API key or OAuth bearer token  | Send a valid `x-api-key` or OAuth token.                                              |
+| `402`       | `insufficient_credits`   | Credit balance is below 30 credits                | Check `GET /api/v1/credits` and add credits before activating the monitor.            |
+| `403`       | `insufficient_scope`     | Key lacks `monitors` scope, is paused, or blocked | Update key scopes or IP rules in [API keys](https://dashboard.xquik.com/en/api-keys). |
+| `404`       | `tweet_not_found`        | Target post is missing, deleted, or protected     | Inspect `reason` (`deleted`, `protected`, `author_suspended`) and stop.               |
+| `409`       | `monitor_already_exists` | An active monitor already tracks this post        | Call [Update Post Monitor](/api-reference/monitors/update-post) instead.              |
+| `422`       | `post_unavailable`       | Author limits post visibility on X                | Track only public posts visible without sign-in.                                      |
+| `429`       | `rate_limit_exceeded`    | Change request rate limit reached                 | Wait `Retry-After` seconds before sending another request.                            |
+| `502`       | `x_api_unavailable`      | Temporary X lookup failure                        | Check [List Post Monitors](/api-reference/monitors/list-posts) before retry.          |
+| `503`       | `x_api_unavailable`      | Xquik is temporarily busy                         | Wait `Retry-After` seconds and verify whether the monitor exists first.               |
+
+## Operational workflow checklist
+
+Follow these steps to track a launch post cleanly without over-billing.
+
+1. Check `GET /api/v1/credits` and confirm your balance covers 30 credits per active hour.
+2. Call `POST /api/v1/monitors/posts` with `isActive: true` or `false` if you stage monitors ahead of time.
+3. Store `id`, `postId`, `baseline`, and `nextBillingAt` in your application database.
+4. Register a webhook on `POST /api/v1/webhooks` or open `GET /api/v1/events/stream?include=post_metrics`.
+5. Pause the monitor with `PATCH /api/v1/monitors/posts/{id}` (`{"isActive": false}`) when campaign tracking ends.
+6. Read historical hourly curves anytime via `GET /api/v1/monitors/posts/{id}/metrics` at 0 credits.
 
 <Note>
 

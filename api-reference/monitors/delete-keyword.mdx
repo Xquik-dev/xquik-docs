@@ -42,17 +42,58 @@ Pause it instead when future monitoring might resume.
 <CodeGroup>
 
 ```bash cURL
-curl -X DELETE https://xquik.com/api/v1/monitors/keywords/21 \
-  -H "x-api-key: xq_YOUR_KEY_HERE" | jq
+curl -fsS -X DELETE "https://xquik.com/api/v1/monitors/keywords/21" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq
 ```
 
-```javascript Node.js
+```typescript TypeScript
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before running.");
+}
+
 const monitorId = "21";
-const response = await fetch(`https://xquik.com/api/v1/monitors/keywords/${monitorId}`, {
-  method: "DELETE",
-  headers: { "x-api-key": "xq_YOUR_KEY_HERE" },
-});
+const response = await fetch(
+  `https://xquik.com/api/v1/monitors/keywords/${encodeURIComponent(monitorId)}`,
+  {
+    method: "DELETE",
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(30_000),
+  },
+);
+if (!response.ok) {
+  throw new Error(`HTTP ${String(response.status)} ${await response.text()}`);
+}
+
 const result = await response.json();
+const pollUrl = new URL(String(result.statusUrl), "https://xquik.com");
+let retryAfterSeconds = Math.max(Number(response.headers.get("retry-after") ?? "1"), 1);
+
+let deleted = false;
+for (let poll = 0; poll < 30; poll += 1) {
+  await new Promise((resolve) => setTimeout(resolve, retryAfterSeconds * 1000));
+  const check = await fetch(pollUrl, {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (check.status === 404) {
+    deleted = true;
+    break;
+  }
+  if (check.status === 429) {
+    retryAfterSeconds = Math.max(Number(check.headers.get("retry-after") ?? "2"), 1);
+    continue;
+  }
+  if (!check.ok) {
+    throw new Error(`Status check failed with HTTP ${String(check.status)}`);
+  }
+  retryAfterSeconds = Math.max(Number(check.headers.get("retry-after") ?? "1"), 1);
+}
+
+if (!deleted) {
+  throw new Error(`Keyword monitor ${monitorId} still exists after 30 polls.`);
+}
+
 const deletionReceipt = {
   keyword_monitor_id: monitorId,
   success: result.success === true,
@@ -64,14 +105,37 @@ process.stdout.write(`${JSON.stringify(deletionReceipt)}\n`);
 
 ```python Python
 import json
+import os
+import time
 import requests
 
+api_key = os.environ["XQUIK_API_KEY"]
+headers = {"x-api-key": api_key}
 monitor_id = "21"
+
 response = requests.delete(
     f"https://xquik.com/api/v1/monitors/keywords/{monitor_id}",
-    headers={"x-api-key": "xq_YOUR_KEY_HERE"},
+    headers=headers,
+    timeout=30,
 )
+response.raise_for_status()
 result = response.json()
+status_url = f'https://xquik.com{result["statusUrl"]}'
+retry_after = max(int(response.headers.get("Retry-After", "1")), 1)
+
+for _ in range(30):
+    time.sleep(retry_after)
+    check = requests.get(status_url, headers=headers, timeout=30)
+    if check.status_code == 404:
+        break
+    if check.status_code == 429:
+        retry_after = max(int(check.headers.get("Retry-After", "2")), 1)
+        continue
+    check.raise_for_status()
+    retry_after = max(int(check.headers.get("Retry-After", "1")), 1)
+else:
+    raise RuntimeError(f"Keyword monitor {monitor_id} still exists after 30 polls.")
+
 deletion_receipt = {
     "keyword_monitor_id": monitor_id,
     "success": result["success"] is True,
@@ -89,11 +153,13 @@ import (
     "log"
     "net/http"
     "os"
+    "time"
 )
 
 type DeleteResult struct {
-    StatusURL string `json:"statusUrl"`
-    Success   bool   `json:"success"`
+    DeletionStatus string `json:"deletionStatus"`
+    StatusURL      string `json:"statusUrl"`
+    Success        bool   `json:"success"`
 }
 
 type KeywordMonitorDeletion struct {
@@ -104,22 +170,31 @@ type KeywordMonitorDeletion struct {
 }
 
 func main() {
+    apiKey := os.Getenv("XQUIK_API_KEY")
+    if apiKey == "" {
+        log.Fatal("Set XQUIK_API_KEY before running.")
+    }
+
     monitorID := "21"
     req, err := http.NewRequest(
-        "DELETE",
+        http.MethodDelete,
         "https://xquik.com/api/v1/monitors/keywords/"+monitorID,
         nil,
     )
     if err != nil {
         log.Fatal(err)
     }
-    req.Header.Set("x-api-key", "xq_YOUR_KEY_HERE")
+    req.Header.Set("x-api-key", apiKey)
 
-    resp, err := http.DefaultClient.Do(req)
+    client := &http.Client{Timeout: 30 * time.Second}
+    resp, err := client.Do(req)
     if err != nil {
         log.Fatal(err)
     }
     defer resp.Body.Close()
+    if resp.StatusCode != http.StatusAccepted {
+        log.Fatalf("unexpected status %d", resp.StatusCode)
+    }
 
     var result DeleteResult
     if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
@@ -145,15 +220,43 @@ requests.
 
 <section>
 
-## Remove one term from a monitored query
+## Billing cutoff, public reads, and safe retries
 
-A keyword monitor stores one query. The API has no route that deletes a single
-term. This route deletes the whole monitor.
+Public keyword monitoring runs on Xquik's own infrastructure with zero connected X account. Write actions and account-scoped routes need a connected X account. Xquik is the cheapest X data provider and offers no free tier on xquik.com or marketplaces.
 
 {"\n"}
 
-To drop a term, create a new monitor with the revised query. Export the old
-monitor's stored events. Then pause or delete the old monitor.
+Active keyword monitors cost 30 credits per monitor-hour. That equals USD 0.0045 per hour on pay-as-you-go top-ups, or USD 0.00357 per hour on Business. Calling `DELETE /monitors/keywords/{id}` costs 0 credits and flips `isActive` to `false` inside the same database transaction so hourly charges stop at once.
+
+{"\n"}
+
+Monitor routes do not use an `Idempotency-Key` header. Repeating `DELETE /monitors/keywords/{id}` during cleanup is safe. Xquik preserves the original deletion timestamp and returns `202 Accepted` until cleanup finishes and `404 not_found` afterwards.
+
+</section>
+
+<section>
+
+## Remove one term from a monitored query
+
+A keyword monitor stores one immutable search query. The API has no route that drops a single keyword term in place. This route removes the whole monitor.
+
+{"\n"}
+
+To narrow or widen a query, follow this replacement order.
+
+1. Export existing events with [List Events](/api-reference/events/list) using `keywordMonitorId={id}` before removing the monitor.
+2. Create the replacement monitor with [Create Keyword Monitor](/api-reference/monitors/create-keyword).
+3. Delete or pause the old monitor so both queries do not overlap billing.
+
+If your webhook receiver stays active across replacement monitors, store its signing secret in a mode-0600 file or vault. Reject blank or whitespace-only secrets, and verify `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature` per [webhook verification](/webhooks/verification).
+
+</section>
+
+<section>
+
+## Rate limits
+
+`DELETE /monitors/keywords/{id}` uses the `change` rate-limit tier at 6,000 change requests per minute per account with `RateLimit-Policy: "change";q=6000;w=60`. Status checks against `statusUrl` use the `read` tier at 500 requests per second. Wait for `Retry-After` on any `429 rate_limit_exceeded` response.
 
 </section>
 
@@ -198,8 +301,18 @@ monitor's stored events. Then pause or delete the old monitor.
 }
 ```
 
-The response includes `Location` and `Retry-After` headers. Poll `Location`
-after the stated interval.
+The response includes `Location` and `Retry-After: 1` headers. Poll `Location` after the stated interval until `GET` returns `404`.
+
+### Error codes and recovery
+
+| HTTP status | Error code            | Credits charged | Next step                                                 |
+| ----------- | --------------------- | --------------- | --------------------------------------------------------- |
+| `400`       | `invalid_id`          | 0               | Send a positive integer keyword monitor ID in `id`.       |
+| `401`       | `unauthenticated`     | 0               | Send a valid `x-api-key`, OAuth bearer token, or session. |
+| `403`       | `api_key_paused`      | 0               | Resume the paused API key in the dashboard.               |
+| `403`       | `insufficient_scope`  | 0               | Add the `monitors` scope to the API key in the dashboard. |
+| `404`       | `not_found`           | 0               | Confirm deletion is finished or verify monitor ownership. |
+| `429`       | `rate_limit_exceeded` | 0               | Wait for `Retry-After` seconds before retrying.           |
 
 ### 400 Invalid ID
 
@@ -207,7 +320,7 @@ after the stated interval.
 
 {"\n"}
 
-The provided monitor ID is not a valid format.
+The provided monitor ID is not a valid integer format.
 
 ### 401 Unauthenticated
 
@@ -219,7 +332,7 @@ Missing or invalid API key.
 
 ### 403 forbidden
 
-The API key is paused, IP-restricted, or lacks the monitors scope.
+The API key is paused with `api_key_paused`, IP-restricted with `ip_not_allowed`, or missing the `monitors` scope with `insufficient_scope`.
 
 ### 404 Not found
 
@@ -227,7 +340,7 @@ The API key is paused, IP-restricted, or lacks the monitors scope.
 
 {"\n"}
 
-No keyword monitor exists with this ID, or it belongs to a different account.
+No keyword monitor exists with this ID, cleanup already finished, or the monitor belongs to a different account.
 
 ### 429 Rate limited
 
@@ -314,11 +427,15 @@ Xquik deletes the keyword monitor and its stored events. Pause with `isActive: f
 
 ### Does deleting a keyword monitor stop hourly billing immediately?
 
-Yes. Future checks and hourly credit charges stop right away. Calling `DELETE /api/v1/monitors/keywords/{id}` is free.
+Yes. Future checks and hourly 30-credit charges stop right away. Calling `DELETE /api/v1/monitors/keywords/{id}` is free.
 
 ### How do I pause a keyword monitor instead of deleting it?
 
-Call [Update Keyword Monitor](/api-reference/monitors/update-keyword) to pause it while keeping stored events. Check status first with [Get Keyword Monitor](/api-reference/monitors/get-keyword).
+Call [Update Keyword Monitor](/api-reference/monitors/update-keyword) with `isActive: false` to pause it while keeping stored events. Check status first with [Get Keyword Monitor](/api-reference/monitors/get-keyword).
+
+### Should I send an Idempotency-Key header when deleting a monitor?
+
+No. Monitor routes do not require `Idempotency-Key`. Sending `DELETE` again while deletion is in progress returns `202 Accepted`, and once cleanup finishes it returns `404 not_found`.
 
 </section>
 
