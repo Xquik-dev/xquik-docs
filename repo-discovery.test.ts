@@ -9361,7 +9361,7 @@ const REQUIRED_ACCOUNT_MONITOR_API_HANDOFF_SNIPPETS = [
   "Use it to join events and",
   "webhook deliveries.",
   "Use `POST /monitors` for X (Twitter) API monitoring from one username.",
-  "Each active hour costs 30 credits.",
+  "Active account monitors check every 1 second.",
   "Each active hour costs 30 credits.",
   "### What should a webhook receiver save?",
   "Use the delivery ID to stop",
