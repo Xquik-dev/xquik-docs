@@ -11472,7 +11472,7 @@ const REQUIRED_APIFY_ALTERNATIVE_SNIPPETS = [
   "`xquik/x-user-search-scraper`",
   "## Apify actor handoff",
   "Tweet rows with text, IDs, engagement metrics, author profiles, and media",
-  "`GET /x/tweets/search`, `tweet_search_extractor`, pagination, account monitors, signed webhooks, SDKs, or MCP",
+  "`GET /x/tweets/search`, `tweet_search_extractor`, pagination, monitors, signed webhooks, SDKs, or MCP",
   "User rows with profile fields and filter-ready metadata",
   "### Actor output contract to compare",
   "`xquik/x-tweet-scraper` can write tweet rows, engagement user rows,",
