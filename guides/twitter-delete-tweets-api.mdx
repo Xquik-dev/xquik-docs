@@ -128,8 +128,8 @@ Read [Direct message workflow](/guides/direct-message-workflow) for DM history l
 
 Preflight `GET /api/v1/credits` using arbitrary-precision integers before starting a backup or cleanup sweep.
 Persist a mode `0600` UUID v4 `Idempotency-Key` file before each extraction or `DELETE` write call.
-Poll extractions until `completed`, `failed`, or `canceled`, delete the extraction key on any final status, and exit non-zero on failure without calling `/export`.
-Poll write actions until `terminal` is `true`, and remove the key file only on confirmed `success` or `safeToRetry: true`.
+Poll extractions until `completed`, `failed`, or `canceled`. On `failed` or `canceled`, delete the extraction key at once and exit non-zero without calling `/export`. On `completed`, keep the extraction key until the export and every delete finish. Keep it on a `400` or `402` create response too.
+Poll each write action until `terminal` is `true`. After `status: "success"`, keep that key file until the last delete finishes, then remove all saved keys together. If a terminal failure returns `safeToRetry: true`, delete only that step's key file at once.
 
 <CodeGroup>
 
@@ -166,9 +166,6 @@ HTTP_CODE=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X POST "${BASE_URL}/api/
   -H "Content-Type: application/json" \
   -d "{\"toolType\":\"tweet_search_extractor\",\"fromUser\":\"${ACCOUNT}\",\"untilDate\":\"2024-12-31\",\"resultsLimit\":500}")
 if [ "$HTTP_CODE" -ne 200 ] && [ "$HTTP_CODE" -ne 202 ]; then
-  if [ "$HTTP_CODE" -eq 400 ] || [ "$HTTP_CODE" -eq 402 ]; then
-    rm -f "$BACKUP_KEY_FILE"
-  fi
   cat "$RESP_FILE" >&2
   exit 1
 fi
@@ -190,8 +187,8 @@ while [ "$JOB_STATUS" != "completed" ] && [ "$JOB_STATUS" != "failed" ] && [ "$J
     -H "x-api-key: $XQUIK_API_KEY")
   JOB_STATUS=$(printf '%s' "$JOB" | jq -r '.job.status // .status')
 done
-rm -f "$BACKUP_KEY_FILE"
 if [ "$JOB_STATUS" != "completed" ]; then
+  rm -f "$BACKUP_KEY_FILE"
   printf 'Backup extraction %s ended with status %s\n' "$JOB_ID" "$JOB_STATUS" >&2
   exit 1
 fi
@@ -254,23 +251,27 @@ run_delete_write() {
 
   status=$(printf '%s' "$action" | jq -r '.status // empty')
   safe_to_retry=$(printf '%s' "$action" | jq -r 'if .safeToRetry == true then "true" else "false" end')
-  if [ "$status" = "success" ] || [ "$safe_to_retry" = "true" ]; then
+  if [ "$status" != "success" ] && [ "$safe_to_retry" = "true" ]; then
     rm -f "$key_file"
   fi
   printf '%s\n' "$action" | jq -c '{writeActionId: .id, status, terminal, charged: .billing.chargedCredits}'
   [ "$status" = "success" ]
 }
 
-run_delete_write "/api/v1/x/tweets/${TWEET_ID}" \
-  "${XQUIK_DELETE_KEY_FILE:-delete-tweet-${TWEET_ID}.key}" \
+DELETE_KEY_FILE="${XQUIK_DELETE_KEY_FILE:-delete-tweet-${TWEET_ID}.key}"
+UNLIKE_KEY_FILE="${XQUIK_UNLIKE_KEY_FILE:-unlike-tweet-${TWEET_ID}.key}"
+DELETE_DM_KEY_FILE="${XQUIK_DELETE_DM_KEY_FILE:-delete-dm-${DM_MESSAGE_ID}.key}"
+
+run_delete_write "/api/v1/x/tweets/${TWEET_ID}" "$DELETE_KEY_FILE" \
   "{\"account\":\"${ACCOUNT}\"}"
 
-run_delete_write "/api/v1/x/tweets/${TWEET_ID}/like" \
-  "${XQUIK_UNLIKE_KEY_FILE:-unlike-tweet-${TWEET_ID}.key}" \
+run_delete_write "/api/v1/x/tweets/${TWEET_ID}/like" "$UNLIKE_KEY_FILE" \
   "{\"account\":\"${ACCOUNT}\"}"
 
 run_delete_write "/api/v1/x/dm/${DM_USER_ID}/messages/${DM_MESSAGE_ID}?account=${ACCOUNT}" \
-  "${XQUIK_DELETE_DM_KEY_FILE:-delete-dm-${DM_MESSAGE_ID}.key}"
+  "$DELETE_DM_KEY_FILE"
+
+rm -f "$BACKUP_KEY_FILE" "$DELETE_KEY_FILE" "$UNLIKE_KEY_FILE" "$DELETE_DM_KEY_FILE"
 ```
 
 ```ts TypeScript
@@ -301,6 +302,7 @@ const searchBody = await searchRes.json();
 if (!searchRes.ok) throw new Error(`${searchRes.status} ${JSON.stringify(searchBody)}`);
 
 const results: Array<{ tweetId: string; status: string; chargedCredits: string }> = [];
+const doneKeyFiles: string[] = [];
 
 for (const tweet of searchBody.tweets ?? []) {
   const sourceId = tweet.retweeted_tweet?.id;
@@ -350,13 +352,12 @@ for (const tweet of searchBody.tweets ?? []) {
     if (!pollRes.ok) throw new Error(`${pollRes.status} ${action.error}: ${action.message}`);
   }
 
-  if (action.status === "success" || action.safeToRetry === true) {
-    await rm(keyFile, { force: true });
-  }
   if (action.status !== "success") {
+    if (action.safeToRetry === true) await rm(keyFile, { force: true });
     throw new Error(`Cleanup write ${action.id} ended with status ${action.status}.`);
   }
 
+  doneKeyFiles.push(keyFile);
   results.push({
     tweetId: targetId,
     status: action.status,
@@ -364,6 +365,7 @@ for (const tweet of searchBody.tweets ?? []) {
   });
 }
 
+for (const keyFile of doneKeyFiles) await rm(keyFile, { force: true });
 process.stdout.write(`${JSON.stringify({ cleaned: results.length, results })}\n`);
 ```
 
@@ -402,6 +404,7 @@ search_res.raise_for_status()
 tweets = search_res.json().get("tweets", [])
 
 deleted = []
+done_key_paths = []
 for tweet in tweets:
     retweeted = tweet.get("retweeted_tweet")
     source_id = retweeted.get("id") if isinstance(retweeted, dict) else None
@@ -444,12 +447,15 @@ for tweet in tweets:
     else:
         raise SystemExit(f"Cleanup write {action.get('id')} timed out.")
 
-    if action.get("status") == "success" or action.get("safeToRetry") is True:
-        key_path.unlink(missing_ok=True)
     if action.get("status") != "success":
+        if action.get("safeToRetry") is True:
+            key_path.unlink(missing_ok=True)
         raise SystemExit(f"Cleanup write {action.get('id')} ended with status {action.get('status')}.")
+    done_key_paths.append(key_path)
     deleted.append({"tweetId": target_id, "status": action["status"]})
 
+for key_path in done_key_paths:
+    key_path.unlink(missing_ok=True)
 print(json.dumps({"cleaned": len(deleted), "results": deleted[:3]}))
 ```
 
