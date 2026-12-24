@@ -51,7 +51,7 @@ describe("links to a JSON file", () => {
   it("adds no fault for another typed link or a download from the docs site itself", () => {
     expect.assertions(1);
     const local = (href: string): string =>
-      SOURCE_LINK.replace("https://xquik.com/trust.json", href).replace(">", " download>");
+      SOURCE_LINK.replace("https://xquik.com/trust.json", href).replaceAll(">", " download>");
     const source = [
       `The ${SOURCE_LINK}JSON file</a> holds them.`,
       `${SOURCE_LINK.replace("trust", "openapi")}OpenAPI file</a>`,
@@ -65,7 +65,7 @@ describe("links to a JSON file", () => {
   it("finds a page's link to any file that asks to download it from another site, which browsers ignore", () => {
     expect.assertions(1);
     const faults = [
-      `${SOURCE_LINK.replace(">", " download>")}JSON file</a>`,
+      `${SOURCE_LINK.replaceAll(">", " download>")}JSON file</a>`,
       `<a href="${YAML_SPEC}" download>OpenAPI file</a>`,
       `<a href='${YAML_SPEC}' download="openapi.yaml">OpenAPI file</a>`,
       `<a href={"${YAML_SPEC}"} download>OpenAPI file</a>`,
@@ -100,7 +100,7 @@ describe("links to a JSON file", () => {
 
   it("finds a built link to any file that asks to download it from another site", () => {
     expect.assertions(1);
-    const json = BUILT_LINK.replace(">", ' download="">');
+    const json = BUILT_LINK.replaceAll(">", ' download="">');
     const yaml = `<a href="${YAML_SPEC}" class="link" download="">`;
     const local = '<a href="/files/openapi.yaml" class="link" download="">';
     const plain = `<a href="${YAML_SPEC}" class="link">`;
