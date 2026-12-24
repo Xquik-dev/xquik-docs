@@ -2245,10 +2245,10 @@ const REQUIRED_BILLING_RECOVERY_SNIPPETS = [
 const REQUIRED_BILLING_MONITOR_SNIPPETS = [
   "## Subscription",
   '<Card title="Starter" icon="rocket">',
-  "USD 20/month. Includes 140,000 monthly credits (USD 0.00014/credit).",
+  "USD 20/month. Includes 140,000 monthly credits (USD 0.000143/credit).",
   "Prototyping and low-volume integrations. Monitor slots are unlimited.",
   '<Card title="Pro" icon="gauge">',
-  "USD 99/month. Includes 770,000 monthly credits (USD 0.00013/credit).",
+  "USD 99/month. Includes 770,000 monthly credits (USD 0.000129/credit).",
   "Production workloads and growing teams. Monitor slots are unlimited.",
   '<Card title="Business" icon="building-2">',
   "USD 199/month. Includes 1,670,000 monthly credits (USD 0.00012/credit).",
