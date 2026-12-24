@@ -30,7 +30,7 @@ Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching res
 Pay-as-you-go (PAYG) top-ups cost USD 0.00015 per unique, delivered, filter-matching result, starting at USD 10 for 66,666 credits that never expire.
 Starter costs USD 20 a month for 140,000 credits (USD 0.000143 per result).
 Pro costs USD 99 a month for 770,000 credits (USD 0.000129 per result).
-Business costs USD 199 a month for 1,670,000 credits (USD 0.000119 per result), and unused subscription credits carry over.
+Business costs USD 199 a month for 1,670,000 credits (USD 0.00012 per result), and unused subscription credits carry over.
 Active 1-second keyword and post monitors cost 30 credits per active monitor-hour, and AI news classification costs 2 credits per post.
 Credit checks, webhook tests, extraction estimates, status polls, file exports, and 30-day webhook replays cost 0 credits.
 Xquik offers no free tier on xquik.com or on any marketplace, including Apify and RapidAPI.
@@ -80,6 +80,7 @@ Create keyword or post monitors only after the test returns HTTP `2xx` and `succ
 
 ```typescript TypeScript BigInt credit check, HMAC verifier, and test-before-monitor setup
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, writeFileSync } from "node:fs";
 
 const BASE_URL = (process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1").replace(/\/+$/u, "");
 const API_KEY = process.env.XQUIK_API_KEY ?? "";
@@ -89,7 +90,7 @@ export function requireWebhookSecret(secret: string | undefined): string {
   if (!secret || secret.trim() === "") {
     throw new Error("Webhook secret must not be blank or whitespace.");
   }
-  return secret;
+  return secret.trim();
 }
 
 export function verifyXquikSignature(
@@ -162,7 +163,11 @@ export async function provisionPressMonitoring(
   webhookUrl: string,
   query: string,
   announcementPostId: string,
+  secretPath: string,
 ) {
+  if (existsSync(secretPath)) {
+    throw new Error(`Secret file already exists at ${secretPath}`);
+  }
   const balance = await assertCreditFloor(100n);
   const createdWebhook = await xquikJson<{ id: string; secret?: string; error?: string }>(
     "/webhooks",
@@ -179,6 +184,8 @@ export async function provisionPressMonitoring(
   }
 
   const secret = requireWebhookSecret(createdWebhook.data.secret);
+  writeFileSync(secretPath, `${secret}\n`, { mode: 0o600, flag: "wx" });
+  chmodSync(secretPath, 0o600);
   const probe = await xquikJson<{ success?: boolean; statusCode?: number; error?: string }>(
     `/webhooks/${createdWebhook.data.id}/test`,
     { method: "POST" },
@@ -220,7 +227,7 @@ export async function provisionPressMonitoring(
   return {
     balanceExact: balance.toString(),
     webhookId: createdWebhook.data.id,
-    secretLength: secret.length,
+    secretPath,
     keywordMonitorId: kwMonitor.data.id,
     postMonitorId: postMonitor.data.id,
   };
@@ -384,6 +391,13 @@ function clearKey(keyPath: string): void {
   if (existsSync(keyPath)) unlinkSync(keyPath);
 }
 
+function retryWaitMs(res: Response, attempt: number): number {
+  const raw = res.headers.get("retry-after")?.trim() ?? "";
+  const secs = Number(raw);
+  if (raw !== "" && Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
+  return Math.min(2 ** attempt, 8) * 1000;
+}
+
 export async function archivePressLaunch(query: string, keyPath: string, timeoutMs = 120_000) {
   const payload = {
     toolType: "tweet_search_extractor",
@@ -408,16 +422,14 @@ export async function archivePressLaunch(query: string, keyPath: string, timeout
     });
     const text = await res.text();
     if (res.status === 200 || res.status === 202) {
-      clearKey(keyPath);
       jobId = String((JSON.parse(text) as { id: string }).id);
       break;
     }
     if (res.status === 429 || res.status >= 500) {
-      await new Promise((r) => setTimeout(r, 50 * 2 ** attempt));
+      await new Promise((r) => setTimeout(r, retryWaitMs(res, attempt)));
       continue;
     }
-    clearKey(keyPath);
-    throw new Error(`Terminal extraction create error HTTP ${res.status}: ${text}`);
+    throw new Error(`Extraction create HTTP ${res.status} (key kept at ${keyPath}): ${text}`);
   }
   if (!jobId) throw new Error("Extraction create exhausted retries; Idempotency-Key retained.");
 
@@ -434,6 +446,7 @@ export async function archivePressLaunch(query: string, keyPath: string, timeout
       break;
     }
     if (body.job.status === "failed" || body.job.status === "canceled") {
+      clearKey(keyPath);
       throw new Error(`Extraction ${jobId} ended with ${body.job.status}`);
     }
     await new Promise((r) => setTimeout(r, Math.min(body.pollAfterMs ?? 500, 1000)));
@@ -466,6 +479,7 @@ export async function archivePressLaunch(query: string, keyPath: string, timeout
   });
   if (!exportRes.ok) throw new Error(`Export failed with HTTP ${exportRes.status}`);
   const exported = (await exportRes.json()) as unknown[];
+  clearKey(keyPath);
   return { jobId, pagedCount: pagedRows.length, exportedCount: exported.length };
 }
 
@@ -492,36 +506,49 @@ export async function stageAndPublishCrisisStatement(
     },
     body: JSON.stringify({ account, text }),
   });
-  const body = (await postRes.json()) as {
+  type WriteAction = {
     id?: string;
     writeActionId?: string;
     status?: string;
+    terminal?: boolean;
+    statusUrl?: string;
+    pollAfterMs?: number;
+    nextAction?: { type?: string };
     error?: string;
   };
+  let action = (await postRes.json()) as WriteAction;
 
-  if (postRes.status === 404 && body.error === "account_not_found") {
-    clearKey(writeKeyPath);
-    throw new Error(`Connected X account ${account} not found.`);
-  }
-  if (postRes.status === 403 && body.error === "account_needs_reauth") {
-    clearKey(writeKeyPath);
-    throw new Error(`Connected X account ${account} requires reauth before posting.`);
-  }
-  if (postRes.status === 403 && body.error === "api_key_budget_reached") {
-    clearKey(writeKeyPath);
-    throw new Error("API key monthlyBudgetCredits cap reached.");
-  }
-  if (postRes.status === 429 || postRes.status >= 500) {
-    throw new Error(
-      `Retryable HTTP ${postRes.status}; Idempotency-Key preserved at ${writeKeyPath}.`,
-    );
-  }
   if (postRes.status !== 200 && postRes.status !== 202) {
-    clearKey(writeKeyPath);
-    throw new Error(`Write failed with HTTP ${postRes.status}: ${body.error ?? "unknown"}`);
+    if (action.terminal === true && action.nextAction?.type !== "verify_result") {
+      clearKey(writeKeyPath);
+    }
+    throw new Error(`Write failed with HTTP ${postRes.status}: ${action.error ?? "unknown"}`);
   }
-  clearKey(writeKeyPath);
-  return { draftId: draft.id, writeActionId: body.writeActionId ?? body.id, status: body.status };
+
+  const statusUrl =
+    action.statusUrl ?? `${BASE_URL}/x/write-actions/${action.writeActionId ?? action.id}`;
+  const fullStatusUrl = statusUrl.startsWith("http") ? statusUrl : `${BASE_URL}${statusUrl}`;
+  for (let poll = 0; poll < 60 && action.terminal !== true; poll += 1) {
+    await new Promise((r) => setTimeout(r, Math.min(action.pollAfterMs ?? 1000, 2000)));
+    const sRes = await fetch(fullStatusUrl, { headers: { "x-api-key": API_KEY } });
+    if (!sRes.ok) throw new Error(`Write status poll failed with HTTP ${sRes.status}`);
+    action = (await sRes.json()) as WriteAction;
+  }
+
+  if (action.terminal !== true) {
+    throw new Error(`Write timed out; Idempotency-Key kept at ${writeKeyPath}.`);
+  }
+  if (action.nextAction?.type !== "verify_result") {
+    clearKey(writeKeyPath);
+  }
+  if (action.status !== "success") {
+    throw new Error(`Write ended with status ${action.status ?? "unknown"}`);
+  }
+  return {
+    draftId: draft.id,
+    writeActionId: action.writeActionId ?? action.id,
+    status: action.status,
+  };
 }
 ```
 
@@ -555,15 +582,10 @@ HTTP_CODE="$(curl -sS -o "$BODY_FILE" -w '%{http_code}' -X POST "$BASE_URL/extra
   -d '{"toolType":"tweet_search_extractor","searchQueries":["prnewswire.com lang:en"],"resultsLimit":200}')"
 
 if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "202" ]]; then
-  rm -f "$KEY_FILE"
   JOB_ID="$(jq -r '.id' "$BODY_FILE")"
-  echo "Created extraction $JOB_ID"
-elif [[ "$HTTP_CODE" == "429" || "$HTTP_CODE" -ge 500 ]]; then
-  echo "Retryable HTTP $HTTP_CODE; keeping $KEY_FILE" >&2
-  exit 1
+  echo "Created extraction $JOB_ID; keep $KEY_FILE until polling and export finish"
 else
-  rm -f "$KEY_FILE"
-  echo "Terminal HTTP $HTTP_CODE" >&2
+  echo "HTTP $HTTP_CODE; keeping $KEY_FILE" >&2
   cat "$BODY_FILE" >&2
   exit 1
 fi
