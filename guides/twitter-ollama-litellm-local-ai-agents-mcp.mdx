@@ -1,7 +1,7 @@
 ---
 title: "Ollama and LiteLLM local AI agents for Twitter MCP"
 sidebarTitle: "Ollama and LiteLLM MCP"
-description: "Connect local Ollama and LiteLLM AI agents to Xquik X (Twitter) MCP and REST APIs. Search tweets, verify webhooks, and post idempotently at USD 0.15/1k."
+description: "Connect local Ollama and LiteLLM AI agents to Xquik X (Twitter) MCP and REST APIs. Search tweets at USD 0.00015 per result, verify webhooks, post idempotently."
 keywords:
   [
     "Ollama Twitter MCP",
@@ -28,9 +28,9 @@ Connect self-hosted Ollama models and multi-provider LiteLLM proxies to live X (
 Load Code Mode (`https://xquik.com/mcp`) to keep tool schemas near 2,000 tokens for local context windows, or call REST directly for deterministic backfills.
 
 Xquik is the cheapest X (Twitter) API and remote Twitter MCP server per unique, delivered, filter-matching result.
-PAYG costs USD 0.00015 per result (USD 0.15/1k), starting at USD 10 for 66,666 non-expiring credits.
-Starter is USD 20/month (140,000 credits), Pro is USD 99 (770,000), and Business is USD 199 (1,670,000, USD 0.119/1k), with rollover.
-Official X API bills USD 5.00/1k post reads and USD 10.00/1k user reads.
+PAYG costs USD 0.00015 per result, starting at USD 10 for 66,666 non-expiring credits.
+Starter is USD 20/month (140,000 credits), Pro is USD 99 (770,000), and Business is USD 199 (1,670,000, USD 0.00012 per result), with rollover.
+Official X API bills USD 0.005 per post read and USD 0.01 per user read.
 MCP `docs`, `search`, `whoami`, estimates, polling, exports, and failed reads cost 0 credits.
 No free tier exists on xquik.com, Apify, or RapidAPI.
 Public reads run on Xquik's own infrastructure with an API key alone.
@@ -55,7 +55,7 @@ Compare [DeepSeek and OpenRouter AI agents](/guides/twitter-deepseek-openrouter-
 
 {"\n"}
 
-Running 150,000 reads and 1 active 1-second monitor (21,600 credits over 30 days) costs USD 25.74 on PAYG or USD 20.44 on Business.
+Running 150,000 reads and 1 active 1-second monitor (21,600 credits over 30 days) costs USD 25.74 on PAYG or USD 20.59 on Business.
 Official X API bills USD 750 or more for the same reads.
 
 </section>
@@ -72,8 +72,10 @@ Normalize both X native timestamps (`Wed Oct 10 20:19:24 +0000 2018`) and ISO 86
 {"\n"}
 
 Persist a dynamic UUID v4 `Idempotency-Key` under `XQUIK_STATE_DIR` or `~/.xquik` before calling `POST /api/v1/x/tweets`.
-Keep the key file on HTTP `202` pending responses, `429`, and `5xx`.
-Delete the key file after terminal HTTP `200` completion or non-retryable `4xx` errors (`404 account_not_found`, `403 account_needs_reauth`, `403 api_key_budget_reached`, or `402 insufficient_credits`).
+Delete the key file only when a response has `terminal: true` and `nextAction.type` is not `verify_result`.
+Keep it on every response without `terminal: true`, such as `403 api_key_budget_reached`, `409`, `429`, or `5xx`, and after a failed status check.
+Those responses say nothing about an earlier request with the same key, so that post may already be live.
+Rerun with the same text and key, and check X before you delete the file by hand.
 
 ```ts TypeScript Ollama and Xquik MCP agent
 import { randomUUID } from "node:crypto";
@@ -108,6 +110,7 @@ interface WriteActionBody {
   terminal?: boolean;
   pollAfterMs?: number | null;
   tweetId?: string;
+  nextAction?: { type?: string } | null;
   error?: string;
   message?: string;
 }
@@ -323,6 +326,17 @@ export async function runOllamaResearchAgent(options: {
   };
 }
 
+function parseWriteAction(raw: string): WriteActionBody {
+  try {
+    return (JSON.parse(raw) ?? {}) as WriteActionBody;
+  } catch {
+    return {};
+  }
+}
+
+const isKeySpent = (action: WriteActionBody): boolean =>
+  action.terminal === true && action.nextAction?.type !== "verify_result";
+
 export async function postSummaryIdempotently(options: {
   xquikApiBase: string;
   xquikApiKey: string;
@@ -358,27 +372,21 @@ export async function postSummaryIdempotently(options: {
     }),
   });
   const raw = await res.text();
-  if (res.status === 429 || res.status >= 500) {
-    throw new Error(formatMcpOrHttpError(res.status, raw, res.headers.get("x-request-id")));
-  }
-  if (res.status >= 400 && res.status < 500) {
+  let body = parseWriteAction(raw);
+  if (isKeySpent(body)) {
     unlinkSync(keyFile);
-    throw new Error(formatMcpOrHttpError(res.status, raw, res.headers.get("x-request-id")));
   }
-
-  let body = JSON.parse(raw) as WriteActionBody;
-  if (res.status === 200 && body.terminal === true) {
-    unlinkSync(keyFile);
-    return body;
+  if (!res.ok) {
+    throw new Error(formatMcpOrHttpError(res.status, raw, res.headers.get("x-request-id")));
   }
 
   const actionId = body.writeActionId ?? body.id;
   if (!actionId) {
-    throw new Error("Missing writeActionId in pending response");
+    throw new Error("Missing writeActionId in write response");
   }
 
   const limit = options.maxPolls ?? 20;
-  for (let i = 0; i < limit; i += 1) {
+  for (let i = 0; i < limit && body.terminal !== true; i += 1) {
     const delayMs = Math.max(50, Math.min(5000, body.pollAfterMs ?? 1000));
     await new Promise((resolve) => setTimeout(resolve, delayMs));
     const pollRes = await fetch(
@@ -390,21 +398,22 @@ export async function postSummaryIdempotently(options: {
       continue;
     }
     if (!pollRes.ok) {
-      unlinkSync(keyFile);
       throw new Error(
         formatMcpOrHttpError(pollRes.status, pollRaw, pollRes.headers.get("x-request-id")),
       );
     }
-    body = JSON.parse(pollRaw) as WriteActionBody;
-    if (pollRes.status === 200 && body.terminal === true) {
+    body = parseWriteAction(pollRaw);
+    if (isKeySpent(body)) {
       unlinkSync(keyFile);
-      if (body.status !== "success") {
-        throw new Error(`Write action ended with status ${body.status ?? "unknown"}`);
-      }
-      return body;
     }
   }
-  throw new Error(`Write action ${actionId} remained pending after ${String(limit)} polls`);
+  if (body.terminal !== true) {
+    throw new Error(`Write action ${actionId} remained pending after ${String(limit)} polls`);
+  }
+  if (body.status !== "success") {
+    throw new Error(`Write action ${actionId} ended with status ${body.status ?? "unknown"}`);
+  }
+  return body;
 }
 ```
 
