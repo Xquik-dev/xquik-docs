@@ -637,7 +637,7 @@ const FORBIDDEN_PYTHON_SDK_RAW_SEARCH_SNIPPETS = [
 ] as const;
 
 const REQUIRED_RUBY_SDK_WORKFLOW_SNIPPETS = [
-  'gem "x-twitter-scraper", "~> 0.12"',
+  'gem "x-twitter-scraper", "~> 0.13.0"',
   "Search tweets and write durable JSON Lines handoff rows.",
   "page = client.x.tweets.search(",
   "page.tweets.each do |tweet|",
@@ -947,7 +947,7 @@ const REQUIRED_CSHARP_SDK_WORKFLOW_SNIPPETS = [
   '["author_id"] = tweet.Author?.ID',
   '["author_username"] = tweet.Author?.Username',
   '["author_name"] = tweet.Author?.Name',
-  '["bookmark_count"] = tweet.BookmarkCount ?? 0',
+  '["bookmark_count"] = tweet.BookmarkCount,',
   '["is_note_tweet"] = tweet.IsNoteTweet ?? false',
   '["page_index"] = pageIndex',
   '["page_cursor"] = pageCursor',
@@ -2245,10 +2245,10 @@ const REQUIRED_BILLING_RECOVERY_SNIPPETS = [
 const REQUIRED_BILLING_MONITOR_SNIPPETS = [
   "## Subscription",
   '<Card title="Starter" icon="rocket">',
-  "USD 20/month. Includes 140,000 monthly credits (USD 0.00014/credit).",
+  "USD 20/month. Includes 140,000 monthly credits (USD 0.000143/credit).",
   "Prototyping and low-volume integrations. Monitor slots are unlimited.",
   '<Card title="Pro" icon="gauge">',
-  "USD 99/month. Includes 770,000 monthly credits (USD 0.00013/credit).",
+  "USD 99/month. Includes 770,000 monthly credits (USD 0.000129/credit).",
   "Production workloads and growing teams. Monitor slots are unlimited.",
   '<Card title="Business" icon="building-2">',
   "USD 199/month. Includes 1,670,000 monthly credits (USD 0.00012/credit).",
@@ -2931,7 +2931,7 @@ const REQUIRED_CREATE_TWEET_API_SNIPPETS = [
   "X's [Create Post guide](https://docs.x.com/x-api/posts/create-post) covers its separate endpoint.",
   "Authenticate with Xquik credentials. Store the write fields listed below.",
   "Choose among 7 tweet request formats.",
-  "A Community post lands in its Community, or the write fails and costs nothing.",
+  "If X shows no Community on the post after the follow-up check, the post stays and the charge is credited back. The charge stays if X withholds the Community or if Xquik cannot find the post.",
   "publishes 1 tweet on X.",
   "const result = await response.json();",
   "const postRecord =",
