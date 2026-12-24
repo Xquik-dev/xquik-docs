@@ -2931,7 +2931,7 @@ const REQUIRED_CREATE_TWEET_API_SNIPPETS = [
   "X's [Create Post guide](https://docs.x.com/x-api/posts/create-post) covers its separate endpoint.",
   "Authenticate with Xquik credentials. Store the write fields listed below.",
   "Choose among 7 tweet request formats.",
-  "A Community post lands in its Community, or the write fails and costs nothing.",
+  "If X shows no Community on the post after the follow-up check, the post stays and the charge is credited back. The charge stays if X withholds the Community or if Xquik cannot find the post.",
   "publishes 1 tweet on X.",
   "const result = await response.json();",
   "const postRecord =",
