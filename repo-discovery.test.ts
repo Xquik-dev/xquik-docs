@@ -1199,7 +1199,7 @@ const FORBIDDEN_PHP_SDK_WEAK_SEARCH_SNIPPETS = [
 ] as const;
 
 const REQUIRED_JAVA_SDK_WORKFLOW_SNIPPETS = [
-  'implementation("com.xquik.api:x-twitter-scraper-java:0.10.3")',
+  'implementation("com.xquik.api:x-twitter-scraper-java:0.11.1")',
   "<groupId>com.xquik.api</groupId>",
   "<artifactId>x-twitter-scraper-java</artifactId>",
   "Search tweets and write durable JSON Lines handoff rows.",
