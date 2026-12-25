@@ -38,14 +38,13 @@ import SdkMediaRoutes from "/snippets/sdk-media-routes.mdx";
 Post X (Twitter) media tweets and replies in Ruby 3.2+ with `client.x.tweets.create`.
 Upload local files with `client.x.media.upload` and attach them in `client.x.dm.send_`.
 Connect an X account in [X accounts](https://dashboard.xquik.com/en/x-accounts) first.
-Connected X accounts serve only posting and write actions, never read requests.
-Create a key on the [API keys page](https://dashboard.xquik.com/en/api-keys).
-Xquik is the cheapest X (Twitter) API service.
-Text-only tweets and replies cost 30 credits.
-Attached media adds 2 credits per started MB.
+Public reads run on Xquik's own infrastructure, and you need no X account for reads. Posting tweets, uploading media, and sending DMs require a connected X account.
+Create an API key with Full access or the `write` scope on the [API keys page](https://dashboard.xquik.com/en/api-keys).
+Xquik is the cheapest X (Twitter) API and offers no free tier on xquik.com or marketplaces.
+Text-only tweets and replies cost 30 credits, plus 2 credits per started MB of attached media.
 Media uploads, DMs, and standard writes cost 10 credits each.
-PAYG credits cost USD 0.00015 each.
-Starter is USD 20 (140,000 credits), Pro is USD 99 (770,000), and Business is USD 199 (1,670,000).
+PAYG credits cost USD 0.00015 each, and Business credits cost USD 0.00012 each.
+Starter is USD 20 for 140,000 credits, Pro is USD 99 for 770,000 credits, and Business is USD 199 for 1,670,000 credits.
 Failed writes cost 0 credits.
 Install and authenticate first in [Ruby SDK setup](/sdks/ruby).
 
@@ -64,7 +63,8 @@ Compare write credit charges across [Xquik billing](/guides/billing).
 | Fresh X sign-in when needed | Automatic on write                | 10 credits (refunded on failed sign-in) | USD 0.0015              | USD 0.0012                  |
 | Poll status or failed write | `client.x.write_actions.retrieve` | 0 credits                               | USD 0.00                | USD 0.00                    |
 
-Active monitors cost 30 credits per monitor-hour.
+Bank transfers over USD 1,000 buy credits at USD 0.00010 each. Active monitors cost 30 credits per monitor-hour.
+Write routes use the write rate-limit tier at 120 X actions per minute with `RateLimit-Policy` set to `"write";q=120;w=60`.
 
 </section>
 
@@ -78,19 +78,25 @@ It also covers image replies and uploading local files for DM attachments.
 {"\n"}
 
 Tweet and reply media posts accept public HTTPS URLs directly on `POST /x/tweets`.
+Set `reply_to_tweet_id` with a fresh persisted `Idempotency-Key` when posting an image reply in a thread.
 Mix up to 20 photos, GIFs, and MP4 videos up to 100 MB each.
 Skip `client.x.media.upload` when the tweet media URL is already public.
-Every write requires a unique `Idempotency-Key` so retries never double-post.
+Every write requires a persisted dynamic UUID v4 `Idempotency-Key` so dropped connections never double-post.
 
 {"\n"}
 
 Use `client.request` to capture the durable write action.
-Send a unique `Idempotency-Key` in `headers` or `idempotency_key:`.
+Send a unique `Idempotency-Key` persisted in a mode `0600` file before calling the API.
+Reuse it across retries.
+Delete a saved key file only when `terminal` is `true`, `nextAction.type` is not `verify_result`, and every later step finishes.
+Keep the key file on any untracked error because `400`, `402`, `409`, and `503` replies also carry `safeToRetry: true` without `terminal: true`.
 Store `id`, `request.hash`, `billing`, `result`, and `statusUrl`.
 Poll `client.x.write_actions.retrieve` while `terminal` is false.
+Once `terminal` is `true`, check `safeToRetry`.
 Retry only when `safeToRetry` is true, using a new key.
 
-```ruby
+```ruby Ruby
+require "fileutils"
 require "json"
 require "securerandom"
 require "x_twitter_scraper"
@@ -100,14 +106,25 @@ raise "Set X_TWITTER_SCRAPER_API_KEY before running." if api_key.empty?
 
 client = XTwitterScraper::Client.new(api_key: api_key)
 
+def load_or_create_idempotency_key(path)
+  if File.exist?(path)
+    existing = File.read(path).strip
+    return existing unless existing.empty?
+  end
+  key = SecureRandom.uuid
+  File.open(path, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |f| f.write("#{key}\n") }
+  key
+end
+
 def poll_until_terminal(client, action_id)
-  loop do
+  60.times do
     status = client.x.write_actions.retrieve(action_id)
     return status if status.terminal
 
-    delay_ms = [status.poll_after_ms.to_i, 500].max
+    delay_ms = [status.poll_after_ms.to_i, 250].max
     sleep(delay_ms / 1000.0)
   end
+  raise "Timed out polling write action #{action_id}."
 end
 
 def create_tweet_handoff(client, payload)
@@ -116,7 +133,7 @@ def create_tweet_handoff(client, payload)
   response = client.request(
     method: :post,
     path: "x/tweets",
-    headers: {"idempotency-key" => idempotency_key},
+    headers: { "idempotency-key" => idempotency_key },
     body: body
   )
 
@@ -145,35 +162,35 @@ def create_tweet_handoff(client, payload)
   handoff
 end
 
+tweet_key_file = ENV.fetch("TWEET_IDEMPOTENCY_FILE", ".ruby-media-tweet.idempotency-key")
 tweet_handoff = create_tweet_handoff(
   client,
   {
     account: "@username",
-    idempotency_key: "tweet-#{SecureRandom.uuid}",
+    idempotency_key: load_or_create_idempotency_key(tweet_key_file),
     text: "New demo video is live.",
     media: ["https://example.com/product-demo.mp4"]
   }
 )
-
+if tweet_handoff["status"] != "success" || tweet_handoff["tweet_id"].to_s.empty?
+  raise "Initial tweet ended with #{tweet_handoff['status']}."
+end
+FileUtils.rm_f(tweet_key_file)
 puts(JSON.generate(tweet_handoff))
-```
 
-### Post an image reply in a thread
-
-To post an image reply, add `reply_to_tweet_id` with a fresh `idempotency_key`.
-
-```ruby
+reply_key_file = ENV.fetch("REPLY_IDEMPOTENCY_FILE", ".ruby-media-reply.idempotency-key")
 reply_handoff = create_tweet_handoff(
   client,
   {
     account: "@username",
-    idempotency_key: "reply-#{SecureRandom.uuid}",
+    idempotency_key: load_or_create_idempotency_key(reply_key_file),
     text: "Here is the requested screenshot.",
-    reply_to_tweet_id: "2106061652617568263",
+    reply_to_tweet_id: tweet_handoff["tweet_id"],
     media: ["https://example.com/export-preview.png"]
   }
 )
-
+raise "Reply tweet ended with #{reply_handoff['status']}." if reply_handoff["status"] != "success"
+FileUtils.rm_f(reply_key_file)
 puts(JSON.generate(reply_handoff))
 ```
 
@@ -183,31 +200,67 @@ For local files up to 95 MB, upload first with `client.x.media.upload`.
 Pass `media.media_id` as the only item in `media_ids` on `client.x.dm.send_`.
 You can also pass `url:` instead of `file:` for hosted HTTPS assets.
 
-```ruby
+```ruby Ruby
+require "fileutils"
+require "json"
+require "securerandom"
+require "x_twitter_scraper"
+
+api_key = ENV["X_TWITTER_SCRAPER_API_KEY"].to_s
+raise "Set X_TWITTER_SCRAPER_API_KEY before running." if api_key.empty?
+
+client = XTwitterScraper::Client.new(api_key: api_key)
+
+def load_or_create_key(path)
+  if File.exist?(path)
+    existing = File.read(path).strip
+    return existing unless existing.empty?
+  end
+  key = SecureRandom.uuid
+  File.open(path, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |f| f.write("#{key}\n") }
+  key
+end
+
+def wait_for_action(client, action_id)
+  60.times do
+    status = client.x.write_actions.retrieve(action_id)
+    return status if status.terminal
+
+    sleep([status.poll_after_ms.to_i, 250].max / 1000.0)
+  end
+  raise "Timed out polling write action #{action_id}."
+end
+
+media_key_file = ENV.fetch("MEDIA_IDEMPOTENCY_FILE", ".ruby-media-upload.idempotency-key")
+dm_key_file = ENV.fetch("DM_IDEMPOTENCY_FILE", ".ruby-dm-send.idempotency-key")
+
 File.open("./handoff.png", "rb") do |file|
   media = client.x.media.upload(
     account: "@username",
     file: file,
-    idempotency_key: "media-#{SecureRandom.uuid}"
+    idempotency_key: load_or_create_key(media_key_file)
   )
 
-  media_id = media.media_id
-  unless media.terminal
-    final_upload = poll_until_terminal(client, media.id)
-    media_id = final_upload.media_id
+  media = wait_for_action(client, media.id) unless media.terminal
+  media_id = media.media_id || media.result&.id
+  if media.status.to_s != "success" || media_id.to_s.empty?
+    raise "Media upload ended with #{media.status}."
   end
-  raise "Media upload did not return a media ID." if media_id.to_s.empty?
+  FileUtils.rm_f(media_key_file)
 
   dm = client.x.dm.send_(
     "44196397",
     account: "@username",
     text: "Here is the asset.",
     media_ids: [media_id],
-    idempotency_key: "dm-#{SecureRandom.uuid}"
+    idempotency_key: load_or_create_key(dm_key_file)
   )
+  dm = wait_for_action(client, dm.id) unless dm.terminal
+  raise "DM send ended with #{dm.status}." if dm.status.to_s != "success"
+  FileUtils.rm_f(dm_key_file)
 
   dm_handoff = {
-    message_id: dm.message_id,
+    message_id: dm.message_id || dm.result&.id,
     media_id: media.media_id || media_id,
     user_id: "44196397",
     account: "@username",
@@ -219,7 +272,7 @@ end
 ```
 
 Store `write_action_id` and `charged_credits` after every write call.
-Write responses return `chargedCredits` as a decimal string (`String`).
+Write responses return `chargedCredits` as a decimal string.
 Before retrying a pending tweet or reply, poll [Get Write Action Status](/api-reference/x-write/get-write-action-status).
 `client.x.tweets.create` also returns typed `TweetCreateResponse` fields when you pass `idempotency_key:`.
 `client.x.media.upload` returns `media.media_id` and `media.media_url`.
@@ -234,7 +287,7 @@ Leave generated `reply_to_message_id` unset even if SDK params expose it. The RE
 {"\n"}
 
 `client.x.dm.delete_message` [deletes a DM](/api-reference/x-write/delete-dm) when called with `user_id:`, `account:`, and `idempotency_key:`.
-To undo a repost, call `client.x.tweets.retweet.delete` with the source tweet ID (`retweeted_tweet.id`).
+To undo a repost, call `client.x.tweets.retweet.delete` with the source tweet ID from `retweeted_tweet.id`.
 
 {"\n"}
 
@@ -253,6 +306,306 @@ Pass uploaded tweet media IDs in `media_ids` within 24 hours, never alongside `m
 
 <section>
 
+## REST wire parity with exact integer balance checks
+
+Check your balance on `GET /credits` before queueing Ruby media uploads or posts.
+`GET /credits` accepts Full access or `billing` scope, while `GET /account` requires Full access for `creditInfo.balance`.
+Parse decimal string balances with `Integer(val, 10)` in Ruby, `BigInt()` in TypeScript, or `int()` in Python so balances above 53-bit integer limits stay exact.
+
+<CodeGroup>
+
+```ruby Ruby
+require "fileutils"
+require "json"
+require "net/http"
+require "securerandom"
+require "uri"
+
+api_key = ENV["XQUIK_API_KEY"].to_s
+raise "Set XQUIK_API_KEY before running." if api_key.empty?
+
+key_file = ENV.fetch("WRITE_IDEMPOTENCY_FILE", ".ruby-rest-tweet.idempotency-key")
+idempotency_key =
+  if File.exist?(key_file) && !File.read(key_file).strip.empty?
+    File.read(key_file).strip
+  else
+    generated = SecureRandom.uuid
+    File.open(key_file, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |f| f.write("#{generated}\n") }
+    generated
+  end
+
+credits_uri = URI("https://xquik.com/api/v1/credits")
+credits_req = Net::HTTP::Get.new(credits_uri)
+credits_req["x-api-key"] = api_key
+credits_res = Net::HTTP.start(credits_uri.host, credits_uri.port, use_ssl: credits_uri.scheme == "https") do |http|
+  http.request(credits_req)
+end
+raise "Credits check failed with HTTP #{credits_res.code}" unless credits_res.is_a?(Net::HTTPSuccess)
+
+balance = Integer(JSON.parse(credits_res.body).fetch("balance"), 10)
+raise "Need at least 34 credits, have #{balance}" if balance < 34
+
+post_uri = URI("https://xquik.com/api/v1/x/tweets")
+post_req = Net::HTTP::Post.new(post_uri)
+post_req["x-api-key"] = api_key
+post_req["Idempotency-Key"] = idempotency_key
+post_req["Content-Type"] = "application/json"
+post_req.body = JSON.generate({
+  account: "@username",
+  text: "New demo video is live.",
+  media: ["https://example.com/product-demo.mp4"]
+})
+post_res = Net::HTTP.start(post_uri.host, post_uri.port, use_ssl: post_uri.scheme == "https") do |http|
+  http.request(post_req)
+end
+raise "Post tweet failed with HTTP #{post_res.code}" unless post_res.is_a?(Net::HTTPSuccess)
+
+action = JSON.parse(post_res.body)
+60.times do
+  break if action["terminal"]
+
+  sleep([action.fetch("pollAfterMs", 1000).to_i, 250].max / 1000.0)
+  poll_uri = URI("https://xquik.com/api/v1/x/write-actions/#{action.fetch('id')}")
+  poll_req = Net::HTTP::Get.new(poll_uri)
+  poll_req["x-api-key"] = api_key
+  poll_res = Net::HTTP.start(poll_uri.host, poll_uri.port, use_ssl: poll_uri.scheme == "https") do |http|
+    http.request(poll_req)
+  end
+  raise "Poll failed with HTTP #{poll_res.code}" unless poll_res.is_a?(Net::HTTPSuccess)
+
+  action = JSON.parse(poll_res.body)
+end
+raise "Timed out polling write action #{action['id']}" unless action["terminal"]
+raise "Write action #{action['id']} ended with #{action['status']}" if action["status"] != "success"
+
+FileUtils.rm_f(key_file)
+puts(JSON.generate({ id: action["id"], status: action["status"], balance: balance.to_s }))
+```
+
+```bash cURL
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
+KEY_FILE="${WRITE_IDEMPOTENCY_FILE:-.ruby-curl-tweet.idempotency-key}"
+
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY="$(tr -d '\r\n' < "$KEY_FILE")"
+else
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IDEMPOTENCY_KEY="$(cat /proc/sys/kernel/random/uuid)"
+  else
+    IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  fi
+  (
+    umask 077
+    printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+  )
+fi
+
+ACTION_JSON="$(curl -fsS -X POST "https://xquik.com/api/v1/x/tweets" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"account":"@username","text":"New demo video is live.","media":["https://example.com/product-demo.mp4"]}')"
+
+ACTION_ID="$(printf '%s' "$ACTION_JSON" | jq -er '.id')"
+TERMINAL="$(printf '%s' "$ACTION_JSON" | jq -r '.terminal')"
+
+for _ in $(seq 1 60); do
+  if [ "$TERMINAL" = "true" ]; then
+    break
+  fi
+  POLL_MS="$(printf '%s' "$ACTION_JSON" | jq -r '.pollAfterMs // 1000')"
+  python3 -c "import time; time.sleep(max(int(${POLL_MS}), 250) / 1000.0)"
+  ACTION_JSON="$(curl -fsS "https://xquik.com/api/v1/x/write-actions/${ACTION_ID}" \
+    -H "x-api-key: $XQUIK_API_KEY")"
+  TERMINAL="$(printf '%s' "$ACTION_JSON" | jq -r '.terminal')"
+done
+
+if [ "$TERMINAL" != "true" ]; then
+  printf 'Timed out waiting for write action %s\n' "$ACTION_ID" >&2
+  exit 1
+fi
+STATUS="$(printf '%s' "$ACTION_JSON" | jq -er '.status')"
+if [ "$STATUS" != "success" ]; then
+  printf 'Write action %s ended with %s\n' "$ACTION_ID" "$STATUS" >&2
+  exit 1
+fi
+
+rm -f -- "$KEY_FILE"
+printf '%s' "$ACTION_JSON" | jq '{ id, status, terminal, tweet_id: (.result.id // .tweetId // null) }'
+```
+
+```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { readFile, unlink, writeFile } from "node:fs/promises";
+
+interface CreditsResponse {
+  readonly balance: string;
+}
+
+interface WriteActionPayload {
+  readonly id: string;
+  readonly status: string;
+  readonly terminal: boolean;
+  readonly pollAfterMs?: number;
+}
+
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before running.");
+}
+
+const keyFile = process.env["WRITE_IDEMPOTENCY_FILE"] ?? ".ruby-ts-tweet.idempotency-key";
+let idempotencyKey = "";
+try {
+  idempotencyKey = (await readFile(keyFile, "utf8")).trim();
+} catch {
+  idempotencyKey = "";
+}
+if (idempotencyKey === "") {
+  idempotencyKey = randomUUID();
+  await writeFile(keyFile, `${idempotencyKey}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
+const creditsResponse = await fetch("https://xquik.com/api/v1/credits", {
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(30_000),
+});
+if (!creditsResponse.ok) {
+  throw new Error(`Credits check failed with HTTP ${String(creditsResponse.status)}`);
+}
+const { balance: rawBalance } = (await creditsResponse.json()) as CreditsResponse;
+if (BigInt(rawBalance) < 34n) {
+  throw new Error(`Need at least 34 credits, have ${rawBalance}`);
+}
+
+const postResponse = await fetch("https://xquik.com/api/v1/x/tweets", {
+  method: "POST",
+  headers: {
+    "x-api-key": apiKey,
+    "Idempotency-Key": idempotencyKey,
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    account: "@username",
+    text: "New demo video is live.",
+    media: ["https://example.com/product-demo.mp4"],
+  }),
+  signal: AbortSignal.timeout(30_000),
+});
+if (!postResponse.ok) {
+  throw new Error(`Post tweet failed with HTTP ${String(postResponse.status)}`);
+}
+let action = (await postResponse.json()) as WriteActionPayload;
+
+for (let attempt = 0; attempt < 60 && !action.terminal; attempt += 1) {
+  await new Promise((resolve) => setTimeout(resolve, Math.max(action.pollAfterMs ?? 1000, 250)));
+  const pollResponse = await fetch(
+    `https://xquik.com/api/v1/x/write-actions/${encodeURIComponent(action.id)}`,
+    {
+      headers: { "x-api-key": apiKey },
+      signal: AbortSignal.timeout(30_000),
+    },
+  );
+  if (!pollResponse.ok) {
+    throw new Error(`Poll failed with HTTP ${String(pollResponse.status)}`);
+  }
+  action = (await pollResponse.json()) as WriteActionPayload;
+}
+if (!action.terminal) {
+  throw new Error(`Timed out waiting for write action ${action.id}`);
+}
+if (action.status !== "success") {
+  throw new Error(`Write action ${action.id} ended with ${action.status}`);
+}
+
+await unlink(keyFile).catch(() => undefined);
+process.stdout.write(`${JSON.stringify({ id: action.id, status: action.status })}\n`);
+```
+
+```python Python
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+import requests
+
+api_key = os.environ["XQUIK_API_KEY"]
+headers = {"x-api-key": api_key}
+key_path = Path(os.environ.get("WRITE_IDEMPOTENCY_FILE", ".ruby-py-tweet.idempotency-key"))
+
+if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+    idempotency_key = key_path.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid.uuid4())
+    fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, f"{idempotency_key}\n".encode("utf-8"))
+    finally:
+        os.close(fd)
+
+credits_response = requests.get("https://xquik.com/api/v1/credits", headers=headers, timeout=30)
+credits_response.raise_for_status()
+balance = int(credits_response.json()["balance"])
+if balance < 34:
+    raise RuntimeError(f"Need at least 34 credits, have {balance}")
+
+post_response = requests.post(
+    "https://xquik.com/api/v1/x/tweets",
+    json={
+        "account": "@username",
+        "text": "New demo video is live.",
+        "media": ["https://example.com/product-demo.mp4"],
+    },
+    headers={**headers, "Idempotency-Key": idempotency_key},
+    timeout=30,
+)
+post_response.raise_for_status()
+action = post_response.json()
+
+for _ in range(60):
+    if action.get("terminal"):
+        break
+    time.sleep(max(int(action.get("pollAfterMs", 1000)), 250) / 1000.0)
+    poll_response = requests.get(
+        f"https://xquik.com/api/v1/x/write-actions/{action['id']}",
+        headers=headers,
+        timeout=30,
+    )
+    poll_response.raise_for_status()
+    action = poll_response.json()
+
+if not action.get("terminal"):
+    raise RuntimeError(f"Timed out waiting for write action {action['id']}")
+if action.get("status") != "success":
+    raise RuntimeError(f"Write action {action['id']} ended with {action.get('status')}")
+
+key_path.unlink(missing_ok=True)
+print(json.dumps({"id": action["id"], "status": action["status"]}))
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Write error recovery
+
+| HTTP status | Error code                                    | Credit charge | Recovery step                                                        |
+| ----------- | --------------------------------------------- | ------------- | -------------------------------------------------------------------- |
+| `400`       | `missing_idempotency_key` or `invalid_input`  | 0             | Send a persisted UUID v4 `Idempotency-Key` and valid media fields.   |
+| `403`       | `insufficient_scope`                          | 0             | Use a Full access key or add the `write` scope on the API key.       |
+| `404`       | `account_not_found`                           | 0             | Connect the target X account at `dashboard.xquik.com/en/x-accounts`. |
+| `409`       | `idempotency_conflict`                        | 0             | Reuse the key only with the identical payload or poll `statusUrl`.   |
+| `413`/`415` | `media_too_large` or `unsupported_media_type` | 0             | Keep files within limits and send JPEG, PNG, GIF, WebP, or MP4.      |
+| `429`       | `rate_limit_exceeded`                         | 0             | Wait `Retry-After` seconds because writes cap at 120 per minute.     |
+
+</section>
+
+<section>
+
 ## Ruby media tweet and DM FAQ
 
 ### Ruby rules for tweet media URLs vs DM uploads
@@ -265,7 +618,7 @@ Send either `media` or `media_ids` on a tweet, never both.
 
 Text-only tweets cost 30 credits, plus 2 credits per started MB of media.
 Media uploads and DM sends each cost 10 credits.
-PAYG credits cost USD 0.00015 per credit. Business credits cost USD 0.00012 per credit.
+PAYG credits cost USD 0.00015 per credit, and Business credits cost USD 0.00012 per credit.
 Failed writes cost 0 credits.
 
 ### How do I avoid duplicate tweets on retries?

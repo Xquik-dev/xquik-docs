@@ -1,0 +1,791 @@
+---
+title: "Redis cache and BullMQ queue for the Twitter API"
+sidebarTitle: "Redis & BullMQ queue"
+description: "Build a Redis cache and BullMQ queue for the X (Twitter) API with atomic Lua webhook dedupe, rate-limit backoff, and 0-credit cache hits at USD 0.00015."
+keywords:
+  [
+    "Redis cache Twitter API",
+    "BullMQ Twitter webhook queue",
+    "rate limit exceeded twitter",
+    "twitter rate limit exceeded",
+    "rate limiting twitter",
+    "x rate limit exceeded",
+    "twitter proxy",
+    "cached tweets",
+    "x-ratelimit-remaining",
+    "Redis Lua webhook dedupe",
+    "X (Twitter) API queue",
+    "Valkey Twitter cache",
+    "Xquik webhooks",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a distributed Redis or Valkey response cache and BullMQ webhook worker for the X (Twitter) API.
+Pair Xquik monitors that check every second with atomic Redis Lua deduplication so bursts never trigger duplicate jobs or rate-limit errors.
+Cache tweet and user lookups in Redis to serve hot reads fast and prevent rate-limit spikes.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+Pay-as-you-go credits start at USD 10 for 66,666 credits, or USD 0.00015 per standard read.
+Starter bills USD 20 a month for 140,000 credits, and Pro bills USD 99 for 770,000 credits.
+Business bills USD 199 a month for 1,670,000 credits, or USD 0.00012 per result.
+Unused subscription credits carry over across billing periods.
+Active monitors check every second and cost 30 credits per active monitor-hour, or 720 credits a day.
+Webhook setup, test pings, 30-day webhook deliveries, extraction estimates, stored extraction reads, and failed requests cost 0 credits.
+Xquik offers no free tier on xquik.com, Apify, RapidAPI, or other marketplaces.
+Public reads need only an API key.
+Connected X accounts serve only posting and write actions.
+
+Manage scoped keys at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and register HTTPS receivers at [Xquik webhooks](https://dashboard.xquik.com/en/webhooks).
+
+<Info>
+
+Verify official X API pay-per-usage pricing at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing), checked on 2026-12-22.
+Read [Twitter webhook HMAC signature verification](/webhooks/verification) and [rate limits](/guides/rate-limits) before deploying receivers.
+
+</Info>
+
+<section>
+
+## Architecture and December 2026 cache cost math
+
+Route live monitor events into a fast HTTP receiver that checks HMAC signatures and enqueues BullMQ jobs inside 10 seconds.
+Serve repeated tweet and profile reads from Redis so downstream dashboards stay fast and under rate limits.
+
+```text
+Xquik monitor checking every second (POST /api/v1/monitors or /monitors/keywords)
+  -> HTTPS POST webhook with X-Xquik-Signature, X-Xquik-Timestamp, X-Xquik-Nonce
+  -> Receiver verifies HMAC over raw bytes -> Redis Lua atomic nonce + inbox check
+  -> BullMQ Queue.add with deterministic jobId = evt-<streamEventId> -> Return HTTP 202
+  -> BullMQ Worker checks Redis cache -> GET /api/v1/x/tweets/{id} or /x/users/{id}
+  -> Honors RateLimit, Retry-After, and X-Xquik-Page-Budget-Ms -> Stores JSON in Redis
+```
+
+{"\n"}
+
+Map each pipeline stage to its exact Xquik REST endpoint, Redis key layout, and credit charge.
+
+| Pipeline stage                       | Xquik REST endpoint                 | Redis key or structure              | Credit cost                 |
+| ------------------------------------ | ----------------------------------- | ----------------------------------- | --------------------------- |
+| Register webhook endpoint            | `POST /api/v1/webhooks`             | Config store with secret in env     | 0 credits                   |
+| Start keyword monitor (every second) | `POST /api/v1/monitors/keywords`    | Monitor ID registry hash            | 30 credits per monitor-hour |
+| Guard webhook replay                 | Incoming signed `POST`              | `xq:nonce:{webhookId}:{nonce}` TTL  | 0 credits                   |
+| Dedupe event delivery                | Incoming signed `POST`              | `xq:seen:{webhookId}:{deliveryId}`  | 0 credits                   |
+| Cache single tweet lookup            | `GET /api/v1/x/tweets/{id}`         | `xq:tweet:{id}` string TTL 300 s    | 1 credit on cache miss      |
+| Cache profile lookup                 | `GET /api/v1/x/users/{id}`          | `xq:user:{id}` string TTL 900 s     | 1 credit on cache miss      |
+| Cache filtered search page           | `GET /api/v1/x/tweets/search`       | `xq:search:{sha256}` string TTL 60s | 1 credit per returned row   |
+| Run bulk backfill export             | `POST /api/v1/extractions`          | Stream `xq:backfill:rows`           | 1 credit per extracted row  |
+| Poll saved backfill pages            | `GET /api/v1/extractions/{id}`      | Cursor checkpoint string            | 0 credits                   |
+| Test and flush waiting deliveries    | `POST /api/v1/webhooks/{id}/resume` | Incident recovery runbook           | 0 credits                   |
+
+{"\n"}
+
+Compare December 2026 monthly read spend when an application serves 500,000 dashboard lookups with an 80 percent Redis cache hit rate.
+Official X API pay-per-usage bills USD 0.005 per post read and USD 0.01 per user read.
+
+| Monthly workload at 80 percent hit rate      | Official X API pay-per-usage | Xquik PAYG cached | Xquik Business cached |
+| -------------------------------------------- | ---------------------------- | ----------------- | --------------------- |
+| 500,000 tweet views, 100,000 misses          | USD 500.00                   | USD 15.00         | USD 12.00             |
+| 500,000 profile views, 100,000 misses        | USD 1,000.00                 | USD 15.00         | USD 12.00             |
+| 2 active monitors (every second) for 30 days | Custom polling required      | USD 6.48          | USD 5.18              |
+
+</section>
+
+<section>
+
+## Step 1. Atomic webhook dedupe and BullMQ receiver
+
+Reject blank or whitespace secrets immediately so misconfigured deployments never accept forged deliveries.
+Validate the 5-minute timestamp window and constant-time HMAC-SHA256 digest over raw bytes before parsing JSON.
+Execute the Redis Lua script only after signature verification passes so unauthenticated requests cannot fill Redis memory.
+Check for duplicates first, add the job to BullMQ, and then mark the event as seen.
+If the queue is down, return `503` without marking the event so the next delivery succeeds.
+
+<CodeGroup>
+
+```lua Redis Lua
+local nonceKey = KEYS[1]
+local deliveryKey = KEYS[2]
+local eventKey = KEYS[3]
+local nonceTtlSec = tonumber(ARGV[1])
+
+if not redis.call("SET", nonceKey, "1", "NX", "EX", nonceTtlSec) then
+  return "REPLAYED_NONCE"
+end
+if redis.call("EXISTS", deliveryKey, eventKey) > 0 then
+  return "DUPLICATE_EVENT"
+end
+return "ACCEPTED"
+```
+
+```ts TypeScript
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const HEX_NONCE = /^[0-9a-f]{32}$/u;
+const HEX_SIG = /^sha256=[0-9a-f]{64}$/u;
+
+export interface WebhookPayload {
+  readonly eventType: string;
+  readonly deliveryId?: string;
+  readonly streamEventId?: string;
+  readonly occurredAt?: string;
+  readonly monitorId?: string;
+  readonly data?: {
+    readonly id?: string;
+    readonly text?: string;
+    readonly author?: {
+      readonly id?: string;
+      readonly username?: string;
+    };
+  };
+}
+
+export interface BullMqJobInput {
+  readonly deliveryId: string;
+  readonly streamEventId: string;
+  readonly eventType: string;
+  readonly tweetId: string | null;
+  readonly authorId: string | null;
+}
+
+export interface QueueAdapter {
+  add(name: string, data: BullMqJobInput, opts: { readonly jobId: string }): Promise<unknown>;
+}
+
+export interface DedupeStore {
+  check(
+    webhookId: string,
+    nonce: string,
+    deliveryId: string,
+    streamEventId: string,
+  ): Promise<"ACCEPTED" | "DUPLICATE_EVENT" | "REPLAYED_NONCE">;
+  claimNonceOnly(webhookId: string, nonce: string): Promise<boolean>;
+  markQueued(webhookId: string, deliveryId: string, streamEventId: string): Promise<void>;
+}
+
+export class MemoryDedupeStore implements DedupeStore {
+  private readonly nonces = new Map<string, number>();
+  private readonly deliveries = new Set<string>();
+  private readonly events = new Set<string>();
+
+  async claimNonceOnly(webhookId: string, nonce: string): Promise<boolean> {
+    const now = Date.now();
+    const key = `${webhookId}:${nonce}`;
+    const expiry = this.nonces.get(key);
+    if (expiry !== undefined && expiry > now) return false;
+    this.nonces.set(key, now + FIVE_MINUTES_MS);
+    return true;
+  }
+
+  async check(
+    webhookId: string,
+    nonce: string,
+    deliveryId: string,
+    streamEventId: string,
+  ): Promise<"ACCEPTED" | "DUPLICATE_EVENT" | "REPLAYED_NONCE"> {
+    const freshNonce = await this.claimNonceOnly(webhookId, nonce);
+    if (!freshNonce) return "REPLAYED_NONCE";
+    return this.deliveries.has(`${webhookId}:${deliveryId}`) || this.events.has(streamEventId)
+      ? "DUPLICATE_EVENT"
+      : "ACCEPTED";
+  }
+
+  async markQueued(webhookId: string, deliveryId: string, streamEventId: string): Promise<void> {
+    this.deliveries.add(`${webhookId}:${deliveryId}`);
+    this.events.add(streamEventId);
+  }
+}
+
+function singleHeader(value: string | string[] | undefined): string {
+  return typeof value === "string" ? value : "";
+}
+
+export function verifyXquikSignature(
+  rawBody: Buffer,
+  timestamp: string,
+  nonce: string,
+  signature: string,
+  secret: string,
+  nowMs: number = Date.now(),
+): boolean {
+  const signingKey = secret?.trim();
+  if (!signingKey) return false;
+  if (!/^\d+$/u.test(timestamp) || !HEX_NONCE.test(nonce) || !HEX_SIG.test(signature)) {
+    return false;
+  }
+  const tsMs = Number(timestamp);
+  if (!Number.isSafeInteger(tsMs) || Math.abs(nowMs - tsMs) > FIVE_MINUTES_MS) {
+    return false;
+  }
+  const prefix = Buffer.from(`${timestamp}.${nonce}.`, "utf8");
+  const expected = `sha256=${createHmac("sha256", signingKey).update(prefix).update(rawBody).digest("hex")}`;
+  const left = Buffer.from(expected, "utf8");
+  const right = Buffer.from(signature, "utf8");
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+async function readRawBody(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+}
+
+export function createWebhookServer(
+  secret: string,
+  webhookId: string,
+  store: DedupeStore,
+  queue: QueueAdapter,
+) {
+  return createServer(async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (req.method !== "POST") {
+      res.writeHead(405).end("Method not allowed");
+      return;
+    }
+    try {
+      const rawBody = await readRawBody(req);
+      const timestamp = singleHeader(req.headers["x-xquik-timestamp"]);
+      const nonce = singleHeader(req.headers["x-xquik-nonce"]);
+      const signature = singleHeader(req.headers["x-xquik-signature"]);
+
+      if (!verifyXquikSignature(rawBody, timestamp, nonce, signature, secret)) {
+        res.writeHead(401).end("Invalid signature");
+        return;
+      }
+
+      const payload = JSON.parse(rawBody.toString("utf8")) as WebhookPayload;
+      if (payload.eventType === "webhook.test") {
+        const ok = await store.claimNonceOnly(webhookId, nonce);
+        res.writeHead(ok ? 200 : 401).end(ok ? "Test verified" : "Replayed nonce");
+        return;
+      }
+
+      if (!payload.deliveryId || !payload.streamEventId) {
+        res.writeHead(400).end("Missing deliveryId or streamEventId");
+        return;
+      }
+
+      const decision = await store.check(
+        webhookId,
+        nonce,
+        payload.deliveryId,
+        payload.streamEventId,
+      );
+      if (decision === "REPLAYED_NONCE") {
+        res.writeHead(401).end("Replayed nonce");
+        return;
+      }
+      if (decision === "DUPLICATE_EVENT") {
+        res.writeHead(200).end("Duplicate accepted");
+        return;
+      }
+
+      await queue.add(
+        "enrich-event",
+        {
+          deliveryId: payload.deliveryId,
+          streamEventId: payload.streamEventId,
+          eventType: payload.eventType,
+          tweetId: typeof payload.data?.id === "string" ? payload.data.id : null,
+          authorId: typeof payload.data?.author?.id === "string" ? payload.data.author.id : null,
+        },
+        { jobId: `evt-${payload.streamEventId}` },
+      );
+      await store.markQueued(webhookId, payload.deliveryId, payload.streamEventId);
+      res.writeHead(202).end("Queued");
+    } catch {
+      res.writeHead(503).end("Retry later");
+    }
+  });
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Keep every 64-bit X identifier as a string inside Redis keys and BullMQ job payloads.
+In production, the Lua script checks for duplicates without marking them.
+After `queue.add` succeeds, `markQueued` sets the `deliveryId` and event keys for more than 30 days.
+Setting `jobId` to `evt-${payload.streamEventId}` adds a BullMQ lock because BullMQ rejects numeric-only job IDs.
+
+</section>
+
+<section>
+
+## Step 2. Read-through cache and rate-limit backoff worker
+
+Read `RateLimit`, `Retry-After`, and `X-Xquik-Credits-Charged` headers on every cache miss.
+Set `X-Xquik-Page-Budget-Ms` to your client timeout in milliseconds so Xquik finishes 2 seconds before socket aborts.
+Use `fields` and `omit` to shrink cached JSON objects in Redis while keeping exact string IDs.
+
+<CodeGroup>
+
+```ts TypeScript
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+
+export interface CacheAdapter {
+  get(key: string): Promise<string | null>;
+  setEx(key: string, ttlSeconds: number, value: string): Promise<void>;
+}
+
+export class MemoryCacheAdapter implements CacheAdapter {
+  private readonly items = new Map<
+    string,
+    { readonly value: string; readonly expiresAt: number }
+  >();
+
+  async get(key: string): Promise<string | null> {
+    const entry = this.items.get(key);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      this.items.delete(key);
+      return null;
+    }
+    return entry.value;
+  }
+
+  async setEx(key: string, ttlSeconds: number, value: string): Promise<void> {
+    this.items.set(key, { value, expiresAt: Date.now() + ttlSeconds * 1000 });
+  }
+}
+
+export interface TweetCacheRecord {
+  readonly tweet: {
+    readonly id: string;
+    readonly text: string;
+    readonly likeCount: number;
+    readonly retweetCount: number;
+    readonly replyCount: number;
+    readonly quoteCount: number;
+    readonly viewCount: number;
+    readonly bookmarkCount: number;
+  };
+  readonly author?: {
+    readonly id: string;
+    readonly username: string;
+    readonly followers?: number;
+  };
+}
+
+export class RateLimitPauseError extends Error {
+  readonly retryAfterMs: number;
+
+  constructor(retryAfterMs: number) {
+    super(`Pause BullMQ worker for ${String(retryAfterMs)} ms`);
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function parseRetryAfterMs(header: string | null): number {
+  const seconds = Number(header);
+  return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds * 1000) : 2000;
+}
+
+export async function getCachedTweet(
+  tweetId: string,
+  cache: CacheAdapter,
+  ttlSeconds: number = 300,
+): Promise<{
+  readonly data: TweetCacheRecord;
+  readonly cacheHit: boolean;
+  readonly creditsCharged: number;
+}> {
+  if (!API_KEY) throw new Error("Set XQUIK_API_KEY before calling Xquik.");
+  const cacheKey = `xq:tweet:${tweetId}`;
+  const cached = await cache.get(cacheKey);
+  if (cached !== null) {
+    return { data: JSON.parse(cached) as TweetCacheRecord, cacheHit: true, creditsCharged: 0 };
+  }
+
+  const params = new URLSearchParams({
+    fields:
+      "id,text,likeCount,retweetCount,replyCount,quoteCount,viewCount,bookmarkCount,author.id,author.username,author.followers",
+  });
+  const response = await fetch(
+    `${BASE_URL}/x/tweets/${encodeURIComponent(tweetId)}?${params.toString()}`,
+    {
+      headers: {
+        "x-api-key": API_KEY,
+        "X-Xquik-Page-Budget-Ms": "8000",
+      },
+    },
+  );
+
+  if (response.status === 429 || response.status === 503) {
+    throw new RateLimitPauseError(parseRetryAfterMs(response.headers.get("retry-after")));
+  }
+  if (!response.ok) {
+    const body = await response.text();
+    throw new Error(`Tweet lookup ${tweetId} failed with ${String(response.status)} ${body}`);
+  }
+
+  const data = (await response.json()) as TweetCacheRecord;
+  const creditsCharged = Number(response.headers.get("x-xquik-credits-charged") ?? "0");
+  await cache.setEx(cacheKey, ttlSeconds, JSON.stringify(data));
+  return { data, cacheHit: false, creditsCharged };
+}
+```
+
+```ts BullMQ Queue, Worker, and ioredis
+import { Queue, Worker } from "bullmq";
+import Redis from "ioredis";
+
+const connection = new Redis(process.env.REDIS_URL ?? "redis://127.0.0.1:6379", {
+  maxRetriesPerRequest: null,
+});
+
+export const redisCache: CacheAdapter = {
+  get: (key) => connection.get(key),
+  async setEx(key, ttlSeconds, value) {
+    await connection.set(key, value, "EX", ttlSeconds);
+  },
+};
+
+export const eventsQueue = new Queue<BullMqJobInput>("xquik-events", { connection });
+
+export const eventsWorker = new Worker<BullMqJobInput>(
+  "xquik-events",
+  async (job) => {
+    if (!job.data.tweetId) return { skipped: true };
+    try {
+      return await getCachedTweet(job.data.tweetId, redisCache);
+    } catch (err) {
+      if (err instanceof RateLimitPauseError) {
+        await eventsWorker.rateLimit(err.retryAfterMs);
+        throw Worker.RateLimitError();
+      }
+      throw err;
+    }
+  },
+  { connection, concurrency: 4, limiter: { max: 100, duration: 1000 } },
+);
+```
+
+```python Python
+import hashlib
+import json
+import os
+import time
+import urllib.parse
+import urllib.request
+from urllib.error import HTTPError
+
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1")
+API_KEY = os.environ["XQUIK_API_KEY"]
+
+local_cache: dict[str, tuple[float, dict]] = {}
+
+
+def cached_search(query: str, limit: int = 20, ttl_seconds: int = 60) -> dict:
+    digest = hashlib.sha256(f"{query}:{limit}".encode("utf-8")).hexdigest()
+    cache_key = f"xq:search:{digest}"
+    now = time.time()
+    hit = local_cache.get(cache_key)
+    if hit and hit[0] > now:
+        return {"cacheHit": True, "payload": hit[1]}
+
+    params = urllib.parse.urlencode(
+        {
+            "q": query,
+            "limit": str(limit),
+            "fields": "id,text,createdAt,likeCount,retweetCount,author.id,author.username",
+        }
+    )
+    req = urllib.request.Request(
+        f"{BASE_URL}/x/tweets/search?{params}",
+        headers={
+            "x-api-key": API_KEY,
+            "X-Xquik-Page-Budget-Ms": "10000",
+        },
+        method="GET",
+    )
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                for tweet in payload.get("tweets", []):
+                    tweet["id"] = str(tweet["id"])
+                local_cache[cache_key] = (time.time() + ttl_seconds, payload)
+                return {"cacheHit": False, "payload": payload}
+        except HTTPError as err:
+            if err.code in (429, 502, 503) and attempt < 2:
+                time.sleep(float(err.headers.get("Retry-After", "1")))
+                continue
+            raise
+    raise RuntimeError("Search retries exhausted")
+
+
+if __name__ == "__main__":
+    first = cached_search("from:NASA lang:en", limit=10)
+    second = cached_search("from:NASA lang:en", limit=10)
+    print(json.dumps({"firstHit": first["cacheHit"], "secondHit": second["cacheHit"], "count": len(second["payload"].get("tweets", []))}))
+```
+
+```go Go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+)
+
+type UserProfile struct {
+	ID        string `json:"id"`
+	Username  string `json:"username"`
+	Name      string `json:"name"`
+	Followers int64  `json:"followers"`
+}
+
+func fetchUserWithBudget(baseURL, apiKey, userID string) (*UserProfile, error) {
+	u := fmt.Sprintf("%s/x/users/%s?fields=%s", baseURL, url.PathEscape(userID), url.QueryEscape("id,username,name,followers"))
+	client := &http.Client{Timeout: 12 * time.Second}
+	for attempt := 0; attempt < 3; attempt++ {
+		req, err := http.NewRequest(http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("x-api-key", apiKey)
+		req.Header.Set("X-Xquik-Page-Budget-Ms", "8000")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			waitSec, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+			if waitSec <= 0 {
+				waitSec = 1
+			}
+			time.Sleep(time.Duration(waitSec) * time.Second)
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("status %d: %s", resp.StatusCode, string(body))
+		}
+		var profile UserProfile
+		if err := json.Unmarshal(body, &profile); err != nil {
+			return nil, err
+		}
+		return &profile, nil
+	}
+	return nil, fmt.Errorf("retries exhausted for user %s", userID)
+}
+
+type cachedProfile struct {
+	profile   *UserProfile
+	expiresAt time.Time
+}
+
+type UserCache struct {
+	mu    sync.RWMutex
+	items map[string]cachedProfile
+}
+
+func (c *UserCache) GetOrFetch(baseURL, apiKey, userID string, ttl time.Duration) (*UserProfile, bool, error) {
+	key := "xq:user:" + userID
+	c.mu.RLock()
+	entry, ok := c.items[key]
+	c.mu.RUnlock()
+	if ok && time.Now().Before(entry.expiresAt) {
+		return entry.profile, true, nil
+	}
+	profile, err := fetchUserWithBudget(baseURL, apiKey, userID)
+	if err != nil {
+		return nil, false, err
+	}
+	c.mu.Lock()
+	c.items[key] = cachedProfile{profile: profile, expiresAt: time.Now().Add(ttl)}
+	c.mu.Unlock()
+	return profile, false, nil
+}
+
+func main() {
+	baseURL := os.Getenv("XQUIK_BASE_URL")
+	if baseURL == "" {
+		baseURL = "https://xquik.com/api/v1"
+	}
+	apiKey := os.Getenv("XQUIK_API_KEY")
+	if apiKey == "" {
+		fmt.Fprintln(os.Stderr, "Set XQUIK_API_KEY")
+		os.Exit(1)
+	}
+	cache := &UserCache{items: make(map[string]cachedProfile)}
+	profile, hit1, err := cache.GetOrFetch(baseURL, apiKey, "NASA", 15*time.Minute)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	_, hit2, _ := cache.GetOrFetch(baseURL, apiKey, "NASA", 15*time.Minute)
+	fmt.Printf("user %s (%s) followers=%d firstHit=%v secondHit=%v\n", profile.Username, profile.ID, profile.Followers, hit1, hit2)
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Catch `RateLimitPauseError` inside your BullMQ processor and call `worker.rateLimit(err.retryAfterMs)` before throwing `Worker.RateLimitError()`.
+That pauses only that queue cleanly across every Node.js replica without losing queued events.
+
+</section>
+
+<section>
+
+## Step 3. Retriable backfill extraction with mode-0600 idempotency
+
+Use `POST /api/v1/extractions/estimate` at 0 credits and confirm `allowed` is `true` before starting a bulk backfill.
+Persist one UUID v4 `Idempotency-Key` with file mode `0600` before sending `POST /api/v1/extractions`.
+Poll `GET /api/v1/extractions/{id}` with `wait=10` and `limit=10000`, and always exit non-zero if `job.status` is `failed` or `canceled`.
+Delete the key file only after polling and pagination finish, or after a terminal `failed` or `canceled` status.
+Keep the key file on `402`, `403`, `409`, `429`, `5xx`, or network errors because balance checks precede the key lookup.
+In TypeScript, `runBackfillExtraction` passes each page to a `saveRows` callback and deletes the key file after saving the final rows.
+Because a rerun can return the same rows again, upsert each row by ID inside `saveRows`.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+KEY_FILE="${XQUIK_KEY_FILE:-./backfill-extraction.key}"
+BODY='{"toolType":"tweet_search_extractor","searchQuery":"from:NASA lang:en","resultsLimit":100}'
+call() { curl -fsS -H "x-api-key: $API_KEY" -H "Content-Type: application/json" "$@"; }
+
+if [ ! -s "$KEY_FILE" ]; then
+  call "$BASE_URL/extractions/estimate" -d "$BODY" \
+    | jq 'if .allowed then {allowed, creditsAvailable, creditsRequired, estimatedResults} else halt_error end'
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
+fi
+
+JOB_ID=$(call "$BASE_URL/extractions" -H "Idempotency-Key: $(cat "$KEY_FILE")" -d "$BODY" | jq -r '.id')
+STATUS=pending
+while [ "$STATUS" = "pending" ] || [ "$STATUS" = "running" ]; do
+  sleep 2
+  PAGE=$(call "$BASE_URL/extractions/$JOB_ID?wait=10&limit=10000&fieldStyle=snake_case")
+  STATUS=$(jq -r '.job.status' <<< "$PAGE")
+done
+
+case "$STATUS" in
+  completed) jq '{jobId: .job.id, status: .job.status, rows: (.results | length)}' <<< "$PAGE" ;;
+  failed | canceled) echo "Extraction $JOB_ID ended with status $STATUS" >&2 ;;
+  *) exit 1 ;;
+esac
+rm -f "$KEY_FILE"
+[ "$STATUS" = "completed" ]
+```
+
+```ts TypeScript
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+
+interface ExtractionPage {
+  readonly job: {
+    readonly id: string;
+    readonly status: "pending" | "running" | "canceled" | "completed" | "failed";
+    readonly totalResults: number;
+  };
+  readonly results: readonly Record<string, unknown>[];
+  readonly hasMore: boolean;
+  readonly nextCursor?: string;
+}
+
+async function call<T>(path: string, body?: object, key?: string): Promise<T> {
+  const res = await fetch(`${BASE_URL}/extractions${path}`, {
+    method: body ? "POST" : "GET",
+    headers: {
+      "x-api-key": API_KEY,
+      "Content-Type": "application/json",
+      ...(key ? { "Idempotency-Key": key } : {}),
+    },
+    body: body && JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`${String(res.status)} ${await res.text()}`);
+  return (await res.json()) as T;
+}
+
+export async function runBackfillExtraction(
+  keyFile: string,
+  saveRows: (rows: ExtractionPage["results"]) => Promise<void>,
+): Promise<number> {
+  if (!API_KEY) throw new Error("Set XQUIK_API_KEY before running extractions.");
+  const request = {
+    toolType: "tweet_search_extractor",
+    searchQuery: "from:NASA lang:en",
+    resultsLimit: 100,
+  };
+  if (!existsSync(keyFile)) {
+    const estimate = await call<{ readonly allowed: boolean }>("/estimate", request);
+    if (!estimate.allowed) throw new Error("Insufficient credits for planned extraction.");
+    writeFileSync(keyFile, randomUUID(), { mode: 0o600, flag: "wx" });
+  }
+  const { id } = await call<{ id: string }>("", request, readFileSync(keyFile, "utf8").trim());
+
+  const params = new URLSearchParams({ limit: "10000", wait: "10", fieldStyle: "snake_case" });
+  let saved = 0;
+  for (;;) {
+    const page = await call<ExtractionPage>(`/${id}?${params.toString()}`);
+    if (page.job.status === "failed" || page.job.status === "canceled") {
+      rmSync(keyFile);
+      throw new Error(`Extraction ${id} ended in terminal state ${page.job.status}`);
+    }
+    if (page.job.status !== "completed") {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      continue;
+    }
+    await saveRows(page.results);
+    saved += page.results.length;
+    if (!page.hasMore || !page.nextCursor) break;
+    params.set("cursor", page.nextCursor);
+  }
+  rmSync(keyFile);
+  return saved;
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 4. Monitor recovery and operational checks
+
+Test your receiver right after registration with `POST /api/v1/webhooks/{id}/test` at 0 credits.
+Inspect delivery failures through `GET /api/v1/webhooks/{id}/deliveries`, then call `POST /api/v1/webhooks/{id}/resume` to test the receiver and deliver waiting events.
+
+| Operational symptom                 | Exact API or Redis check                            | Recovery action                                                                          |
+| ----------------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Webhook receiver returns HTTP `401` | Confirm raw body bytes and `X-Xquik-Nonce`          | Read unparsed request bytes and reject whitespace-only secrets.                          |
+| Duplicate BullMQ jobs on retries    | Check `markQueued` writes on `deliveryId` and event | Keep `jobId: evt-<streamEventId>` and retain inbox keys past 30 days.                    |
+| Worker spikes trigger HTTP `429`    | Read `RateLimit` and `Retry-After` headers          | Call `worker.rateLimit` for the supplied wait seconds plus jitter.                       |
+| Slow searches time out in Node.js   | Send `X-Xquik-Page-Budget-Ms` at timeout            | Set the header to your client socket timeout in milliseconds.                            |
+| Receiver recovered after outage     | Call `GET /api/v1/webhooks/{id}/deliveries`         | Fix receiver, call `POST /api/v1/webhooks/{id}/resume` to test and flush waiting events. |
+
+{"\n"}
+
+For full delivery replay semantics, read [webhook idempotency](/webhooks/idempotency).
+For cross-endpoint credit comparisons, review [X (Twitter) API pricing and billing](/guides/billing) and [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+</section>

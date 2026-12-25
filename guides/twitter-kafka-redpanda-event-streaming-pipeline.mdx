@@ -1,0 +1,694 @@
+---
+title: "Kafka and Redpanda X (Twitter) event streaming"
+sidebarTitle: "Kafka event streaming"
+description: "Stream X (Twitter) monitors checking every second into Kafka and Redpanda over free SSE with Last-Event-ID checkpoints, tweetId keys, and dead-letter replay."
+keywords:
+  [
+    "Twitter Kafka streaming pipeline",
+    "Redpanda Twitter event streaming",
+    "Kafka Connect X API",
+    "stream tweets to Kafka",
+    "Twitter SSE producer",
+    "Last-Event-ID checkpointing",
+    "Twitter keyword alerts",
+    "Twitter alerts for keywords",
+    "Twitter monitoring",
+    "streaming tweets",
+    "stream of tweets",
+    "ETL pipeline",
+    "data pipeline architecture",
+    "X API streaming",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a real-time X (Twitter) event streaming pipeline into Apache Kafka or Redpanda using Xquik monitors that check every second and Server-Sent Events.
+An outbound producer reads `GET /api/v1/events/stream?lookBack=true`, checkpoints `Last-Event-ID` after broker acknowledgment, and keys each record by `tweetId`, `postId`, or `xUserId`.
+Public reads, monitors, and SSE streams run on Xquik's own infrastructure and require only an Xquik API key.
+Connected X accounts serve only posting and other write actions.
+
+Xquik is the cheapest X (Twitter) streaming and monitoring API.
+Active account, keyword, and post monitors check every second and bill 30 credits per active monitor-hour (720 credits/day, USD 0.108/day PAYG).
+Active monitor billing includes 30-day event storage, SSE streaming, and signed webhooks at 0 extra credits.
+Backfill searches via `GET /api/v1/x/tweets/search` bill 1 credit per unique, delivered, filter-matching tweet (USD 0.00015 PAYG from a USD 10 top-up for 66,666 never-expiring credits).
+Monthly plans cost USD 20 Starter (140,000 credits, USD 0.000143/result), USD 99 Pro (770,000, USD 0.000129), and USD 199 Business (1,670,000, USD 0.00012).
+Empty searches and failed calls cost 0 credits, and no free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
+Manage keys in [API keys](https://dashboard.xquik.com/en/api-keys) and compare plans in [Xquik billing](https://dashboard.xquik.com/en/billing).
+
+<section>
+
+## Kafka event streaming topology
+
+Write every verified SSE frame into a partitioned topic before downstream consumers process it.
+Kafka and Redpanda share the same wire protocol, so one producer works against either cluster.
+
+| Stage             | Endpoint or topic                | Billing and retention                                    |
+| ----------------- | -------------------------------- | -------------------------------------------------------- |
+| Preflight budget  | `GET /api/v1/account`            | 0 credits. String integer `creditInfo.balance`.          |
+| Keyword monitors  | `POST /api/v1/monitors/keywords` | 30 credits/active monitor-hour. 10 tweet events.         |
+| Account monitors  | `POST /api/v1/monitors`          | 30 credits/active monitor-hour. 30 account events.       |
+| Live event feed   | `GET /api/v1/events/stream`      | 0 extra credits. 30-day `Last-Event-ID` replay.          |
+| Search backfill   | `GET /api/v1/x/tweets/search`    | 1 credit/tweet. `limit` up to 10,000 per page.           |
+| Primary topic     | `xquik.x.events.v1`              | Keyed by `tweetId`, `postId`, or `xUserId`.              |
+| Dead-letter topic | `xquik.x.events.dlq.v1`          | Stores failed records with `streamEventId`.              |
+| Audit & replay    | `GET /api/v1/events/{id}`        | 0 credits. Full `EventDetail` with `xEventId` (30 days). |
+
+{"\n"}
+
+Keep up to 200 concurrent SSE connections per Xquik account (`429 too_many_streams` on the 201st).
+Run 1 active SSE bridge worker per consumer group, plus 1 hot standby if needed.
+
+</section>
+
+<section>
+
+## Run preflight checks and create monitors
+
+Verify credits before provisioning monitors (`GET /api/v1/account` returns decimal strings so 64-bit balances keep precision).
+Creating or reactivating a monitor requires at least 30 available credits for its first active hour.
+
+<CodeGroup>
+
+```bash cURL
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+
+curl -fsS "$BASE_URL/api/v1/account" -H "x-api-key: $XQUIK_API_KEY" \
+  | jq '{plan, balance: .creditInfo.balance, activeHourlyBurn: .monitorBilling.activeHourlyBurn, activeDailyEstimate: .monitorBilling.activeDailyEstimate}'
+
+curl -fsS -X POST "$BASE_URL/api/v1/monitors/keywords" \
+  -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"(\"apache kafka\" OR redpanda) -is:retweet lang:en","name":"Kafka streaming radar","eventTypes":["tweet.new","tweet.quote","tweet.reply"]}' \
+  | jq '{id, query, isActive, nextBillingAt}'
+
+curl -fsS -X POST "$BASE_URL/api/v1/monitors" \
+  -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+  -d '{"username":"NASA","name":"NASA mission stream","eventTypes":["tweet.new","tweet.quote","space.started","broadcast.started"]}' \
+  | jq '{id, username, xUserId, isActive, nextBillingAt}'
+```
+
+```ts TypeScript
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+
+interface AccountPreflight {
+  readonly creditInfo?: { readonly balance: string };
+  readonly monitorBilling: {
+    readonly activeHourlyBurn: string;
+    readonly activeDailyEstimate: string;
+  };
+}
+
+export async function assertMonitorBudget(minCredits: bigint): Promise<{
+  readonly balance: bigint;
+  readonly hourlyBurn: bigint;
+  readonly dailyEstimate: bigint;
+}> {
+  if (API_KEY.trim() === "") throw new Error("XQUIK_API_KEY is required");
+  const res = await fetch(`${BASE_URL}/api/v1/account`, { headers: { "x-api-key": API_KEY } });
+  if (!res.ok) throw new Error(`Account preflight failed with ${String(res.status)}`);
+  const account = (await res.json()) as AccountPreflight;
+  const balance = BigInt(account.creditInfo?.balance ?? "0");
+  const hourlyBurn = BigInt(account.monitorBilling.activeHourlyBurn);
+  const dailyEstimate = BigInt(account.monitorBilling.activeDailyEstimate);
+  if (balance < minCredits)
+    throw new Error(`Balance ${balance.toString()} < ${minCredits.toString()}`);
+  return { balance, hourlyBurn, dailyEstimate };
+}
+```
+
+```python Python
+import os
+import requests
+
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+
+
+def assert_monitor_budget(api_key: str, min_credits: int = 720) -> dict[str, int]:
+    if not api_key.strip():
+        raise ValueError("XQUIK_API_KEY is required")
+    res = requests.get(f"{BASE_URL}/api/v1/account", headers={"x-api-key": api_key}, timeout=15)
+    res.raise_for_status()
+    payload = res.json()
+    balance = int(payload.get("creditInfo", {}).get("balance", "0"))
+    hourly_burn = int(payload["monitorBilling"]["activeHourlyBurn"])
+    daily_estimate = int(payload["monitorBilling"]["activeDailyEstimate"])
+    if balance < min_credits:
+        raise RuntimeError(f"Balance {balance} is below required {min_credits}")
+    return {"balance": balance, "hourly_burn": hourly_burn, "daily_estimate": daily_estimate}
+```
+
+</CodeGroup>
+
+Pause temporary monitors with `PATCH /api/v1/monitors/keywords/{id}` (`{"isActive": false}`) to stop hourly billing while retaining stored events for 30 days.
+
+</section>
+
+<section>
+
+## Configure topics and partition keys
+
+Create partitioned topics in Apache Kafka or Redpanda before starting the SSE producer.
+Redpanda accepts standard Kafka clients and offers the `rpk` CLI for single-command topic creation.
+
+```bash Redpanda CLI
+rpk topic create xquik.x.events.v1 -p 12 -r 3 \
+  --topic-config cleanup.policy=delete \
+  --topic-config retention.ms=604800000
+
+rpk topic create xquik.x.events.dlq.v1 -p 3 -r 3 \
+  --topic-config retention.ms=2592000000
+```
+
+Choose a deterministic partition key so updates for the same tweet or account land on the same partition in order.
+
+| Event category         | Primary key | Fallback key      | Ordering guarantee                                        |
+| ---------------------- | ----------- | ----------------- | --------------------------------------------------------- |
+| Tweet & reply events   | `data.id`   | `id`              | Keeps `tweet.new`, edits, and `tweet.deleted` ordered.    |
+| Post monitor events    | `postId`    | `monitorId`, `id` | Groups replies, quotes, and metric deltas per post.       |
+| Post metrics frames    | `monitorId` | None              | Keys `post.metrics` snapshots without moving checkpoints. |
+| Account profile events | `xUserId`   | `monitorId`, `id` | Survives `@username` renames on one partition.            |
+| Follow list events     | `xUserId`   | `monitorId`, `id` | Serializes `follower.added` and `follower.removed`.       |
+
+{"\n"}
+
+Enable idempotent broker delivery (`enable.idempotence: true` and `acks: -1` in `@confluentinc/kafka-javascript` or `confluent-kafka`).
+Store the Xquik event `id` in header `x-xquik-event-id` so consumers skip duplicates from `lookBack=true` overlaps or broker retries.
+Stream frames omit `xEventId`, which only `GET /api/v1/events/{id}` returns.
+
+</section>
+
+<section>
+
+## Stream SSE events into Kafka with checkpoints
+
+Connect to `GET /api/v1/events/stream?lookBack=true` with `Last-Event-ID` to rewind 30 seconds before your checkpoint.
+The stream sends `retry: 3000`, emits `: keep-alive` every 15 seconds, and closes after 30 minutes for clean rotation.
+Advance your saved `Last-Event-ID` checkpoint ONLY after broker acknowledgment.
+With `include=post_metrics`, key `event: post.metrics` frames by `monitorId` without overwriting `Last-Event-ID`.
+Split raw SSE bytes strictly on CRLF, LF, or CR so Unicode U+2028 or U+0085 inside tweet text never breaks JSON parsing.
+Stop retrying on `400`, `401`, `403`, or `429 too_many_streams`.
+
+<CodeGroup>
+
+```ts TypeScript
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+
+export interface XquikStreamEvent {
+  readonly id: string;
+  readonly type: string;
+  readonly monitorId: string;
+  readonly monitorType: "account" | "keyword" | "post";
+  readonly occurredAt: string;
+  readonly xUserId?: string;
+  readonly postId?: string;
+  readonly data?: { readonly id?: string };
+}
+
+export interface KafkaRecord {
+  readonly topic: string;
+  readonly key: string;
+  readonly value: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
+export interface BrokerProducer {
+  publish(record: KafkaRecord): Promise<void>;
+}
+export interface CheckpointStore {
+  load(): Promise<string | undefined>;
+  save(eventId: string): Promise<void>;
+}
+
+const nonEmpty = (v: string | undefined): string | undefined => (v && v !== "" ? v : undefined);
+
+export function partitionKeyForEvent(event: XquikStreamEvent): string {
+  if (event.monitorType === "post" || event.type.startsWith("post.")) {
+    return nonEmpty(event.postId) ?? nonEmpty(event.monitorId) ?? event.id;
+  }
+  if (/^(profile|follower|following)\./u.test(event.type)) {
+    return nonEmpty(event.xUserId) ?? nonEmpty(event.monitorId) ?? event.id;
+  }
+  return nonEmpty(event.data?.id) ?? event.id;
+}
+
+async function* iterSseLines(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const decoder = new TextDecoder();
+  let buf = "";
+  let skipLf = false;
+  for await (const chunk of body) {
+    let text = decoder.decode(chunk, { stream: true });
+    if (skipLf && text.startsWith("\n")) text = text.slice(1);
+    skipLf = false;
+    buf += text;
+    let start = 0;
+    for (let i = 0; i < buf.length; i += 1) {
+      if (buf[i] === "\n" || buf[i] === "\r") {
+        yield buf.slice(start, i);
+        if (buf[i] === "\r") {
+          if (i + 1 >= buf.length) skipLf = true;
+          else if (buf[i + 1] === "\n") i += 1;
+        }
+        start = i + 1;
+      }
+    }
+    buf = buf.slice(start);
+  }
+  buf += decoder.decode();
+  if (buf.length > 0) yield buf;
+}
+
+export async function bridgeSseOnce(
+  apiKey: string,
+  producer: BrokerProducer,
+  checkpoints: CheckpointStore,
+  options: {
+    readonly topic: string;
+    readonly includePostMetrics?: boolean;
+    readonly signal?: AbortSignal;
+  },
+): Promise<{ readonly published: number; readonly lastEventId: string | undefined }> {
+  const lastId = await checkpoints.load();
+  const params = new URLSearchParams({ lookBack: "true" });
+  if (options.includePostMetrics === true) params.set("include", "post_metrics");
+  const headers: Record<string, string> = { "x-api-key": apiKey };
+  if (lastId) headers["Last-Event-ID"] = lastId;
+
+  const response = await fetch(`${BASE_URL}/api/v1/events/stream?${params}`, {
+    headers,
+    signal: options.signal,
+  });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => ({}))) as { readonly error?: string };
+    const code = body.error ?? "stream_error";
+    const fatal =
+      [400, 401, 403].includes(response.status) ||
+      (response.status === 429 && code === "too_many_streams");
+    throw new Error(
+      `${fatal ? "Fatal" : "Retryable"} stream error ${String(response.status)} ${code}`,
+    );
+  }
+  if (response.body === null) throw new Error("Stream response body missing");
+
+  let published = 0;
+  let currentLastId = lastId;
+  let frameId = "";
+  let frameEvent = "";
+  let dataLines: string[] = [];
+
+  const flushFrame = async (): Promise<void> => {
+    if (dataLines.length === 0) {
+      frameId = "";
+      frameEvent = "";
+      return;
+    }
+    const rawJson = dataLines.join("\n");
+    const [eventName, sseId] = [frameEvent, frameId];
+    frameId = "";
+    frameEvent = "";
+    dataLines = [];
+
+    if (eventName === "post.metrics") {
+      const m = JSON.parse(rawJson) as { readonly monitorId: string };
+      await producer.publish({
+        topic: options.topic,
+        key: String(m.monitorId),
+        value: rawJson,
+        headers: {
+          "x-xquik-event-type": "post.metrics",
+          "x-xquik-monitor-id": String(m.monitorId),
+          "x-xquik-monitor-type": "post",
+        },
+      });
+      published += 1;
+      return;
+    }
+
+    const parsed = JSON.parse(rawJson) as XquikStreamEvent;
+    const resolvedType = nonEmpty(parsed.type) ?? eventName;
+    const ev: XquikStreamEvent = { ...parsed, type: resolvedType };
+    await producer.publish({
+      topic: options.topic,
+      key: partitionKeyForEvent(ev),
+      value: rawJson,
+      headers: {
+        "x-xquik-event-id": ev.id,
+        "x-xquik-event-type": resolvedType,
+        "x-xquik-monitor-id": ev.monitorId,
+        "x-xquik-monitor-type": ev.monitorType,
+      },
+    });
+    const checkpointId = nonEmpty(sseId) ?? nonEmpty(ev.id);
+    if (checkpointId !== undefined) {
+      await checkpoints.save(checkpointId);
+      currentLastId = checkpointId;
+    }
+    published += 1;
+  };
+
+  for await (const line of iterSseLines(response.body)) {
+    if (line === "") await flushFrame();
+    else if (line.startsWith("id:")) frameId = line.slice(3).trim();
+    else if (line.startsWith("event:")) frameEvent = line.slice(6).trim();
+    else if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /u, ""));
+  }
+  await flushFrame();
+  return { published, lastEventId: currentLastId };
+}
+```
+
+```ts Confluent Kafka producer
+import { KafkaJS } from "@confluentinc/kafka-javascript";
+
+export async function createConfluentProducer(brokers: string): Promise<BrokerProducer> {
+  const kafka = new KafkaJS.Kafka();
+  const producer = kafka.producer({
+    "bootstrap.servers": brokers,
+    "enable.idempotence": true,
+    acks: -1,
+  });
+  await producer.connect();
+  return {
+    async publish(record: KafkaRecord): Promise<void> {
+      await producer.send({
+        topic: record.topic,
+        messages: [{ key: record.key, value: record.value, headers: record.headers }],
+      });
+    },
+  };
+}
+```
+
+```python Python
+import json, os, time
+from typing import Callable, Iterator
+import requests
+
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+
+
+def partition_key_for_event(event: dict) -> str:
+    ev_type, mon_type = str(event.get("type") or ""), str(event.get("monitorType") or "")
+    if mon_type == "post" or ev_type.startswith("post."):
+        return next((str(event[k]) for k in ("postId", "monitorId", "id") if event.get(k)), "unknown")
+    if ev_type.startswith(("profile.", "follower.", "following.")):
+        return next((str(event[k]) for k in ("xUserId", "monitorId", "id") if event.get(k)), "unknown")
+    data = event.get("data")
+    return str(data["id"]) if isinstance(data, dict) and data.get("id") else str(event.get("id") or "unknown")
+
+
+def iter_sse_lines(response: requests.Response) -> Iterator[str]:
+    buf, skip_lf = bytearray(), False
+    for chunk in response.iter_content(chunk_size=8192):
+        if not chunk:
+            continue
+        if skip_lf and chunk.startswith(b"\n"):
+            chunk = chunk[1:]
+        skip_lf = False
+        buf.extend(chunk)
+        start, idx, n = 0, 0, len(buf)
+        while idx < n:
+            if buf[idx] in (10, 13):
+                yield bytes(buf[start:idx]).decode("utf-8")
+                if buf[idx] == 13:
+                    if idx + 1 >= n:
+                        skip_lf = True
+                        idx += 1
+                    else:
+                        idx += 2 if buf[idx + 1] == 10 else 1
+                else:
+                    idx += 1
+                start = idx
+            else:
+                idx += 1
+        if start:
+            del buf[:start]
+    if buf:
+        yield bytes(buf).decode("utf-8")
+
+
+def stream_to_kafka_once(
+    api_key: str,
+    last_event_id: str | None,
+    publish_fn: Callable[[str, str, dict[str, str]], None],
+    save_checkpoint_fn: Callable[[str], None],
+    include_post_metrics: bool = False,
+) -> tuple[int, str | None]:
+    headers = {"x-api-key": api_key, **({"Last-Event-ID": last_event_id} if last_event_id else {})}
+    params = {"lookBack": "true", **({"include": "post_metrics"} if include_post_metrics else {})}
+    published, current_id = 0, last_event_id
+    with requests.get(f"{BASE_URL}/api/v1/events/stream", params=params, headers=headers, stream=True, timeout=(10, 60)) as res:
+        if not res.ok:
+            code = res.json().get("error", "stream_error")
+            if res.status_code in (400, 401, 403) or code == "too_many_streams":
+                raise RuntimeError(f"Fatal stream error {res.status_code} {code}")
+            res.raise_for_status()
+        frame_id: str | None = None
+        frame_event: str | None = None
+        data_lines: list[str] = []
+
+        def flush_frame() -> None:
+            nonlocal published, current_id, frame_id, frame_event, data_lines
+            if not data_lines:
+                frame_id = frame_event = None
+                return
+            raw_json = "\n".join(data_lines)
+            event_name, sse_id = frame_event or "", frame_id
+            frame_id = frame_event = None
+            data_lines = []
+            if event_name == "post.metrics":
+                mid = str(json.loads(raw_json)["monitorId"])
+                publish_fn(mid, raw_json, {"x-xquik-event-type": "post.metrics", "x-xquik-monitor-id": mid, "x-xquik-monitor-type": "post"})
+                published += 1
+                return
+            ev = json.loads(raw_json)
+            if not ev.get("type") and event_name:
+                ev["type"] = event_name
+            publish_fn(partition_key_for_event(ev), raw_json, {
+                "x-xquik-event-id": str(ev["id"]),
+                "x-xquik-event-type": str(ev["type"]),
+                "x-xquik-monitor-id": str(ev["monitorId"]),
+                "x-xquik-monitor-type": str(ev["monitorType"]),
+            })
+            ckpt = sse_id or (str(ev["id"]) if ev.get("id") else None)
+            if ckpt:
+                save_checkpoint_fn(ckpt)
+                current_id = ckpt
+            published += 1
+
+        for line in iter_sse_lines(res):
+            if line == "":
+                flush_frame()
+            elif line.startswith("id:"):
+                frame_id = line[3:].strip()
+            elif line.startswith("event:"):
+                frame_event = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[6:] if line.startswith("data: ") else line[5:])
+        flush_frame()
+    return published, current_id
+
+
+def run_reconnect_loop(
+    api_key: str,
+    load_checkpoint_fn: Callable[[], str | None],
+    save_checkpoint_fn: Callable[[str], None],
+    publish_fn: Callable[[str, str, dict[str, str]], None],
+    max_cycles: int | None = None,
+    include_post_metrics: bool = False,
+) -> None:
+    cycles = 0
+    while max_cycles is None or cycles < max_cycles:
+        cycles += 1
+        try:
+            stream_to_kafka_once(api_key, load_checkpoint_fn(), publish_fn, save_checkpoint_fn, include_post_metrics=include_post_metrics)
+        except RuntimeError:
+            raise
+        except requests.RequestException:
+            time.sleep(3)
+```
+
+</CodeGroup>
+
+Wire `BrokerProducer.publish` to an idempotent KafkaJS or `confluent-kafka` producer with `acks: -1` across all in-sync replicas and `idempotent: true`.
+Commit `checkpoints.save(checkpointId)` to Redis, Postgres, or a compacted Kafka topic after each broker acknowledgment.
+
+</section>
+
+<section>
+
+## Handle dead-letter replay and historical backfill
+
+Publish failed consumer records to `xquik.x.events.dlq.v1` with `x-xquik-event-id`, then fetch the canonical `EventDetail` (including `xEventId`) from `GET /api/v1/events/{id}` at 0 credits within 30 days.
+Replay outage windows via `GET /api/v1/events` (`limit` up to `10000`, 0 credits) and backfill older tweets via `GET /api/v1/x/tweets/search` (`queryType=Latest`, `next_cursor`).
+
+<CodeGroup>
+
+```ts TypeScript
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+
+export interface EventDetail {
+  readonly id: string;
+  readonly type: string;
+  readonly monitorId: string;
+  readonly monitorType: "account" | "keyword" | "post";
+  readonly occurredAt: string;
+  readonly xEventId?: string;
+  readonly data: Readonly<Record<string, unknown>>;
+}
+
+export async function replayDeadLetterEvent(
+  apiKey: string,
+  streamEventId: string,
+): Promise<EventDetail> {
+  const res = await fetch(`${BASE_URL}/api/v1/events/${encodeURIComponent(streamEventId)}`, {
+    headers: { "x-api-key": apiKey },
+  });
+  if (!res.ok) throw new Error(`Event lookup failed with ${String(res.status)}`);
+  return (await res.json()) as EventDetail;
+}
+
+export async function backfillSearchWindow(
+  apiKey: string,
+  query: string,
+  onPage: (
+    tweets: readonly Record<string, unknown>[],
+    nextCursor: string | undefined,
+  ) => Promise<void>,
+  options: { readonly startCursor?: string; readonly maxPages?: number } = {},
+): Promise<{
+  readonly pagesRead: number;
+  readonly rowsPublished: number;
+  readonly nextCursor: string | undefined;
+  readonly hasMore: boolean;
+}> {
+  const maxPages = options.maxPages ?? 5;
+  let cursor = options.startCursor;
+  let pagesRead = 0;
+  let rowsPublished = 0;
+  let hasMore = false;
+  for (let i = 0; i < maxPages; i += 1) {
+    const params = new URLSearchParams({ q: query, queryType: "Latest", limit: "100" });
+    if (cursor) params.set("cursor", cursor);
+    const res = await fetch(`${BASE_URL}/api/v1/x/tweets/search?${params}`, {
+      headers: { "x-api-key": apiKey },
+    });
+    if (!res.ok)
+      throw new Error(`Backfill failed with ${String(res.status)} at cursor ${cursor ?? "start"}`);
+    const page = (await res.json()) as {
+      readonly tweets: readonly Record<string, unknown>[];
+      readonly has_next_page: boolean;
+      readonly next_cursor: string;
+    };
+    const nextCursor = page.has_next_page && page.next_cursor !== "" ? page.next_cursor : undefined;
+    await onPage(page.tweets, nextCursor);
+    pagesRead += 1;
+    rowsPublished += page.tweets.length;
+    hasMore = nextCursor !== undefined;
+    cursor = nextCursor;
+    if (!hasMore) break;
+  }
+  return { pagesRead, rowsPublished, nextCursor: cursor, hasMore };
+}
+```
+
+```python Python
+import os
+import requests
+
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+
+
+def replay_monitor_events(api_key: str, keyword_monitor_id: str, page_limit: int = 500) -> list[dict]:
+    events: list[dict] = []
+    cursor: str | None = None
+    while True:
+        params: dict[str, str | int] = {"keywordMonitorId": keyword_monitor_id, "limit": page_limit}
+        if cursor:
+            params["cursor"] = cursor
+        res = requests.get(f"{BASE_URL}/api/v1/events", headers={"x-api-key": api_key}, params=params, timeout=30)
+        res.raise_for_status()
+        page = res.json()
+        events.extend(page.get("events", []))
+        if not page.get("hasMore") or not page.get("nextCursor"):
+            break
+        cursor = page["nextCursor"]
+    return events
+```
+
+```bash cURL
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+
+curl -fsS "$BASE_URL/api/v1/events/9001" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{id, type, monitorId, xEventId, occurredAt}'
+
+curl -fsS "$BASE_URL/api/v1/events?limit=200" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{count: (.events | length), hasMore, nextCursor}'
+```
+
+</CodeGroup>
+
+Run the historical search backfill first, then start the SSE producer.
+Deduplicate overlapping records on `tweetId` in your Kafka Streams or Flink sink.
+Check `has_next_page` rather than row count to detect backfill completion.
+A partial or empty page can still carry a `next_cursor`.
+
+</section>
+
+<section>
+
+## FAQ
+
+### Does streaming monitor events into Kafka or Redpanda cost extra credits?
+
+No. `GET /api/v1/events/stream`, `GET /api/v1/events`, and `GET /api/v1/events/{id}` cost 0 credits.
+Active monitors bill 30 credits per active monitor-hour (USD 0.108/day PAYG).
+
+### Why pass lookBack=true when reconnecting the SSE producer?
+
+Passing `lookBack=true` rewinds 30 seconds before `Last-Event-ID` so late writes never slip through.
+Your Kafka consumer skips duplicates using `x-xquik-event-id`.
+
+### How long can my Kafka pipeline replay missed Xquik events?
+
+Stored monitor events stay replayable for 30 days via `Last-Event-ID` and `GET /api/v1/events/{id}`.
+
+### Do I need an X account to stream tweets into Kafka?
+
+No. You need no X account for monitors, SSE streaming, or public tweet searches.
+Connected X accounts serve only posting and other write actions.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Stream events reference" icon="radio" href="/api-reference/events/stream">
+
+    Inspect `GET /api/v1/events/stream`, `Last-Event-ID`, `lookBack`, and `include=post_metrics`.
+
+  </Card>
+  <Card title="Create keyword monitor" icon="search" href="/api-reference/monitors/create-keyword">
+
+    Configure Boolean tweet monitors that check every second at 30 credits per active monitor-hour.
+
+  </Card>
+  <Card title="Get event reference" icon="braces" href="/api-reference/events/get">
+
+    Fetch canonical `EventDetail` payloads with `xEventId` for dead-letter replay.
+
+  </Card>
+  <Card title="Streaming alternatives" icon="workflow" href="/guides/twitter-api-streaming-alternatives-monitors">
+
+    Compare monitors that check every second, SSE streams, and bounded search polling costs.
+
+  </Card>
+</CardGroup>
+
+</section>
