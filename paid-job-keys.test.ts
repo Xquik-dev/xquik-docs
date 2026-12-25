@@ -17,22 +17,22 @@ const LINES_AFTER_PATH = 14;
 const HOSTED_MCP = /\bxquik\.request\(/u;
 const SENDS_KEY = /idempotency[-_]?key/iu;
 const NAMES_KEY_FILE =
-  /key_?(?:file|path)|(?:idem|state)_?(?:file|path|key)|_?kf\b|\.key\b|\.idempotency-key\b|key\.txt|orCreate\w*Key|cpPath|wmill\.getState\(/iu;
+  /key_?(?:file|path)|(?:idem|state)_?(?:file|path|key)|_?kf\b|\.key\b|\.idempotency-key\b|key\.txt|orCreate\w*Key|cpPath|checkpoint_?(?:key|path)|x_sync_checkpoints|wmill\.getState\(/iu;
 const WRITES_FILE =
-  /write_?file|write_text|writeLines|write_?string|WriteAllText|write_0600|os\.open\(|os\.fdopen|fs::write|File\.write|kv\.put\(|wmill\.setState\(|> "\$1"|(?<!2)> ?"?\$?\{?[\w.-]*(?:key|kf|file|path)/iu;
+  /write_?file|write_text|writeLines|write_?string|WriteAllText|write_0600|file_put_contents|s3\.put_object|json\.dump\([^)]*open\(|INSERT INTO\b[^\n]*idempotency_key|writeCp\(|os\.open\(|os\.fdopen|fs::write|File\.write|kv\.put\(|wmill\.setState\(|> "\$1"|(?<!2)> ?"?\$?\{?(?:SF\b|[\w.-]*(?:key|kf|file|path))/iu;
 const GIVEN_KEY =
-  /\bidempotencyKey:? string\b|\b(?:idempotency|job)_key(?:: str\b|\)$)|uuid5\(|Idempotency-Key"?: "?[a-z][a-z\d-]*"/mu;
+  /\bidempotencyKey:? string\b|\b(?:(?:job_)?idempotency|job)_key(?:: str\b|\)$)|uuid5\(|Idempotency-Key"?: "?[a-z][a-z\d-]*"/mu;
 const DELETES_KEY =
   /\bunlink(?:Sync)?\(|\brm(?:Sync)?\((?:key|kf|state)|\brm -f\b[^\n]*(?:key|kf|idem|state)|kv\.delete\(idem|File\.Delete\(/iu;
+const KEY_CLEANUP_HELPER =
+  /^\s*(?:(?:export\s+)?(?:async\s+)?function|def)\s+(?:clear|retire|remove|delete)_?(?:idempotency_?)?key\b/iu;
 const REFUSED = /\b4\d\d\b|< ?500|-lt 500|HTTP 4|ext_rc/u;
 const COMPLETED = /(?<![!=])={1,3} ?"completed"|[{(,[] ?"completed"|^\s*completed\)/u;
 const JOB_ENDED = /fail|cancel|\.terminal\b|"terminal"|TERM|\*\)|!==? ?"completed"/u;
 const READS_RESULT =
   /(?<!export_url.*)\/export\b|export_?results\(|\/extractions\/[^"'`]*\?\$\{params/iu;
 
-const PAGES_TO_FIX: Readonly<Record<string, number>> = {
-  "guides/x-api-typescript-request-types.mdx": 1,
-};
+const PAGES_TO_FIX: Readonly<Record<string, number>> = {};
 
 type Fault = "deletes the key too early" | "saves no key";
 
@@ -92,6 +92,7 @@ function deletesKeyTooEarly(code: string): boolean {
   return lines.some((line, index): boolean => {
     if (!DELETES_KEY.test(line)) return false;
     const condition = conditionOf(lines, index);
+    if (KEY_CLEANUP_HELPER.test(condition)) return false;
     if (REFUSED.test(condition) && !/terminal|TERM/u.test(condition)) return true;
     if (JOB_ENDED.test(condition) && !COMPLETED.test(condition)) return false;
     return lines.slice(index + 1).some((later): boolean => READS_RESULT.test(later));
@@ -136,6 +137,18 @@ const CASES: readonly (readonly [string, string, Fault | undefined])[] = [
   [
     "a key deleted before the export",
     `${SAVE}\n${CREATE}\n${DELETE}\n${EXPORT}`,
+    "deletes the key too early",
+  ],
+  [
+    "a key deleted before the export inside a function",
+    [
+      "def run():",
+      '    key_file = Path("export.key")',
+      "    key_file.write_text(key)",
+      `    ${CREATE}`,
+      `    ${DELETE}`,
+      `    ${EXPORT}`,
+    ].join("\n"),
     "deletes the key too early",
   ],
   [

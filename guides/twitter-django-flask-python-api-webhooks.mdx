@@ -1,0 +1,569 @@
+---
+title: "Django and Flask Python Twitter API webhooks"
+sidebarTitle: "Django Python webhooks"
+description: "Build X and Twitter API search, bulk extractions, HMAC-SHA256 webhooks, and idempotent writes in Django and Flask Python web apps from USD 0.00015 each."
+keywords:
+  [
+    "Django Twitter API",
+    "Flask Twitter API",
+    "Python Twitter API",
+    "Twitter API for Python",
+    "Django Twitter webhook HMAC",
+    "Flask raw body webhook verification",
+    "Python X API webhooks",
+    "Twitter API in Python",
+    "Python requests x-api-key",
+    "Xquik Python",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Integrate X and Twitter API search, async bulk extractions, HMAC-SHA256 webhook verification, and idempotent posting in Django and Flask Python applications.
+Every request targets `https://xquik.com/api/v1` with server-side `x-api-key` authentication.
+Public reads run on Xquik's own infrastructure and need only an API key.
+Connected X accounts serve only posting and other write actions.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+PAYG top-ups start at USD 10 for 66,666 non-expiring credits (USD 0.00015 per read).
+Starter is USD 20/month for 140,000 credits (USD 0.000143).
+Pro is USD 99 for 770,000 (USD 0.000129), and Business is USD 199 for 1,670,000 (USD 0.00012).
+Unused subscription credits carry over between billing periods.
+Analyzed posts cost 2 credits, X Articles cost 5, and standard writes cost 10.
+Text-only tweets cost 30 credits, plus 2 per started MB for attached media.
+Active monitors check every second and cost 30 credits per active monitor-hour (720/day).
+Failed requests, empty searches, estimates, polls, exports, webhook tests, and 30-day webhook deliveries cost 0 credits.
+No free tier exists on xquik.com, Apify, or RapidAPI.
+Create credentials at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and manage endpoints at [Xquik webhooks](https://dashboard.xquik.com/en/webhooks).
+
+<section>
+
+## Python web backend architecture and endpoint map
+
+Route all Xquik traffic through Django views, Flask blueprints, or background workers rather than client templates.
+Never send `Idempotency-Key` on monitor creation or webhook registration routes.
+
+| Python web task            | Xquik REST endpoint                       | Idempotency      | PAYG cost       |
+| -------------------------- | ----------------------------------------- | ---------------- | --------------- |
+| Credit balance             | `GET /api/v1/account`                     | None             | 0 credits       |
+| Search public tweets       | `GET /api/v1/x/tweets/search`             | None             | 1 credit/result |
+| Fetch public user profile  | `GET /api/v1/x/users/{id}`                | None             | 1 credit/call   |
+| Estimate extraction        | `POST /api/v1/extractions/estimate`       | None             | 0 credits       |
+| Start extraction           | `POST /api/v1/extractions`                | Optional UUID v4 | 1 credit/row    |
+| Poll extraction status     | `GET /api/v1/extractions/{id}`            | None             | 0 credits       |
+| Export extraction CSV file | `GET /api/v1/extractions/{id}/export`     | None             | 0 credits       |
+| Keyword monitor            | `POST /api/v1/monitors/keywords`          | Never send       | 30 credits/hour |
+| Register webhook           | `POST /api/v1/webhooks`                   | Never send       | 0 credits       |
+| Publish tweet              | `POST /api/v1/x/tweets`                   | Required UUID v4 | 30 credits text |
+| Hosted X connect link      | `POST /api/v1/x/account-connection-links` | None             | 0 credits       |
+
+{"\n"}
+
+For accountless read pipelines, see [guest wallets](/guides/guest-wallets) across the 93 prepaid read endpoints.
+For single fixed-price lookups, see [Machine Payments Protocol](/mpp/machine-payments-protocol) across the 21 direct HTTP `402` GET routes.
+Monitors, webhooks, extractions, and writes require an Xquik account API key.
+
+</section>
+
+<section>
+
+## Step 1. Register a webhook and store its secret safely
+
+Xquik returns the plaintext webhook `secret` once on `POST /api/v1/webhooks`.
+Calling `GET /api/v1/account` requires a `full` scope API key, while a key with only the `monitors` scope receives HTTP `403`.
+Save the non-blank `secret` in a mode `0600` file and pass `POST /api/v1/webhooks/{id}/test` before starting any paid monitor.
+
+```bash Provision Python webhook destination with cURL
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+KEY="${X_TWITTER_SCRAPER_API_KEY:?Set X_TWITTER_SCRAPER_API_KEY}"
+SEC_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-python-webhook.secret}"
+WH_URL="${XQUIK_WEBHOOK_TARGET_URL:-https://app.example.com/webhooks/xquik/}"
+
+curl -fsS "$BASE/account" -H "x-api-key: $KEY" | jq '{plan, balance: .creditInfo.balance}'
+WH=$(curl -fsS -X POST "$BASE/webhooks" -H "x-api-key: $KEY" -H "Content-Type: application/json" \
+  -d "{\"url\":\"$WH_URL\",\"eventTypes\":[\"tweet.new\"]}")
+WH_ID=$(printf '%s' "$WH" | jq -r 'if (.id | type) == "string" then .id else "" end')
+WH_SEC=$(printf '%s' "$WH" | jq -r 'if (.secret | type) == "string" then .secret else "" end')
+[ -n "${WH_ID//[[:space:]]/}" ] && [ -n "${WH_SEC//[[:space:]]/}" ] || { echo "Blank id or secret." >&2; exit 1; }
+
+(umask 077 && printf '%s' "$WH_SEC" > "$SEC_FILE")
+chmod 600 "$SEC_FILE"
+
+TEST=$(curl -fsS -X POST "$BASE/webhooks/$WH_ID/test" -H "x-api-key: $KEY")
+printf '%s' "$TEST" | jq '{success, statusCode}'
+printf '%s' "$TEST" | jq -e '.success == true' >/dev/null || { echo "Webhook test failed." >&2; exit 1; }
+
+curl -fsS -X POST "$BASE/monitors/keywords" -H "x-api-key: $KEY" -H "Content-Type: application/json" \
+  -d '{"query":"\"django\" OR \"flask\"","name":"Python web mentions","eventTypes":["tweet.new"]}' \
+  | jq '{id, query, isActive}'
+```
+
+The script exits non-zero if `secret` is missing, `null`, or blank, or if the test ping returns `success: false`.
+Never log `WEBHOOK_SECRET` to stdout, Django debug pages, or Flask tracebacks.
+Load the secret into memory at process startup from your mode `0600` file or secret store.
+
+</section>
+
+<section>
+
+## Step 2. Build a shared Python Xquik service module
+
+Save this shared `requests.Session` service module as `xquik_client.py` beside your Django views and Flask app.
+Parse `creditInfo["balance"]` with `int()` so large decimal string balances keep arbitrary precision.
+
+{"\n"}
+
+Keep `q` and `limit` identical on every search page.
+Continue pagination when `tweets` is empty if `has_next_page` is `True` and `next_cursor` is non-empty.
+Persist a UUID v4 `Idempotency-Key` before the first request, and pass that saved key into extractions or writes.
+Delete an extraction key only after the job fails, is canceled, or finishes exporting.
+Never delete a post key after a success or when `nextAction.type` is `verify_result`.
+
+```python Save as xquik_client.py
+import hashlib
+import hmac
+import os
+import time
+import uuid
+from typing import Any
+from urllib.parse import urlparse
+
+import requests
+
+FIVE_MINUTES_MS = 300_000
+
+
+def verify_xquik_hmac(raw_body: bytes, ts: str, nonce: str, sig: str, secret: str) -> bool:
+    if not secret or not secret.strip() or not (ts and nonce and sig.startswith("sha256=")):
+        return False
+    try:
+        ts_ms = int(ts)
+    except ValueError:
+        return False
+    if abs(int(time.time() * 1000) - ts_ms) > FIVE_MINUTES_MS:
+        return False
+    digest = hmac.new(secret.encode("utf-8"), f"{ts}.{nonce}.".encode("utf-8") + raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(f"sha256={digest}", sig)
+
+
+def load_or_create_idempotency_key(key_path: str) -> str:
+    if os.path.exists(key_path):
+        with open(key_path, "r", encoding="utf-8") as fh:
+            saved = fh.read().strip()
+        if saved:
+            return saved
+    key = str(uuid.uuid4())
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(f"{key}\n")
+    os.chmod(key_path, 0o600)
+    return key
+
+
+def retire_idempotency_key(key_path: str) -> None:
+    try:
+        os.unlink(key_path)
+    except FileNotFoundError:
+        pass
+
+
+class AccountRequiredError(RuntimeError):
+    pass
+
+
+class TerminalExtractionError(RuntimeError):
+    pass
+
+
+class XquikApiError(RuntimeError):
+    def __init__(self, status_code: int, payload: dict[str, Any], raw_text: str) -> None:
+        super().__init__(f"Xquik HTTP {status_code}: {raw_text}")
+        self.status_code = status_code
+        self.payload = payload
+        self.terminal = payload.get("terminal") is True
+        na = payload.get("nextAction")
+        self.key_spent = self.terminal and (na or {}).get("type") != "verify_result"
+
+
+class XquikPythonClient:
+    def __init__(self, base_url: str | None = None, api_key: str | None = None) -> None:
+        raw_base = (base_url or os.environ.get("XQUIK_BASE_URL") or "https://xquik.com/api/v1").rstrip("/")
+        key = (api_key or os.environ.get("X_TWITTER_SCRAPER_API_KEY") or "").strip()
+        if not key:
+            raise ValueError("Set X_TWITTER_SCRAPER_API_KEY.")
+        parsed = urlparse(raw_base)
+        self.origin = f"{parsed.scheme}://{parsed.netloc}"
+        self.base_path = parsed.path.rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({"x-api-key": key, "Accept": "application/json"})
+
+    def _resolve(self, p: str) -> str:
+        if p.startswith(("http://", "https://")):
+            return p
+        return f"{self.origin}{p}" if p.startswith("/api/v1/") else f"{self.origin}{self.base_path}{p}"
+
+    def request_json(
+        self,
+        method: str,
+        path_or_url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        url = self._resolve(path_or_url)
+        for attempt in range(1, 4):
+            resp = self.session.request(method, url, params=params, json=json_body, headers=headers, timeout=30)
+            try:
+                payload = resp.json() if resp.content else {}
+            except ValueError:
+                payload = {}
+            is_term = isinstance(payload, dict) and payload.get("terminal") is True
+            if not is_term and resp.status_code in (429, 502, 503) and attempt < 3:
+                ra = resp.headers.get("Retry-After", "")
+                time.sleep(min(float(ra) if ra.isdigit() and int(ra) > 0 else attempt * 0.1, 5.0))
+                continue
+            if (resp.status_code == 404 and payload.get("error") == "account_not_found") or (
+                resp.status_code == 424 and payload.get("error") == "account_required"
+            ):
+                raise AccountRequiredError("Connect an X account via POST /api/v1/x/account-connection-links.")
+            if not resp.ok:
+                raise XquikApiError(resp.status_code, payload if isinstance(payload, dict) else {}, resp.text)
+            return payload
+        raise RuntimeError("Xquik request exhausted retries.")
+
+    def assert_credit_balance(self, minimum_credits: int) -> int:
+        acc = self.request_json("GET", "/account")
+        bal = int(str((acc.get("creditInfo") or {}).get("balance", "0")))
+        if bal < minimum_credits:
+            raise RuntimeError(f"Balance {bal} < {minimum_credits}.")
+        return bal
+
+    def search_tweets(self, query: str, limit: int = 20, max_pages: int = 3) -> list[dict[str, Any]]:
+        seen: set[str] = set()
+        tweets: list[dict[str, Any]] = []
+        cursor = ""
+        for _ in range(max_pages):
+            params: dict[str, Any] = {"q": query, "queryType": "Latest", "limit": limit}
+            if cursor:
+                params["cursor"] = cursor
+            page = self.request_json("GET", "/x/tweets/search", params=params)
+            for item in page.get("tweets", []):
+                tid = str(item.get("id", ""))
+                if tid and tid not in seen:
+                    seen.add(tid)
+                    tweets.append(item)
+            nxt = str(page.get("next_cursor") or "")
+            if page.get("has_next_page") is True and nxt:
+                cursor = nxt
+                continue
+            break
+        return tweets
+
+    def run_extraction_csv(self, search_query: str, results_limit: int, idempotency_key: str) -> str:
+        key = idempotency_key.strip()
+        if not key:
+            raise ValueError("Pass a saved UUID v4 Idempotency-Key.")
+        body = {"toolType": "tweet_search_extractor", "searchQuery": search_query, "resultsLimit": results_limit}
+        est = self.request_json("POST", "/extractions/estimate", json_body=body)
+        if not est.get("allowed"):
+            raise RuntimeError(f"Extraction requires {est.get('creditsRequired')} credits.")
+        created = self.request_json("POST", "/extractions", headers={"Idempotency-Key": key}, json_body=body)
+        wait_url, poll_ms = str(created["waitUrl"]), int(created.get("pollAfterMs", 500))
+        while True:
+            if poll_ms > 0:
+                time.sleep(min(poll_ms / 1000.0, 5.0))
+            snap = self.request_json("GET", wait_url)
+            st = str(snap["job"]["status"])
+            if st == "completed":
+                break
+            if st in ("failed", "canceled"):
+                raise TerminalExtractionError(f"Extraction {created['id']} ended {st}.")
+            wait_url, poll_ms = str(snap["waitUrl"]), int(snap.get("pollAfterMs", 500))
+        exp = self.session.get(self._resolve(f"/extractions/{created['id']}/export"), params={"format": "csv"}, timeout=30)
+        exp.raise_for_status()
+        return exp.text
+
+    def publish_tweet(self, account: str, text: str, idempotency_key: str) -> dict[str, Any]:
+        key = idempotency_key.strip()
+        if not key:
+            raise ValueError("Pass a saved UUID v4 Idempotency-Key.")
+        act = self.request_json("POST", "/x/tweets", headers={"Idempotency-Key": key}, json_body={"account": account, "text": text})
+        while not act.get("terminal"):
+            time.sleep(min(max(int(act.get("pollAfterMs", 500)), 50) / 1000.0, 5.0))
+            act = self.request_json("GET", str(act["statusUrl"]))
+        return act
+
+
+def run_persisted_extraction_csv(client: XquikPythonClient, search_query: str, results_limit: int, key_path: str) -> str:
+    key = load_or_create_idempotency_key(key_path)
+    try:
+        csv_text = client.run_extraction_csv(search_query, results_limit, key)
+        retire_idempotency_key(key_path)
+        return csv_text
+    except TerminalExtractionError:
+        retire_idempotency_key(key_path)
+        raise
+```
+
+Use `POST /api/v1/x/account-connection-links` whenever your handler catches `AccountRequiredError` from `404 account_not_found` or `424 account_required`.
+Creating a connect link needs a Full access key with `connectsXAccounts` turned on.
+See the [Python SDK](/sdks/python) and [Python scraper tutorial](/guides/twitter-scraper-python-tutorial) for typed async helpers.
+
+</section>
+
+<section>
+
+## Step 3. Verify signed webhooks and serve search in Django
+
+Django exposes exact unparsed POST bytes on `request.body`.
+Decorate your webhook view with `@csrf_exempt` and `@require_POST`, and reject empty secrets explicitly.
+Verify HMAC-SHA256 before claiming the nonce in SQLite or PostgreSQL, and handle `webhook.test` with `200`.
+
+```python Django webhook and search views
+import json
+import sqlite3
+import time
+from typing import Any
+
+from django.http import HttpRequest, JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET, require_POST
+
+from xquik_client import AccountRequiredError, FIVE_MINUTES_MS, XquikPythonClient, verify_xquik_hmac
+
+
+class SqliteReplayStore:
+    def __init__(self, db_path: str = ":memory:") -> None:
+        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self.conn.execute("CREATE TABLE IF NOT EXISTS webhook_nonces (nonce TEXT PRIMARY KEY, expires_at_ms INTEGER NOT NULL)")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS webhook_events (stream_event_id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL)")
+        self.conn.commit()
+
+    def claim_nonce(self, nonce: str, now_ms: int) -> bool:
+        self.conn.execute("DELETE FROM webhook_nonces WHERE expires_at_ms <= ?", (now_ms,))
+        cur = self.conn.execute("INSERT OR IGNORE INTO webhook_nonces (nonce, expires_at_ms) VALUES (?, ?)", (nonce, now_ms + FIVE_MINUTES_MS))
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def claim_event(self, delivery_id: str, stream_event_id: str) -> bool:
+        cur = self.conn.execute("INSERT OR IGNORE INTO webhook_events (stream_event_id, delivery_id) VALUES (?, ?)", (stream_event_id, delivery_id))
+        self.conn.commit()
+        return cur.rowcount == 1
+
+
+def make_django_views(client: XquikPythonClient, webhook_secret: str, store: SqliteReplayStore) -> tuple[Any, Any]:
+    @csrf_exempt
+    @require_POST
+    def xquik_webhook_view(request: HttpRequest) -> JsonResponse:
+        raw_body = request.body
+        ts = request.headers.get("X-Xquik-Timestamp", "")
+        nonce = request.headers.get("X-Xquik-Nonce", "")
+        sig = request.headers.get("X-Xquik-Signature", "")
+        if not verify_xquik_hmac(raw_body, ts, nonce, sig, webhook_secret):
+            return JsonResponse({"error": "invalid_signature"}, status=401)
+        if not store.claim_nonce(nonce, int(time.time() * 1000)):
+            return JsonResponse({"error": "replayed_nonce"}, status=401)
+        payload = json.loads(raw_body.decode("utf-8"))
+        if payload.get("eventType") == "webhook.test":
+            return JsonResponse({"ok": True, "mode": "test"}, status=200)
+        did, eid = str(payload.get("deliveryId") or ""), str(payload.get("streamEventId") or "")
+        if not did or not eid:
+            return JsonResponse({"error": "missing_event_ids"}, status=400)
+        is_new = store.claim_event(did, eid)
+        return JsonResponse({"ok": True, "streamEventId": eid, "duplicate": not is_new}, status=202 if is_new else 200)
+
+    @require_GET
+    def search_tweets_view(request: HttpRequest) -> JsonResponse:
+        q = request.GET.get("q", "").strip()
+        if not q:
+            return JsonResponse({"error": "missing_query"}, status=400)
+        try:
+            client.assert_credit_balance(20)
+            tweets = client.search_tweets(q, limit=20, max_pages=2)
+            return JsonResponse({"count": len(tweets), "tweets": tweets}, status=200)
+        except AccountRequiredError as exc:
+            return JsonResponse({"error": "account_required", "message": str(exc)}, status=424)
+
+    return xquik_webhook_view, search_tweets_view
+```
+
+In production Django apps, back `SqliteReplayStore` with a Django model using `objects.get_or_create` or `bulk_create(ignore_conflicts=True)` on PostgreSQL.
+
+</section>
+
+<section>
+
+## Step 4. Build a Flask webhook blueprint and write endpoint
+
+Flask exposes unparsed POST bytes via `request.get_data(cache=False)`.
+Verify the signature before calling `json.loads`, and store each write intent's UUID v4 `Idempotency-Key` in SQLite before calling `POST /api/v1/x/tweets`.
+Pass a unique `intentId` for each post.
+Resend the same `intentId` on a retry to get the saved post back.
+
+```python Flask webhook and write app
+import json
+import sqlite3
+import time
+import uuid
+
+from flask import Flask, jsonify, request
+
+from xquik_client import AccountRequiredError, FIVE_MINUTES_MS, XquikApiError, XquikPythonClient, verify_xquik_hmac
+
+
+class SqliteWriteKeyStore:
+    def __init__(self, db_path: str = "xquik_write_keys.sqlite3") -> None:
+        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self.conn.execute("CREATE TABLE IF NOT EXISTS write_idempotency_keys (intent_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL, post TEXT)")
+        self.conn.commit()
+
+    def get_or_create(self, intent_id: str) -> str:
+        row = self.conn.execute("SELECT idempotency_key FROM write_idempotency_keys WHERE intent_id = ?", (intent_id,)).fetchone()
+        if row:
+            return str(row[0])
+        key = str(uuid.uuid4())
+        self.conn.execute("INSERT OR IGNORE INTO write_idempotency_keys (intent_id, idempotency_key) VALUES (?, ?)", (intent_id, key))
+        self.conn.commit()
+        saved = self.conn.execute("SELECT idempotency_key FROM write_idempotency_keys WHERE intent_id = ?", (intent_id,)).fetchone()
+        return str(saved[0])
+
+    def published_post(self, intent_id: str) -> dict | None:
+        row = self.conn.execute("SELECT post FROM write_idempotency_keys WHERE intent_id = ?", (intent_id,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
+
+    def save_post(self, intent_id: str, post: dict) -> None:
+        self.conn.execute("UPDATE write_idempotency_keys SET post = ? WHERE intent_id = ?", (json.dumps(post), intent_id))
+        self.conn.commit()
+
+    def delete(self, intent_id: str) -> None:
+        self.conn.execute("DELETE FROM write_idempotency_keys WHERE intent_id = ?", (intent_id,))
+        self.conn.commit()
+
+
+def create_flask_app(client: XquikPythonClient, webhook_secret: str, key_store: SqliteWriteKeyStore | None = None) -> Flask:
+    app = Flask(__name__)
+    seen_nonces: dict[str, int] = {}
+    seen_events: set[str] = set()
+    store = key_store or SqliteWriteKeyStore()
+
+    def api_error(exc: XquikApiError):
+        return jsonify({"error": exc.payload.get("error") or "x_write_failed", "message": exc.payload.get("message") or str(exc), "terminal": exc.terminal, "safeToRetry": exc.payload.get("safeToRetry"), "nextAction": exc.payload.get("nextAction")}), exc.status_code
+
+    @app.post("/webhooks/xquik")
+    def webhook_receiver():
+        raw_body = request.get_data(cache=False)
+        ts = request.headers.get("X-Xquik-Timestamp", "")
+        nonce = request.headers.get("X-Xquik-Nonce", "")
+        sig = request.headers.get("X-Xquik-Signature", "")
+        if not verify_xquik_hmac(raw_body, ts, nonce, sig, webhook_secret):
+            return jsonify({"error": "invalid_signature"}), 401
+        now_ms = int(time.time() * 1000)
+        for k in [k for k, exp in seen_nonces.items() if exp <= now_ms]:
+            seen_nonces.pop(k, None)
+        if nonce in seen_nonces:
+            return jsonify({"error": "replayed_nonce"}), 401
+        seen_nonces[nonce] = now_ms + FIVE_MINUTES_MS
+        payload = json.loads(raw_body.decode("utf-8"))
+        if payload.get("eventType") == "webhook.test":
+            return jsonify({"ok": True, "mode": "test"}), 200
+        did, eid = str(payload.get("deliveryId") or ""), str(payload.get("streamEventId") or "")
+        if not did or not eid:
+            return jsonify({"error": "missing_event_ids"}), 400
+        if eid in seen_events:
+            return jsonify({"ok": True, "duplicate": True}), 200
+        seen_events.add(eid)
+        return jsonify({"ok": True, "streamEventId": eid}), 202
+
+    @app.post("/api/x/tweets")
+    def publish_post():
+        body = request.get_json(silent=True) or {}
+        account, text = str(body.get("account") or "").strip(), str(body.get("text") or "").strip()
+        intent_id = str(body.get("intentId") or "").strip()
+        if not account or not text or not intent_id:
+            return jsonify({"error": "invalid_input", "message": "Send account, text, and an intentId that is unique to this post."}), 400
+        published = store.published_post(intent_id)
+        if published:
+            if (published["account"], published["text"]) != (account, text):
+                return jsonify({"error": "intent_conflict", "message": "This intentId already published another post."}), 409
+            return jsonify(published), 200
+        idempotency_key = store.get_or_create(intent_id)
+        try:
+            client.assert_credit_balance(30)
+            act = client.publish_tweet(account, text, idempotency_key)
+            post = {"writeActionId": act["writeActionId"], "status": act["status"], "tweetId": (act.get("result") or {}).get("id") or act.get("tweetId"), "account": account, "text": text}
+            if act["status"] == "success":
+                store.save_post(intent_id, post)
+            elif (act.get("nextAction") or {}).get("type") != "verify_result":
+                store.delete(intent_id)
+            return jsonify(post), 200
+        except AccountRequiredError:
+            try:
+                link = client.request_json("POST", "/x/account-connection-links", json_body={"reference": account})
+            except XquikApiError as exc:
+                return api_error(exc)
+            return jsonify({"error": "account_not_connected", "connectUrl": link["url"]}), 424
+        except XquikApiError as exc:
+            if exc.key_spent:
+                store.delete(intent_id)
+            return api_error(exc)
+
+    return app
+```
+
+When `POST /api/v1/x/tweets` answers `404` (`account_not_found`) for an account that is not connected, Flask creates a hosted connect link and returns HTTP `424` with `connectUrl`.
+Creating a connect link needs a Full access key with `connectsXAccounts` turned on, or Flask returns the API's `403`.
+Flask returns HTTP `200` for a write that ends `failed` or `expired`, so check `status` in callers.
+Return a `2xx` status from Flask within 10 seconds and offload database enrichment to background workers.
+See [Python webhook verification](/webhooks/verification-python) and [webhook idempotency](/webhooks/idempotency) for Redis replay patterns.
+
+</section>
+
+<section>
+
+## Django and Flask production checklist
+
+- **Raw request bytes.** Read `request.body` in `@csrf_exempt` Django views and `request.get_data(cache=False)` before `get_json` in Flask.
+- **Secret and replay guards.** Reject blank `XQUIK_WEBHOOK_SECRET` with HTTP `401` and store `X-Xquik-Nonce` in PostgreSQL or Redis for 300s.
+- **Credits and idempotency.** Parse `creditInfo["balance"]` with `int()`, save `str(uuid.uuid4())` before `/x/tweets`, and never pass `Idempotency-Key` on monitors or webhooks.
+
+Xquik retries failed deliveries for 30 days and never pauses or disables a webhook.
+Check `deliveryStatus` for `needs_attention`, fix your receiver, and call `POST /api/v1/webhooks/{id}/resume`.
+
+</section>
+
+<section>
+
+## FAQ
+
+### Why does Django need `@csrf_exempt` on the Xquik webhook view?
+
+Xquik sends server-to-server POST requests without browser CSRF cookies.
+Authentication comes from verifying `X-Xquik-Signature`, `X-Xquik-Timestamp`, and `X-Xquik-Nonce` over exact raw bytes.
+
+### Why should Python code parse `creditInfo.balance` with `int()`?
+
+Xquik returns `creditInfo.balance` as a string so clients never lose precision on large integer balances.
+Python `int()` parses arbitrary-length decimal strings without rounding.
+
+### Can I send `Idempotency-Key` to `POST /api/v1/webhooks` or `POST /api/v1/monitors/keywords`?
+
+No.
+Monitor and webhook creation routes do not accept `Idempotency-Key`.
+Use dynamic UUID v4 `Idempotency-Key` headers on X write routes and optional bulk extraction creation.
+
+### How does Flask recover when `POST /api/v1/x/tweets` returns HTTP `202`?
+
+HTTP `202` means the write action is still processing.
+Sleep `pollAfterMs` and poll `statusUrl` at `GET /api/v1/x/write-actions/{id}` until `terminal` is `True`.
+
+### Is there a free tier for Django or Flask local development?
+
+No.
+Xquik offers no free tier on xquik.com or on any marketplace.
+Pay-as-you-go top-ups start at USD 10 for 66,666 credits that never expire.
+
+</section>

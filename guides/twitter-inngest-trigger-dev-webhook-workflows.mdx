@@ -1,0 +1,734 @@
+---
+title: "Inngest and Trigger.dev X (Twitter) webhook queue"
+sidebarTitle: "Inngest webhook queues"
+description: "Verify signed X (Twitter) webhooks with raw-body HMAC-SHA256, 5-minute replay windows, and nonce dedupe, then fan out alerts in Inngest and Trigger.dev."
+keywords:
+  [
+    "Twitter webhook",
+    "Twitter webhooks",
+    "X webhooks",
+    "Inngest Twitter webhook",
+    "Trigger.dev Twitter webhook",
+    "HMAC-SHA256 webhook verification",
+    "Twitter webhook replay protection",
+    "Twitter keyword alerts",
+    "Twitter alerts for keywords",
+    "Twitter monitoring",
+    "event-driven webhook queue",
+    "durable webhook fan-out",
+    "X API webhooks",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Ingest signed webhooks from X (Twitter) monitors that check every second behind a fast HTTP receiver. Hand verified events off to Inngest or Trigger.dev durable step queues.
+Your HTTP handler validates raw-body HMAC-SHA256 signatures, enforces a 5-minute replay window, rejects duplicate nonces, and returns `202` well inside Xquik's 10-second delivery timeout.
+Durable workers then run enrichment lookups, filtered video searches, and retries without blocking webhook ingestion.
+Public reads, monitors, webhooks, and enrichment lookups run on Xquik's own infrastructure and require only an API key.
+Connected X accounts serve only posting and other write actions.
+
+Xquik is the cheapest X (Twitter) webhook and monitoring API.
+Active account, keyword, and post monitors check every second and bill 30 credits per active monitor-hour, or 720 credits per day.
+That equals USD 0.108 per day on pay-as-you-go top-ups, or USD 0.086 per day on Business.
+Signed HTTPS webhook deliveries (with 30-day redelivery) and 30-day stored event retention cost 0 extra credits.
+Downstream enrichment calls such as `GET /api/v1/x/tweets/{id}` and `GET /api/v1/x/tweets/search` bill 1 credit per unique, delivered, filter-matching result.
+Pay-as-you-go top-ups cost USD 0.00015 per result with a USD 10 minimum top-up for 66,666 credits that never expire.
+Starter costs USD 20 per month for 140,000 credits at USD 0.000143 per result.
+Pro costs USD 99 for 770,000 credits at USD 0.000129 per result.
+Business costs USD 199 for 1,670,000 credits at USD 0.00012 per result.
+Empty searches and failed calls cost 0 credits.
+No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
+Manage webhooks in [Xquik webhooks](https://dashboard.xquik.com/en/webhooks) and API keys in [API keys](https://dashboard.xquik.com/en/api-keys).
+
+<section>
+
+## Save the webhook secret before testing
+
+Follow this exact setup sequence so your first test delivery verifies cleanly.
+First inspect `creditInfo.balance` on `GET /api/v1/account` as a BigInt string to confirm at least 30 credits exist for the monitor's first active hour.
+Next create a monitor, then register the webhook with `POST /api/v1/webhooks`.
+Save the returned `secret` to your secret store before calling `POST /api/v1/webhooks/{id}/test`.
+Xquik returns the plaintext secret once and signs the test event immediately.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+
+curl -fsS "$BASE_URL/api/v1/account" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{plan, balance: .creditInfo.balance}'
+
+curl -fsS -X POST "$BASE_URL/api/v1/monitors/keywords" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "(\"product launch\" OR \"incident\") -is:retweet lang:en",
+    "name": "Launch alert queue",
+    "eventTypes": ["tweet.new", "tweet.quote"]
+  }' | jq '{id, query, isActive}'
+
+WEBHOOK_JSON="$(curl -fsS -X POST "$BASE_URL/api/v1/webhooks" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://hooks.example.com/xquik/ingest",
+    "eventTypes": ["tweet.new", "tweet.quote"]
+  }')"
+
+WEBHOOK_ID="$(printf '%s' "$WEBHOOK_JSON" | jq -er '.id | select(type == "string" and test("\\S"))')" || {
+  printf 'Missing webhook id\n' >&2
+  exit 1
+}
+WEBHOOK_SECRET="$(printf '%s' "$WEBHOOK_JSON" | jq -er '.secret | select(type == "string" and test("\\S"))')" || {
+  printf 'Missing or blank webhook secret\n' >&2
+  exit 1
+}
+
+umask 077
+printf '%s\n' "$WEBHOOK_SECRET" > ./xquik-webhook.secret
+chmod 600 ./xquik-webhook.secret
+
+curl -fsS -X POST "$BASE_URL/api/v1/webhooks/$WEBHOOK_ID/test" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{success, statusCode}'
+```
+
+```ts TypeScript
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+
+export interface ProvisionedWebhook {
+  readonly webhookId: string;
+  readonly balance: bigint;
+  readonly testSucceeded: boolean;
+  readonly testStatusCode: number;
+}
+
+export async function provisionAndTestWebhook(
+  apiKey: string,
+  webhookUrl: string,
+  persistSecret: (webhookId: string, secret: string) => Promise<void>,
+): Promise<ProvisionedWebhook> {
+  const accountRes = await fetch(`${BASE_URL}/api/v1/account`, {
+    headers: { "x-api-key": apiKey },
+  });
+  if (!accountRes.ok) {
+    throw new Error(`Account check failed with ${String(accountRes.status)}`);
+  }
+  const account = (await accountRes.json()) as {
+    readonly creditInfo?: { readonly balance: string };
+  };
+  const balance = BigInt(account.creditInfo?.balance ?? "0");
+  if (balance < 30n) {
+    throw new Error(`Insufficient balance ${balance.toString()} for monitor activation`);
+  }
+
+  const createRes = await fetch(`${BASE_URL}/api/v1/webhooks`, {
+    method: "POST",
+    headers: {
+      "x-api-key": apiKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      url: webhookUrl,
+      eventTypes: ["tweet.new", "tweet.quote"],
+    }),
+  });
+  if (!createRes.ok) {
+    throw new Error(`Webhook creation failed with ${String(createRes.status)}`);
+  }
+  const created = (await createRes.json()) as {
+    readonly id?: unknown;
+    readonly secret?: unknown;
+  };
+  if (typeof created.id !== "string" || created.id.trim() === "") {
+    throw new Error("Webhook registration returned an empty id");
+  }
+  if (typeof created.secret !== "string" || created.secret.trim() === "") {
+    throw new Error("Webhook registration returned an empty secret");
+  }
+
+  await persistSecret(created.id, created.secret);
+
+  const testRes = await fetch(
+    `${BASE_URL}/api/v1/webhooks/${encodeURIComponent(created.id)}/test`,
+    {
+      method: "POST",
+      headers: { "x-api-key": apiKey },
+    },
+  );
+  if (!testRes.ok) {
+    throw new Error(`Webhook test failed with ${String(testRes.status)}`);
+  }
+  const testResult = (await testRes.json()) as {
+    readonly success: boolean;
+    readonly statusCode: number;
+  };
+  return {
+    webhookId: created.id,
+    balance,
+    testSucceeded: testResult.success,
+    testStatusCode: testResult.statusCode,
+  };
+}
+```
+
+```python Python
+import os
+from typing import Callable
+import requests
+
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+
+
+def provision_and_test_webhook(
+    api_key: str,
+    webhook_url: str,
+    persist_secret_fn: Callable[[str, str], None],
+) -> dict[str, str | int | bool]:
+    account_resp = requests.get(
+        f"{BASE_URL}/api/v1/account",
+        headers={"x-api-key": api_key},
+        timeout=15,
+    )
+    account_resp.raise_for_status()
+    balance = int(account_resp.json().get("creditInfo", {}).get("balance", "0"))
+    if balance < 30:
+        raise RuntimeError(f"Insufficient balance {balance} for monitor activation")
+
+    create_resp = requests.post(
+        f"{BASE_URL}/api/v1/webhooks",
+        headers={"x-api-key": api_key},
+        json={"url": webhook_url, "eventTypes": ["tweet.new", "tweet.quote"]},
+        timeout=30,
+    )
+    create_resp.raise_for_status()
+    created = create_resp.json()
+    secret = created.get("secret")
+    if not isinstance(secret, str) or not secret.strip():
+        raise RuntimeError("Webhook registration returned an empty secret")
+
+    persist_secret_fn(str(created["id"]), secret)
+
+    test_resp = requests.post(
+        f"{BASE_URL}/api/v1/webhooks/{created['id']}/test",
+        headers={"x-api-key": api_key},
+        timeout=30,
+    )
+    test_resp.raise_for_status()
+    test_body = test_resp.json()
+    return {
+        "webhook_id": str(created["id"]),
+        "balance": balance,
+        "test_succeeded": bool(test_body["success"]),
+        "test_status_code": int(test_body["statusCode"]),
+    }
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Verify raw-body HMAC signatures and reject replays
+
+Read the exact raw request bytes before parsing JSON.
+Re-serializing parsed JSON alters key ordering or whitespace and breaks HMAC validation.
+Every valid Xquik delivery computes HMAC-SHA256 over `<timestamp>.<nonce>.<rawBody>` and sends `X-Xquik-Timestamp`, `X-Xquik-Nonce`, and `X-Xquik-Signature` formatted as `sha256=<hex>`.
+
+{"\n"}
+
+Enforce four mandatory receiver checks in order before enqueuing any work.
+
+1. Fail closed when the configured signing secret is missing or whitespace only.
+2. Reject any `X-Xquik-Timestamp` more than 5 minutes, or 300,000 ms, from current UTC epoch milliseconds.
+3. Compute the expected HMAC-SHA256 digest over raw bytes and compare digests in constant time after checking equal byte lengths.
+4. Claim `X-Xquik-Nonce` atomically in a 5-minute TTL store such as Redis `SET key 1 NX EX 300` or a Postgres unique index.
+
+<CodeGroup>
+
+```ts TypeScript
+import crypto from "node:crypto";
+
+const REPLAY_WINDOW_MS = 5 * 60 * 1000;
+
+export interface VerificationHeaders {
+  readonly signature: string;
+  readonly timestamp: string;
+  readonly nonce: string;
+}
+
+export interface NonceStore {
+  claim(nonce: string, ttlMs: number): Promise<boolean>;
+}
+
+export type VerifyOutcome =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | "empty_secret"
+        | "invalid_timestamp"
+        | "replay_window"
+        | "invalid_signature"
+        | "duplicate_nonce";
+    };
+
+export async function verifyXquikWebhook(
+  rawBody: Uint8Array,
+  headers: VerificationHeaders,
+  secret: string,
+  nonceStore: NonceStore,
+  nowMs = Date.now(),
+): Promise<VerifyOutcome> {
+  if (secret.trim() === "") {
+    return { ok: false, reason: "empty_secret" };
+  }
+  if (!/^\d+$/u.test(headers.timestamp) || headers.nonce.trim() === "") {
+    return { ok: false, reason: "invalid_timestamp" };
+  }
+  const timestampMs = Number(headers.timestamp);
+  if (!Number.isSafeInteger(timestampMs) || Math.abs(nowMs - timestampMs) > REPLAY_WINDOW_MS) {
+    return { ok: false, reason: "replay_window" };
+  }
+
+  const expectedHex = crypto
+    .createHmac("sha256", secret)
+    .update(`${headers.timestamp}.${headers.nonce}.`)
+    .update(rawBody)
+    .digest("hex");
+
+  const expectedBuf = Buffer.from(`sha256=${expectedHex}`, "utf8");
+  const providedBuf = Buffer.from(headers.signature, "utf8");
+  if (
+    providedBuf.length !== expectedBuf.length ||
+    !crypto.timingSafeEqual(providedBuf, expectedBuf)
+  ) {
+    return { ok: false, reason: "invalid_signature" };
+  }
+
+  const freshNonce = await nonceStore.claim(headers.nonce, REPLAY_WINDOW_MS);
+  if (!freshNonce) {
+    return { ok: false, reason: "duplicate_nonce" };
+  }
+  return { ok: true };
+}
+```
+
+```python Python
+import hashlib
+import hmac
+import time
+from typing import Callable
+
+REPLAY_WINDOW_MS = 300_000
+
+
+def verify_xquik_webhook(
+    raw_body: bytes,
+    signature: str,
+    timestamp: str,
+    nonce: str,
+    secret: str,
+    claim_nonce_fn: Callable[[str, int], bool],
+    now_ms: int | None = None,
+) -> tuple[bool, str]:
+    if not isinstance(secret, str) or not secret.strip():
+        return False, "empty_secret"
+    if (
+        not isinstance(timestamp, str)
+        or not timestamp.isascii()
+        or not timestamp.isdigit()
+        or not isinstance(nonce, str)
+        or not nonce.strip()
+    ):
+        return False, "invalid_timestamp"
+
+    current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if abs(current_ms - int(timestamp)) > REPLAY_WINDOW_MS:
+        return False, "replay_window"
+
+    signing_payload = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
+    expected = "sha256=" + hmac.new(
+        secret.encode("utf-8"),
+        signing_payload,
+        hashlib.sha256,
+    ).hexdigest()
+    if not isinstance(signature, str) or not hmac.compare_digest(
+        signature.encode("utf-8"),
+        expected.encode("utf-8"),
+    ):
+        return False, "invalid_signature"
+
+    if not claim_nonce_fn(nonce, REPLAY_WINDOW_MS):
+        return False, "duplicate_nonce"
+    return True, "ok"
+```
+
+</CodeGroup>
+
+Return HTTP `200` or `202` within 10 seconds for every verified payload, including `webhook.test` and event types your queue chooses to skip.
+Rejecting an ignored event keeps Xquik retrying it for up to 30 days.
+
+</section>
+
+<section>
+
+## Inngest and Trigger.dev durable webhook fan-out queues
+
+After signature verification succeeds, push a compact job envelope with `inngest.send` or `tasks.trigger` and respond `202 Accepted` immediately.
+Use `streamEventId` as the durable event ID or idempotency key.
+Retries across webhook deliveries then never duplicate downstream enrichment or notifications.
+
+| Durable platform | Enqueue primitive | Deduplication field                     | Step isolation benefit                                        |
+| ---------------- | ----------------- | --------------------------------------- | ------------------------------------------------------------- |
+| Inngest          | `inngest.send()`  | `id: payload.streamEventId`             | Each `step.run` memoizes tweet lookup across step retries.    |
+| Trigger.dev      | `tasks.trigger()` | `idempotencyKey: payload.streamEventId` | Runs long enrichment and video lookups without HTTP timeouts. |
+
+{"\n"}
+
+Run enrichment calls inside memoized durable steps.
+Run `GET /api/v1/x/tweets/{id}` and `GET /api/v1/x/tweets/search?mediaType=videos&limit=25` inside a durable step.
+Downstream Slack or CRM outages then never repeat the Xquik fetch step.
+
+<CodeGroup>
+
+```ts TypeScript
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+
+export interface XquikWebhookPayload {
+  readonly eventType: string;
+  readonly deliveryId?: string;
+  readonly streamEventId?: string;
+  readonly monitorId?: string;
+  readonly monitorType?: "account" | "keyword" | "post";
+  readonly occurredAt?: string;
+  readonly data?: {
+    readonly id?: string;
+    readonly text?: string;
+  };
+}
+
+export interface DurableQueueAdapter {
+  enqueue(job: {
+    readonly name: string;
+    readonly idempotencyKey: string;
+    readonly data: XquikWebhookPayload;
+  }): Promise<void>;
+}
+
+export async function dispatchVerifiedWebhook(
+  payload: XquikWebhookPayload,
+  queue: DurableQueueAdapter,
+): Promise<{ readonly status: number; readonly enqueued: boolean }> {
+  if (payload.eventType === "webhook.test") {
+    return { status: 200, enqueued: false };
+  }
+  const dedupeKey = payload.streamEventId ?? payload.deliveryId;
+  if (dedupeKey === undefined || dedupeKey === "") {
+    return { status: 202, enqueued: false };
+  }
+  await queue.enqueue({
+    name: "xquik/monitor.event.received",
+    idempotencyKey: dedupeKey,
+    data: payload,
+  });
+  return { status: 202, enqueued: true };
+}
+
+export async function enrichTweetInDurableStep(
+  apiKey: string,
+  tweetId: string,
+  relatedQuery: string,
+): Promise<{
+  readonly tweetText: string;
+  readonly relatedVideos: number;
+}> {
+  const tweetRes = await fetch(`${BASE_URL}/api/v1/x/tweets/${encodeURIComponent(tweetId)}`, {
+    headers: { "x-api-key": apiKey },
+  });
+  if (!tweetRes.ok) {
+    throw new Error(`Tweet enrichment failed with ${String(tweetRes.status)}`);
+  }
+  const detail = (await tweetRes.json()) as {
+    readonly tweet?: { readonly text?: string };
+  };
+
+  const params = new URLSearchParams({
+    q: relatedQuery,
+    mediaType: "videos",
+    queryType: "Latest",
+    limit: "25",
+  });
+  const searchRes = await fetch(`${BASE_URL}/api/v1/x/tweets/search?${params.toString()}`, {
+    headers: {
+      "x-api-key": apiKey,
+      "xquik-api-contract": "2026-04-29",
+    },
+  });
+  if (!searchRes.ok) {
+    throw new Error(`Related video search failed with ${String(searchRes.status)}`);
+  }
+  const searchPage = (await searchRes.json()) as {
+    readonly tweets: readonly Record<string, unknown>[];
+  };
+
+  return {
+    tweetText: detail.tweet?.text ?? "",
+    relatedVideos: searchPage.tweets.length,
+  };
+}
+```
+
+```ts Inngest and Trigger.dev
+import { Inngest } from "inngest";
+import { serve } from "inngest/next";
+import { task, tasks } from "@trigger.dev/sdk/v3";
+
+export const inngest = new Inngest({ id: "xquik-monitor-workflows" });
+
+export const enrichXquikEvent = inngest.createFunction(
+  {
+    id: "enrich-xquik-event",
+    retries: 5,
+    triggers: [{ event: "xquik/monitor.event.received" }],
+  },
+  async ({ event, step }) => {
+    const payload = event.data as XquikWebhookPayload;
+    const tweetId = payload.data?.id;
+    if (!tweetId) return { skipped: true };
+    return step.run("enrich-tweet", () =>
+      enrichTweetInDurableStep(process.env.XQUIK_API_KEY ?? "", tweetId, "from:NASA"),
+    );
+  },
+);
+
+export const { GET, POST, PUT } = serve({
+  client: inngest,
+  functions: [enrichXquikEvent],
+});
+
+export const inngestQueue: DurableQueueAdapter = {
+  async enqueue(job) {
+    await inngest.send({ id: job.idempotencyKey, name: job.name, data: job.data });
+  },
+};
+
+export const enrichXquikTask = task({
+  id: "enrich-xquik-event",
+  retry: { maxAttempts: 5 },
+  run: async (payload: XquikWebhookPayload) => {
+    const tweetId = payload.data?.id;
+    if (!tweetId) return { skipped: true };
+    return enrichTweetInDurableStep(process.env.XQUIK_API_KEY ?? "", tweetId, "from:NASA");
+  },
+});
+
+export const triggerQueue: DurableQueueAdapter = {
+  async enqueue(job) {
+    await tasks.trigger<typeof enrichXquikTask>("enrich-xquik-event", job.data, {
+      idempotencyKey: job.idempotencyKey,
+    });
+  },
+};
+```
+
+```python Python
+import os
+import requests
+
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
+
+
+def enrich_webhook_tweet(api_key: str, tweet_id: str, related_query: str) -> dict[str, str | int]:
+    tweet_resp = requests.get(
+        f"{BASE_URL}/api/v1/x/tweets/{tweet_id}",
+        headers={"x-api-key": api_key},
+        timeout=20,
+    )
+    tweet_resp.raise_for_status()
+    tweet_text = tweet_resp.json().get("tweet", {}).get("text", "")
+
+    search_resp = requests.get(
+        f"{BASE_URL}/api/v1/x/tweets/search",
+        headers={
+            "x-api-key": api_key,
+            "xquik-api-contract": "2026-04-29",
+        },
+        params={
+            "q": related_query,
+            "mediaType": "videos",
+            "queryType": "Latest",
+            "limit": 25,
+        },
+        timeout=20,
+    )
+    search_resp.raise_for_status()
+    related_videos = len(search_resp.json().get("tweets", []))
+    return {"tweet_text": tweet_text, "related_videos": related_videos}
+```
+
+</CodeGroup>
+
+In Inngest, wrap `enrichTweetInDurableStep` inside `step.run("enrich-tweet", () => enrichTweetInDurableStep(...))`.
+In Trigger.dev, invoke it inside a `task({ id: "xquik-enrich", retry: { maxAttempts: 5 } })` handler triggered with `{ idempotencyKey: payload.streamEventId }`.
+
+</section>
+
+<section>
+
+## Audit deliveries, resume, and replay outages
+
+Xquik retries failed webhook deliveries for up to 30 days, and stored monitor events expire 30 days after Xquik creates them.
+After fixing a receiver bug or rotating a secret, inspect logs via `GET /api/v1/webhooks/{id}/deliveries`.
+Flush queued deliveries with `POST /api/v1/webhooks/{id}/resume`, or replay a past window with `POST /api/v1/webhooks/{id}/replay`.
+
+<CodeGroup>
+
+```bash cURL
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
+WEBHOOK_ID="15"
+
+curl -fsS "$BASE_URL/api/v1/webhooks/$WEBHOOK_ID/deliveries?limit=50" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{count: (.deliveries | length), hasMore}'
+
+curl -fsS -X POST "$BASE_URL/api/v1/webhooks/$WEBHOOK_ID/resume" \
+  -H "x-api-key: $XQUIK_API_KEY" | jq '{success, statusCode}'
+
+curl -fsS -X POST "$BASE_URL/api/v1/webhooks/$WEBHOOK_ID/replay" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "from": "2026-12-21T00:00:00Z",
+    "to": "2026-12-22T00:00:00Z",
+    "status": "exhausted"
+  }' | jq '{queued}'
+```
+
+```ts TypeScript
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
+
+export async function recoverWebhookOutage(
+  apiKey: string,
+  webhookId: string,
+  fromIso: string,
+  toIso: string,
+): Promise<{
+  readonly recentDeliveries: number;
+  readonly resumed: boolean;
+  readonly replayedCount: number;
+}> {
+  const deliveriesRes = await fetch(
+    `${BASE_URL}/api/v1/webhooks/${encodeURIComponent(webhookId)}/deliveries?limit=50`,
+    { headers: { "x-api-key": apiKey } },
+  );
+  if (!deliveriesRes.ok) {
+    throw new Error(`Deliveries lookup failed with ${String(deliveriesRes.status)}`);
+  }
+  const deliveriesPage = (await deliveriesRes.json()) as {
+    readonly deliveries: readonly Record<string, unknown>[];
+  };
+
+  const resumeRes = await fetch(
+    `${BASE_URL}/api/v1/webhooks/${encodeURIComponent(webhookId)}/resume`,
+    {
+      method: "POST",
+      headers: { "x-api-key": apiKey },
+    },
+  );
+  if (!resumeRes.ok) {
+    throw new Error(`Resume webhook failed with ${String(resumeRes.status)}`);
+  }
+  const resumeBody = (await resumeRes.json()) as { readonly success: boolean };
+
+  const replayRes = await fetch(
+    `${BASE_URL}/api/v1/webhooks/${encodeURIComponent(webhookId)}/replay`,
+    {
+      method: "POST",
+      headers: {
+        "x-api-key": apiKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: fromIso,
+        to: toIso,
+        status: "exhausted",
+      }),
+    },
+  );
+  if (!replayRes.ok) {
+    throw new Error(`Replay webhook failed with ${String(replayRes.status)}`);
+  }
+  const replayBody = (await replayRes.json()) as { readonly queued: number };
+
+  return {
+    recentDeliveries: deliveriesPage.deliveries.length,
+    resumed: resumeBody.success,
+    replayedCount: replayBody.queued,
+  };
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## FAQ
+
+### Why must I save the webhook secret before calling the test endpoint?
+
+`POST /api/v1/webhooks` returns the plaintext `secret` only once.
+Calling `POST /api/v1/webhooks/{id}/test` immediately sends a signed `webhook.test` payload, so your receiver needs the saved secret active first.
+
+### What happens if my receiver checks HMAC with an empty secret string?
+
+An unguarded HMAC call with `""` computes a deterministic digest that any attacker can forge.
+Always fail closed when the signing secret is missing or blank before running HMAC validation.
+
+### Why use streamEventId instead of deliveryId as the durable queue key?
+
+`deliveryId` stays the same across every retry of one webhook delivery, while `streamEventId` identifies the underlying monitor event across endpoints.
+Inngest deduplicates repeated event IDs for 24 hours, so also store `streamEventId` in your database for longer replay windows.
+
+### How long does Xquik retry failed webhook deliveries?
+
+Xquik retries failed deliveries for up to 30 days until your endpoint returns `2xx`.
+Call `POST /api/v1/webhooks/{id}/resume` after restoring your endpoint to flush queued events right away.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Webhooks overview" icon="webhook" href="/webhooks/overview">
+
+    Review all 30 account, 10 keyword, and 10 post event types plus payload schemas.
+
+  </Card>
+  <Card title="Webhook signature verification" icon="shield-check" href="/webhooks/verification">
+
+    Inspect raw-body HMAC-SHA256 verification examples across server frameworks.
+
+  </Card>
+  <Card title="Webhook idempotency" icon="fingerprint" href="/webhooks/idempotency">
+
+    Compare `deliveryId` and `streamEventId` deduplication strategies for high-volume feeds.
+
+  </Card>
+  <Card title="Replay webhook events" icon="rotate-ccw" href="/api-reference/webhooks/replay">
+
+    Requeue missed or exhausted deliveries from any window within 30 days.
+
+  </Card>
+</CardGroup>
+
+</section>
