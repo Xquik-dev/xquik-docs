@@ -7125,7 +7125,7 @@ const FORBIDDEN_DOWNLOAD_MEDIA_RAW_OUTPUT_SNIPPETS = [
 
 const REQUIRED_DIRECT_MESSAGE_WORKFLOW_SNIPPETS = [
   "Use the Xquik API to send direct messages from a connected X account, delete messages, and export DM history.",
-  'title: "X (Twitter) direct message API, DM history and media"',
+  'title: "Twitter DM API, send direct messages and DM limits"',
   '"Twitter DM API"',
   '"Twitter API DM"',
   '"Twitter direct message API"',
