@@ -1,0 +1,760 @@
+---
+title: "tRPC, DataLoader, and WebSocket Twitter gateway"
+sidebarTitle: "tRPC WebSocket gateway"
+description: "Build a tRPC, DataLoader, and WebSocket gateway for the X (Twitter) API with batched lookups, cursor pagination, and signed HMAC webhooks at USD 0.00015."
+keywords:
+  [
+    "tRPC Twitter API",
+    "DataLoader Twitter batching",
+    "WebSocket Twitter feed",
+    "real-time data api",
+    "streaming api",
+    "twitter feed alternative",
+    "how to use twitter feed",
+    "front end twitter",
+    "twitter webview",
+    "twitter webhook",
+    "twitter json",
+    "X (Twitter) BFF gateway",
+    "Xquik REST API",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a server-side tRPC, DataLoader, and WebSocket gateway over the X (Twitter) API without exposing your `x-api-key` to browsers or mobile webviews.
+Coalesce parallel tRPC field resolvers into single batch calls on `GET /api/v1/x/tweets` and `GET /api/v1/x/users/batch`.
+Project requested response fields into Xquik's `fields` query parameter and fan out verified webhook deliveries over WebSockets.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+Pay-as-you-go credits start at USD 10 for 66,666 credits, or USD 0.00015 per standard result.
+Starter costs USD 20 a month for 140,000 credits, and Pro costs USD 99 for 770,000 credits.
+Business costs USD 199 a month for 1,670,000 credits, or USD 0.00012 per result.
+Unused subscription credits carry over across billing periods.
+Active keyword and account monitors check every second and cost 30 credits per active monitor-hour, or 720 credits a day.
+Webhook setup, 30-day webhook deliveries, stored extraction reads, write status polling, and failed requests cost 0 credits.
+Standard write actions cost 10 credits, and text-only posts cost 30 credits.
+Xquik offers no free tier on xquik.com, Apify, RapidAPI, or other marketplaces.
+Public reads need only an API key.
+Connected X accounts serve only posting and write actions.
+
+Create server-side keys at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and connect write accounts at [Xquik X accounts](https://dashboard.xquik.com/en/x-accounts).
+
+<Info>
+
+Official X API pay-per-usage pricing was verified on 2026-12-22 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
+See [choose response fields](/guides/choose-response-fields) and [error handling](/guides/error-handling) for full parameter and status contracts.
+
+</Info>
+
+<section>
+
+## Gateway topology and December 2026 cost math
+
+Terminate browser queries and WebSocket subscriptions at your backend gateway while keeping Xquik credentials isolated on the server.
+Batch N nested author or tweet lookups into 1 upstream HTTP call per event-loop tick through DataLoader.
+
+| tRPC procedure or stream       | Xquik REST endpoint           | Gateway optimization                        | Credit cost                 |
+| ------------------------------ | ----------------------------- | ------------------------------------------- | --------------------------- |
+| `tweets.byId` via DataLoader   | `GET /api/v1/x/tweets`        | Coalesces `ids` into 1 deduplicated request | 1 credit per loaded tweet   |
+| `users.byId` via DataLoader    | `GET /api/v1/x/users/batch`   | Coalesces `ids` or `usernames` in 1 call    | 1 credit per loaded profile |
+| `tweets.search` cursor query   | `GET /api/v1/x/tweets/search` | Maps requested fields plus `next_cursor`    | 1 credit per returned row   |
+| `tweets.feed` WebSocket stream | `POST /api/v1/webhooks`       | Verifies HMAC and broadcasts to subscribers | 30 credits per monitor-hour |
+| `extractions.start` mutation   | `POST /api/v1/extractions`    | Saves mode-0600 UUID v4 `Idempotency-Key`   | 1 credit per extracted row  |
+| `tweets.publish` mutation      | `POST /api/v1/x/tweets`       | Polls `GET /api/v1/x/write-actions/{id}`    | 30 credits text-only post   |
+
+{"\n"}
+
+Compare December 2026 monthly gateway costs for a frontend feed app serving 200,000 searches and 100,000 profile cards.
+Official X API pay-per-usage bills USD 0.005 per post read and USD 0.01 per user lookup.
+
+| Monthly gateway workload           | Official X API pay-per-usage | Xquik PAYG | Xquik Business |
+| ---------------------------------- | ---------------------------- | ---------- | -------------- |
+| 200,000 searched tweets            | USD 1,000.00                 | USD 30.00  | USD 24.00      |
+| 100,000 batched user profile cards | USD 1,000.00                 | USD 15.00  | USD 12.00      |
+| 1 live keyword monitor for 30 days | Custom stream required       | USD 3.24   | USD 2.59       |
+
+</section>
+
+<section>
+
+## Step 1. Typed router contracts with string 64-bit IDs
+
+Keep every X tweet, user, conversation, and event identifier typed as `string` so JSON responses never truncate 64-bit Snowflake IDs.
+Return cursor metadata backed directly by Xquik's `has_next_page` and `next_cursor` fields.
+
+<CodeGroup>
+
+```ts TypeScript
+export interface TweetCard {
+  readonly id: string;
+  readonly text: string;
+  readonly createdAt?: string;
+  readonly likeCount: number;
+  readonly retweetCount: number;
+  readonly replyCount: number;
+  readonly quoteCount: number;
+  readonly viewCount: number;
+  readonly bookmarkCount: number;
+}
+
+export interface UserCard {
+  readonly id: string;
+  readonly username: string;
+  readonly name: string;
+  readonly followers: number;
+  readonly following: number;
+  readonly verified: boolean;
+}
+
+export interface TweetPageResult {
+  readonly items: readonly TweetCard[];
+  readonly hasNextPage: boolean;
+  readonly nextCursor: string | null;
+}
+
+export interface TweetStreamEvent {
+  readonly deliveryId: string;
+  readonly streamEventId: string;
+  readonly eventType: string;
+  readonly occurredAt: string | null;
+  readonly tweetId: string | null;
+  readonly text: string | null;
+}
+
+export function assertSnowflakeString(value: unknown, field: string): string {
+  if (typeof value !== "string" || !/^\d{1,20}$/u.test(value)) {
+    throw new Error(`${field} must be a numeric string identifier.`);
+  }
+  return value;
+}
+```
+
+```bash cURL
+set -euo pipefail
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+
+curl -fsS "$BASE_URL/x/tweets/search?q=from%3ANASA&limit=5&fields=id,text,likeCount,retweetCount,replyCount,quoteCount,viewCount,bookmarkCount" \
+  -H "x-api-key: $API_KEY" \
+  -H "X-Xquik-Page-Budget-Ms: 8000" \
+  | jq '{count: (.tweets | length), hasNextPage: .has_next_page, nextCursor: .next_cursor}'
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 2. DataLoader batching and cursor pagination procedures
+
+Queue individual `load(id)` calls across one microtask tick and dispatch a single `GET /api/v1/x/tweets` or `GET /api/v1/x/users/batch` request.
+Deduplicate keys automatically and preserve exact string ordering so frontend feeds load without N plus 1 requests.
+
+<CodeGroup>
+
+```ts TypeScript
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+
+export interface BatchedTweet {
+  readonly id: string;
+  readonly text: string;
+  readonly likeCount: number;
+  readonly retweetCount: number;
+  readonly replyCount: number;
+  readonly quoteCount: number;
+  readonly viewCount: number;
+  readonly bookmarkCount: number;
+}
+
+export interface BatchedUser {
+  readonly id: string;
+  readonly username: string;
+  readonly name: string;
+  readonly followers: number;
+  readonly following: number;
+  readonly verified: boolean;
+}
+
+export class MicrotaskBatchLoader<V> {
+  private pending: {
+    readonly key: string;
+    readonly resolve: (val: V | null) => void;
+    readonly reject: (err: unknown) => void;
+  }[] = [];
+  private scheduled = false;
+
+  constructor(
+    private readonly batchFn: (keys: readonly string[]) => Promise<ReadonlyMap<string, V>>,
+  ) {}
+
+  load(key: string): Promise<V | null> {
+    return new Promise((resolve, reject) => {
+      this.pending.push({ key, resolve, reject });
+      if (!this.scheduled) {
+        this.scheduled = true;
+        queueMicrotask(() => {
+          void this.flush();
+        });
+      }
+    });
+  }
+
+  private async flush(): Promise<void> {
+    const batch = this.pending;
+    this.pending = [];
+    this.scheduled = false;
+    const uniqueKeys = [...new Set(batch.map((item) => item.key))];
+    try {
+      const resultMap = await this.batchFn(uniqueKeys);
+      for (const item of batch) {
+        item.resolve(resultMap.get(item.key) ?? null);
+      }
+    } catch (err) {
+      for (const item of batch) item.reject(err);
+    }
+  }
+}
+
+export function createTweetLoader(): MicrotaskBatchLoader<BatchedTweet> {
+  return new MicrotaskBatchLoader<BatchedTweet>(async (ids) => {
+    if (!API_KEY) throw new Error("Set XQUIK_API_KEY before running DataLoader.");
+    const params = new URLSearchParams({
+      ids: ids.join(","),
+      fields: "id,text,likeCount,retweetCount,replyCount,quoteCount,viewCount,bookmarkCount",
+    });
+    const res = await fetch(`${BASE_URL}/x/tweets?${params.toString()}`, {
+      headers: { "x-api-key": API_KEY, "X-Xquik-Page-Budget-Ms": "8000" },
+    });
+    if (!res.ok) throw new Error(`Batch tweets failed with ${String(res.status)}`);
+    const payload = (await res.json()) as { readonly tweets: readonly BatchedTweet[] };
+    return new Map(
+      payload.tweets.map((tweet) => [String(tweet.id), { ...tweet, id: String(tweet.id) }]),
+    );
+  });
+}
+
+export function createUserLoader(): MicrotaskBatchLoader<BatchedUser> {
+  return new MicrotaskBatchLoader<BatchedUser>(async (ids) => {
+    if (!API_KEY) throw new Error("Set XQUIK_API_KEY before running DataLoader.");
+    const params = new URLSearchParams({
+      ids: ids.join(","),
+      fields: "id,username,name,followers,following,verified",
+    });
+    const res = await fetch(`${BASE_URL}/x/users/batch?${params.toString()}`, {
+      headers: { "x-api-key": API_KEY, "X-Xquik-Page-Budget-Ms": "8000" },
+    });
+    if (!res.ok) throw new Error(`Batch users failed with ${String(res.status)}`);
+    const payload = (await res.json()) as { readonly users: readonly BatchedUser[] };
+    return new Map(
+      payload.users.map((user) => [String(user.id), { ...user, id: String(user.id) }]),
+    );
+  });
+}
+
+export async function searchTweetsProcedure(
+  query: string,
+  limit: number = 20,
+  cursor?: string,
+  selectedFields: readonly string[] = [
+    "id",
+    "text",
+    "likeCount",
+    "retweetCount",
+    "replyCount",
+    "quoteCount",
+    "viewCount",
+    "bookmarkCount",
+  ],
+) {
+  if (!API_KEY) throw new Error("Set XQUIK_API_KEY before searching tweets.");
+  const params = new URLSearchParams({
+    q: query,
+    limit: String(limit),
+    fields: selectedFields.join(","),
+  });
+  if (cursor) params.set("cursor", cursor);
+  const res = await fetch(`${BASE_URL}/x/tweets/search?${params.toString()}`, {
+    headers: { "x-api-key": API_KEY, "X-Xquik-Page-Budget-Ms": "10000" },
+  });
+  if (!res.ok) throw new Error(`Search failed with ${String(res.status)}`);
+  const page = (await res.json()) as {
+    readonly tweets: readonly BatchedTweet[];
+    readonly has_next_page: boolean;
+    readonly next_cursor?: string;
+  };
+  return {
+    items: page.tweets.map((node) => ({ ...node, id: String(node.id) })),
+    hasNextPage: Boolean(page.has_next_page),
+    nextCursor: page.next_cursor ?? null,
+  };
+}
+```
+
+```ts tRPC router, DataLoader, and WebSocket
+import { initTRPC } from "@trpc/server";
+import DataLoader from "dataloader";
+import { WebSocketServer } from "ws";
+import { z } from "zod";
+
+const createDataLoaderTweetBatcher = () =>
+  new DataLoader<string, BatchedTweet | null>(async (ids) => {
+    const loader = createTweetLoader();
+    return Promise.all(ids.map((id) => loader.load(id)));
+  });
+
+const createDataLoaderUserBatcher = () =>
+  new DataLoader<string, BatchedUser | null>(async (ids) => {
+    const loader = createUserLoader();
+    return Promise.all(ids.map((id) => loader.load(id)));
+  });
+
+interface GatewayContext {
+  readonly tweetLoader: DataLoader<string, BatchedTweet | null>;
+  readonly userLoader: DataLoader<string, BatchedUser | null>;
+}
+
+const t = initTRPC.context<GatewayContext>().create();
+
+export const appRouter = t.router({
+  tweetById: t.procedure
+    .input(z.object({ id: z.string().min(1) }))
+    .query(({ ctx, input }) => ctx.tweetLoader.load(input.id)),
+  userById: t.procedure
+    .input(z.object({ id: z.string().min(1) }))
+    .query(({ ctx, input }) => ctx.userLoader.load(input.id)),
+  searchTweets: t.procedure
+    .input(
+      z.object({
+        q: z.string().min(1),
+        limit: z.number().int().min(1).max(100).default(20),
+        cursor: z.string().optional(),
+      }),
+    )
+    .query(({ input }) => searchTweetsProcedure(input.q, input.limit, input.cursor)),
+});
+
+export type AppRouter = typeof appRouter;
+
+export function createContext(): GatewayContext {
+  return {
+    tweetLoader: createDataLoaderTweetBatcher(),
+    userLoader: createDataLoaderUserBatcher(),
+  };
+}
+
+export function startBroadcastServer(port: number): {
+  wss: WebSocketServer;
+  broadcast: (ev: StreamBroadcastEvent) => void;
+} {
+  const wss = new WebSocketServer({ port });
+  const broadcast = (ev: StreamBroadcastEvent): void => {
+    const frame = JSON.stringify(ev);
+    for (const client of wss.clients) {
+      if (client.readyState === client.OPEN) client.send(frame);
+    }
+  };
+  return { wss, broadcast };
+}
+```
+
+```go Go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+type BatchTweetsResp struct {
+	Tweets []struct {
+		ID        string `json:"id"`
+		Text      string `json:"text"`
+		LikeCount int64  `json:"likeCount"`
+	} `json:"tweets"`
+	FailedIDs      []string `json:"failed_ids"`
+	UnprocessedIDs []string `json:"unprocessed_ids"`
+}
+
+func batchLoadTweets(baseURL, apiKey string, ids []string) (*BatchTweetsResp, error) {
+	q := url.Values{}
+	q.Set("ids", strings.Join(ids, ","))
+	q.Set("fields", "id,text,likeCount")
+	req, err := http.NewRequest(http.MethodGet, baseURL+"/x/tweets?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("x-api-key", apiKey)
+	req.Header.Set("X-Xquik-Page-Budget-Ms", "8000")
+
+	client := &http.Client{Timeout: 12 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("batch load status %d: %s", resp.StatusCode, string(body))
+	}
+	var out BatchTweetsResp
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func main() {
+	baseURL := os.Getenv("XQUIK_BASE_URL")
+	if baseURL == "" {
+		baseURL = "https://xquik.com/api/v1"
+	}
+	apiKey := os.Getenv("XQUIK_API_KEY")
+	if apiKey == "" {
+		fmt.Fprintln(os.Stderr, "Set XQUIK_API_KEY")
+		os.Exit(1)
+	}
+	res, err := batchLoadTweets(baseURL, apiKey, []string{"2102882545427714266", "2102761519985332442"})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Printf("loaded=%d failed=%d unprocessed=%d\n", len(res.Tweets), len(res.FailedIDs), len(res.UnprocessedIDs))
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 3. Fail-closed webhook bridge to WebSocket subscriptions
+
+Register a keyword monitor on `POST /api/v1/monitors/keywords` and a webhook endpoint on `POST /api/v1/webhooks`.
+Verify `X-Xquik-Signature` over raw request bytes with a fail-closed empty-secret guard before fanning events out to WebSocket subscribers.
+Publish only sanitized public fields to browser subscribers so internal webhook metadata never leaks.
+
+<CodeGroup>
+
+```ts TypeScript
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { EventEmitter } from "node:events";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const NONCE_HEX = /^[0-9a-f]{32}$/u;
+const SIG_HEX = /^sha256=[0-9a-f]{64}$/u;
+
+export interface StreamBroadcastEvent {
+  readonly deliveryId: string;
+  readonly streamEventId: string;
+  readonly eventType: string;
+  readonly occurredAt: string | null;
+  readonly tweetId: string | null;
+  readonly text: string | null;
+}
+
+export class WebhookSubscriptionHub {
+  private readonly bus = new EventEmitter();
+  private readonly nonces = new Map<string, number>();
+  private readonly deliveries = new Set<string>();
+  private readonly events = new Set<string>();
+
+  subscribe(listener: (event: StreamBroadcastEvent) => void): () => void {
+    this.bus.on("tweetFeed", listener);
+    return () => {
+      this.bus.off("tweetFeed", listener);
+    };
+  }
+
+  ingestSignedWebhook(
+    rawBody: Buffer,
+    timestamp: string,
+    nonce: string,
+    signature: string,
+    secret: string,
+    webhookId: string,
+    nowMs: number = Date.now(),
+  ): { readonly status: number; readonly body: string } {
+    const signingKey = secret?.trim();
+    if (!signingKey) return { status: 401, body: "Blank secret rejected" };
+    if (!/^\d+$/u.test(timestamp) || !NONCE_HEX.test(nonce) || !SIG_HEX.test(signature)) {
+      return { status: 401, body: "Malformed signature headers" };
+    }
+    const tsMs = Number(timestamp);
+    if (!Number.isSafeInteger(tsMs) || Math.abs(nowMs - tsMs) > FIVE_MINUTES_MS) {
+      return { status: 401, body: "Timestamp outside 5-minute window" };
+    }
+
+    const prefix = Buffer.from(`${timestamp}.${nonce}.`, "utf8");
+    const expected = `sha256=${createHmac("sha256", signingKey).update(prefix).update(rawBody).digest("hex")}`;
+    const a = Buffer.from(expected, "utf8");
+    const b = Buffer.from(signature, "utf8");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      return { status: 401, body: "Signature mismatch" };
+    }
+
+    const nonceKey = `${webhookId}:${nonce}`;
+    const existingExpiry = this.nonces.get(nonceKey);
+    if (existingExpiry !== undefined && existingExpiry > nowMs) {
+      return { status: 401, body: "Replayed nonce" };
+    }
+    this.nonces.set(nonceKey, nowMs + FIVE_MINUTES_MS);
+
+    const payload = JSON.parse(rawBody.toString("utf8")) as {
+      readonly eventType?: string;
+      readonly deliveryId?: string;
+      readonly streamEventId?: string;
+      readonly occurredAt?: string;
+      readonly data?: { readonly id?: string; readonly text?: string };
+    };
+    if (payload.eventType === "webhook.test") return { status: 200, body: "Test ok" };
+    if (!payload.deliveryId || !payload.streamEventId) {
+      return { status: 400, body: "Missing idempotency IDs" };
+    }
+
+    const deliveryKey = `${webhookId}:${payload.deliveryId}`;
+    if (this.deliveries.has(deliveryKey) || this.events.has(payload.streamEventId)) {
+      return { status: 200, body: "Duplicate accepted" };
+    }
+    this.deliveries.add(deliveryKey);
+    this.events.add(payload.streamEventId);
+
+    this.bus.emit("tweetFeed", {
+      deliveryId: String(payload.deliveryId),
+      streamEventId: String(payload.streamEventId),
+      eventType: payload.eventType ?? "tweet.new",
+      occurredAt: payload.occurredAt ?? null,
+      tweetId: typeof payload.data?.id === "string" ? payload.data.id : null,
+      text: typeof payload.data?.text === "string" ? payload.data.text : null,
+    } satisfies StreamBroadcastEvent);
+
+    return { status: 202, body: "Broadcast queued" };
+  }
+}
+```
+
+```python Python
+import hashlib
+import hmac
+import json
+import time
+
+FIVE_MINUTES_MS = 5 * 60 * 1000
+_SEEN_NONCES: dict[str, int] = {}
+_SEEN_DELIVERIES: set[str] = set()
+_SEEN_EVENTS: set[str] = set()
+
+
+def verify_and_project_event(
+    raw_body: bytes,
+    timestamp: str,
+    nonce: str,
+    signature: str,
+    secret: str,
+    now_ms: int | None = None,
+    seen_nonces: dict[str, int] | None = None,
+    seen_deliveries: set[str] | None = None,
+    seen_events: set[str] | None = None,
+) -> tuple[int, dict | None]:
+    signing_key = (secret or "").strip().encode("utf-8")
+    if not signing_key:
+        return 401, None
+    if not (timestamp.isascii() and timestamp.isdigit()) or len(nonce) != 32 or not signature.startswith("sha256="):
+        return 401, None
+    ts_ms = int(timestamp)
+    current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if abs(current_ms - ts_ms) > FIVE_MINUTES_MS:
+        return 401, None
+
+    digest = hmac.new(
+        signing_key,
+        f"{timestamp}.{nonce}.".encode("utf-8") + raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(f"sha256={digest}".encode("utf-8"), signature.encode("utf-8")):
+        return 401, None
+
+    nonces = _SEEN_NONCES if seen_nonces is None else seen_nonces
+    deliveries = _SEEN_DELIVERIES if seen_deliveries is None else seen_deliveries
+    events = _SEEN_EVENTS if seen_events is None else seen_events
+    for k in [k for k, exp in nonces.items() if exp <= current_ms]:
+        del nonces[k]
+    if nonce in nonces:
+        return 401, None
+    nonces[nonce] = current_ms + FIVE_MINUTES_MS
+
+    payload = json.loads(raw_body.decode("utf-8"))
+    if payload.get("eventType") == "webhook.test":
+        return 200, {"eventType": "webhook.test"}
+    delivery_id = str(payload["deliveryId"])
+    stream_event_id = str(payload["streamEventId"])
+    if delivery_id in deliveries or stream_event_id in events:
+        return 200, {"duplicate": True, "deliveryId": delivery_id, "streamEventId": stream_event_id}
+    deliveries.add(delivery_id)
+    events.add(stream_event_id)
+    data = payload.get("data") or {}
+    return 202, {
+        "deliveryId": delivery_id,
+        "streamEventId": stream_event_id,
+        "eventType": str(payload["eventType"]),
+        "tweetId": str(data["id"]) if "id" in data else None,
+        "text": data.get("text"),
+    }
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 4. Retriable extraction and connected-account write mutations
+
+Persist a mode-0600 UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions` or `POST /api/v1/x/tweets`.
+For `POST /api/v1/x/tweets`, pass a connected X account because connected accounts serve posting and write actions.
+Poll `GET /api/v1/x/write-actions/{id}` while `terminal` is `false` and confirm `status` is `success`.
+Delete the write key file only when `terminal` is `true`, `nextAction.type` is not `verify_result`, and later steps finished.
+Keep the write key file on `expired`, network errors, or untracked `400`, `402`, `403`, `404`, `409`, and `503` responses.
+For extractions, throw on `failed` or `canceled`, delete the key file only after polling finishes, and keep it on `402`, `403`, `409`, or network errors.
+
+<CodeGroup>
+
+```ts TypeScript
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+const BASE_URL = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1";
+const API_KEY = process.env.XQUIK_API_KEY ?? "";
+
+async function call<T>(path: string, body?: object, keyFile?: string): Promise<T> {
+  if (!API_KEY) throw new Error("Set XQUIK_API_KEY before calling mutations.");
+  if (keyFile && !existsSync(keyFile)) writeFileSync(keyFile, randomUUID(), { mode: 0o600 });
+  const res = await fetch(`${BASE_URL}${path}`, {
+    method: body ? "POST" : "GET",
+    headers: {
+      "x-api-key": API_KEY,
+      "Content-Type": "application/json",
+      ...(keyFile ? { "Idempotency-Key": readFileSync(keyFile, "utf8").trim() } : {}),
+    },
+    body: body && JSON.stringify(body),
+  });
+  return (await res.json()) as T;
+}
+
+export async function runExtractionMutation(
+  keyFile: string,
+  query: string,
+): Promise<{ readonly jobId: string; readonly rowCount: number }> {
+  const request = { toolType: "tweet_search_extractor", searchQuery: query, resultsLimit: 50 };
+  const created = await call<{ readonly id?: string }>("/extractions", request, keyFile);
+  if (!created.id) throw new Error(`POST /extractions failed ${JSON.stringify(created)}`);
+
+  for (;;) {
+    const page = await call<{
+      readonly job?: { readonly status: string; readonly totalResults: number };
+    }>(`/extractions/${created.id}?wait=10&limit=1`);
+    if (!page.job) throw new Error(`GET /extractions failed ${JSON.stringify(page)}`);
+    const { status, totalResults } = page.job;
+    if (status === "pending" || status === "running") {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      continue;
+    }
+    rmSync(keyFile);
+    if (status !== "completed") throw new Error(`Extraction ${created.id} ended ${status}`);
+    return { jobId: created.id, rowCount: totalResults };
+  }
+}
+
+interface WriteAction {
+  readonly id: string;
+  readonly status?: string;
+  readonly terminal?: boolean;
+  readonly tweetId?: string;
+  readonly pollAfterMs?: number | null;
+  readonly nextAction?: { readonly type: string } | null;
+}
+
+export async function publishTweetMutation(
+  keyFile: string,
+  account: string,
+  text: string,
+): Promise<{ readonly writeActionId: string; readonly tweetId: string | null }> {
+  let action = await call<WriteAction>("/x/tweets", { account, text }, keyFile);
+  for (let polls = 0; action.terminal === false && polls < 30; polls += 1) {
+    await new Promise((resolve) => setTimeout(resolve, action.pollAfterMs ?? 2000));
+    action = await call<WriteAction>(`/x/write-actions/${action.id}`);
+  }
+  if (action.terminal === true && action.nextAction?.type !== "verify_result") rmSync(keyFile);
+  if (action.status !== "success") throw new Error(`POST /x/tweets ${JSON.stringify(action)}`);
+  return { writeActionId: action.id, tweetId: action.tweetId ?? null };
+}
+```
+
+```bash cURL
+set -euo pipefail
+BASE_URL="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+KEY_FILE="${XQUIK_WRITE_KEY_FILE:-./trpc-write.key}"
+call() { curl -sS -H "x-api-key: $API_KEY" "$@"; }
+
+if [ ! -s "$KEY_FILE" ]; then
+  (umask 077 && python3 -c 'import uuid; print(uuid.uuid4())' > "$KEY_FILE")
+fi
+
+ACTION=$(call "$BASE_URL/x/tweets" \
+  -H "Idempotency-Key: $(cat "$KEY_FILE")" -H "Content-Type: application/json" \
+  -d '{"account":"@your_connected_handle","text":"Gateway release check."}')
+for _ in {1..30}; do
+  jq -e '.terminal == false' <<< "$ACTION" > /dev/null || break
+  sleep 2
+  ACTION=$(call "$BASE_URL/x/write-actions/$(jq -r '.id' <<< "$ACTION")")
+done
+
+printf '%s\n' "$ACTION"
+if jq -e '.terminal == true and .nextAction.type != "verify_result"' <<< "$ACTION" > /dev/null; then
+  rm -f "$KEY_FILE"
+fi
+jq -e '.status == "success"' <<< "$ACTION" > /dev/null
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 5. Map Xquik HTTP errors to tRPC error codes
+
+Send `xquik-api-contract: 2026-04-29` for structured error objects.
+Map HTTP status codes into safe tRPC error codes without exposing upstream credentials.
+
+| Xquik HTTP status | Common `error` code              | tRPC error code         | Gateway action                                                                             |
+| ----------------- | -------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------ |
+| `400`             | `unknown_field`, `invalid_input` | `BAD_REQUEST`           | Validate requested field names against allowed Xquik fields.                               |
+| `401`             | `unauthenticated`                | `UNAUTHORIZED`          | Rotate server-side key in secret manager without logging it.                               |
+| `402`             | `insufficient_credits`           | `PAYMENT_REQUIRED`      | Alert billing ops and return partial cached rows if present.                               |
+| `403`             | `api_key_budget_reached`         | `FORBIDDEN`             | Raise `monthlyBudgetCredits` or switch to approved read key.                               |
+| `409`             | `idempotency_conflict`           | `CONFLICT`              | Keep the saved key file and poll `statusUrl`. Mint a new key only for a different payload. |
+| `429`             | `rate_limit_exceeded`            | `TOO_MANY_REQUESTS`     | Propagate `Retry-After` seconds to caller and pause loader.                                |
+| `502` or `503`    | `x_api_unavailable`              | `INTERNAL_SERVER_ERROR` | Wait `Retry-After` on reads or poll `statusUrl` on writes.                                 |
+
+{"\n"}
+
+For complete retry semantics and error schemas, read [Twitter API error handling and idempotency](/guides/twitter-api-error-handling-idempotency) and inspect [openapi.yaml](/openapi.yaml).
+Review [batch tweets](/api-reference/x/batch-tweets) and [batch users](/api-reference/x/batch-users) for full DataLoader batching parameters.
+
+</section>
