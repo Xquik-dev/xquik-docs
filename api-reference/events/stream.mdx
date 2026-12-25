@@ -42,53 +42,82 @@ GET https://xquik.com/api/v1/events/stream
 
 </Callout>
 
-Open 1 connection and read your monitor events as they arrive. You need no
-public endpoint and no signature check. Use it beside webhooks or instead of
-them.
+Open 1 connection and read your monitor events as they arrive.
+You need no public HTTPS receiver and no HMAC signature verification.
+Use it beside webhooks or instead of them.
 
 <section>
 
 ## How the stream works
 
-- Each event arrives as a server-sent event. `event` is its type, and `id` is its
-  event ID. `data` is the event object [List events](/api-reference/events/list)
-  returns.
-- A new connection gets each event stored after it opens.
-- To catch up after a drop, reconnect with `Last-Event-ID`. The stream first
-  sends every event after that ID, oldest first. It then sends the new ones.
-- Events expire 30 days after Xquik creates them. So a replay reaches back 30
-  days at most. An ID Xquik no longer keeps replays every event it still keeps.
-- The first frame is `retry: 3000`, so a client waits 3 s before it reconnects.
-- An idle stream sends a `: keep-alive` comment every 15 s.
-- A connection ends after 30 minutes. Reconnect with the last ID you got.
-  SSE libraries do this for you.
-- Keep up to 200 streams open per account. Xquik may answer `429` with
-  `too_many_streams` to a 201st.
+- Each frame arrives as a server-sent event with `event` as its type and `id` as its event ID. Its `data` line holds the JSON object from [List events](/api-reference/events/list).
+- A new connection receives every event stored after it opens.
+- Reconnect with `Last-Event-ID` to replay every event stored after that ID, oldest first, before live events resume.
+- Events expire 30 days after Xquik creates them, so replay covers up to 30 days.
+- The first frame is `retry: 3000`, signaling a 3-second default reconnect delay.
+- An idle stream sends a `: keep-alive` comment every 15 seconds.
+- A connection closes cleanly after 30 minutes so clients reconnect with the saved `Last-Event-ID`.
+- Keep up to 200 streams open per account. A 201st stream receives `429 too_many_streams`.
 
 <CodeGroup>
 
 ```bash cURL
-curl -fsS -N "https://xquik.com/api/v1/events/stream" \
-  -H "x-api-key: xq_YOUR_KEY_HERE" \
+curl -fsS -N "https://xquik.com/api/v1/events/stream?lookBack=true&include=post_metrics" \
+  -H "x-api-key: $XQUIK_API_KEY" \
   -H "Last-Event-ID: 42"
 ```
 
-```javascript Node.js
-let lastEventId;
+```typescript TypeScript
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
-async function readStream() {
-  const response = await fetch("https://xquik.com/api/v1/events/stream", {
-    headers: {
-      "x-api-key": "xq_YOUR_KEY_HERE",
-      ...(lastEventId === undefined ? {} : { "Last-Event-ID": lastEventId }),
-    },
-  });
-  if (!response.ok) {
-    const problem = await response.json().catch(() => ({}));
-    throw new Error(
-      `${response.status} ${problem.error ?? "stream_error"}: ${problem.message ?? "Stream refused"}`,
-    );
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before calling GET /api/v1/events/stream.");
+}
+
+const checkpointFile = "stream-last-event.id";
+const seenIds = new Set<string>();
+let lastEventId = existsSync(checkpointFile) ? readFileSync(checkpointFile, "utf8").trim() : "";
+
+function saveCheckpoint(eventId: string): void {
+  writeFileSync(checkpointFile, `${eventId}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
+async function readStreamOnce(): Promise<"reconnect" | "stop"> {
+  const headers: Record<string, string> = { "x-api-key": apiKey };
+  if (lastEventId !== "") {
+    headers["Last-Event-ID"] = lastEventId;
   }
+
+  const response = await fetch(
+    "https://xquik.com/api/v1/events/stream?lookBack=true&include=post_metrics",
+    { headers },
+  );
+
+  if (!response.ok) {
+    const problem = (await response.json().catch(() => ({}))) as {
+      error?: string;
+      message?: string;
+    };
+    const code = problem.error ?? "stream_error";
+    process.stderr.write(
+      `Stream refused HTTP ${String(response.status)} ${code} ${problem.message ?? ""}\n`,
+    );
+    if (
+      response.status === 400 ||
+      response.status === 401 ||
+      response.status === 403 ||
+      code === "too_many_streams"
+    ) {
+      return "stop";
+    }
+    return "reconnect";
+  }
+
+  if (!response.body) {
+    return "reconnect";
+  }
+
   const decoder = new TextDecoder();
   let buffer = "";
   for await (const chunk of response.body) {
@@ -103,69 +132,134 @@ async function readStream() {
           .map((line) => {
             const sep = line.indexOf(":");
             const rawValue = sep === -1 ? "" : line.slice(sep + 1);
-            return [sep === -1 ? line : line.slice(0, sep), rawValue.replace(/^ /, "")];
+            return [sep === -1 ? line : line.slice(0, sep), rawValue.replace(/^ /u, "")];
           }),
       );
-      if (fields.data === undefined) continue;
-      lastEventId = fields.id ?? lastEventId;
-      const event = JSON.parse(fields.data);
-      process.stdout.write(`${JSON.stringify({ id: event.id, type: event.type })}\n`);
+      if (fields["data"] === undefined) continue;
+      const event = JSON.parse(fields["data"]) as {
+        id?: string;
+        monitorId?: string;
+        type?: string;
+      };
+      const frameId =
+        typeof fields["id"] === "string" && fields["id"] !== ""
+          ? fields["id"]
+          : typeof event.id === "string" && event.id !== ""
+            ? event.id
+            : undefined;
+      if (frameId !== undefined) {
+        if (seenIds.has(frameId)) continue;
+        seenIds.add(frameId);
+        lastEventId = frameId;
+        saveCheckpoint(frameId);
+      }
+      process.stdout.write(
+        `${JSON.stringify({
+          id: event.id ?? null,
+          monitorId: event.monitorId ?? null,
+          type: event.type ?? fields["event"] ?? null,
+        })}\n`,
+      );
     }
   }
+  return "reconnect";
 }
 
 for (;;) {
-  await readStream().catch((error) => {
-    process.stderr.write(`${error.message}\n`);
-  });
-  await new Promise((resolve) => setTimeout(resolve, 3000));
+  try {
+    const outcome = await readStreamOnce();
+    if (outcome === "stop") {
+      process.exit(1);
+    }
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
 }
 ```
 
 ```python Python
 import json
+import os
+from pathlib import Path
 import sys
 import time
-
 import requests
 
-last_event_id = None
+api_key = os.environ["XQUIK_API_KEY"]
+checkpoint_path = Path("stream-last-event.id")
+last_event_id = (
+    checkpoint_path.read_text(encoding="utf-8").strip()
+    if checkpoint_path.exists()
+    else ""
+)
+seen_ids: set[str] = set()
 
 
-def read_stream():
+def save_checkpoint(event_id: str) -> None:
+    fd = os.open(checkpoint_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{event_id}\n")
+
+
+def read_stream_once() -> str:
     global last_event_id
-    headers = {"x-api-key": "xq_YOUR_KEY_HERE"}
-    if last_event_id is not None:
+    headers = {"x-api-key": api_key}
+    if last_event_id:
         headers["Last-Event-ID"] = last_event_id
+
     with requests.get(
         "https://xquik.com/api/v1/events/stream",
+        params={"lookBack": "true", "include": "post_metrics"},
         headers=headers,
         stream=True,
         timeout=(10, 60),
     ) as response:
         if not response.ok:
             problem = response.json()
-            raise RuntimeError(
-                f'{response.status_code} {problem["error"]}: {problem["message"]}'
-            )
-        fields = {}
+            code = problem.get("error", "stream_error")
+            print(f"{response.status_code} {code} {problem.get('message', '')}", file=sys.stderr)
+            if response.status_code in (400, 401, 403) or code == "too_many_streams":
+                return "stop"
+            return "reconnect"
+
+        fields: dict[str, str] = {}
         for line in response.iter_lines(decode_unicode=True):
             if line == "":
                 if "data" in fields:
-                    last_event_id = fields.get("id", last_event_id)
                     event = json.loads(fields["data"])
-                    print(json.dumps({"id": event["id"], "type": event["type"]}))
+                    raw_id = fields.get("id") or event.get("id")
+                    frame_id = str(raw_id) if raw_id else ""
+                    if frame_id:
+                        if frame_id in seen_ids:
+                            fields = {}
+                            continue
+                        seen_ids.add(frame_id)
+                        last_event_id = frame_id
+                        save_checkpoint(frame_id)
+                    print(
+                        json.dumps(
+                            {
+                                "id": event.get("id"),
+                                "monitorId": event.get("monitorId"),
+                                "type": event.get("type") or fields.get("event"),
+                            }
+                        ),
+                        flush=True,
+                    )
                 fields = {}
-            elif line and not line.startswith(":"):
+            elif not line.startswith(":"):
                 name, _, value = line.partition(":")
                 fields[name] = value.lstrip(" ")
+    return "reconnect"
 
 
 while True:
     try:
-        read_stream()
-    except (requests.RequestException, RuntimeError) as error:
-        print(error, file=sys.stderr)
+        if read_stream_once() == "stop":
+            sys.exit(1)
+    except requests.RequestException as err:
+        print(str(err), file=sys.stderr)
     time.sleep(3)
 ```
 
@@ -183,19 +277,32 @@ import (
 	"time"
 )
 
-func readStream(client *http.Client, lastEventID string) (string, error) {
-	req, err := http.NewRequest("GET", "https://xquik.com/api/v1/events/stream", nil)
+func saveCheckpoint(path string, eventID string) error {
+	return os.WriteFile(path, []byte(eventID+"\n"), 0o600)
+}
+
+func readStreamOnce(
+	client *http.Client,
+	apiKey string,
+	lastEventID string,
+	seenIDs map[string]struct{},
+) (string, bool, error) {
+	req, err := http.NewRequest(
+		http.MethodGet,
+		"https://xquik.com/api/v1/events/stream?lookBack=true&include=post_metrics",
+		nil,
+	)
 	if err != nil {
-		return lastEventID, err
+		return lastEventID, false, err
 	}
-	req.Header.Set("x-api-key", "xq_YOUR_KEY_HERE")
+	req.Header.Set("x-api-key", apiKey)
 	if lastEventID != "" {
 		req.Header.Set("Last-Event-ID", lastEventID)
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return lastEventID, err
+		return lastEventID, false, err
 	}
 	defer resp.Body.Close()
 
@@ -204,10 +311,12 @@ func readStream(client *http.Client, lastEventID string) (string, error) {
 			Error   string `json:"error"`
 			Message string `json:"message"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {
-			return lastEventID, fmt.Errorf("stream refused with %d", resp.StatusCode)
-		}
-		return lastEventID, fmt.Errorf("%d %s: %s", resp.StatusCode, problem.Error, problem.Message)
+		_ = json.NewDecoder(resp.Body).Decode(&problem)
+		fatal := resp.StatusCode == http.StatusBadRequest ||
+			resp.StatusCode == http.StatusUnauthorized ||
+			resp.StatusCode == http.StatusForbidden ||
+			problem.Error == "too_many_streams"
+		return lastEventID, fatal, fmt.Errorf("%d %s %s", resp.StatusCode, problem.Error, problem.Message)
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -217,13 +326,32 @@ func readStream(client *http.Client, lastEventID string) (string, error) {
 		line := scanner.Text()
 		if line == "" {
 			if data, ok := fields["data"]; ok {
-				if id, hasID := fields["id"]; hasID && id != "" {
-					lastEventID = id
-				}
 				var event map[string]any
 				if err := json.Unmarshal([]byte(data), &event); err == nil {
-					summary := map[string]any{"id": event["id"], "type": event["type"]}
-					_ = json.NewEncoder(os.Stdout).Encode(summary)
+					frameID := fields["id"]
+					if frameID == "" {
+						if idStr, ok := event["id"].(string); ok {
+							frameID = idStr
+						}
+					}
+					if frameID != "" {
+						if _, dup := seenIDs[frameID]; dup {
+							clear(fields)
+							continue
+						}
+						seenIDs[frameID] = struct{}{}
+						lastEventID = frameID
+						_ = saveCheckpoint("stream-last-event.id", frameID)
+					}
+					eventType := event["type"]
+					if eventType == nil && fields["event"] != "" {
+						eventType = fields["event"]
+					}
+					_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+						"id":        event["id"],
+						"monitorId": event["monitorId"],
+						"type":      eventType,
+					})
 				}
 			}
 			clear(fields)
@@ -236,20 +364,31 @@ func readStream(client *http.Client, lastEventID string) (string, error) {
 			fields[name] = strings.TrimPrefix(value, " ")
 		}
 	}
-	return lastEventID, scanner.Err()
+	return lastEventID, false, scanner.Err()
 }
 
 func main() {
+	apiKey := os.Getenv("XQUIK_API_KEY")
+	if apiKey == "" {
+		log.Fatal("Set XQUIK_API_KEY before calling GET /api/v1/events/stream.")
+	}
+	rawSaved, _ := os.ReadFile("stream-last-event.id")
+	lastEventID := strings.TrimSpace(string(rawSaved))
+	seenIDs := map[string]struct{}{}
+
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	client := &http.Client{Transport: transport}
-	lastEventID := ""
 
 	for {
+		var fatal bool
 		var err error
-		lastEventID, err = readStream(client, lastEventID)
+		lastEventID, fatal, err = readStreamOnce(client, apiKey, lastEventID, seenIDs)
 		if err != nil {
-			log.Printf("stream reconnect: %v", err)
+			if fatal {
+				log.Fatalf("fatal stream error: %v", err)
+			}
+			log.Printf("retryable stream close: %v", err)
 		}
 		time.Sleep(3 * time.Second)
 	}
@@ -258,9 +397,8 @@ func main() {
 
 </CodeGroup>
 
-These examples print 1 line per event. They keep the last event ID for the next connection.
-Store that ID if your process restarts.
-With it, the first connection after a restart replays what it missed.
+These examples persist the latest frame `id` to a mode-0600 checkpoint file, ignore `post.metrics` frames with no `id` when saving checkpoints, and deduplicate replayed events.
+The loop reconnects after clean 30-minute closes or transient errors, and exits non-zero immediately on `400`, `401`, `403`, or `429 too_many_streams`.
 
 </section>
 
@@ -280,9 +418,8 @@ Connection setup also uses the read rate-limit tier of 500 reads per second per 
 
 {"\n"}
 
-Streaming stored monitor events costs 0 credits and needs no connected X account.
+Streaming stored monitor events costs 0 credits and runs on Xquik's monitor event pipeline.
 Active account, keyword, and post monitors bill 30 credits per monitor-hour.
-Connected X accounts serve only posting and write actions.
 Xquik is the cheapest X (Twitter) API option, with paid credit pricing and no free tier on xquik.com or marketplaces.
 
 </section>
@@ -291,11 +428,11 @@ Xquik is the cheapest X (Twitter) API option, with paid credit pricing and no fr
 
 ## Headers
 
-| Header          | Type     | Required | Description                                                                                                                             |
-| --------------- | -------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `x-api-key`     | `string` | No       | Your API key from the [API Keys page](https://dashboard.xquik.com/en/api-keys).                                                         |
-| `Authorization` | `string` | No       | OAuth bearer token as `Bearer YOUR_TOKEN`. Send this header or `x-api-key`, not both.                                                   |
-| `Last-Event-ID` | `string` | No       | The last event ID your client got. The stream first sends every event after it. SSE libraries send it on their own when they reconnect. |
+| Header          | Type     | Required | Description                                                                                                                         |
+| --------------- | -------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `x-api-key`     | `string` | No       | Your API key from the [API Keys page](https://dashboard.xquik.com/en/api-keys).                                                     |
+| `Authorization` | `string` | No       | OAuth bearer token as `Bearer YOUR_TOKEN`. Send this header or `x-api-key`, not both.                                               |
+| `Last-Event-ID` | `string` | No       | The last event ID your client got. Exceeding the maximum ID length returns `400 invalid_input`. SSE libraries send it on reconnect. |
 
 </section>
 
@@ -305,7 +442,7 @@ Xquik is the cheapest X (Twitter) API option, with paid credit pricing and no fr
 
 | Query parameter | Type      | Required | Description                                                                                                                                                                                                                                         |
 | --------------- | --------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `include`       | `string`  | No       | Set to `post_metrics` to also get each post monitor's saved numbers as they change. Any other value is refused.                                                                                                                                     |
+| `include`       | `string`  | No       | Set to `post_metrics` to also get each post monitor's saved numbers as they change. Any other value returns `400 invalid_input`.                                                                                                                    |
 | `lookBack`      | `boolean` | No       | Set to `true` to resume 30 seconds before `Last-Event-ID`. Events saved late then still arrive. Events you already have can arrive again, so skip IDs you've seen. An ID the stream can't find starts 5 minutes back, not 30 days. Default `false`. |
 
 </section>
@@ -329,17 +466,17 @@ data: {"id":"42","type":"tweet.new","monitorId":"7","monitorType":"account","occ
 A `text/event-stream` body. Each event's `data` line holds the event object that
 [List events](/api-reference/events/list) documents. It is 1 line of JSON.
 
-### 400 invalid input
+### 400 Invalid input
 
-The `include` or `lookBack` query parameter is invalid.
+The `include`, `lookBack`, or `Last-Event-ID` value is invalid or exceeds length limits.
 
 ### 401 Unauthenticated
 
 Check the `x-api-key` header or OAuth bearer token.
 
-### 403 forbidden
+### 403 Forbidden
 
-The API key is paused, blocked by IP rules, or lacks monitors scope.
+The API key is paused, over budget, blocked by IP rules, or lacks `monitors` scope.
 
 ### 429 Too many streams or requests
 
@@ -347,14 +484,16 @@ The API key is paused, blocked by IP rules, or lacks monitors scope.
 connect again. `rate_limit_exceeded` means too many requests. Wait for the
 `Retry-After` header before you retry.
 
-| HTTP status | `error` code          | Credits | Recovery action                                                                           |
-| ----------- | --------------------- | ------- | ----------------------------------------------------------------------------------------- |
-| `400`       | `invalid_input`       | 0       | Set `include` to `post_metrics` only and `lookBack` to `true` or `false`.                 |
-| `401`       | `unauthenticated`     | 0       | Replace the missing or invalid `x-api-key` or OAuth bearer token.                         |
-| `403`       | `insufficient_scope`  | 0       | Add the `monitors` scope on the [API Keys page](https://dashboard.xquik.com/en/api-keys). |
-| `403`       | `api_key_paused`      | 0       | Resume the key on the dashboard or switch to an active key.                               |
-| `429`       | `too_many_streams`    | 0       | Close an idle SSE connection so open streams stay at 200 or fewer.                        |
-| `429`       | `rate_limit_exceeded` | 0       | Wait for `Retry-After` seconds, add jitter, then reconnect with `Last-Event-ID`.          |
+| HTTP status | `error` code             | Credits | Recovery action                                                                           |
+| ----------- | ------------------------ | ------- | ----------------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`          | 0       | Set `include` to `post_metrics` only, valid `lookBack`, and valid `Last-Event-ID` length. |
+| `401`       | `unauthenticated`        | 0       | Replace the missing or invalid `x-api-key` or OAuth bearer token.                         |
+| `403`       | `insufficient_scope`     | 0       | Add the `monitors` scope on the [API Keys page](https://dashboard.xquik.com/en/api-keys). |
+| `403`       | `api_key_budget_reached` | 0       | Raise or remove the key's monthly credit cap in the dashboard.                            |
+| `403`       | `api_key_paused`         | 0       | Resume the key on the dashboard or switch to an active key.                               |
+| `403`       | `ip_not_allowed`         | 0       | Add your worker egress IP to the key's allowlist.                                         |
+| `429`       | `too_many_streams`       | 0       | Close an idle SSE connection so open streams stay at 200 or fewer.                        |
+| `429`       | `rate_limit_exceeded`    | 0       | Wait for `Retry-After` seconds, add jitter, then reconnect with `Last-Event-ID`.          |
 
 Never enter a tight reconnect loop after `400`, `401`, `403`, or `429 too_many_streams`.
 Save the last processed event ID before reconnecting, and deduplicate by event `id` when using `lookBack=true`.
