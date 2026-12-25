@@ -8,6 +8,9 @@ const SKIPPED_DIRECTORIES: ReadonlySet<string> = new Set([".git", "node_modules"
 const CODE_BLOCK =
   /^(?<indent>[ \t]*)(?<fence>`{3,})(?<language>[\w+-]+)[^\n]*\n(?<code>.*?)^\k<indent>\k<fence>[ \t]*$/gmsu;
 const UNRUNNABLE_LANGUAGES: ReadonlySet<string> = new Set(["http", "json", "text", "mermaid"]);
+const SHELL_LANGUAGES: ReadonlySet<string> = new Set(["bash", "diff", "sh", "shell", "zsh"]);
+const CALLS_UUIDGEN = /\buuidgen\b/u;
+const UUID_FALLBACK = /\/proc\/sys\/kernel\/random\/uuid|\b(?:openssl|python3?)\b/u;
 const SDK_START =
   /\b(?:extractions|draws)(?:\(\))?\s*\.run\(|x-twitter-scraper (?:extractions|draws) run\b/iu;
 const REST_START = /\/(?:extractions|draws)(?:["'`]|\s*\\?$)/u;
@@ -38,6 +41,7 @@ type Fault = "deletes the key too early" | "saves no key";
 
 interface Sample {
   readonly code: string;
+  readonly language: string;
   readonly line: number;
 }
 
@@ -51,8 +55,25 @@ function docsPages(directory: string): string[] {
 
 function samples(source: string): Sample[] {
   return [...source.matchAll(CODE_BLOCK)].flatMap(({ groups, index }): Sample[] => {
-    if (groups === undefined || UNRUNNABLE_LANGUAGES.has(groups["language"] ?? "")) return [];
-    return [{ code: groups["code"] ?? "", line: source.slice(0, index).split("\n").length }];
+    if (groups === undefined) return [];
+    const language = groups["language"] ?? "";
+    if (UNRUNNABLE_LANGUAGES.has(language)) return [];
+    const line = source.slice(0, index).split("\n").length;
+    return [{ code: groups["code"] ?? "", language, line }];
+  });
+}
+
+function usesBareUuidgen(code: string): boolean {
+  return CALLS_UUIDGEN.test(code) && !UUID_FALLBACK.test(code);
+}
+
+function bareUuidgenSamples(): string[] {
+  return docsPages(PROJECT_ROOT).flatMap((path): string[] => {
+    const page = relative(PROJECT_ROOT, path);
+    return samples(readFileSync(path, "utf8")).flatMap(({ code, language, line }): string[] => {
+      if (!SHELL_LANGUAGES.has(language) || !usesBareUuidgen(code)) return [];
+      return [`${page}:${String(line)}`];
+    });
   });
 }
 
@@ -174,5 +195,12 @@ describe("samples that start a paid job", (): void => {
       .filter(([page, faults]): boolean => faults.length > (PAGES_TO_FIX[page] ?? 0))
       .map(([page, faults]): string => `${page} ${faults.join(", ")}`);
     expect(unsafe).toStrictEqual([]);
+  });
+
+  it("never call uuidgen in a shell sample without a fallback", (): void => {
+    expect(usesBareUuidgen("KEY=$(uuidgen)")).toBe(true);
+    expect(usesBareUuidgen("uuidgen || cat /proc/sys/kernel/random/uuid")).toBe(false);
+    expect(usesBareUuidgen("uuidgen || openssl rand -hex 16")).toBe(false);
+    expect(bareUuidgenSamples()).toStrictEqual([]);
   });
 });
