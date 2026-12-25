@@ -60,7 +60,7 @@ Search accounts by name with `GET /api/v1/x/users/search` or resolve places via 
 Xquik is the cheapest X user lookup API.
 Every user read costs 1 credit, USD 0.00015 PAYG or USD 0.00012 on Business.
 No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
-Public profile reads run on Xquik's infrastructure without an X account, and `GET /api/v1/x/users/{id}` supports direct MPP `402`.
+Public profile reads run on Xquik's own infrastructure without a connected X account, and `GET /api/v1/x/users/{id}` supports direct MPP `402`.
 Browser users can check profiles at [Account Location](https://xquik.com/en/twitter-account-location), [Username History](https://xquik.com/en/twitter-username-history), and [ID Finder](https://xquik.com/en/twitter-id-finder).
 
 <Info>
@@ -104,8 +104,7 @@ Review all 78 profile fields in the [tweet and profile API field guide](/guides/
 ## Account location, username history, ID, and place endpoints
 
 Combine single lookups, batch user resolution, user search, affiliate lists, and geo place search.
-Public reads need only an API key.
-Write actions and account-scoped routes need a connected X account.
+Public reads run on Xquik's own infrastructure using an API key and need no connected X account.
 
 | Lookup or enrichment task            | Xquik endpoint                        | Credit cost                | Auth and payment modes                     |
 | ------------------------------------ | ------------------------------------- | -------------------------- | ------------------------------------------ |
@@ -122,7 +121,7 @@ Write actions and account-scoped routes need a connected X account.
 It does not state legal nationality or exact street coordinates.
 When `accountBasedInUnavailable` is `true`, retry later because X did not expose it yet.
 When `accountBasedInAccurate` is `false`, X flags that proxy or VPN use may skew location.
-Store numeric `id` as your primary key because handles can change anytime.
+Store numeric `id` as a string primary key because 64-bit IDs exceed JavaScript's safe integer range and handles can change anytime.
 
 </section>
 
@@ -130,16 +129,29 @@ Store numeric `id` as your primary key because handles can change anytime.
 
 ## Fetch account location, username history, age, and batch IDs
 
-First call `GET /api/v1/x/users/{id}` with a username, numeric ID, or encoded profile URL.
-Next resolve up to dozens of handles together using `GET /api/v1/x/users/batch`.
-Check `not_found_ids` and `suspended_ids` in batch responses for handle availability triage.
+First check your credit balance with arbitrary-precision integers, then call `GET /api/v1/x/users/{id}` with a username, numeric ID, or encoded profile URL.
+Next resolve multiple handles together using `GET /api/v1/x/users/batch` and search geo places with `GET /api/v1/x/places/search`.
+Keep `id` as a string and parse X native `createdAt` strings such as `"Wed Dec 19 20:20:32 +0000 2007"` safely.
 
 <CodeGroup>
 
 ```bash cURL
-curl -s "https://xquik.com/api/v1/x/users/nasa" \
-  -H "x-api-key: xq_your_api_key_here" \
-  | jq '{
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+
+CREDITS=$(curl -sS --fail-with-body "https://xquik.com/api/v1/credits" \
+  -H "x-api-key: $XQUIK_API_KEY")
+BALANCE=$(printf '%s' "$CREDITS" | jq -r '.balance // "0"')
+python3 - "$BALANCE" <<'PY'
+import sys
+if int(sys.argv[1]) < 5:
+    raise SystemExit(f"Need at least 5 credits, found {sys.argv[1]}")
+PY
+
+USER_JSON=$(curl -sS --fail-with-body "https://xquik.com/api/v1/x/users/nasa" \
+  -H "x-api-key: $XQUIK_API_KEY")
+printf '%s\n' "$USER_JSON" \
+  | jq -c '{
     id,
     username,
     createdAt,
@@ -150,28 +162,69 @@ curl -s "https://xquik.com/api/v1/x/users/nasa" \
     usernameChanges
   }'
 
-curl -s -G "https://xquik.com/api/v1/x/users/batch" \
+BATCH_JSON=$(curl -sS --fail-with-body -G "https://xquik.com/api/v1/x/users/batch" \
   --data-urlencode "usernames=nasa,spacex,github" \
-  -H "x-api-key: xq_your_api_key_here" \
-  | jq '{
+  -H "x-api-key: $XQUIK_API_KEY")
+printf '%s\n' "$BATCH_JSON" \
+  | jq -c '{
     returned: .returned_count,
     notFound: .not_found_ids,
     suspended: .suspended_ids,
+    failed: .failed_ids,
+    unprocessed: .unprocessed_ids,
     accounts: (.users | map({id, username, createdAt, basedIn: .accountBasedIn.value}))
   }'
 
-curl -s -G "https://xquik.com/api/v1/x/places/search" \
+PLACES_JSON=$(curl -sS --fail-with-body -G "https://xquik.com/api/v1/x/places/search" \
   --data-urlencode "q=London" \
   --data-urlencode "limit=3" \
-  -H "x-api-key: xq_your_api_key_here" \
-  | jq '.places | map({id, fullName, countryCode, placeType})'
+  -H "x-api-key: $XQUIK_API_KEY")
+printf '%s\n' "$PLACES_JSON" \
+  | jq -c '.places | map({id, fullName, countryCode, placeType})'
 ```
 
 ```ts TypeScript
-const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "" };
+interface CreditsPayload {
+  balance?: string;
+}
+
+interface UserLookupPayload {
+  id: string;
+  username: string;
+  createdAt?: string;
+  accountBasedIn?: { value?: string; level?: string; observedAt?: string } | null;
+  accountBasedInAccurate?: boolean | null;
+  connectedVia?: string | null;
+  usernameChanges?: { count?: number; lastChangedAt?: string | null } | null;
+}
+
+interface BatchUsersPayload {
+  returned_count?: number;
+  not_found_ids?: string[];
+  suspended_ids?: string[];
+  failed_ids?: string[];
+  unprocessed_ids?: string[];
+}
+
+interface PlaceSearchPayload {
+  places?: Array<{ id: string; fullName?: string; countryCode?: string }>;
+}
+
+const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!apiKey) {
+  throw new Error("Set XQUIK_API_KEY before running.");
+}
+const headers = { "x-api-key": apiKey };
+
+const creditsRes = await fetch("https://xquik.com/api/v1/credits", { headers });
+const credits = (await creditsRes.json()) as CreditsPayload;
+if (!creditsRes.ok) throw new Error(JSON.stringify(credits));
+if (BigInt(credits.balance ?? "0") < 5n) {
+  throw new Error(`Need at least 5 credits, found ${credits.balance ?? "0"}.`);
+}
 
 const userRes = await fetch("https://xquik.com/api/v1/x/users/nasa", { headers });
-const user = await userRes.json();
+const user = (await userRes.json()) as UserLookupPayload;
 if (!userRes.ok) throw new Error(JSON.stringify(user));
 
 const createdMs = user.createdAt ? Date.parse(user.createdAt) : Number.NaN;
@@ -181,7 +234,15 @@ const batchParams = new URLSearchParams({ usernames: "nasa,spacex,nonexistent_ha
 const batchRes = await fetch(`https://xquik.com/api/v1/x/users/batch?${batchParams}`, {
   headers,
 });
-const batch = await batchRes.json();
+const batch = (await batchRes.json()) as BatchUsersPayload;
+if (!batchRes.ok) throw new Error(JSON.stringify(batch));
+
+const placeParams = new URLSearchParams({ q: "London", limit: "3" });
+const placeRes = await fetch(`https://xquik.com/api/v1/x/places/search?${placeParams}`, {
+  headers,
+});
+const placeData = (await placeRes.json()) as PlaceSearchPayload;
+if (!placeRes.ok) throw new Error(JSON.stringify(placeData));
 
 process.stdout.write(
   `${JSON.stringify({
@@ -192,8 +253,9 @@ process.stdout.write(
     accountBasedInAccurate: user.accountBasedInAccurate ?? null,
     connectedVia: user.connectedVia ?? null,
     usernameChanges: user.usernameChanges ?? null,
-    batchReturned: batch.returned_count,
-    notFound: batch.not_found_ids,
+    batchReturned: batch.returned_count ?? 0,
+    notFound: batch.not_found_ids ?? [],
+    places: (placeData.places ?? []).map((p) => p.id),
   })}\n`,
 );
 ```
@@ -201,10 +263,19 @@ process.stdout.write(
 ```python Python
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import json
 import os
 import requests
 
-headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise RuntimeError("Set XQUIK_API_KEY before running.")
+headers = {"x-api-key": api_key}
+
+credits_res = requests.get("https://xquik.com/api/v1/credits", headers=headers, timeout=30)
+credits_res.raise_for_status()
+if int(credits_res.json().get("balance", "0")) < 5:
+    raise RuntimeError("Need at least 5 credits before running lookups.")
 
 res = requests.get("https://xquik.com/api/v1/x/users/nasa", headers=headers, timeout=30)
 res.raise_for_status()
@@ -219,21 +290,124 @@ if created_at:
         created = datetime.fromisoformat(created_at.replace("Z", "+00:00")).astimezone(timezone.utc)
     age_days = (datetime.now(timezone.utc) - created).days
 
-batch = requests.get(
+batch_res = requests.get(
     "https://xquik.com/api/v1/x/users/batch",
     params={"usernames": "nasa,spacex,github"},
     headers=headers,
     timeout=30,
-).json()
+)
+batch_res.raise_for_status()
+batch = batch_res.json()
+
+places_res = requests.get(
+    "https://xquik.com/api/v1/x/places/search",
+    params={"q": "London", "limit": 3},
+    headers=headers,
+    timeout=30,
+)
+places_res.raise_for_status()
 
 print(
-    user["id"],
-    user["username"],
-    age_days,
-    user.get("accountBasedIn"),
-    user.get("usernameChanges"),
-    batch.get("returned_count"),
+    json.dumps(
+        {
+            "id": str(user["id"]),
+            "username": user["username"],
+            "age_days": age_days,
+            "account_based_in": user.get("accountBasedIn"),
+            "username_changes": user.get("usernameChanges"),
+            "batch_returned": batch.get("returned_count", 0),
+            "places_found": len(places_res.json().get("places", [])),
+        }
+    )
 )
+```
+
+```go Go
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"log"
+	"math/big"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+type CreditsResponse struct {
+	Balance string `json:"balance"`
+}
+
+type UserLookup struct {
+	ID                     string `json:"id"`
+	Username               string `json:"username"`
+	CreatedAt              string `json:"createdAt"`
+	AccountBasedInAccurate *bool  `json:"accountBasedInAccurate"`
+	ConnectedVia           string `json:"connectedVia"`
+}
+
+type BatchUsersResponse struct {
+	ReturnedCount int      `json:"returned_count"`
+	NotFoundIDs   []string `json:"not_found_ids"`
+	SuspendedIDs  []string `json:"suspended_ids"`
+}
+
+func getJSON(client *http.Client, endpoint string, apiKey string, dest any) {
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	req.Header.Set("x-api-key", apiKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		problem, _ := io.ReadAll(resp.Body)
+		log.Fatalf("%s failed with %d: %s", endpoint, resp.StatusCode, string(problem))
+	}
+	if err := json.NewDecoder(resp.Body).Decode(dest); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func main() {
+	apiKey := strings.TrimSpace(os.Getenv("XQUIK_API_KEY"))
+	if apiKey == "" {
+		log.Fatal("Set XQUIK_API_KEY before running.")
+	}
+	client := &http.Client{Timeout: 30 * time.Second}
+
+	var credits CreditsResponse
+	getJSON(client, "https://xquik.com/api/v1/credits", apiKey, &credits)
+	bal, ok := new(big.Int).SetString(credits.Balance, 10)
+	if !ok || bal.Cmp(big.NewInt(5)) < 0 {
+		log.Fatalf("need at least 5 credits, have %s", credits.Balance)
+	}
+
+	var user UserLookup
+	getJSON(client, "https://xquik.com/api/v1/x/users/nasa", apiKey, &user)
+
+	params := url.Values{"usernames": {"nasa,spacex,github"}}
+	var batch BatchUsersResponse
+	getJSON(client, "https://xquik.com/api/v1/x/users/batch?"+params.Encode(), apiKey, &batch)
+
+	out := map[string]any{
+		"id":             user.ID,
+		"username":       user.Username,
+		"createdAt":      user.CreatedAt,
+		"batchReturned":  batch.ReturnedCount,
+		"notFoundCount":  len(batch.NotFoundIDs),
+		"suspendedCount": len(batch.SuspendedIDs),
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+		log.Fatal(err)
+	}
+}
 ```
 
 </CodeGroup>
@@ -248,27 +422,79 @@ Read [Get user reference](/api-reference/x/twitter-profile-lookup) and [Batch us
 
 <section>
 
+## Parameter validation, scopes, and error recovery
+
+Every public lookup route here accepts a `read` scoped key, a Full access key, an OAuth 2.1 bearer token, or a guest `paid_reads` key.
+Calling `GET /api/v1/credits` for balance preflight requires the `billing` scope or Full access.
+Standard accounts receive 500 reads per second under the `read` tier, and partner keys receive 5,000 reads per second under `partner-read`.
+
+{"\n"}
+
+On `GET /api/v1/x/users/batch`, send either `ids` or `usernames`, never both.
+Sending both parameters returns `400 invalid_user_ids`, and omitting both returns `400 missing_ids`.
+`ids` accepts comma-separated numeric IDs or usernames, while `usernames` accepts usernames or `x.com` profile URLs.
+On `GET /api/v1/x/places/search`, omitting `q` returns `400 missing_query`.
+A search with zero matches returns `200 OK` with an empty `places` array and a `message` field at 0 credits.
+
+| Route or error code                 | Cause                                                  | Credit cost | Recovery action                                              |
+| ----------------------------------- | ------------------------------------------------------ | ----------- | ------------------------------------------------------------ |
+| `400 missing_ids`                   | Neither `ids` nor `usernames` sent on batch lookup     | 0 credits   | Pass `ids` or `usernames`, not both.                         |
+| `400 invalid_user_ids`              | Both `ids` and `usernames` sent, or invalid handle     | 0 credits   | Send one parameter with valid IDs, handles, or profile URLs. |
+| `400 missing_query`                 | Missing `q` parameter on `GET /api/v1/x/places/search` | 0 credits   | Pass a city, region, or country string in `q`.               |
+| `402 insufficient_credits`          | Account or guest balance cannot cover 1 read           | 0 credits   | Top up credits or fund the guest wallet before retrying.     |
+| `403 api_key_paused` or budget cap  | API key is paused, IP-blocked, or hit monthly budget   | 0 credits   | Resume the key or raise its budget on the dashboard.         |
+| `404` on `GET /api/v1/x/users/{id}` | Account is missing, suspended, or unavailable          | 0 credits   | Check `reason` and do not retry permanent removals.          |
+| `429 rate_limit_exceeded`           | Exceeded 500 reads per second user bucket              | 0 credits   | Wait `Retry-After` seconds before sending the next lookup.   |
+
+</section>
+
+<section>
+
 ## Accountless user lookups with MPP, guest wallets, and MCP
 
 Agents can call `GET /api/v1/x/users/{id}` with zero Xquik account signup.
 Send a direct MPP `402` Tempo USDC proof at USD 0.00015 per lookup.
 Direct MPP HTTP `402` covers 21 fixed-price GET routes, not including search, timelines, or batch lookups.
 For `GET /api/v1/x/users/batch`, `GET /api/v1/x/users/search`, and `GET /api/v1/x/places/search`, use a prepaid guest wallet covering 93 eligible paid-read routes.
-Call `POST /api/v1/guest-wallets` after explicit user confirmation with a UUID v4 `Idempotency-Key` to issue a `paid_reads` Bearer key.
+Call `POST /api/v1/guest-wallets` only after explicit user confirmation for USD 10 to USD 250 with a mode-`0600` persisted UUID v4 `Idempotency-Key`.
 
-```bash
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-response=$(curl -sS -X POST "https://xquik.com/api/v1/guest-wallets" \
+```bash cURL
+set -euo pipefail
+KEY_FILE="${XQUIK_GUEST_IDEMPOTENCY_FILE:-guest-wallet-idempotency.key}"
+SECRET_FILE="${XQUIK_GUEST_API_KEY_FILE:-guest-wallet-api.key}"
+
+IDEMPOTENCY_KEY=""
+if [ -f "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "$KEY_FILE")
+fi
+if [ -z "$IDEMPOTENCY_KEY" ]; then
+  umask 077
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IDEMPOTENCY_KEY=$(cat /proc/sys/kernel/random/uuid)
+  else
+    IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  fi
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+fi
+
+RESPONSE=$(curl -sS --fail-with-body -X POST "https://xquik.com/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $idempotency_key" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
   -d '{"amount_minor": 1000, "currency": "usd"}')
-api_key=$(jq -r '.api_key' <<<"$response")
-checkout_url=$(jq -r '.checkout_url' <<<"$response")
-# Store $api_key and $idempotency_key as secrets.
-printf '%s\n' "$checkout_url"
+
+GUEST_KEY=$(printf '%s' "$RESPONSE" | jq -r '(.api_key // "") | gsub("^\\s+|\\s+$"; "")')
+if [ -z "$GUEST_KEY" ]; then
+  printf 'Guest wallet creation returned no API key\n' >&2
+  exit 1
+fi
+umask 077
+printf '%s\n' "$GUEST_KEY" > "$SECRET_FILE"
+
+printf '%s\n' "$RESPONSE" | jq -c '{wallet_id, status, checkout_url, status_url}'
 ```
 
 Store both `api_key` and the `Idempotency-Key` in a secret store because the `Idempotency-Key` recovers the wallet key.
+Give only `checkout_url` to the user, then poll `GET /api/v1/guest-wallets/status` until `usable` is `true`.
 Connect Claude, ChatGPT, Cursor, or Codex to `https://xquik.com/mcp` to check handles conversationally.
 Browser users can inspect handles at [Account Location](https://xquik.com/en/twitter-account-location), [Account Age](https://xquik.com/en/twitter-account-age), and [Username Checker](https://xquik.com/en/twitter-username-checker).
 You can also browse [User Search](https://xquik.com/en/twitter-user-search) and [Affiliates](https://xquik.com/en/twitter-affiliates) without writing code.
