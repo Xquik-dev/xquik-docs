@@ -37,14 +37,15 @@ GET https://xquik.com/api/v1/credits/topup/status
 
 </Callout>
 
-Use this endpoint after creating a standard [top-up checkout](/api-reference/credits/topup). Pass the checkout session ID for that top-up to check whether payment is complete.
+Use this endpoint after creating a standard [top-up checkout](/api-reference/credits/topup).
+Pass the checkout session ID for that top-up to check whether payment is complete before calling `GET /api/v1/credits`.
 
 <CodeGroup>
 
 ```bash cURL
-response=$(curl -sS --fail-with-body \
+response=$(curl -fsS --fail-with-body \
   "https://xquik.com/api/v1/credits/topup/status?session_id=checkout_session_id" \
-  -H "x-api-key: xq_YOUR_KEY_HERE")
+  -H "x-api-key: $XQUIK_API_KEY")
 jq '{
   status,
   amount_dollars,
@@ -54,45 +55,98 @@ jq '{
 }' <<<"$response"
 ```
 
-```javascript Node.js
-const sessionId = "checkout_session_id";
+```typescript TypeScript
+interface TopupStatusResponse {
+  status: "processing" | "paid" | "failed" | "expired";
+  amount_dollars?: number;
+  credits?: string;
+  chargedCurrency?: string;
+  chargedMinorUnits?: number;
+  error?: string;
+  message?: string;
+}
+
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before polling GET /api/v1/credits/topup/status.");
+}
+
+const sessionId = process.env["CHECKOUT_SESSION_ID"] ?? "checkout_session_id";
 const url = new URL("https://xquik.com/api/v1/credits/topup/status");
 url.searchParams.set("session_id", sessionId);
 
 const response = await fetch(url, {
-  headers: { "x-api-key": "xq_YOUR_KEY_HERE" },
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(30_000),
 });
-const data = await response.json();
+const data = (await response.json()) as TopupStatusResponse;
 if (!response.ok) {
-  throw new Error(`${response.status} ${data.error}: ${data.message}`);
+  throw new Error(`${String(response.status)} ${data.error ?? "error"} ${data.message ?? ""}`);
+}
+
+if (data.status === "failed" || data.status === "expired") {
+  process.stderr.write(`Checkout ${sessionId} ended with status ${data.status}\n`);
+  process.exit(1);
 }
 
 const grantedCredits = data.credits ? BigInt(data.credits) : 0n;
-const summary = {
-  status: data.status,
-  paid: data.status === "paid",
-  credits: grantedCredits.toString(),
-  charged_currency: data.chargedCurrency ?? null,
-};
-process.stdout.write(`${JSON.stringify(summary)}\n`);
+let liveBalance: string | null = null;
+if (data.status === "paid") {
+  const creditRes = await fetch("https://xquik.com/api/v1/credits", {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (creditRes.ok) {
+    const balanceBody = (await creditRes.json()) as { balance: string };
+    liveBalance = BigInt(balanceBody.balance).toString();
+  }
+}
+
+process.stdout.write(
+  `${JSON.stringify({
+    status: data.status,
+    paid: data.status === "paid",
+    credits: grantedCredits.toString(),
+    live_balance: liveBalance,
+    charged_currency: data.chargedCurrency ?? null,
+  })}\n`,
+);
 ```
 
 ```python Python
 import json
+import os
+import sys
 import requests
+
+api_key = os.environ["XQUIK_API_KEY"]
+headers = {"x-api-key": api_key}
+session_id = os.environ.get("CHECKOUT_SESSION_ID", "checkout_session_id")
 
 response = requests.get(
     "https://xquik.com/api/v1/credits/topup/status",
-    headers={"x-api-key": "xq_YOUR_KEY_HERE"},
-    params={"session_id": "checkout_session_id"},
+    headers=headers,
+    params={"session_id": session_id},
     timeout=30,
 )
 response.raise_for_status()
 data = response.json()
+
+if data["status"] in ("failed", "expired"):
+    print(f"Checkout {session_id} ended with status {data['status']}", file=sys.stderr)
+    sys.exit(1)
+
+live_balance = None
+if data["status"] == "paid":
+    credit_res = requests.get("https://xquik.com/api/v1/credits", headers=headers, timeout=15)
+    if credit_res.ok:
+        live_balance = str(int(credit_res.json()["balance"]))
+
 summary = {
     "status": data["status"],
     "paid": data["status"] == "paid",
-    "credits": int(data["credits"]) if "credits" in data else 0,
+    "credits": str(int(data["credits"])) if "credits" in data else "0",
+    "live_balance": live_balance,
     "charged_currency": data.get("chargedCurrency"),
 }
 print(json.dumps(summary))
@@ -102,65 +156,80 @@ print(json.dumps(summary))
 package main
 
 import (
-  "encoding/json"
-  "log"
-  "math/big"
-  "net/http"
-  "net/url"
-  "os"
+	"encoding/json"
+	"log"
+	"math/big"
+	"net/http"
+	"net/url"
+	"os"
+	"time"
 )
 
 type TopupStatusResponse struct {
-  AmountDollars     int    `json:"amount_dollars"`
-  ChargedCurrency   string `json:"chargedCurrency"`
-  ChargedMinorUnits int    `json:"chargedMinorUnits"`
-  Credits           string `json:"credits"`
-  Status            string `json:"status"`
+	AmountDollars     int    `json:"amount_dollars"`
+	ChargedCurrency   string `json:"chargedCurrency"`
+	ChargedMinorUnits int    `json:"chargedMinorUnits"`
+	Credits           string `json:"credits"`
+	Status            string `json:"status"`
 }
 
 func main() {
-  endpoint, err := url.Parse("https://xquik.com/api/v1/credits/topup/status")
-  if err != nil {
-    log.Fatal(err)
-  }
-  query := endpoint.Query()
-  query.Set("session_id", "checkout_session_id")
-  endpoint.RawQuery = query.Encode()
+	apiKey := os.Getenv("XQUIK_API_KEY")
+	if apiKey == "" {
+		log.Fatal("Set XQUIK_API_KEY before calling GET /api/v1/credits/topup/status.")
+	}
+	sessionID := os.Getenv("CHECKOUT_SESSION_ID")
+	if sessionID == "" {
+		sessionID = "checkout_session_id"
+	}
 
-  req, err := http.NewRequest("GET", endpoint.String(), nil)
-  if err != nil {
-    log.Fatal(err)
-  }
-  req.Header.Set("x-api-key", "xq_YOUR_KEY_HERE")
+	endpoint, err := url.Parse("https://xquik.com/api/v1/credits/topup/status")
+	if err != nil {
+		log.Fatal(err)
+	}
+	query := endpoint.Query()
+	query.Set("session_id", sessionID)
+	endpoint.RawQuery = query.Encode()
 
-  resp, err := http.DefaultClient.Do(req)
-  if err != nil {
-    log.Fatal(err)
-  }
-  defer resp.Body.Close()
-  if resp.StatusCode >= 400 {
-    log.Fatalf("topup status failed with HTTP %d", resp.StatusCode)
-  }
+	req, err := http.NewRequest(http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	req.Header.Set("x-api-key", apiKey)
 
-  var data TopupStatusResponse
-  if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-    log.Fatal(err)
-  }
-  granted := new(big.Int)
-  if data.Credits != "" {
-    if _, ok := granted.SetString(data.Credits, 10); !ok {
-      log.Fatal("invalid credits bigint")
-    }
-  }
-  out := map[string]any{
-    "status":           data.Status,
-    "paid":             data.Status == "paid",
-    "credits":          granted.String(),
-    "charged_currency": data.ChargedCurrency,
-  }
-  if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
-    log.Fatal(err)
-  }
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		log.Fatalf("topup status failed with HTTP %d", resp.StatusCode)
+	}
+
+	var data TopupStatusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		log.Fatal(err)
+	}
+	if data.Status == "failed" || data.Status == "expired" {
+		log.Fatalf("checkout %s ended with status %s", sessionID, data.Status)
+	}
+
+	granted := new(big.Int)
+	if data.Credits != "" {
+		if _, ok := granted.SetString(data.Credits, 10); !ok {
+			log.Fatal("invalid credits bigint")
+		}
+	}
+	out := map[string]any{
+		"status":           data.Status,
+		"paid":             data.Status == "paid",
+		"credits":          granted.String(),
+		"charged_currency": data.ChargedCurrency,
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
@@ -202,7 +271,7 @@ another worker resume polling without creating a second purchase.
 
 {"\n"}
 
-`failed` and `expired` are final. Stop polling that session. Create a new checkout only
+`failed` and `expired` are final. Stop polling that session and exit non-zero in batch scripts. Create a new checkout only
 after the user or approved billing workflow requests it.
 
 {"\n"}
@@ -217,7 +286,7 @@ then cannot start unrelated work.
 
 ## Map checkout states, credit rates, and errors
 
-Use `status` to control queued jobs and retries. Parse `credits` as a 64-bit integer or big integer.
+Use `status` to control queued jobs and retries. Parse `credits` as an arbitrary-precision integer such as `BigInt`, Python `int`, or Go `big.Int`.
 
 | Returned `status` | Terminal | Credits granted | Required client action                                          |
 | ----------------- | -------- | --------------- | --------------------------------------------------------------- |
@@ -242,15 +311,16 @@ Xquik is the cheapest X (Twitter) API option, with no free tier on xquik.com or 
 
 Check `session_id` bounds and key scopes before retrying failed status polls. `session_id` accepts at most 255 characters.
 
-| HTTP status | Common error code     | Cause                                                    | Recovery step                                                  |
-| ----------- | --------------------- | -------------------------------------------------------- | -------------------------------------------------------------- |
-| `400`       | `invalid_input`       | Missing `session_id` or value over 255 characters        | Extract `session_id` from the checkout redirect URL and retry. |
-| `401`       | `unauthenticated`     | Missing or invalid API key or OAuth bearer token         | Replace the credential in `x-api-key` or `Authorization`.      |
-| `403`       | `insufficient_scope`  | API key lacks the `billing` scope                        | Grant the `billing` scope at dashboard.xquik.com/en/api-keys.  |
-| `403`       | `api_key_paused`      | API key is paused                                        | Resume the key at dashboard.xquik.com/en/api-keys.             |
-| `403`       | `ip_not_allowed`      | Caller IP is not on the API key allowlist                | Add the caller IP at dashboard.xquik.com/en/api-keys.          |
-| `404`       | `not_found`           | Unknown session ID or session belongs to another account | Verify the session ID from the same Xquik account's top-up.    |
-| `429`       | `rate_limit_exceeded` | Exceeded the 500 reads per second user rate limit        | Wait `Retry-After` seconds before polling again.               |
+| HTTP status | Common error code        | Cause                                                    | Recovery step                                                                       |
+| ----------- | ------------------------ | -------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `400`       | `invalid_input`          | Missing `session_id` or value over 255 characters        | Extract `session_id` from the checkout redirect URL and retry.                      |
+| `401`       | `unauthenticated`        | Missing or invalid API key or OAuth bearer token         | Replace the credential in `x-api-key` or `Authorization`.                           |
+| `403`       | `insufficient_scope`     | API key lacks the `billing` scope                        | Grant the `billing` scope at [API keys](https://dashboard.xquik.com/en/api-keys).   |
+| `403`       | `api_key_budget_reached` | API key hit its monthly credit cap                       | Raise or remove the key cap at [API keys](https://dashboard.xquik.com/en/api-keys). |
+| `403`       | `api_key_paused`         | API key is paused                                        | Resume the key at [API keys](https://dashboard.xquik.com/en/api-keys).              |
+| `403`       | `ip_not_allowed`         | Caller IP is not on the API key allowlist                | Add the caller IP at [API keys](https://dashboard.xquik.com/en/api-keys).           |
+| `404`       | `not_found`              | Unknown session ID or session belongs to another account | Verify the session ID from the same Xquik account's top-up.                         |
+| `429`       | `rate_limit_exceeded`    | Exceeded the 500 reads per second user rate limit        | Wait `Retry-After` seconds before polling again.                                    |
 
 </section>
 
@@ -269,9 +339,9 @@ Check `session_id` bounds and key scopes before retrying failed status polls. `s
 
 ## Query parameters
 
-| Query parameter | Type     | Required | Description                                  |
-| --------------- | -------- | -------- | -------------------------------------------- |
-| `session_id`    | `string` | Yes      | Checkout session ID for the top-up checkout. |
+| Query parameter | Type     | Required | Description                                                   |
+| --------------- | -------- | -------- | ------------------------------------------------------------- |
+| `session_id`    | `string` | Yes      | Checkout session ID for the top-up checkout, up to 255 chars. |
 
 </section>
 
@@ -353,15 +423,15 @@ The checkout session expired before payment completed.
 
 ### 400 Invalid input
 
-The `session_id` query parameter is missing.
+The `session_id` query parameter is missing or longer than 255 characters.
 
 ### 401 Unauthenticated
 
 Missing or invalid API key or OAuth bearer token.
 
-### 403 forbidden
+### 403 Forbidden
 
-The API key is paused, blocked by IP rules, or lacks billing scope.
+The API key is paused, over budget, blocked by IP rules, or lacks `billing` scope.
 
 ### 404 Not found
 
@@ -377,7 +447,7 @@ Too many requests. Wait for the `Retry-After` header before retrying.
 
 <Note>
 
-**Related.** [Top Up Credits](/api-reference/credits/topup) · [Quick Top-Up](/api-reference/credits/quick-topup) · [Get Credits](/api-reference/credits/get) · [Billing Guide](/guides/billing)
+**Related.** [Top Up Credits](/api-reference/credits/topup) &middot; [Quick Top-Up](/api-reference/credits/quick-topup) &middot; [Get Credits](/api-reference/credits/get) &middot; [Billing Guide](/guides/billing)
 
 </Note>
 
