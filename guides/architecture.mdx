@@ -105,7 +105,7 @@ See [integration workflows](/guides/workflows) for end-to-end code examples usin
 Xquik REST accepts scoped API keys, OAuth 2.1, prepaid guest wallets, and direct MPP `402` lookups.
 API MCP at `https://xquik.com/mcp` accepts OAuth 2.1 or an Xquik API key when the client supports custom headers.
 ChatGPT custom apps require OAuth and cannot send custom API keys.
-Prepaid guest wallets cover 93 eligible paid-read routes via `POST /api/v1/guest-wallets` with a UUID v4 `Idempotency-Key`.
+Prepaid guest wallets cover 93 eligible paid-read routes via `POST /api/v1/guest-wallets` with a persisted UUID v4 `Idempotency-Key`.
 Direct MPP HTTP `402` covers 21 fixed-price GET routes, not including search or timelines.
 
 <CardGroup cols={2}>
@@ -205,9 +205,9 @@ A request for another user's resource returns `404 Not Found`, not `403`. Attack
 
 Xquik uses a flat permission model. It has no roles, no RBAC, and no team workspaces.
 
-- **One user, one account.** Each account has full access to all its own resources
-- **API key scope.** Scoped keys restrict access to `read`, `write`, `monitors`, `exports`, `billing`, or `full`, with optional IP allowlists and monthly credit budgets
-- **API key management.** Listing, creating, and revoking keys require a same-origin dashboard session. API keys and OAuth bearer tokens cannot manage keys
+- **One user, one account.** Each account has full access to all its own resources.
+- **API key scope.** Scoped keys restrict access to `read`, `write`, `monitors`, `exports`, `billing`, or `full`, with optional IP allowlists and monthly credit budgets.
+- **API key management.** Listing, creating, and revoking keys require a same-origin dashboard session. API keys and OAuth bearer tokens cannot manage keys.
 - **Credit gates.** Billed X reads, extractions, draws, active monitors, media downloads, and X writes require available credits. All webhook operations, extraction estimates, file exports, and stored event reads cost 0 credits. Active monitors cost 30 credits per hour.
 
 </section>
@@ -247,7 +247,19 @@ Xquik enforces separate rate limits per user account for reads, resource changes
 
 When you reach the limit, requests return `429 Too Many Requests` with a `Retry-After` header. Read throttles return `Retry-After: 1`. Write and delete throttles return `Retry-After: 60`.
 
+{"\n"}
+
 The [Rate Limits](/guides/rate-limits) guide has detailed explanations and backoff strategies. It also has client-side rate limiter code examples.
+
+| Error code               | HTTP status | Architectural layer     | Recovery action                                                   |
+| ------------------------ | ----------- | ----------------------- | ----------------------------------------------------------------- |
+| `unauthenticated`        | `401`       | Auth middleware         | Supply a valid `x-api-key`, OAuth token, or guest key.            |
+| `insufficient_credits`   | `402`       | Credit ledger gate      | Check `GET /credits` as `BigInt` and top up before retrying.      |
+| `insufficient_scope`     | `403`       | Key scope gate          | Mint a key with the required scope on the API keys page.          |
+| `api_key_budget_reached` | `403`       | Key budget guard        | Raise or remove the key's monthly credit cap in the dashboard.    |
+| `account_needs_reauth`   | `403`       | Connected write guard   | Run [Re-authenticate](/api-reference/x-accounts/reauth) first.    |
+| `account_not_found`      | `404`       | Connected write routing | Confirm `account` matches a linked handle from `GET /x/accounts`. |
+| `rate_limit_exceeded`    | `429`       | Tier rate limiter       | Wait `Retry-After` seconds before sending the next request.       |
 
 </section>
 
@@ -372,6 +384,52 @@ Signed webhooks ──▶ Customer HTTPS endpoint
   </Card>
 </CardGroup>
 
+### Fail-closed webhook signature verification
+
+Persist each webhook signing secret to a mode-0600 file or secret vault and never delete it on process exit.
+Reject blank or whitespace-only secrets, enforce ASCII-digit timestamps up to 16 characters within a 5-minute window, and sign `${timestamp}.${nonce}.${rawBody}` with constant-time comparison.
+
+```typescript
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { writeFileSync } from "node:fs";
+
+export function persistWebhookSecret(filePath: string, secret: string): void {
+  const trimmed = secret.trim();
+  if (trimmed === "") {
+    throw new Error("Webhook secret must not be empty.");
+  }
+  writeFileSync(filePath, `${trimmed}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
+export function verifyWebhookSignature(params: {
+  secret: string | undefined;
+  timestamp: string;
+  nonce: string;
+  signature: string;
+  rawBody: string;
+  nowMs?: number;
+}): boolean {
+  const secret = (params.secret ?? "").trim();
+  if (secret === "") return false;
+  if (!/^\d{1,16}$/u.test(params.timestamp)) return false;
+  if (params.nonce.trim() === "") return false;
+
+  const tsMs = Number(params.timestamp);
+  const nowMs = params.nowMs ?? Date.now();
+  if (!Number.isSafeInteger(tsMs) || Math.abs(nowMs - tsMs) > 300_000) {
+    return false;
+  }
+
+  const expected = `sha256=${createHmac("sha256", secret)
+    .update(`${params.timestamp}.${params.nonce}.${params.rawBody}`)
+    .digest("hex")}`;
+  const actualBuf = Buffer.from(params.signature, "utf8");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return timingSafeEqual(actualBuf, expectedBuf);
+}
+```
+
 </section>
 
 <section>
@@ -382,9 +440,8 @@ Signed webhooks ──▶ Customer HTTPS endpoint
 
   <Card title="Connected X accounts" icon="send">
 
-    Public reads need only an API key. Write actions and account-scoped routes
-    need a connected X account. Without one, account-scoped routes return an
-    `account_required` error.
+    Public reads run on Xquik's own infrastructure with an API key.
+    Posting and other write actions require a connected X account.
 
   </Card>
   <Card title="Bookmarked tweets" icon="bookmark">
@@ -397,7 +454,7 @@ Signed webhooks ──▶ Customer HTTPS endpoint
   <Card title="Exports" icon="download">
 
     Extraction exports include every row. A PDF above 10,000 rows comes as a
-    ZIP of PDF parts. Exports support CSV, JSON, MD, MD Document, PDF, TXT, and
+    ZIP of PDF parts. Exports support CSV, HTML, JSON, MD, MD Document, PDF, TXT, and
     XLSX.
 
   </Card>
@@ -472,7 +529,7 @@ They cost 30 credits per monitor-hour and include stored events and signed webho
   </Card>
   <Card title="Export giveaway winners" icon="download" href="/api-reference/draws/export">
 
-    Download giveaway winner lists or inspected entries in 7 formats.
+    Download giveaway winner lists or inspected entries in 8 formats.
 
   </Card>
 </CardGroup>
