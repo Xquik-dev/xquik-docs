@@ -1,0 +1,506 @@
+---
+title: "DuckDB and Parquet SQL analytics for Twitter data"
+sidebarTitle: "DuckDB SQL analytics"
+description: "Export X (Twitter) datasets to Parquet and run local DuckDB SQL analytics with Xquik extractions, cursor checkpoints, and dedupe from USD 0.00015 each."
+keywords:
+  [
+    "duckdb twitter data",
+    "twitter dataset parquet",
+    "twitter sql analytics",
+    "find duplicates in sql",
+    "twitter dataset",
+    "download twitter dataset",
+    "download twitter data",
+    "twitter json",
+    "twitter exporter",
+    "twitter data",
+    "etl pipeline",
+    "etl pipelines",
+    "elt pipeline",
+    "python parse json",
+    "parquet twitter scraper",
+    "Xquik extractions",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Export X (Twitter) posts, replies, and follower datasets into Apache Parquet and query them locally with DuckDB SQL.
+Page stored Xquik extractions at 10,000 rows per call, write Hive-partitioned Parquet files, and deduplicate overlapping pulls in SQL.
+Public reads and bulk extractions run on Xquik's own infrastructure using only an API key.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+PAYG starts at USD 10 for 66,666 never-expiring credits (USD 0.00015 per read).
+Plans are USD 20 Starter (140,000 credits, USD 0.000143), USD 99 Pro (770,000, USD 0.000129), and USD 199 Business (1,670,000, USD 0.00012) with rollover.
+Extraction estimates, stored page reads, file exports, failed calls, and empty searches cost 0 credits.
+No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
+Manage keys on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and compare speed on [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+<Info>
+
+Extraction jobs require an Xquik API key or OAuth 2.1 bearer token with `exports` or Full access.
+Prepaid [guest wallets](/guides/guest-wallets) cover 93 public read routes and never cover extractions or monitors.
+See [Extraction data handoff](/guides/extraction-data-handoff) for export filters across all 7 formats.
+
+</Info>
+
+<section>
+
+## Local SQL analytics architecture for Twitter datasets
+
+DuckDB reads NDJSON, CSV, and Apache Parquet directly from disk or S3 with zero database server setup.
+Pair bulk extractions with a checkpoint file so interrupted downloads resume at `nextCursor` for 0 extra credits.
+
+```text
+Collection (1 credit/unique row)
+  POST /api/v1/extractions/estimate (0 credits)
+    -> POST /api/v1/extractions (UUID v4 Idempotency-Key)
+    -> Poll GET /api/v1/extractions/{id}?wait=10&limit=1&outputMode=compact (0 credits)
+
+Parquet handoff (0 credits)
+  GET /api/v1/extractions/{id}?limit=10000&outputPreset=flat&fieldStyle=snake_case&cursor=...
+    -> Append page to NDJSON, save nextCursor
+    -> DuckDB SET TimeZone = 'UTC'; COPY (...) TO parquet (PARTITION_BY (year, month), COMPRESSION ZSTD)
+    -> Deduplicate on tweet_id with QUALIFY ROW_NUMBER()
+```
+
+| Handoff method          | Xquik REST endpoint                               | Credit cost  | Best use with DuckDB                                          |
+| ----------------------- | ------------------------------------------------- | ------------ | ------------------------------------------------------------- |
+| Paginated JSON pages    | `GET /api/v1/extractions/{id}` (`limit=10000`)    | 0 credits    | Multi-page backfills with resumable `nextCursor` checkpoints. |
+| Filtered CSV export     | `GET /api/v1/extractions/{id}/export?format=csv`  | 0 credits    | Fast one-shot `read_csv_auto` pulls under 100,000 rows.       |
+| Filtered JSON export    | `GET /api/v1/extractions/{id}/export?format=json` | 0 credits    | Preserving nested `enrichmentData` arrays in `read_json`.     |
+| Live synchronous search | `GET /api/v1/x/tweets/search`                     | 1 credit/row | Small ad-hoc pulls when no stored job is needed.              |
+
+</section>
+
+<section>
+
+## Step 1. Export Twitter extraction pages for DuckDB
+
+Estimate credits with `POST /api/v1/extractions/estimate` first, then start the job with a persisted UUID v4 `Idempotency-Key`.
+Use one checkpoint file per date window so a new window starts a fresh extraction job with a new key.
+Once `job.status` reaches `"completed"`, page up to `10000` rows per call with `outputPreset=flat` and `fieldStyle=snake_case`, and never pass `offset`.
+
+<CodeGroup>
+
+```python Python
+from datetime import datetime, timezone
+import json, os, time, uuid
+from pathlib import Path
+import duckdb, requests
+
+API_BASE = "https://xquik.com/api/v1"
+API_KEY = os.environ["XQUIK_API_KEY"]
+HEADERS = {"x-api-key": API_KEY, "Content-Type": "application/json"}
+DATA_DIR = Path("data/duckdb_twitter")
+NDJSON_PATH, PARQUET_DIR, CHECKPOINT_PATH = DATA_DIR / "x_tweets_raw.ndjson", DATA_DIR / "parquet", DATA_DIR / "checkpoint.json"
+
+
+def load_cp() -> dict:
+    return json.loads(CHECKPOINT_PATH.read_text(encoding="utf-8")) if CHECKPOINT_PATH.exists() else {}
+
+
+def save_cp(state: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CHECKPOINT_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp.replace(CHECKPOINT_PATH)
+
+
+def create_or_resume_job(payload: dict) -> str:
+    state = load_cp()
+    window = [payload.get("searchQuery"), payload.get("sinceDate"), payload.get("untilDate")]
+    same = state.get("window") == window
+    if same and state.get("job_id"):
+        return state["job_id"]
+    est = requests.post(f"{API_BASE}/extractions/estimate", headers=HEADERS, json=payload, timeout=30)
+    est.raise_for_status()
+    if not est.json().get("allowed"):
+        raise RuntimeError(f"Insufficient credits, required={est.json().get('creditsRequired')}")
+    idem_key = state["idempotency_key"] if same and state.get("idempotency_key") else str(uuid.uuid4())
+    state = {"window": window, "idempotency_key": idem_key, "next_cursor": None, "rows_written": 0, "completed_export": False}
+    save_cp(state)
+    created = requests.post(f"{API_BASE}/extractions", headers={**HEADERS, "Idempotency-Key": idem_key}, json=payload, timeout=30)
+    created.raise_for_status()
+    state["job_id"] = created.json()["id"]
+    state.pop("idempotency_key", None)
+    save_cp(state)
+    return state["job_id"]
+
+
+def wait_for_completion(job_id: str) -> None:
+    while True:
+        resp = requests.get(f"{API_BASE}/extractions/{job_id}", headers={"x-api-key": API_KEY}, params={"wait": 10, "limit": 1, "outputMode": "compact"}, timeout=30)
+        resp.raise_for_status()
+        body = resp.json()
+        status = body["job"]["status"]
+        if status == "completed":
+            return
+        if status in {"failed", "canceled"}:
+            state = load_cp()
+            state.pop("job_id", None)
+            save_cp(state)
+            raise RuntimeError(f"Extraction {job_id} ended with status={status}")
+        time.sleep(max(body.get("pollAfterMs", 1000) / 1000.0, 1.0))
+
+
+def page_to_ndjson(job_id: str) -> int:
+    state = load_cp()
+    if state.get("completed_export"):
+        return int(state.get("rows_written", 0))
+    cursor, rows_written = state.get("next_cursor"), int(state.get("rows_written", 0))
+    ingested_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    while True:
+        params: dict[str, object] = {"limit": 10000, "outputPreset": "flat", "fieldStyle": "snake_case"}
+        if cursor:
+            params["cursor"] = cursor
+        resp = requests.get(f"{API_BASE}/extractions/{job_id}", headers={"x-api-key": API_KEY}, params=params, timeout=60)
+        resp.raise_for_status()
+        page = resp.json()
+        results = page.get("results", [])
+        if results:
+            with NDJSON_PATH.open("a", encoding="utf-8") as fh:
+                for r in results:
+                    rec = {
+                        "extraction_id": job_id, "result_id": str(r.get("id") or ""),
+                        "tweet_id": str(r.get("tweet_id") or ""), "x_user_id": str(r.get("x_user_id") or ""),
+                        "x_username": str(r.get("x_username") or ""), "x_display_name": str(r.get("x_display_name") or ""),
+                        "x_followers_count": int(r.get("x_followers_count") or 0), "x_verified": bool(r.get("x_verified") or False),
+                        "tweet_text": str(r.get("tweet_text") or ""), "tweet_url": str(r.get("tweet_url") or ""),
+                        "tweet_created_at": r.get("tweet_created_at"),
+                        "like_count": int(r.get("like_count") or 0), "retweet_count": int(r.get("retweet_count") or 0),
+                        "reply_count": int(r.get("reply_count") or 0), "quote_count": int(r.get("quote_count") or 0),
+                        "view_count": int(r.get("view_count") or 0), "bookmark_count": int(r.get("bookmark_count") or 0),
+                        "ingested_at": ingested_at,
+                    }
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            rows_written += len(results)
+        has_next = bool(page.get("hasMore") and page.get("nextCursor"))
+        state.update({"next_cursor": page.get("nextCursor") if has_next else None, "rows_written": rows_written, "completed_export": not has_next})
+        save_cp(state)
+        if not has_next:
+            return rows_written
+        cursor = page["nextCursor"]
+
+
+def convert_ndjson_to_parquet() -> None:
+    PARQUET_DIR.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect()
+    con.execute("SET TimeZone = 'UTC'")
+    con.execute(f"""
+        COPY (
+          SELECT extraction_id, result_id, tweet_id, x_user_id, x_username, x_display_name,
+            x_followers_count, x_verified, tweet_text, tweet_url,
+            CAST(tweet_created_at AS TIMESTAMPTZ) AS tweet_created_at,
+            like_count, retweet_count, reply_count, quote_count, view_count, bookmark_count,
+            CAST(ingested_at AS TIMESTAMPTZ) AS ingested_at,
+            EXTRACT(YEAR FROM CAST(tweet_created_at AS TIMESTAMPTZ))::INT AS year,
+            EXTRACT(MONTH FROM CAST(tweet_created_at AS TIMESTAMPTZ))::INT AS month
+          FROM read_json_auto('{NDJSON_PATH.as_posix()}', format='newline_delimited')
+          WHERE tweet_id <> ''
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY tweet_id ORDER BY CAST(ingested_at AS TIMESTAMPTZ) DESC, result_id DESC) = 1
+        ) TO '{PARQUET_DIR.as_posix()}' (FORMAT PARQUET, PARTITION_BY (year, month), COMPRESSION ZSTD, OVERWRITE_OR_IGNORE 1)
+    """)
+    con.close()
+
+
+if __name__ == "__main__":
+    payload = {
+        "toolType": "tweet_search_extractor", "searchQuery": "from:NASA OR #Artemis",
+        "language": "en", "sinceDate": "2026-11-01", "untilDate": "2026-12-21",
+        "retweets": "exclude", "resultsLimit": 25000,
+    }
+    ext_id = create_or_resume_job(payload)
+    wait_for_completion(ext_id)
+    total = page_to_ndjson(ext_id)
+    convert_ndjson_to_parquet()
+    print(f"Wrote {total} rows from extraction {ext_id} to {PARQUET_DIR}")
+```
+
+```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+
+const API_BASE = "https://xquik.com/api/v1";
+const API_KEY = process.env["XQUIK_API_KEY"] ?? "";
+
+interface ExportCheckpoint {
+  windowKey?: string;
+  idempotencyKey?: string;
+  jobId?: string;
+  nextCursor?: string | null;
+  rowsWritten?: number;
+  completed?: boolean;
+}
+
+const readCp = async (p: string): Promise<ExportCheckpoint> => {
+  try {
+    return JSON.parse(await readFile(p, "utf8")) as ExportCheckpoint;
+  } catch {
+    return {};
+  }
+};
+
+const writeCp = async (p: string, s: ExportCheckpoint): Promise<void> => {
+  await mkdir(dirname(p), { recursive: true });
+  await writeFile(`${p}.tmp`, JSON.stringify(s, null, 2), "utf8");
+  await rename(`${p}.tmp`, p);
+};
+
+export async function exportExtractionToNdjson(
+  payload: Record<string, unknown>,
+  ndjsonPath: string,
+  checkpointPath: string,
+): Promise<{ jobId: string; rowsWritten: number }> {
+  const headers = { "x-api-key": API_KEY, "Content-Type": "application/json" };
+  let state = await readCp(checkpointPath);
+  const windowKey = JSON.stringify([
+    payload["searchQuery"],
+    payload["sinceDate"],
+    payload["untilDate"],
+  ]);
+  const sameWindow = state.windowKey === windowKey;
+
+  if (!sameWindow || !state.jobId) {
+    const estRes = await fetch(`${API_BASE}/extractions/estimate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    if (!estRes.ok) throw new Error(`Estimate failed HTTP ${estRes.status}`);
+    const est = (await estRes.json()) as { allowed?: boolean; creditsRequired?: string };
+    if (!est.allowed) throw new Error(`Insufficient credits, required=${est.creditsRequired}`);
+
+    const idempotencyKey = sameWindow && state.idempotencyKey ? state.idempotencyKey : randomUUID();
+    state = { windowKey, idempotencyKey, nextCursor: null, rowsWritten: 0, completed: false };
+    await writeCp(checkpointPath, state);
+
+    const res = await fetch(`${API_BASE}/extractions`, {
+      method: "POST",
+      headers: { ...headers, "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(`Create failed HTTP ${res.status}`);
+    state.jobId = ((await res.json()) as { id: string }).id;
+    delete state.idempotencyKey;
+    await writeCp(checkpointPath, state);
+  }
+
+  const jobId = state.jobId;
+  while (true) {
+    const pollRes = await fetch(
+      `${API_BASE}/extractions/${jobId}?wait=10&limit=1&outputMode=compact`,
+      { headers: { "x-api-key": API_KEY } },
+    );
+    if (!pollRes.ok) throw new Error(`Poll failed HTTP ${pollRes.status}`);
+    const poll = (await pollRes.json()) as { job: { status: string }; pollAfterMs?: number };
+    if (poll.job.status === "completed") break;
+    if (poll.job.status === "failed" || poll.job.status === "canceled") {
+      delete state.jobId;
+      await writeCp(checkpointPath, state);
+      throw new Error(`Extraction ended status=${poll.job.status}`);
+    }
+    await new Promise((r) => setTimeout(r, Math.max(poll.pollAfterMs ?? 1000, 1000)));
+  }
+
+  if (state.completed) return { jobId, rowsWritten: state.rowsWritten ?? 0 };
+  let cursor = state.nextCursor ?? undefined;
+  let rowsWritten = state.rowsWritten ?? 0;
+  const ingestedAt = new Date().toISOString();
+
+  while (true) {
+    const params = new URLSearchParams({
+      limit: "10000",
+      outputPreset: "flat",
+      fieldStyle: "snake_case",
+    });
+    if (cursor) params.set("cursor", cursor);
+    const pageRes = await fetch(`${API_BASE}/extractions/${jobId}?${params}`, {
+      headers: { "x-api-key": API_KEY },
+    });
+    if (!pageRes.ok) throw new Error(`Page fetch failed HTTP ${pageRes.status}`);
+    const page = (await pageRes.json()) as {
+      results?: Array<Record<string, unknown>>;
+      hasMore?: boolean;
+      nextCursor?: string;
+    };
+    const lines = (page.results ?? []).map((r) =>
+      JSON.stringify({
+        extraction_id: jobId,
+        result_id: String(r["id"] ?? ""),
+        tweet_id: String(r["tweet_id"] ?? ""),
+        x_user_id: String(r["x_user_id"] ?? ""),
+        x_username: String(r["x_username"] ?? ""),
+        x_display_name: String(r["x_display_name"] ?? ""),
+        x_followers_count: Number(r["x_followers_count"] ?? 0),
+        x_verified: Boolean(r["x_verified"]),
+        tweet_text: String(r["tweet_text"] ?? ""),
+        tweet_url: String(r["tweet_url"] ?? ""),
+        tweet_created_at: r["tweet_created_at"] ?? null,
+        like_count: Number(r["like_count"] ?? 0),
+        retweet_count: Number(r["retweet_count"] ?? 0),
+        reply_count: Number(r["reply_count"] ?? 0),
+        quote_count: Number(r["quote_count"] ?? 0),
+        view_count: Number(r["view_count"] ?? 0),
+        bookmark_count: Number(r["bookmark_count"] ?? 0),
+        ingested_at: ingestedAt,
+      }),
+    );
+    if (lines.length > 0) {
+      await appendFile(ndjsonPath, `${lines.join("\n")}\n`, "utf8");
+      rowsWritten += lines.length;
+    }
+    const hasNext = Boolean(page.hasMore && page.nextCursor);
+    state.nextCursor = hasNext ? page.nextCursor : null;
+    state.rowsWritten = rowsWritten;
+    state.completed = !hasNext;
+    await writeCp(checkpointPath, state);
+    if (!hasNext) break;
+    cursor = page.nextCursor;
+  }
+  return { jobId, rowsWritten };
+}
+```
+
+```bash cURL and DuckDB CLI
+JOB_ID="L3NjAbCdEfGh"
+curl -fsS "https://xquik.com/api/v1/extractions/${JOB_ID}/export?format=csv&minLikes=10" \
+  -H "x-api-key: ${XQUIK_API_KEY}" -o tweets_export.csv
+duckdb -c "SET TimeZone = 'UTC'; COPY (SELECT * FROM read_csv_auto('tweets_export.csv', all_varchar = false)) TO 'tweets_export.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);"
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Keep `tweet_id` and `x_user_id` as `VARCHAR` strings in DuckDB and Parquet rather than `BIGINT` or floats.
+X numeric IDs exceed 53-bit JavaScript safe integers, and string keys prevent silent rounding.
+
+</section>
+
+<section>
+
+## Step 2. Deduplicate tweets and run SQL analytics
+
+Scheduled extractions often overlap on date boundaries or multi-query searches.
+Use DuckDB `QUALIFY ROW_NUMBER()` to find duplicates in SQL and compute engagement cohorts directly over Parquet folders.
+
+<CodeGroup>
+
+```sql DuckDB SQL
+SET TimeZone = 'UTC';
+
+CREATE OR REPLACE VIEW x_tweets_deduped AS
+SELECT
+  tweet_id, x_user_id, x_username, x_display_name, x_followers_count, x_verified,
+  tweet_text, tweet_url, tweet_created_at, like_count, retweet_count,
+  reply_count, quote_count, view_count, bookmark_count, ingested_at
+FROM read_parquet('data/duckdb_twitter/parquet/**/*.parquet', hive_partitioning = true)
+QUALIFY ROW_NUMBER() OVER (PARTITION BY tweet_id ORDER BY ingested_at DESC, like_count DESC) = 1;
+
+SELECT tweet_id, COUNT(*) AS copies
+FROM read_parquet('data/duckdb_twitter/parquet/**/*.parquet', hive_partitioning = true)
+GROUP BY tweet_id HAVING COUNT(*) > 1 ORDER BY copies DESC LIMIT 20;
+
+SELECT
+  DATE_TRUNC('day', tweet_created_at) AS utc_day,
+  COUNT(*) AS unique_posts, SUM(like_count) AS total_likes, SUM(retweet_count) AS total_retweets,
+  MEDIAN(view_count) AS median_views,
+  ROUND(100.0 * SUM(like_count + retweet_count + reply_count + quote_count) / NULLIF(SUM(view_count), 0), 3) AS engagement_rate_pct
+FROM x_tweets_deduped GROUP BY utc_day ORDER BY utc_day DESC;
+
+SELECT
+  x_user_id, ARG_MAX(x_username, ingested_at) AS latest_handle, MAX(x_followers_count) AS followers,
+  COUNT(*) AS post_count, ROUND(AVG(like_count), 1) AS avg_likes, QUANTILE_CONT(view_count, 0.95) AS p95_views
+FROM x_tweets_deduped GROUP BY x_user_id HAVING COUNT(*) >= 3 ORDER BY p95_views DESC LIMIT 25;
+```
+
+```sql Remote S3 Parquet
+INSTALL httpfs;
+LOAD httpfs;
+CREATE SECRET s3_x_archive (TYPE S3, KEY_ID 'YOUR_AWS_ACCESS_KEY_ID', SECRET 'YOUR_AWS_SECRET_ACCESS_KEY', REGION 'us-east-1');
+
+SELECT x_username, COUNT(*) AS posts, SUM(like_count) AS likes
+FROM read_parquet('s3://your-analytics-bucket/x_tweets/year=2026/month=12/*.parquet', hive_partitioning = true)
+WHERE like_count >= 50 GROUP BY x_username ORDER BY likes DESC LIMIT 20;
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Group author rollups by `x_user_id` and pick the latest handle with `ARG_MAX(x_username, ingested_at)`.
+Handles change over time, while `x_user_id` stays fixed.
+
+</section>
+
+<section>
+
+## Step 3. Refresh datasets incrementally and model costs
+
+Pass `sinceDate` and `untilDate` on scheduled `tweet_search_extractor` jobs so each daily pull captures only the new UTC window.
+Pass `searchQueries` or `targetUsernames` with `dedupeAcrossTargets: true` so Xquik deduplicates tweets before billing.
+When scaling to a shared cloud lakehouse, reuse this layout in [Databricks and Redshift medallion ETL](/guides/twitter-databricks-redshift-medallion-etl).
+
+{"\n"}
+
+Compare December 2026 dataset costs across Official X API pay-per-usage and Xquik.
+Official X API rates were verified on 2026-12-22 at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing) at USD 0.005 per post and USD 0.01 per user.
+
+| Parquet dataset size  | Official X API pay-per-usage | Xquik PAYG (USD 0.00015) | Xquik Business (USD 0.00012) | DuckDB re-queries |
+| --------------------- | ---------------------------- | ------------------------ | ---------------------------- | ----------------- |
+| 10,000 tweets         | USD 50.00                    | USD 1.50                 | USD 1.20                     | USD 0             |
+| 100,000 tweets        | USD 500.00                   | USD 15.00                | USD 12.00                    | USD 0             |
+| 1,000,000 tweets      | USD 5,000.00                 | USD 150.00               | USD 120.00                   | USD 0             |
+| 100,000 follower rows | USD 1,000.00                 | USD 15.00                | USD 12.00                    | USD 0             |
+
+{"\n"}
+
+Create a dedicated analytics API key with `monthlyBudgetCredits` on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) to bound backfills.
+
+</section>
+
+<section>
+
+## FAQ
+
+### Does downloading extraction pages or CSV files into DuckDB consume extra credits?
+
+No. `POST /api/v1/extractions/estimate`, `GET /api/v1/extractions/{id}`, and `GET /api/v1/extractions/{id}/export` cost 0 credits.
+You pay 1 credit per unique row collected when the job runs.
+
+### Should I export CSV or paginate JSON into DuckDB?
+
+Use `GET /api/v1/extractions/{id}/export?format=csv` for single-file downloads with free filters like `minLikes`, `hideFake`, or `hasMedia`.
+Use `GET /api/v1/extractions/{id}` with `limit=10000`, `outputPreset=flat`, and `fieldStyle=snake_case` for resumable `nextCursor` checkpoints and flat counts.
+
+### How do I remove duplicate tweets across overlapping daily Parquet files?
+
+Query the partitioned folder with `read_parquet(..., hive_partitioning = true)` and apply `QUALIFY ROW_NUMBER() OVER (PARTITION BY tweet_id ORDER BY ingested_at DESC) = 1`.
+
+### Why should DuckDB store tweet IDs and user IDs as VARCHAR?
+
+X snowflake IDs exceed 53-bit IEEE 754 precision.
+Storing `tweet_id` and `x_user_id` as `VARCHAR` avoids rounding errors in JavaScript and BI connectors.
+
+### Do I need a connected X account to build DuckDB Twitter datasets?
+
+No. Public reads and bulk extractions run on Xquik's own infrastructure using only an API key.
+Connected X accounts serve only posting and write actions.
+
+</section>
+
+<section>
+
+## Next steps
+
+- Promote Parquet datasets into [Databricks and Redshift medallion ETL](/guides/twitter-databricks-redshift-medallion-etl).
+- Build a live searchable archive in [PostgreSQL real-time archive](/guides/twitter-postgresql-realtime-archive-pipeline).
+- Load ClickHouse, BigQuery, and Snowflake in [ClickHouse and BigQuery pipeline](/guides/twitter-data-pipeline-clickhouse-bigquery).
+- Review all 7 export formats and filters in [Extraction data handoff](/guides/extraction-data-handoff).
+
+</section>
