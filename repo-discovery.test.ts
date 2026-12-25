@@ -10775,11 +10775,12 @@ const REQUIRED_PYDANTIC_AI_GUIDE_SNIPPETS = [
   "Validate and approve each requested X write operation.",
   "delivery is asynchronous and cannot guarantee real-time events.",
   "### How do I handle X (Twitter) API rate limits in Python?",
+  "### What happened to MCPServerStreamableHTTP?",
 ] as const;
 
 const FORBIDDEN_PYDANTIC_AI_GUIDE_SNIPPETS = [
   "pydantic-ai[mcp]",
-  "MCPServerStreamableHTTP",
+  "from pydantic_ai.mcp import MCPServerStreamableHTTP",
   "load_mcp_servers",
   "tool_prefix=",
   '"transport": "streamable-http"',
