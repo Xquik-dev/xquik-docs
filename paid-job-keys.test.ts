@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
@@ -8,6 +9,17 @@ const SKIPPED_DIRECTORIES: ReadonlySet<string> = new Set([".git", "node_modules"
 const CODE_BLOCK =
   /^(?<indent>[ \t]*)(?<fence>`{3,})(?<language>[\w+-]+)[^\n]*\n(?<code>.*?)^\k<indent>\k<fence>[ \t]*$/gmsu;
 const UNRUNNABLE_LANGUAGES: ReadonlySet<string> = new Set(["http", "json", "text", "mermaid"]);
+const SHELL_LANGUAGES: ReadonlySet<string> = new Set(["bash", "diff", "sh", "shell", "zsh"]);
+const CALLS_UUIDGEN = /\buuidgen\b/u;
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const UUID_FALLBACK =
+  /\/proc\/sys\/kernel\/random\/uuid|\bpython3?\b[^\n]*uuid4|\bnode\b[^\n]*randomUUID/u;
+const GUEST_WALLET_WRITE = /\/guest-wallets(?:\/topups)?\b/u;
+const UUID_GENERATOR_LINE =
+  /\buuidgen\b|\/proc\/sys\/kernel\/random\/uuid|\buuid4\b|\brandomUUID\b|\bopenssl\s+rand\b/u;
+const CONDITION_LINE = /^\s*(?:el)?if\b/u;
+const MAX_UNWRAP_PASSES = 6;
+const HAS_UUIDGEN = spawnSync("sh", ["-c", "command -v uuidgen"]).status === 0;
 const SDK_START =
   /\b(?:extractions|draws)(?:\(\))?\s*\.run\(|x-twitter-scraper (?:extractions|draws) run\b/iu;
 const REST_START = /\/(?:extractions|draws)(?:["'`]|\s*\\?$)/u;
@@ -38,6 +50,7 @@ type Fault = "deletes the key too early" | "saves no key";
 
 interface Sample {
   readonly code: string;
+  readonly language: string;
   readonly line: number;
 }
 
@@ -51,9 +64,121 @@ function docsPages(directory: string): string[] {
 
 function samples(source: string): Sample[] {
   return [...source.matchAll(CODE_BLOCK)].flatMap(({ groups, index }): Sample[] => {
-    if (groups === undefined || UNRUNNABLE_LANGUAGES.has(groups["language"] ?? "")) return [];
-    return [{ code: groups["code"] ?? "", line: source.slice(0, index).split("\n").length }];
+    if (groups === undefined) return [];
+    const language = groups["language"] ?? "";
+    if (UNRUNNABLE_LANGUAGES.has(language)) return [];
+    const line = source.slice(0, index).split("\n").length;
+    return [{ code: groups["code"] ?? "", language, line }];
   });
+}
+
+function usesBareUuidgen(code: string): boolean {
+  return CALLS_UUIDGEN.test(code) && !UUID_FALLBACK.test(code);
+}
+
+function bareUuidgenSamples(): string[] {
+  return docsPages(PROJECT_ROOT).flatMap((path): string[] => {
+    const page = relative(PROJECT_ROOT, path);
+    return samples(readFileSync(path, "utf8")).flatMap(({ code, language, line }): string[] => {
+      if (!SHELL_LANGUAGES.has(language) || !usesBareUuidgen(code)) return [];
+      return [`${page}:${String(line)}`];
+    });
+  });
+}
+
+function isWrapped(text: string, open: string, close: string): boolean {
+  if (!text.startsWith(open) || !text.endsWith(close)) return false;
+  let depth = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === open) depth += 1;
+    else if (char === close) depth -= 1;
+    if (depth === 0 && index < text.length - 1) return false;
+  }
+  return depth === 0;
+}
+
+function unwrapGenerator(raw: string): string {
+  let expr = raw
+    .trim()
+    .replace(/^\+/u, "")
+    .trim()
+    .replace(/^\[[^\]]+\]\s*\|\|\s*/u, "")
+    .replace(/^[A-Za-z_]\w*=/u, "")
+    .trim();
+  for (let pass = 0; pass < MAX_UNWRAP_PASSES; pass += 1) {
+    const prev = expr;
+    expr = expr
+      .replace(/\s*2>\/dev\/null\s*$/u, "")
+      .replace(/\s*>\s*[^\s|&;)]+\s*$/u, "")
+      .replace(/\s*\|\s*tr\s+'[^']+'\s+'[^']+'\s*$/u, "")
+      .replace(/\s*2>\/dev\/null\s*$/u, "")
+      .replace(/;\s*$/u, "")
+      .trim();
+    if (expr.length > 1 && expr.startsWith('"') && expr.endsWith('"')) {
+      expr = expr.slice(1, -1).trim();
+    } else if (expr.startsWith("$(") && isWrapped(expr.slice(1), "(", ")")) {
+      expr = expr.slice(2, -1).trim();
+    } else if (isWrapped(expr, "(", ")")) {
+      expr = expr.slice(1, -1).trim();
+    } else if (isWrapped(expr, "{", "}")) {
+      expr = expr.slice(1, -1).trim();
+    }
+    if (expr === prev) break;
+  }
+  return expr;
+}
+
+function cleanBranch(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^\[[^\]]+\]\s*&&\s*/u, "")
+    .replace(/^umask\s+\d+\s*&&\s*/u, "")
+    .replace(/\s*2>\/dev\/null\s*$/u, "")
+    .replace(/\s*>\s*[^\s|&;)]+\s*$/u, "")
+    .replace(/\s*\|\s*tr\s+'[^']+'\s+'[^']+'\s*$/u, "")
+    .replace(/\s*2>\/dev\/null\s*$/u, "")
+    .replace(/;\s*$/u, "")
+    .trim();
+}
+
+function guestWalletBranches(code: string): string[] {
+  return code.split("\n").flatMap((line): string[] => {
+    if (!UUID_GENERATOR_LINE.test(line) || CONDITION_LINE.test(line)) return [];
+    const expr = unwrapGenerator(line);
+    return expr
+      .split(/\s*\|\|\s*/u)
+      .map(cleanBranch)
+      .filter((branch): boolean => branch !== "");
+  });
+}
+
+function verifyUuidBranch(branch: string): string | undefined {
+  if (/^uuidgen\b/u.test(branch) && !HAS_UUIDGEN) return undefined;
+  const { status, stdout } = spawnSync("sh", ["-c", branch], { encoding: "utf8" });
+  if (status !== 0) return `exited ${String(status)}`;
+  const output = stdout.trim();
+  return UUID_V4.test(output) ? undefined : `returned non-UUID-v4 ${JSON.stringify(output)}`;
+}
+
+function guestWalletBranchFaults(): string[] {
+  const branches = new Map<string, string>();
+  for (const path of docsPages(PROJECT_ROOT)) {
+    const page = relative(PROJECT_ROOT, path);
+    for (const { code, language, line } of samples(readFileSync(path, "utf8"))) {
+      if (!SHELL_LANGUAGES.has(language) || !GUEST_WALLET_WRITE.test(code)) continue;
+      for (const branch of guestWalletBranches(code)) {
+        if (!branches.has(branch)) branches.set(branch, `${page}:${String(line)}`);
+      }
+    }
+  }
+  if (branches.size === 0) return ["found no guest-wallet shell UUID branches"];
+  const faults: string[] = [];
+  for (const [branch, location] of branches) {
+    const fault = verifyUuidBranch(branch);
+    if (fault !== undefined) faults.push(`${location} (${branch}): ${fault}`);
+  }
+  return faults;
 }
 
 function startsPaidJob(code: string): boolean {
@@ -174,5 +299,30 @@ describe("samples that start a paid job", (): void => {
       .filter(([page, faults]): boolean => faults.length > (PAGES_TO_FIX[page] ?? 0))
       .map(([page, faults]): string => `${page} ${faults.join(", ")}`);
     expect(unsafe).toStrictEqual([]);
+  });
+
+  it("never call uuidgen in a shell sample without a fallback", (): void => {
+    const pyFallback = "uuidgen || python3 -c 'import uuid; print(uuid.uuid4())'";
+    expect(usesBareUuidgen("KEY=$(uuidgen)")).toBe(true);
+    expect(usesBareUuidgen("uuidgen || openssl rand -hex 16")).toBe(true);
+    expect(usesBareUuidgen("uuidgen || cat /proc/sys/kernel/random/uuid")).toBe(false);
+    expect(usesBareUuidgen(pyFallback)).toBe(false);
+    expect(bareUuidgenSamples()).toStrictEqual([]);
+  });
+
+  it("generate RFC 4122 UUID v4 keys on every guest-wallet shell fallback branch", (): void => {
+    const sample = [
+      "idempotency_key=$(",
+      " (uuidgen || cat /proc/sys/kernel/random/uuid || openssl rand -hex 16)",
+      " 2>/dev/null | tr '[:upper:]' '[:lower:]')",
+    ].join("");
+    expect(guestWalletBranches(sample)).toStrictEqual([
+      "uuidgen",
+      "cat /proc/sys/kernel/random/uuid",
+      "openssl rand -hex 16",
+    ]);
+    const hexFault = verifyUuidBranch("openssl rand -hex 16");
+    expect(hexFault?.startsWith("returned non-UUID-v4")).toBe(true);
+    expect(guestWalletBranchFaults()).toStrictEqual([]);
   });
 });
