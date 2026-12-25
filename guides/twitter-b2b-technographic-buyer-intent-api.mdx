@@ -91,13 +91,7 @@ X tweet payloads also use X's native `createdAt` wire format (`Tue Oct 20 14:30:
 Parse both formats in one helper so every downstream warehouse table stores UTC epoch timestamps cleanly.
 
 ```python Python preflight balance check, stack scan, and X timestamp parser
-import email.utils
-import json
-import os
-import sys
-import urllib.error
-import urllib.parse
-import urllib.request
+import email.utils, json, os, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
 BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1").rstrip("/")
@@ -114,33 +108,27 @@ def parse_x_created_at(value: str | None) -> int:
     return int(dt.astimezone(timezone.utc).timestamp())
 
 
-def api_json(method: str, path: str, params: dict | None = None, body: dict | None = None, extra_headers: dict | None = None) -> tuple[int, dict]:
-    url = f"{BASE_URL}{path}"
-    if params:
-        url = f"{url}?{urllib.parse.urlencode(params)}"
+def api_json(method: str, path: str, params: dict | None = None, body: dict | None = None) -> tuple[int, dict]:
+    url = f"{BASE_URL}{path}" + (f"?{urllib.parse.urlencode(params)}" if params else "")
     headers = {"x-api-key": API_KEY, "Accept": "application/json"}
-    data = None
-    if body is not None:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    if data is not None:
         headers["Content-Type"] = "application/json"
-        data = json.dumps(body).encode("utf-8")
-    if extra_headers:
-        headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8", errors="replace")
-        payload = json.loads(raw) if raw.startswith("{") else {"error": raw}
-        return err.code, payload
+        return err.code, json.loads(raw) if raw.startswith("{") else {"error": raw}
 
 
 def assert_minimum_credits(required_credits: int) -> int:
     status, data = api_json("GET", "/credits")
     if status == 403 and data.get("error") == "api_key_budget_reached":
-        raise RuntimeError("API key monthlyBudgetCredits reached. Raise cap or rotate key.")
+        raise RuntimeError("API key monthlyBudgetCredits reached.")
     if status != 200:
-        raise RuntimeError(f"GET /credits failed with HTTP {status}: {data}")
+        raise RuntimeError(f"GET /credits HTTP {status}: {data}")
     balance = int(str(data["balance"]))
     if balance < required_credits:
         raise RuntimeError(f"Need {required_credits} credits, account holds {balance}.")
@@ -149,62 +137,30 @@ def assert_minimum_credits(required_credits: int) -> int:
 
 def discover_technographic_stack(stack_query: str, org_id: str) -> dict:
     balance = assert_minimum_credits(50)
-    j_status, jobs_page = api_json("GET", "/x/jobs/search", params={"q": stack_query, "pageSize": 20})
+    j_status, jobs_page = api_json("GET", "/x/jobs/search", {"q": stack_query, "pageSize": 20})
     if j_status != 200:
-        raise RuntimeError(f"Job search failed with HTTP {j_status}: {jobs_page}")
-
-    job_details = []
-    for job in jobs_page.get("jobs", [])[:3]:
-        d_status, detail = api_json("GET", f"/x/jobs/{job['id']}")
-        if d_status == 200 and "job" in detail:
-            job_details.append(detail["job"])
-
-    a_status, affiliates = api_json("GET", f"/x/users/{org_id}/affiliates", params={"pageSize": 20})
+        raise RuntimeError(f"Job search HTTP {j_status}: {jobs_page}")
+    job_details = [d["job"] for j in jobs_page.get("jobs", [])[:3] for s, d in [api_json("GET", f"/x/jobs/{j['id']}")] if s == 200 and "job" in d]
+    a_status, affiliates = api_json("GET", f"/x/users/{org_id}/affiliates", {"pageSize": 20})
     if a_status != 200:
-        raise RuntimeError(f"Affiliates lookup failed with HTTP {a_status}: {affiliates}")
-
+        raise RuntimeError(f"Affiliates HTTP {a_status}: {affiliates}")
     usernames = [u["username"] for u in affiliates.get("users", []) if u.get("username")][:20]
-    enriched_users = []
-    if usernames:
-        b_status, batch = api_json("GET", "/x/users/batch", params={"usernames": ",".join(usernames)})
-        if b_status == 200:
-            enriched_users = batch.get("users", [])
-
+    enriched = api_json("GET", "/x/users/batch", {"usernames": ",".join(usernames)})[1].get("users", []) if usernames else []
     s_status, search_page = api_json(
         "GET",
         "/x/tweets/search",
-        params={
-            "q": f'("{stack_query}" AND ("migrating" OR "alternative" OR "pricing")) lang:en',
-            "mediaType": "images",
-            "retweets": "exclude",
-            "limit": 20,
-        },
+        {"q": f'("{stack_query}" AND ("migrating" OR "alternative" OR "pricing")) lang:en', "mediaType": "images", "retweets": "exclude", "limit": 20},
     )
     if s_status == 403 and search_page.get("error") == "api_key_budget_reached":
         raise RuntimeError("Key monthly budget cap reached during tweet search.")
     if s_status != 200:
-        raise RuntimeError(f"Tweet search failed with HTTP {s_status}: {search_page}")
-
-    scored_posts = [
-        {
-            "id": t["id"],
-            "created_ts": parse_x_created_at(t.get("createdAt")),
-            "text": t.get("text", ""),
-            "author": (t.get("author") or {}).get("username", ""),
-        }
-        for t in search_page.get("tweets", [])
-    ]
-    return {
-        "balance_exact": str(balance),
-        "jobs_found": len(job_details),
-        "affiliates_enriched": len(enriched_users),
-        "intent_posts": scored_posts,
-    }
+        raise RuntimeError(f"Tweet search HTTP {s_status}: {search_page}")
+    posts = [{"id": t["id"], "created_ts": parse_x_created_at(t.get("createdAt")), "text": t.get("text", ""), "author": (t.get("author") or {}).get("username", "")} for t in search_page.get("tweets", [])]
+    return {"balance_exact": str(balance), "jobs_found": len(job_details), "affiliates_enriched": len(enriched), "intent_posts": posts}
 
 
 if __name__ == "__main__":
-    summary = discover_technographic_stack("ClickHouse", "44196397")
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(discover_technographic_stack("ClickHouse", "44196397"), indent=2))
 ```
 
 {"\n"}
@@ -223,10 +179,7 @@ Question IDs and category keys must use lowercase letters, numbers, and undersco
 Store qualified outreach copy in `POST /api/v1/drafts` using an allowed `goal` value (`engagement`, `followers`, `authority`, or `conversation`).
 
 ```python Python AI intent scoring and draft staging
-import json
-import os
-import urllib.error
-import urllib.request
+import json, os, urllib.error, urllib.request
 
 BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1").rstrip("/")
 API_KEY = os.environ["XQUIK_API_KEY"]
@@ -255,28 +208,25 @@ def classify_buyer_intent(tweet_ids: list[str], vendor_name: str, aliases: list[
             "analysis": {
                 "targets": [{"name": vendor_name, "aliases": aliases}],
                 "context": "Identify B2B engineering teams evaluating or switching analytics infrastructure.",
-                "questions": [
-                    {
-                        "id": "buyer_stage",
-                        "type": "choice",
-                        "version": "1",
-                        "instructions": "Which B2B buying stage does this post show?",
-                        "categories": {
-                            "switching_now": "Actively replacing an incumbent vendor or asking for migration quotes.",
-                            "evaluating": "Comparing benchmarks, pricing, or architecture options.",
-                            "existing_user": "Mentions running the product in production without switching intent.",
-                            "not_buyer": "News, hype, or unrelated chatter.",
-                        },
-                    }
-                ],
+                "questions": [{
+                    "id": "buyer_stage",
+                    "type": "choice",
+                    "version": "1",
+                    "instructions": "Which B2B buying stage does this post show?",
+                    "categories": {
+                        "switching_now": "Replacing an incumbent vendor or asking for migration quotes.",
+                        "evaluating": "Comparing benchmarks, pricing, or architecture options.",
+                        "existing_user": "Running the product without switching intent.",
+                        "not_buyer": "News, hype, or unrelated chatter.",
+                    },
+                }],
             },
         },
     )
     if status == 403 and data.get("error") == "api_key_budget_reached":
         raise RuntimeError("API key budget cap reached before classification.")
     if status != 200:
-        raise RuntimeError(f"POST /x/analysis/classify failed with HTTP {status}: {data}")
-
+        raise RuntimeError(f"POST /x/analysis/classify HTTP {status}: {data}")
     qualified = []
     for item in data.get("results", []):
         answers = (item.get("analysis") or {}).get("answers") or []
@@ -287,23 +237,15 @@ def classify_buyer_intent(tweet_ids: list[str], vendor_name: str, aliases: list[
 
 
 def stage_outreach_draft(tweet_id: str, stage: str) -> dict:
-    status, draft = post_json(
-        "/drafts",
-        {
-            "topic": f"b2b-intent-{stage}-{tweet_id}",
-            "goal": "authority",
-            "text": f"Benchmarking warehouse migration options? Here is our reproducible cost sheet for tweet {tweet_id}.",
-        },
-    )
+    status, draft = post_json("/drafts", {"topic": f"b2b-intent-{stage}-{tweet_id}", "goal": "authority", "text": f"Benchmarking warehouse migration options? Here is our cost sheet for tweet {tweet_id}."})
     if status != 201:
-        raise RuntimeError(f"POST /drafts failed with HTTP {status}: {draft}")
+        raise RuntimeError(f"POST /drafts HTTP {status}: {draft}")
     return draft
 
 
 if __name__ == "__main__":
     hits = classify_buyer_intent(["2102882545427714266"], "ClickHouse", ["clickhouse cloud"])
-    staged = [stage_outreach_draft(hit["tweetId"], hit["stage"]) for hit in hits]
-    print(json.dumps({"qualified": hits, "drafts": staged}, indent=2))
+    print(json.dumps({"qualified": hits, "drafts": [stage_outreach_draft(h["tweetId"], h["stage"]) for h in hits]}, indent=2))
 ```
 
 </section>
@@ -323,14 +265,7 @@ Keep the job-status polling loop separate from result pagination and `/export`.
 Exit non-zero immediately if `job.status` becomes `failed` or `canceled`, or if your poll deadline expires, before requesting `/export`.
 
 ```python Python mode-0600 idempotent backfill with separate poll and pagination loops
-import json
-import os
-import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
+import json, os, sys, time, urllib.error, urllib.parse, urllib.request, uuid
 from pathlib import Path
 
 BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1").rstrip("/")
@@ -350,17 +285,12 @@ def load_or_create_key_0600(key_path: Path) -> str:
     return key
 
 
-def request_raw(method: str, path: str, params: dict | None = None, body: dict | None = None, extra_headers: dict | None = None) -> tuple[int, dict[str, str], bytes]:
-    url = f"{BASE_URL}{path}"
-    if params:
-        url = f"{url}?{urllib.parse.urlencode(params)}"
-    headers = {"x-api-key": API_KEY}
-    data = None
-    if body is not None:
+def request_raw(method: str, path: str, params: dict | None = None, body: dict | None = None, extra: dict | None = None) -> tuple[int, dict[str, str], bytes]:
+    url = f"{BASE_URL}{path}" + (f"?{urllib.parse.urlencode(params)}" if params else "")
+    headers = {"x-api-key": API_KEY, **(extra or {})}
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    if data is not None:
         headers["Content-Type"] = "application/json"
-        data = json.dumps(body).encode("utf-8")
-    if extra_headers:
-        headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -369,76 +299,55 @@ def request_raw(method: str, path: str, params: dict | None = None, body: dict |
         return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
 
 
-def retry_wait(headers: dict[str, str], attempt: int) -> float:
-    raw = headers.get("retry-after", "").strip()
-    try:
-        return max(float(raw), 0.1)
-    except ValueError:
-        return float(min(2 ** attempt, 8))
-
-
 def create_extraction_idempotent(payload: dict, key_path: Path) -> str:
     est_status, _, est_raw = request_raw("POST", "/extractions/estimate", body=payload)
     est = json.loads(est_raw.decode("utf-8"))
     if est_status != 200 or not est.get("allowed"):
         raise RuntimeError(f"Estimate refused extraction (HTTP {est_status}): {est}")
-
     idem_key = load_or_create_key_0600(key_path)
     for attempt in range(4):
-        status, headers, raw = request_raw("POST", "/extractions", body=payload, extra_headers={"Idempotency-Key": idem_key})
+        status, headers, raw = request_raw("POST", "/extractions", body=payload, extra={"Idempotency-Key": idem_key})
         if status in (200, 202):
             return str(json.loads(raw.decode("utf-8"))["id"])
         if status == 429 or status >= 500:
-            time.sleep(retry_wait(headers, attempt))
+            raw_wait = headers.get("retry-after", "").strip()
+            time.sleep(max(float(raw_wait), 0.1) if raw_wait.replace(".", "", 1).isdigit() else float(min(2 ** attempt, 8)))
             continue
-        raise RuntimeError(f"Extraction create HTTP {status} (key kept at {key_path}): {raw.decode('utf-8', errors='replace')}")
-    raise RuntimeError("Extraction create exhausted retries; Idempotency-Key retained for next run.")
+        raise RuntimeError(f"Extraction create HTTP {status} (key kept at {key_path})")
+    raise RuntimeError("Extraction create exhausted retries; key retained.")
 
 
 def poll_until_completed(job_id: str, key_path: Path, timeout_seconds: float = 120.0) -> dict:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
-        status, _, raw = request_raw("GET", f"/extractions/{job_id}", params={"limit": 1, "wait": 10})
+        status, _, raw = request_raw("GET", f"/extractions/{job_id}", {"limit": 1, "wait": 10})
         if status != 200:
-            raise RuntimeError(f"Poll failed with HTTP {status}: {raw.decode('utf-8', errors='replace')}")
+            raise RuntimeError(f"Poll HTTP {status}")
         body = json.loads(raw.decode("utf-8"))
-        job = body["job"]
-        state = job["status"]
+        state = body["job"]["status"]
         if state == "completed":
-            return job
+            return body["job"]
         if state in {"failed", "canceled"}:
             key_path.unlink(missing_ok=True)
-            raise RuntimeError(f"Extraction {job_id} ended with terminal status {state}.")
+            raise RuntimeError(f"Extraction {job_id} ended with status {state}.")
         time.sleep(min((body.get("pollAfterMs") or 1000) / 1000.0, 2.0))
-    raise TimeoutError(f"Extraction {job_id} timed out before reaching completed.")
+    raise TimeoutError(f"Extraction {job_id} timed out.")
 
 
 def paginate_extraction_rows(job_id: str) -> list[dict]:
-    rows: list[dict] = []
-    cursor: str | None = None
-    seen_cursors: set[str] = set()
+    rows, cursor, seen = [], None, set()
     while True:
-        params: dict[str, str | int] = {"limit": 100}
-        if cursor:
-            params["cursor"] = cursor
-        status, _, raw = request_raw("GET", f"/extractions/{job_id}", params=params)
+        params = {"limit": 100, **({"cursor": cursor} if cursor else {})}
+        status, _, raw = request_raw("GET", f"/extractions/{job_id}", params)
         if status != 200:
-            raise RuntimeError(f"Pagination failed with HTTP {status}")
+            raise RuntimeError(f"Pagination HTTP {status}")
         page = json.loads(raw.decode("utf-8"))
         rows.extend(page.get("results", []))
-        next_cursor = page.get("nextCursor")
-        if not page.get("hasMore") or not next_cursor or next_cursor in seen_cursors:
-            break
-        seen_cursors.add(next_cursor)
-        cursor = next_cursor
-    return rows
-
-
-def download_export_json(job_id: str) -> list[dict]:
-    status, _, raw = request_raw("GET", f"/extractions/{job_id}/export", params={"format": "json"})
-    if status != 200:
-        raise RuntimeError(f"Export failed with HTTP {status}")
-    return json.loads(raw.decode("utf-8"))
+        nxt = page.get("nextCursor")
+        if not page.get("hasMore") or not nxt or nxt in seen:
+            return rows
+        seen.add(nxt)
+        cursor = nxt
 
 
 if __name__ == "__main__":
@@ -456,9 +365,11 @@ if __name__ == "__main__":
         job_id = create_extraction_idempotent(payload, key_file)
         poll_until_completed(job_id, key_file)
         paged = paginate_extraction_rows(job_id)
-        exported = download_export_json(job_id)
+        exp_status, _, exp_raw = request_raw("GET", f"/extractions/{job_id}/export", {"format": "json"})
+        if exp_status != 200:
+            raise RuntimeError(f"Export HTTP {exp_status}")
         key_file.unlink(missing_ok=True)
-        print(json.dumps({"jobId": job_id, "pagedRows": len(paged), "exportedRows": len(exported)}))
+        print(json.dumps({"jobId": job_id, "pagedRows": len(paged), "exportedRows": len(json.loads(exp_raw))}))
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -475,14 +386,7 @@ Persist the one-time webhook `secret` in a mode-`0600` file or secret manager be
 Create the `POST /api/v1/monitors/keywords` stream only after `success` is `true`.
 
 ```python Python test-before-monitor provisioning and HMAC verifier
-import hashlib
-import hmac
-import json
-import os
-import sys
-import time
-import urllib.error
-import urllib.request
+import hashlib, hmac, json, os, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com/api/v1").rstrip("/")
@@ -491,36 +395,21 @@ FIVE_MINUTES_MS = 5 * 60 * 1000
 
 
 def require_webhook_secret(secret: str | None) -> str:
-    if secret is None or secret.strip() == "":
+    if not secret or not secret.strip():
         raise ValueError("Webhook secret must not be blank or whitespace.")
     return secret.strip()
 
 
-def save_secret_0600(secret_path: Path, secret: str) -> None:
-    fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        os.write(fd, f"{secret}\n".encode("utf-8"))
-    finally:
-        os.close(fd)
-
-
 def verify_xquik_webhook(secret: str, headers: dict[str, str], raw_body: bytes, seen_nonces: dict[str, int]) -> bool:
-    checked_secret = require_webhook_secret(secret)
+    checked = require_webhook_secret(secret)
     lower = {k.lower(): v for k, v in headers.items()}
-    ts_str = lower.get("x-xquik-timestamp", "")
-    nonce = lower.get("x-xquik-nonce", "")
-    sig = lower.get("x-xquik-signature", "")
-    if not (ts_str and nonce and sig) or not sig.isascii():
-        return False
-    try:
-        ts_ms = int(ts_str)
-    except ValueError:
+    ts_str, nonce, sig = lower.get("x-xquik-timestamp", ""), lower.get("x-xquik-nonce", ""), lower.get("x-xquik-signature", "")
+    if not (ts_str and nonce and sig) or not sig.isascii() or not ts_str.isdigit():
         return False
     now_ms = int(time.time() * 1000)
-    if abs(now_ms - ts_ms) > FIVE_MINUTES_MS:
+    if abs(now_ms - int(ts_str)) > FIVE_MINUTES_MS:
         return False
-    signing_payload = f"{ts_str}.{nonce}.".encode("utf-8") + raw_body
-    expected = "sha256=" + hmac.new(checked_secret.encode("utf-8"), signing_payload, hashlib.sha256).hexdigest()
+    expected = "sha256=" + hmac.new(checked.encode("utf-8"), f"{ts_str}.{nonce}.".encode("utf-8") + raw_body, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, sig):
         return False
     for old in [k for k, exp in seen_nonces.items() if exp <= now_ms]:
@@ -533,8 +422,7 @@ def verify_xquik_webhook(secret: str, headers: dict[str, str], raw_body: bytes, 
 
 def post_json(path: str, body: dict | None = None) -> tuple[int, dict]:
     data = json.dumps(body).encode("utf-8") if body is not None else b""
-    headers = {"x-api-key": API_KEY, "Content-Type": "application/json", "Accept": "application/json"}
-    req = urllib.request.Request(f"{BASE_URL}{path}", data=data, headers=headers, method="POST")
+    req = urllib.request.Request(f"{BASE_URL}{path}", data=data, headers={"x-api-key": API_KEY, "Content-Type": "application/json", "Accept": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
@@ -548,20 +436,19 @@ def provision_intent_monitor(webhook_url: str, query: str, secret_path: Path) ->
         raise RuntimeError(f"Secret file already exists at {secret_path}")
     w_status, webhook = post_json("/webhooks", {"url": webhook_url, "eventTypes": ["tweet.new", "tweet.quote"]})
     if w_status != 201:
-        raise RuntimeError(f"POST /webhooks failed with HTTP {w_status}: {webhook}")
-
+        raise RuntimeError(f"POST /webhooks HTTP {w_status}: {webhook}")
     secret = require_webhook_secret(webhook.get("secret"))
-    save_secret_0600(secret_path, secret)
+    fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, f"{secret}\n".encode("utf-8"))
+    finally:
+        os.close(fd)
     t_status, probe = post_json(f"/webhooks/{webhook['id']}/test")
     if t_status != 200 or not probe.get("success") or not (200 <= int(probe.get("statusCode") or 0) < 300):
         raise RuntimeError(f"Webhook test failed before monitor creation: HTTP {t_status} {probe}")
-
-    m_status, monitor = post_json(
-        "/monitors/keywords",
-        {"name": "b2b-intent-alerts", "query": query, "eventTypes": ["tweet.new", "tweet.quote"]},
-    )
+    m_status, monitor = post_json("/monitors/keywords", {"name": "b2b-intent-alerts", "query": query, "eventTypes": ["tweet.new", "tweet.quote"]})
     if m_status != 201:
-        raise RuntimeError(f"POST /monitors/keywords failed with HTTP {m_status}: {monitor}")
+        raise RuntimeError(f"POST /monitors/keywords HTTP {m_status}: {monitor}")
     return {"webhookId": webhook["id"], "secretPath": str(secret_path), "monitorId": monitor["id"]}
 
 
