@@ -1329,7 +1329,7 @@ const REQUIRED_JAVA_SDK_WORKFLOW_SNIPPETS = [
   "Map<String, Object> replyHandoff = createTweetHandoff(replyPayload, replyBase);",
   "`client.x().media().upload`",
   "`POST /x/media`",
-  '.file(Paths.get("handoff.png"))',
+  'try (InputStream image = Files.newInputStream(Paths.get("handoff.png"))) {',
   "`media.mediaId()`",
   "`.addMediaId()`",
   "dm.messageId()",
