@@ -637,7 +637,7 @@ const FORBIDDEN_PYTHON_SDK_RAW_SEARCH_SNIPPETS = [
 ] as const;
 
 const REQUIRED_RUBY_SDK_WORKFLOW_SNIPPETS = [
-  'gem "x-twitter-scraper", "~> 0.13.0"',
+  'gem "x-twitter-scraper", "~> 0.14.0"',
   "Search tweets and write durable JSON Lines handoff rows.",
   "page = client.x.tweets.search(",
   "page.tweets.each do |tweet|",
@@ -824,8 +824,8 @@ const REQUIRED_CLI_SDK_WORKFLOW_SNIPPETS = [
   "`--target-username`",
   "follower-estimate.json",
   "For follower exports, `source` is usually `followers`.",
-  "--format json > follower-run.json",
-  'jq -e \'.status == "running" and .toolType == "follower_explorer"\' follower-run.json >/dev/null',
+  "> follower-run.json",
+  "jq -e '.toolType == \"follower_explorer\"' follower-run.json >/dev/null",
   "job_id=\"$(jq -r '.id' follower-run.json)\"",
   'returns the queued `202 Accepted` receipt. The receipt holds `id`, `toolType`, and `status: "running"`',
   "Store `follower-run.json`, `job_id`, the source username, and the estimate before polling",
@@ -849,7 +849,7 @@ const REQUIRED_CLI_SDK_WORKFLOW_SNIPPETS = [
   "`--target-tweet-id`",
   "x-twitter-scraper extractions run",
   "`POST /extractions`",
-  "--transform id",
+  "jq -r '.id' reply-run.json",
   "--raw-output",
   "Store `job_id` before polling",
   "x-twitter-scraper extractions retrieve",

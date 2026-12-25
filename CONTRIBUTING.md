@@ -80,6 +80,8 @@ These are non-negotiable for merged PRs.
 - Default to `curl` for HTTP examples on REST endpoint pages, and at least one SDK example (Python or TypeScript) for any non-trivial flow.
 - Always include realistic placeholder values, never real account IDs or live API keys.
 - Show both the request and response payload.
+- Save the `Idempotency-Key` to a file before a sample starts an extraction or draw.
+- Delete that file only once the results are saved, or the job failed or was canceled. `paid-job-keys.test.ts` checks both.
 
 ### MDX components
 
