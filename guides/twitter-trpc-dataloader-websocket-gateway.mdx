@@ -295,6 +295,73 @@ export async function searchTweetsProcedure(
 }
 ```
 
+```ts tRPC router, DataLoader, and WebSocket
+import { initTRPC } from "@trpc/server";
+import DataLoader from "dataloader";
+import { WebSocketServer } from "ws";
+import { z } from "zod";
+
+const createDataLoaderTweetBatcher = () =>
+  new DataLoader<string, BatchedTweet | null>(async (ids) => {
+    const loader = createTweetLoader();
+    return Promise.all(ids.map((id) => loader.load(id)));
+  });
+
+const createDataLoaderUserBatcher = () =>
+  new DataLoader<string, BatchedUser | null>(async (ids) => {
+    const loader = createUserLoader();
+    return Promise.all(ids.map((id) => loader.load(id)));
+  });
+
+interface GatewayContext {
+  readonly tweetLoader: DataLoader<string, BatchedTweet | null>;
+  readonly userLoader: DataLoader<string, BatchedUser | null>;
+}
+
+const t = initTRPC.context<GatewayContext>().create();
+
+export const appRouter = t.router({
+  tweetById: t.procedure
+    .input(z.object({ id: z.string().min(1) }))
+    .query(({ ctx, input }) => ctx.tweetLoader.load(input.id)),
+  userById: t.procedure
+    .input(z.object({ id: z.string().min(1) }))
+    .query(({ ctx, input }) => ctx.userLoader.load(input.id)),
+  searchTweets: t.procedure
+    .input(
+      z.object({
+        q: z.string().min(1),
+        limit: z.number().int().min(1).max(100).default(20),
+        cursor: z.string().optional(),
+      }),
+    )
+    .query(({ input }) => searchTweetsProcedure(input.q, input.limit, input.cursor)),
+});
+
+export type AppRouter = typeof appRouter;
+
+export function createContext(): GatewayContext {
+  return {
+    tweetLoader: createDataLoaderTweetBatcher(),
+    userLoader: createDataLoaderUserBatcher(),
+  };
+}
+
+export function startBroadcastServer(port: number): {
+  wss: WebSocketServer;
+  broadcast: (ev: StreamBroadcastEvent) => void;
+} {
+  const wss = new WebSocketServer({ port });
+  const broadcast = (ev: StreamBroadcastEvent): void => {
+    const frame = JSON.stringify(ev);
+    for (const client of wss.clients) {
+      if (client.readyState === client.OPEN) client.send(frame);
+    }
+  };
+  return { wss, broadcast };
+}
+```
+
 ```go Go
 package main
 
@@ -487,6 +554,9 @@ import json
 import time
 
 FIVE_MINUTES_MS = 5 * 60 * 1000
+_SEEN_NONCES: dict[str, int] = {}
+_SEEN_DELIVERIES: set[str] = set()
+_SEEN_EVENTS: set[str] = set()
 
 
 def verify_and_project_event(
@@ -496,6 +566,9 @@ def verify_and_project_event(
     signature: str,
     secret: str,
     now_ms: int | None = None,
+    seen_nonces: dict[str, int] | None = None,
+    seen_deliveries: set[str] | None = None,
+    seen_events: set[str] | None = None,
 ) -> tuple[int, dict | None]:
     signing_key = (secret or "").strip().encode("utf-8")
     if not signing_key:
@@ -515,13 +588,28 @@ def verify_and_project_event(
     if not hmac.compare_digest(f"sha256={digest}".encode("utf-8"), signature.encode("utf-8")):
         return 401, None
 
+    nonces = _SEEN_NONCES if seen_nonces is None else seen_nonces
+    deliveries = _SEEN_DELIVERIES if seen_deliveries is None else seen_deliveries
+    events = _SEEN_EVENTS if seen_events is None else seen_events
+    for k in [k for k, exp in nonces.items() if exp <= current_ms]:
+        del nonces[k]
+    if nonce in nonces:
+        return 401, None
+    nonces[nonce] = current_ms + FIVE_MINUTES_MS
+
     payload = json.loads(raw_body.decode("utf-8"))
     if payload.get("eventType") == "webhook.test":
         return 200, {"eventType": "webhook.test"}
+    delivery_id = str(payload["deliveryId"])
+    stream_event_id = str(payload["streamEventId"])
+    if delivery_id in deliveries or stream_event_id in events:
+        return 200, {"duplicate": True, "deliveryId": delivery_id, "streamEventId": stream_event_id}
+    deliveries.add(delivery_id)
+    events.add(stream_event_id)
     data = payload.get("data") or {}
     return 202, {
-        "deliveryId": str(payload["deliveryId"]),
-        "streamEventId": str(payload["streamEventId"]),
+        "deliveryId": delivery_id,
+        "streamEventId": stream_event_id,
         "eventType": str(payload["eventType"]),
         "tweetId": str(data["id"]) if "id" in data else None,
         "text": data.get("text"),

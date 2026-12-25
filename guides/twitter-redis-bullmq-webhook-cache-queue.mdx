@@ -26,7 +26,7 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 
 Build a distributed Redis or Valkey response cache and BullMQ webhook worker for the X (Twitter) API.
 Pair Xquik monitors that check every second with atomic Redis Lua deduplication so bursts never trigger duplicate jobs or rate-limit errors.
-Cache repeated tweet and user lookups in Redis to serve hot reads at 0 extra credits and prevent rate-limit spikes.
+Cache tweet and user lookups in Redis to serve hot reads fast and prevent rate-limit spikes.
 
 Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
 Pay-as-you-go credits start at USD 10 for 66,666 credits, or USD 0.00015 per standard read.
@@ -53,7 +53,7 @@ Read [Twitter webhook HMAC signature verification](/webhooks/verification) and [
 ## Architecture and December 2026 cache cost math
 
 Route live monitor events into a fast HTTP receiver that checks HMAC signatures and enqueues BullMQ jobs inside 10 seconds.
-Serve repeated tweet and profile reads from Redis so downstream dashboards never burn duplicate credits.
+Serve repeated tweet and profile reads from Redis so downstream dashboards stay fast and under rate limits.
 
 ```text
 Xquik monitor checking every second (POST /api/v1/monitors or /monitors/keywords)
@@ -79,7 +79,7 @@ Map each pipeline stage to its exact Xquik REST endpoint, Redis key layout, and 
 | Cache filtered search page           | `GET /api/v1/x/tweets/search`       | `xq:search:{sha256}` string TTL 60s | 1 credit per returned row   |
 | Run bulk backfill export             | `POST /api/v1/extractions`          | Stream `xq:backfill:rows`           | 1 credit per extracted row  |
 | Poll saved backfill pages            | `GET /api/v1/extractions/{id}`      | Cursor checkpoint string            | 0 credits                   |
-| Resume paused webhook                | `POST /api/v1/webhooks/{id}/resume` | Incident recovery runbook           | 0 credits                   |
+| Test and flush waiting deliveries    | `POST /api/v1/webhooks/{id}/resume` | Incident recovery runbook           | 0 credits                   |
 
 {"\n"}
 
@@ -138,8 +138,10 @@ export interface WebhookPayload {
   readonly data?: {
     readonly id?: string;
     readonly text?: string;
-    readonly authorId?: string;
-    readonly authorUsername?: string;
+    readonly author?: {
+      readonly id?: string;
+      readonly username?: string;
+    };
   };
 }
 
@@ -291,7 +293,7 @@ export function createWebhookServer(
           streamEventId: payload.streamEventId,
           eventType: payload.eventType,
           tweetId: typeof payload.data?.id === "string" ? payload.data.id : null,
-          authorId: typeof payload.data?.authorId === "string" ? payload.data.authorId : null,
+          authorId: typeof payload.data?.author?.id === "string" ? payload.data.author.id : null,
         },
         { jobId: `evt-${payload.streamEventId}` },
       );
@@ -431,6 +433,41 @@ export async function getCachedTweet(
 }
 ```
 
+```ts BullMQ Queue, Worker, and ioredis
+import { Queue, Worker } from "bullmq";
+import Redis from "ioredis";
+
+const connection = new Redis(process.env.REDIS_URL ?? "redis://127.0.0.1:6379", {
+  maxRetriesPerRequest: null,
+});
+
+export const redisCache: CacheAdapter = {
+  get: (key) => connection.get(key),
+  async setEx(key, ttlSeconds, value) {
+    await connection.set(key, value, "EX", ttlSeconds);
+  },
+};
+
+export const eventsQueue = new Queue<BullMqJobInput>("xquik-events", { connection });
+
+export const eventsWorker = new Worker<BullMqJobInput>(
+  "xquik-events",
+  async (job) => {
+    if (!job.data.tweetId) return { skipped: true };
+    try {
+      return await getCachedTweet(job.data.tweetId, redisCache);
+    } catch (err) {
+      if (err instanceof RateLimitPauseError) {
+        await eventsWorker.rateLimit(err.retryAfterMs);
+        throw Worker.RateLimitError();
+      }
+      throw err;
+    }
+  },
+  { connection, concurrency: 4 },
+);
+```
+
 ```python Python
 import hashlib
 import json
@@ -502,6 +539,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -552,6 +590,34 @@ func fetchUserWithBudget(baseURL, apiKey, userID string) (*UserProfile, error) {
 	return nil, fmt.Errorf("retries exhausted for user %s", userID)
 }
 
+type cachedProfile struct {
+	profile   *UserProfile
+	expiresAt time.Time
+}
+
+type UserCache struct {
+	mu    sync.RWMutex
+	items map[string]cachedProfile
+}
+
+func (c *UserCache) GetOrFetch(baseURL, apiKey, userID string, ttl time.Duration) (*UserProfile, bool, error) {
+	key := "xq:user:" + userID
+	c.mu.RLock()
+	entry, ok := c.items[key]
+	c.mu.RUnlock()
+	if ok && time.Now().Before(entry.expiresAt) {
+		return entry.profile, true, nil
+	}
+	profile, err := fetchUserWithBudget(baseURL, apiKey, userID)
+	if err != nil {
+		return nil, false, err
+	}
+	c.mu.Lock()
+	c.items[key] = cachedProfile{profile: profile, expiresAt: time.Now().Add(ttl)}
+	c.mu.Unlock()
+	return profile, false, nil
+}
+
 func main() {
 	baseURL := os.Getenv("XQUIK_BASE_URL")
 	if baseURL == "" {
@@ -562,12 +628,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Set XQUIK_API_KEY")
 		os.Exit(1)
 	}
-	profile, err := fetchUserWithBudget(baseURL, apiKey, "NASA")
+	cache := &UserCache{items: make(map[string]cachedProfile)}
+	profile, hit1, err := cache.GetOrFetch(baseURL, apiKey, "NASA", 15*time.Minute)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Printf("cached user %s (%s) followers=%d\n", profile.Username, profile.ID, profile.Followers)
+	_, hit2, _ := cache.GetOrFetch(baseURL, apiKey, "NASA", 15*time.Minute)
+	fmt.Printf("user %s (%s) followers=%d firstHit=%v secondHit=%v\n", profile.Username, profile.ID, profile.Followers, hit1, hit2)
 }
 ```
 
@@ -705,15 +773,15 @@ export async function runBackfillExtraction(
 ## Step 4. Monitor recovery and operational checks
 
 Test your receiver right after registration with `POST /api/v1/webhooks/{id}/test` at 0 credits.
-Inspect delivery failures through `GET /api/v1/webhooks/{id}/deliveries` and unpause degraded receivers with `POST /api/v1/webhooks/{id}/resume`.
+Inspect delivery failures through `GET /api/v1/webhooks/{id}/deliveries`, then call `POST /api/v1/webhooks/{id}/resume` to test the receiver and deliver waiting events.
 
-| Operational symptom                  | Exact API or Redis check                            | Recovery action                                                       |
-| ------------------------------------ | --------------------------------------------------- | --------------------------------------------------------------------- |
-| Webhook receiver returns HTTP `401`  | Confirm raw body bytes and `X-Xquik-Nonce`          | Read unparsed request bytes and reject whitespace-only secrets.       |
-| Duplicate BullMQ jobs on retries     | Check `markQueued` writes on `deliveryId` and event | Keep `jobId: evt-<streamEventId>` and retain inbox keys past 30 days. |
-| Worker spikes trigger HTTP `429`     | Read `RateLimit` and `Retry-After` headers          | Call `worker.rateLimit` for the supplied wait seconds plus jitter.    |
-| Slow searches time out in Node.js    | Send `X-Xquik-Page-Budget-Ms` at timeout            | Set the header to your client socket timeout in milliseconds.         |
-| Webhook paused after receiver outage | Call `GET /api/v1/webhooks/{id}/deliveries`         | Fix receiver, call `POST /api/v1/webhooks/{id}/resume`, drain gap.    |
+| Operational symptom                 | Exact API or Redis check                            | Recovery action                                                                          |
+| ----------------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Webhook receiver returns HTTP `401` | Confirm raw body bytes and `X-Xquik-Nonce`          | Read unparsed request bytes and reject whitespace-only secrets.                          |
+| Duplicate BullMQ jobs on retries    | Check `markQueued` writes on `deliveryId` and event | Keep `jobId: evt-<streamEventId>` and retain inbox keys past 30 days.                    |
+| Worker spikes trigger HTTP `429`    | Read `RateLimit` and `Retry-After` headers          | Call `worker.rateLimit` for the supplied wait seconds plus jitter.                       |
+| Slow searches time out in Node.js   | Send `X-Xquik-Page-Budget-Ms` at timeout            | Set the header to your client socket timeout in milliseconds.                            |
+| Receiver recovered after outage     | Call `GET /api/v1/webhooks/{id}/deliveries`         | Fix receiver, call `POST /api/v1/webhooks/{id}/resume` to test and flush waiting events. |
 
 {"\n"}
 
