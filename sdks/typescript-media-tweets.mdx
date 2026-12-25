@@ -35,12 +35,13 @@ import SdkMediaRoutes from "/snippets/sdk-media-routes.mdx";
 <LlmsDirective />
 
 Post X (Twitter) media tweets, image replies, and DM attachments in Node.js or Bun.
-Install `x-twitter-scraper` and create an API key on the [API keys page](https://dashboard.xquik.com/en/api-keys).
-Connected X accounts serve only posting and write actions. Public reads run on Xquik's own infrastructure with zero connected X account.
-Every write call requires a unique `Idempotency-Key` header to prevent duplicate posts or charges.
+Install `x-twitter-scraper` and create an API key with Full access or the `write` scope on the [API keys page](https://dashboard.xquik.com/en/api-keys).
+Public reads run on Xquik's own infrastructure, and you need no X account for reads. Posting tweets, uploading media, and sending DMs require a connected X account.
+Xquik is the cheapest X (Twitter) API and offers no free tier on xquik.com or marketplaces.
+Every write call requires a persisted dynamic UUID v4 `Idempotency-Key` header to prevent duplicate posts or charges.
 Text-only tweets cost 30 credits, plus 2 credits per started MB of media. DMs and standard writes cost 10 credits.
 Failed or refused writes cost 0 credits.
-This guide builds on the [TypeScript SDK setup](/sdks/typescript), which covers install and authentication.
+This guide builds on the [TypeScript SDK setup](/sdks/typescript), which covers installation and authentication.
 
 <section>
 
@@ -56,17 +57,29 @@ Tweet and reply media posts accept public HTTPS URLs directly on `client.x.tweet
 Mix up to 20 photos, GIFs, and MP4 videos up to 100 MB each.
 Skip `client.x.media.upload` when your tweet media URL is already public.
 
-```ts
+{"\n"}
+
+Capture the durable write action from the raw response.
+Send a unique `Idempotency-Key` persisted to a mode `0600` file before calling the API.
+Reuse it across retries.
+Delete a saved key file only when `terminal` is `true`, `nextAction.type` is not `verify_result`, and every later step finishes.
+Keep the key file on any untracked error because `400`, `402`, `409`, and `503` replies also carry `safeToRetry: true` without `terminal: true`.
+Store `id`, `request.hash`, `billing`, `result`, and `statusUrl`.
+Note that `billing.chargedCredits` is returned as a decimal string.
+Poll `client.x.writeActions.retrieve` while `terminal` is false.
+Once `terminal` is `true`, check `safeToRetry`.
+Retry only when `safeToRetry` is true, using a new key.
+
+### Post a media tweet and image reply
+
+Set `reply_to_tweet_id` with a fresh `Idempotency-Key` when posting an image reply in a thread.
+
+```typescript TypeScript
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFile, unlink, writeFile } from "node:fs/promises";
 import XTwitterScraper from "x-twitter-scraper";
 
 const client = new XTwitterScraper();
-
-function savedKey(file: string): string {
-  if (!existsSync(file)) writeFileSync(file, randomUUID(), { mode: 0o600 });
-  return readFileSync(file, "utf8");
-}
 
 interface TweetWriteAction {
   id: string;
@@ -79,6 +92,20 @@ interface TweetWriteAction {
   billing: { charged: boolean; chargedCredits: string };
   result: { id?: string } | null;
   tweetId?: string;
+}
+
+async function loadOrCreateIdempotencyKey(filePath: string): Promise<string> {
+  try {
+    const existing = (await readFile(filePath, "utf8")).trim();
+    if (existing !== "") {
+      return existing;
+    }
+  } catch {
+    // Key file does not exist yet.
+  }
+  const key = randomUUID();
+  await writeFile(filePath, `${key}\n`, { encoding: "utf8", mode: 0o600 });
+  return key;
 }
 
 function createTweetHandoff(
@@ -108,59 +135,55 @@ function createTweetHandoff(
 
 async function waitForWriteAction(initial: TweetWriteAction): Promise<TweetWriteAction> {
   let current = initial;
-  while (!current.terminal) {
-    const waitMs = current.pollAfterMs ?? 2000;
+  for (let attempt = 0; attempt < 60 && !current.terminal; attempt += 1) {
+    const waitMs = Math.max(current.pollAfterMs ?? 2000, 250);
     await new Promise((resolve) => setTimeout(resolve, waitMs));
     current = (await client.x.writeActions.retrieve(current.id)) as TweetWriteAction;
   }
+  if (!current.terminal) {
+    throw new Error(`Timed out waiting for write action ${current.id}`);
+  }
   return current;
 }
-```
 
-Use a new key file name for each new write, or after a refusal with `safeToRetry: true`.
-Capture the durable write action from the raw response.
-Send a unique `Idempotency-Key` (UUID v4) on every new write attempt.
-Store `id`, `request.hash`, `billing`, `result`, and `statusUrl`.
-Note that `billing.chargedCredits` is returned as a string.
-Poll `client.x.writeActions.retrieve` while `terminal` is false.
-Retry only when `safeToRetry` is true, using a new key.
-
-### Post a media tweet or image reply
-
-```ts
+const tweetKeyFile = process.env["TWEET_IDEMPOTENCY_FILE"] ?? ".ts-media-tweet.idempotency-key";
 const initialTweet = (await client.x.tweets.create({
   account: "@username",
   text: "New demo video is live.",
   media: ["https://example.com/product-demo.mp4"],
-  "Idempotency-Key": savedKey("demo-video.idempotency-key"),
+  "Idempotency-Key": await loadOrCreateIdempotencyKey(tweetKeyFile),
 })) as TweetWriteAction;
 
 const tweet = await waitForWriteAction(initialTweet);
-
 const tweetHandoff = createTweetHandoff(tweet, {
   account: "@username",
   media: ["https://example.com/product-demo.mp4"],
 });
+if (tweet.status !== "success" || tweetHandoff.tweet_id === null || tweetHandoff.tweet_id === "") {
+  throw new Error(`Initial tweet ended with ${tweet.status}.`);
+}
+await unlink(tweetKeyFile).catch(() => undefined);
 
 process.stdout.write(`${JSON.stringify(tweetHandoff)}\n`);
-```
 
-To post an image reply, add `reply_to_tweet_id` with a fresh `Idempotency-Key`.
-
-```ts
+const replyKeyFile = process.env["REPLY_IDEMPOTENCY_FILE"] ?? ".ts-media-reply.idempotency-key";
 const initialReply = (await client.x.tweets.create({
   account: "@username",
   text: "Here is the requested screenshot.",
-  reply_to_tweet_id: "2106061652617568263",
+  reply_to_tweet_id: tweetHandoff.tweet_id,
   media: ["https://example.com/export-preview.png"],
-  "Idempotency-Key": savedKey("screenshot-reply.idempotency-key"),
+  "Idempotency-Key": await loadOrCreateIdempotencyKey(replyKeyFile),
 })) as TweetWriteAction;
 
 const reply = await waitForWriteAction(initialReply);
+if (reply.status !== "success") {
+  throw new Error(`Reply tweet ended with ${reply.status}.`);
+}
+await unlink(replyKeyFile).catch(() => undefined);
 
 const replyHandoff = createTweetHandoff(reply, {
   account: "@username",
-  reply_to_tweet_id: "2106061652617568263",
+  reply_to_tweet_id: tweetHandoff.tweet_id,
   media: ["https://example.com/export-preview.png"],
 });
 
@@ -169,30 +192,77 @@ process.stdout.write(`${JSON.stringify(replyHandoff)}\n`);
 
 ### Upload a local file for tweets or DMs
 
-For a local file, upload it first with `client.x.media.upload` (up to 15 MB).
+For a local file up to 95 MB, upload it first with `client.x.media.upload`.
 For tweets, send uploaded IDs in `media_ids` within 24 hours, never alongside `media`.
 For DM attachments, pass the returned `media.mediaId` as the only `media_ids` item.
 
-```ts
+```typescript TypeScript
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { readFile, unlink, writeFile } from "node:fs/promises";
+import XTwitterScraper from "x-twitter-scraper";
 
-const media = await client.x.media.upload({
+async function loadOrCreateIdempotencyKey(filePath: string): Promise<string> {
+  try {
+    const existing = (await readFile(filePath, "utf8")).trim();
+    if (existing !== "") {
+      return existing;
+    }
+  } catch {
+    // Key file does not exist yet.
+  }
+  const key = randomUUID();
+  await writeFile(filePath, `${key}\n`, { encoding: "utf8", mode: 0o600 });
+  return key;
+}
+
+const client = new XTwitterScraper();
+
+async function waitForAction<
+  T extends { id: string; terminal: boolean; pollAfterMs: number | null },
+>(initial: T): Promise<T> {
+  let current = initial;
+  for (let attempt = 0; attempt < 60 && !current.terminal; attempt += 1) {
+    const waitMs = Math.max(current.pollAfterMs ?? 2000, 250);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    current = (await client.x.writeActions.retrieve(current.id)) as unknown as T;
+  }
+  if (!current.terminal) {
+    throw new Error(`Timed out waiting for write action ${current.id}`);
+  }
+  return current;
+}
+
+const mediaKeyFile = process.env["MEDIA_IDEMPOTENCY_FILE"] ?? ".ts-media-upload.idempotency-key";
+const initialMedia = await client.x.media.upload({
   account: "@username",
   file: fs.createReadStream("./handoff.png"),
-  "Idempotency-Key": savedKey("handoff-upload.idempotency-key"),
+  "Idempotency-Key": await loadOrCreateIdempotencyKey(mediaKeyFile),
 });
+const media = await waitForAction(initialMedia);
+const mediaId = media.mediaId ?? media.result?.id ?? "";
+if (media.status !== "success" || mediaId === "") {
+  throw new Error(`Media upload ended with ${media.status}.`);
+}
+await unlink(mediaKeyFile).catch(() => undefined);
 
-const dm = await client.x.dm.send("44196397", {
+const dmKeyFile = process.env["DM_IDEMPOTENCY_FILE"] ?? ".ts-dm-send.idempotency-key";
+const initialDm = await client.x.dm.send("44196397", {
   account: "@username",
   text: "Here is the asset.",
-  media_ids: [media.mediaId ?? ""],
-  "Idempotency-Key": savedKey("handoff-dm.idempotency-key"),
+  media_ids: [mediaId],
+  "Idempotency-Key": await loadOrCreateIdempotencyKey(dmKeyFile),
 });
+const dm = await waitForAction(initialDm);
+if (dm.status !== "success") {
+  throw new Error(`DM send ended with ${dm.status}.`);
+}
+await unlink(dmKeyFile).catch(() => undefined);
 
 const dmHandoff = {
   status: "sent",
-  message_id: dm.messageId,
-  media_id: media.mediaId,
+  message_id: dm.messageId ?? dm.result?.id ?? null,
+  media_id: media.mediaId ?? mediaId,
   account: "@username",
   user_id: "44196397",
 };
@@ -228,6 +298,255 @@ That field uses `media` with public media URLs, while uploaded IDs belong in `me
 
 <section>
 
+## REST wire parity with BigInt balance checks and persisted keys
+
+Check your credit balance on `GET /credits` before starting media uploads or tweet writes.
+`GET /credits` accepts Full access or `billing` scope, while `GET /account` requires Full access for `creditInfo.balance`.
+Xquik returns balance fields as decimal strings so balances above 53-bit integer limits stay exact.
+Parse them with `BigInt()` in TypeScript or `int()` in Python.
+Persist a mode `0600` UUID v4 `Idempotency-Key` before calling `POST /x/tweets`.
+Poll `GET /x/write-actions/{id}` until `terminal` is `true` and exit non-zero on `failed` or `expired`.
+Delete the key file only after `terminal` is `true`, `nextAction.type` is not `verify_result`, and all steps finish.
+
+<CodeGroup>
+
+```bash cURL
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
+KEY_FILE="${WRITE_IDEMPOTENCY_FILE:-.ts-curl-tweet.idempotency-key}"
+
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY="$(tr -d '\r\n' < "$KEY_FILE")"
+else
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IDEMPOTENCY_KEY="$(cat /proc/sys/kernel/random/uuid)"
+  else
+    IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  fi
+  (
+    umask 077
+    printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+  )
+fi
+
+CREDITS_JSON="$(curl -fsS "https://xquik.com/api/v1/credits" -H "x-api-key: $XQUIK_API_KEY")"
+printf '%s' "$CREDITS_JSON" | python3 -c '
+import json, sys
+bal = int(json.load(sys.stdin)["balance"])
+if bal < 34:
+    raise SystemExit(f"Need at least 34 credits, have {bal}")
+'
+
+ACTION_JSON="$(curl -fsS -X POST "https://xquik.com/api/v1/x/tweets" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"account":"@username","text":"New demo video is live.","media":["https://example.com/product-demo.mp4"]}')"
+
+ACTION_ID="$(printf '%s' "$ACTION_JSON" | jq -er '.id')"
+TERMINAL="$(printf '%s' "$ACTION_JSON" | jq -r '.terminal')"
+
+for _ in $(seq 1 60); do
+  if [ "$TERMINAL" = "true" ]; then
+    break
+  fi
+  POLL_MS="$(printf '%s' "$ACTION_JSON" | jq -r '.pollAfterMs // 1000')"
+  python3 -c "import time; time.sleep(max(int(${POLL_MS}), 250) / 1000.0)"
+  ACTION_JSON="$(curl -fsS "https://xquik.com/api/v1/x/write-actions/${ACTION_ID}" \
+    -H "x-api-key: $XQUIK_API_KEY")"
+  TERMINAL="$(printf '%s' "$ACTION_JSON" | jq -r '.terminal')"
+done
+
+if [ "$TERMINAL" != "true" ]; then
+  printf 'Timed out waiting for write action %s\n' "$ACTION_ID" >&2
+  exit 1
+fi
+STATUS="$(printf '%s' "$ACTION_JSON" | jq -er '.status')"
+if [ "$STATUS" != "success" ]; then
+  printf 'Write action %s ended with %s\n' "$ACTION_ID" "$STATUS" >&2
+  exit 1
+fi
+
+rm -f -- "$KEY_FILE"
+printf '%s' "$ACTION_JSON" | jq '{ id, status, terminal, tweet_id: (.result.id // .tweetId // null) }'
+```
+
+```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { readFile, unlink, writeFile } from "node:fs/promises";
+
+interface CreditsResponse {
+  readonly balance: string;
+}
+
+interface WriteActionResponse {
+  readonly id: string;
+  readonly status: string;
+  readonly terminal: boolean;
+  readonly pollAfterMs?: number;
+  readonly tweetId?: string;
+  readonly result?: { readonly id?: string };
+}
+
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") {
+  throw new Error("Set XQUIK_API_KEY before running.");
+}
+
+const keyFile = process.env["WRITE_IDEMPOTENCY_FILE"] ?? ".ts-rest-tweet.idempotency-key";
+let idempotencyKey = "";
+try {
+  idempotencyKey = (await readFile(keyFile, "utf8")).trim();
+} catch {
+  idempotencyKey = "";
+}
+if (idempotencyKey === "") {
+  idempotencyKey = randomUUID();
+  await writeFile(keyFile, `${idempotencyKey}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
+const creditsResponse = await fetch("https://xquik.com/api/v1/credits", {
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(30_000),
+});
+if (!creditsResponse.ok) {
+  throw new Error(`Credits check failed with HTTP ${String(creditsResponse.status)}`);
+}
+const { balance: rawBalance } = (await creditsResponse.json()) as CreditsResponse;
+if (BigInt(rawBalance) < 34n) {
+  throw new Error(`Need at least 34 credits, have ${rawBalance}`);
+}
+
+const postResponse = await fetch("https://xquik.com/api/v1/x/tweets", {
+  method: "POST",
+  headers: {
+    "x-api-key": apiKey,
+    "Idempotency-Key": idempotencyKey,
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    account: "@username",
+    text: "New demo video is live.",
+    media: ["https://example.com/product-demo.mp4"],
+  }),
+  signal: AbortSignal.timeout(30_000),
+});
+if (!postResponse.ok) {
+  throw new Error(`Post tweet failed with HTTP ${String(postResponse.status)}`);
+}
+let action = (await postResponse.json()) as WriteActionResponse;
+
+for (let attempt = 0; attempt < 60 && !action.terminal; attempt += 1) {
+  const waitMs = Math.max(action.pollAfterMs ?? 1000, 250);
+  await new Promise((resolve) => setTimeout(resolve, waitMs));
+  const pollResponse = await fetch(
+    `https://xquik.com/api/v1/x/write-actions/${encodeURIComponent(action.id)}`,
+    {
+      headers: { "x-api-key": apiKey },
+      signal: AbortSignal.timeout(30_000),
+    },
+  );
+  if (!pollResponse.ok) {
+    throw new Error(`Write status poll failed with HTTP ${String(pollResponse.status)}`);
+  }
+  action = (await pollResponse.json()) as WriteActionResponse;
+}
+if (!action.terminal) {
+  throw new Error(`Timed out waiting for write action ${action.id}`);
+}
+if (action.status !== "success") {
+  throw new Error(`Write action ${action.id} ended with ${action.status}`);
+}
+
+await unlink(keyFile).catch(() => undefined);
+process.stdout.write(
+  `${JSON.stringify({ id: action.id, status: action.status, tweet_id: action.result?.id ?? action.tweetId ?? null })}\n`,
+);
+```
+
+```python Python
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+import requests
+
+api_key = os.environ["XQUIK_API_KEY"]
+headers = {"x-api-key": api_key}
+key_path = Path(os.environ.get("WRITE_IDEMPOTENCY_FILE", ".ts-py-tweet.idempotency-key"))
+
+if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+    idempotency_key = key_path.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid.uuid4())
+    fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, f"{idempotency_key}\n".encode("utf-8"))
+    finally:
+        os.close(fd)
+
+credits_response = requests.get("https://xquik.com/api/v1/credits", headers=headers, timeout=30)
+credits_response.raise_for_status()
+balance = int(credits_response.json()["balance"])
+if balance < 34:
+    raise RuntimeError(f"Need at least 34 credits, have {balance}")
+
+post_response = requests.post(
+    "https://xquik.com/api/v1/x/tweets",
+    json={
+        "account": "@username",
+        "text": "New demo video is live.",
+        "media": ["https://example.com/product-demo.mp4"],
+    },
+    headers={**headers, "Idempotency-Key": idempotency_key},
+    timeout=30,
+)
+post_response.raise_for_status()
+action = post_response.json()
+
+for _ in range(60):
+    if action.get("terminal"):
+        break
+    time.sleep(max(int(action.get("pollAfterMs", 1000)), 250) / 1000.0)
+    poll_response = requests.get(
+        f"https://xquik.com/api/v1/x/write-actions/{action['id']}",
+        headers=headers,
+        timeout=30,
+    )
+    poll_response.raise_for_status()
+    action = poll_response.json()
+
+if not action.get("terminal"):
+    raise RuntimeError(f"Timed out waiting for write action {action['id']}")
+if action.get("status") != "success":
+    raise RuntimeError(f"Write action {action['id']} ended with {action.get('status')}")
+
+key_path.unlink(missing_ok=True)
+print(json.dumps({"id": action["id"], "status": action["status"]}))
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Write error recovery
+
+| HTTP status | Error code                                    | Credit charge | Recovery step                                                        |
+| ----------- | --------------------------------------------- | ------------- | -------------------------------------------------------------------- |
+| `400`       | `missing_idempotency_key` or `invalid_input`  | 0             | Send a persisted UUID v4 `Idempotency-Key` and valid media fields.   |
+| `403`       | `insufficient_scope`                          | 0             | Use a Full access key or add the `write` scope on the API key.       |
+| `404`       | `account_not_found`                           | 0             | Connect the target X account at `dashboard.xquik.com/en/x-accounts`. |
+| `409`       | `idempotency_conflict`                        | 0             | Reuse the key only with the identical payload or poll `statusUrl`.   |
+| `413`/`415` | `media_too_large` or `unsupported_media_type` | 0             | Keep files within limits and send JPEG, PNG, GIF, WebP, or MP4.      |
+| `429`       | `rate_limit_exceeded`                         | 0             | Wait `Retry-After` seconds because writes cap at 120 per minute.     |
+
+</section>
+
+<section>
+
 ## Live 2026 write credit costs
 
 Xquik is the cheapest X (Twitter) API option.
@@ -244,6 +563,7 @@ Pending, refused, or failed writes cost 0 credits.
 | Delete DM or undo repost        | 10 credits (only if X completes it)  | USD 0.0015              | USD 0.0012                  |
 | Fresh X sign-in (if needed)     | 10 credits (refunded if login fails) | USD 0.0015              | USD 0.0012                  |
 
+Write routes use the write rate-limit tier at 120 X actions per minute with `RateLimit-Policy` set to `"write";q=120;w=60`.
 Review the [X sign-in fee](/guides/billing#x-sign-in-fee) and [media upload guide](/guides/media-upload-workflow) for size limits.
 
 </section>
