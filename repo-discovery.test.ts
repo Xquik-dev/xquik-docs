@@ -1343,7 +1343,7 @@ const REQUIRED_JAVA_SDK_WORKFLOW_SNIPPETS = [
   "Shared logs and handoffs should store `message_id`, optional `media_id`, `account`, `user_id`, and lifecycle status.",
   "Leave `replyToMessageId` unset because the REST endpoint rejects DM reply threading.",
   "Use public media URLs with `client.x().tweets().create`.",
-  "Do not pass uploaded `media.mediaId()` values to tweet creation.",
+  "In `0.11.0+`, pass uploaded `media.mediaId()` values through `.addMediaId()` instead of `.addMedia()`.",
   "Throws `BadRequestException`.",
   "Throws `RateLimitException`.",
   "Throws `InternalServerException`.",
