@@ -1199,7 +1199,7 @@ const FORBIDDEN_PHP_SDK_WEAK_SEARCH_SNIPPETS = [
 ] as const;
 
 const REQUIRED_JAVA_SDK_WORKFLOW_SNIPPETS = [
-  'implementation("com.xquik.api:x-twitter-scraper-java:0.10.3")',
+  'implementation("com.xquik.api:x-twitter-scraper-java:0.11.1")',
   "<groupId>com.xquik.api</groupId>",
   "<artifactId>x-twitter-scraper-java</artifactId>",
   "Search tweets and write durable JSON Lines handoff rows.",
@@ -1329,7 +1329,7 @@ const REQUIRED_JAVA_SDK_WORKFLOW_SNIPPETS = [
   "Map<String, Object> replyHandoff = createTweetHandoff(replyPayload, replyBase);",
   "`client.x().media().upload`",
   "`POST /x/media`",
-  '.file(Paths.get("handoff.png"))',
+  'try (InputStream image = Files.newInputStream(Paths.get("handoff.png"))) {',
   "`media.mediaId()`",
   "`.addMediaId()`",
   "dm.messageId()",
@@ -1556,7 +1556,7 @@ const FORBIDDEN_TWEET_SEARCH_DATE_WINDOW_SNIPPETS = [
 const REQUIRED_TERRAFORM_PROVIDER_WORKFLOW_SNIPPETS = [
   "Install from the [Terraform Registry](https://registry.terraform.io/providers/Xquik-dev/x-twitter-scraper/latest).",
   'source  = "Xquik-dev/x-twitter-scraper"',
-  'version = "~> 0.9.0"',
+  'version = "~> 0.11.0"',
   "Run `terraform init` before planning or applying resources.",
   "## Tweet monitor workflow to signed webhooks",
   "`x-twitter-scraper_monitor`",
@@ -1591,8 +1591,8 @@ const REQUIRED_TERRAFORM_PROVIDER_WORKFLOW_SNIPPETS = [
   "Generated provider docs may list `media_ids` on `x-twitter-scraper_x_tweet`.",
   "Use `media` with public image or MP4 URLs for tweets.",
   "Uploaded media IDs expire after 24 hours, so keep them out of Terraform state. Send them through REST, MCP tools, or a generated SDK.",
-  "In `0.9.0` and `0.10.0`, `x-twitter-scraper_x_tweet` exposes `id`, `result_id`, `status`, `terminal`, `safe_to_retry`, and string `charged_credits`.",
-  "Both versions include `x-twitter-scraper_x_media` for hosted URL uploads and `x-twitter-scraper_x_dm` for direct messages.",
+  "Provider `0.11.0` exposes `id`, `result_id`, `status`, `terminal`, `safe_to_retry`, and string `charged_credits` on `x-twitter-scraper_x_tweet`, as did `0.9.0` and `0.10.0`.",
+  "All three versions include `x-twitter-scraper_x_media` for hosted URL uploads and `x-twitter-scraper_x_dm` for direct messages.",
   "They also include `data.x-twitter-scraper_x_write_action` and `x-twitter-scraper_x_tweet_unretweet` with `retweeted_tweet.id` in `target_id`.",
   "Use the REST API, MCP tools, or a generated SDK for local multipart file uploads.",
   "Do not hand off extraction files through Terraform.",

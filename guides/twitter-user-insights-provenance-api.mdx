@@ -41,7 +41,7 @@ Watch identity changes in real time using 1-second profile monitors and signed H
 Xquik is the cheapest X (Twitter) provenance and insights API.
 Every single lookup, insight report, and bio translation costs 1 credit, USD 0.00015 PAYG or USD 0.00012 per result on Business.
 No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
-Public reads need only an API key and zero connected X accounts.
+Public reads run on Xquik's own infrastructure using an API key and need no connected X account.
 Connected X accounts serve only posting and write actions.
 
 <Info>
@@ -96,15 +96,15 @@ Bad input, unknown usernames, and failed reads cost 0 credits.
 | Translate non-English profile bio     | `GET /api/v1/x/users/{id}/translation`    | 1 credit per call            | `x-api-key`, OAuth, guest `paid_reads`            |
 | Audit newest follower quality         | `GET /api/v1/x/users/{id}/follower-audit` | 1/follower plus 1 engagement | `x-api-key`, OAuth, guest `paid_reads`            |
 | Diagnose search and reply visibility  | `GET /api/v1/x/users/{id}/shadowban`      | 1 credit per checked record  | `x-api-key`, OAuth, guest `paid_reads`            |
-| Bulk profile or follower exports      | `POST /api/v1/extractions`                | 1 credit per exported row    | `x-api-key` or OAuth bearer token                 |
-| Monitor profile identity changes      | `POST /api/v1/monitors`                   | 30 credits per active hr     | `x-api-key` or OAuth bearer token                 |
+| Bulk profile or follower exports      | `POST /api/v1/extractions`                | 1 credit per exported row    | `x-api-key` `exports` scope or OAuth              |
+| Monitor profile identity changes      | `POST /api/v1/monitors`                   | 30 credits per active hr     | `x-api-key` `monitors` scope or OAuth             |
 
 {"\n"}
 
 AI post analysis costs 2 credits per analyzed post, and X Articles cost 5 credits per call.
 Standard write actions cost 10 credits, and text tweets or replies cost 30 credits.
 `POST /api/v1/compose` costs 1 credit when drafts return and 0 credits when none return.
-Store numeric `id` as your immutable key because X accounts can rename `username` at any time.
+Store numeric `id` as a string primary key because X accounts can rename `username` at any time.
 
 </section>
 
@@ -112,15 +112,30 @@ Store numeric `id` as your immutable key because X accounts can rename `username
 
 ## Build a provenance and engagement trust dossier
 
-First fetch provenance fields from `GET /api/v1/x/users/{id}`.
+First preflight credit balance via `GET /api/v1/credits` using arbitrary-precision integers, then fetch provenance fields from `GET /api/v1/x/users/{id}`.
 Next pull engagement rate, median views, and posting cadence from `GET /api/v1/x/users/{id}/insights`.
 Then translate foreign-language bios with `GET /api/v1/x/users/{id}/translation` before running risk rules.
+When an account has an empty bio, `GET /api/v1/x/users/{id}/translation` returns `translation: null` with a `message` field at 0 credits.
 
 <CodeGroup>
 
 ```bash cURL
-curl -s "https://xquik.com/api/v1/x/users/nasa" \
-  -H "x-api-key: xq_your_api_key_here" | jq '{
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+HANDLE="${XQUIK_HANDLE:-nasa}"
+
+CREDITS=$(curl -sS --fail-with-body "https://xquik.com/api/v1/credits" \
+  -H "x-api-key: $XQUIK_API_KEY")
+BALANCE=$(printf '%s' "$CREDITS" | jq -r '.balance // "0"')
+python3 - "$BALANCE" <<'PY'
+import sys
+if int(sys.argv[1]) < 3:
+    raise SystemExit(f"Need at least 3 credits for provenance dossier, found {sys.argv[1]}")
+PY
+
+PROFILE_JSON=$(curl -sS --fail-with-body "https://xquik.com/api/v1/x/users/${HANDLE}" \
+  -H "x-api-key: $XQUIK_API_KEY")
+printf '%s\n' "$PROFILE_JSON" | jq -c '{
     id,
     username,
     createdAt,
@@ -132,9 +147,10 @@ curl -s "https://xquik.com/api/v1/x/users/nasa" \
     identityVerification
   }'
 
-curl -s -G "https://xquik.com/api/v1/x/users/nasa/insights" \
+INSIGHTS_JSON=$(curl -sS --fail-with-body -G "https://xquik.com/api/v1/x/users/${HANDLE}/insights" \
   --data-urlencode "limit=20" \
-  -H "x-api-key: xq_your_api_key_here" | jq '.insights | {
+  -H "x-api-key: $XQUIK_API_KEY")
+printf '%s\n' "$INSIGHTS_JSON" | jq -c '.insights | {
     accountAgeDays,
     followers,
     engagementRate,
@@ -144,14 +160,50 @@ curl -s -G "https://xquik.com/api/v1/x/users/nasa/insights" \
     topPostId
   }'
 
-curl -s -G "https://xquik.com/api/v1/x/users/nasa/translation" \
+BIO_JSON=$(curl -sS --fail-with-body -G "https://xquik.com/api/v1/x/users/${HANDLE}/translation" \
   --data-urlencode "language=en" \
-  -H "x-api-key: xq_your_api_key_here" | jq '.translation | {sourceLanguage, language, text}'
+  -H "x-api-key: $XQUIK_API_KEY")
+printf '%s\n' "$BIO_JSON" | jq -c 'if .translation then (.translation | {sourceLanguage, language, text}) else {translation: null, message} end'
 ```
 
 ```ts TypeScript
-const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "" };
-const handle = "nasa";
+interface CreditsPayload {
+  balance?: string;
+}
+
+interface ProfilePayload {
+  id: string;
+  username: string;
+  accountBasedIn?: unknown;
+  accountBasedInAccurate?: boolean;
+  usernameChanges?: { count?: number };
+  isAutomated?: boolean;
+}
+
+interface InsightsPayload {
+  insights: {
+    accountAgeDays?: number;
+    engagementRate?: number;
+    medianViews?: number;
+    postsPrivate?: boolean;
+  };
+}
+
+interface TranslationPayload {
+  translation?: { sourceLanguage?: string } | null;
+}
+
+const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY before running.");
+const headers = { "x-api-key": apiKey };
+const handle = process.env.XQUIK_HANDLE?.trim() || "nasa";
+
+const creditsRes = await fetch("https://xquik.com/api/v1/credits", { headers });
+const credits = (await creditsRes.json()) as CreditsPayload;
+if (!creditsRes.ok) throw new Error(JSON.stringify(credits));
+if (BigInt(credits.balance ?? "0") < 3n) {
+  throw new Error(`Need at least 3 credits, found ${credits.balance ?? "0"}.`);
+}
 
 const [profileRes, insightsRes, translationRes] = await Promise.all([
   fetch(`https://xquik.com/api/v1/x/users/${handle}`, { headers }),
@@ -160,12 +212,12 @@ const [profileRes, insightsRes, translationRes] = await Promise.all([
 ]);
 
 if (!profileRes.ok || !insightsRes.ok || !translationRes.ok) {
-  throw new Error("Provenance lookup failed");
+  throw new Error("Provenance lookup failed.");
 }
 
-const profile = await profileRes.json();
-const { insights } = await insightsRes.json();
-const { translation } = await translationRes.json();
+const profile = (await profileRes.json()) as ProfilePayload;
+const { insights } = (await insightsRes.json()) as InsightsPayload;
+const { translation } = (await translationRes.json()) as TranslationPayload;
 
 const flags: string[] = [];
 if (profile.accountBasedInAccurate === false) flags.push("vpn_or_proxy_inferred");
@@ -177,10 +229,10 @@ process.stdout.write(
   `${JSON.stringify({
     id: profile.id,
     username: profile.username,
-    accountAgeDays: insights.accountAgeDays,
+    accountAgeDays: insights.accountAgeDays ?? null,
     basedIn: profile.accountBasedIn ?? null,
-    engagementRate: insights.engagementRate,
-    medianViews: insights.medianViews,
+    engagementRate: insights.engagementRate ?? null,
+    medianViews: insights.medianViews ?? null,
     bioLanguage: translation?.sourceLanguage ?? null,
     flags,
   })}\n`,
@@ -188,11 +240,20 @@ process.stdout.write(
 ```
 
 ```python Python
+import json
 import os
 import requests
 
-headers = {"x-api-key": os.environ["XQUIK_API_KEY"]}
-handle = "nasa"
+api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+if not api_key:
+    raise RuntimeError("Set XQUIK_API_KEY before running.")
+headers = {"x-api-key": api_key}
+handle = os.environ.get("XQUIK_HANDLE", "nasa").strip() or "nasa"
+
+credits_res = requests.get("https://xquik.com/api/v1/credits", headers=headers, timeout=30)
+credits_res.raise_for_status()
+if int(credits_res.json().get("balance", "0")) < 3:
+    raise RuntimeError("Need at least 3 credits for provenance dossier.")
 
 profile = requests.get(f"https://xquik.com/api/v1/x/users/{handle}", headers=headers, timeout=30)
 profile.raise_for_status()
@@ -217,12 +278,16 @@ bio_res.raise_for_status()
 bio = bio_res.json().get("translation")
 
 print(
-    user["id"],
-    user.get("accountBasedIn"),
-    user.get("usernameChanges"),
-    insights["engagementRate"],
-    insights["medianViews"],
-    bio.get("sourceLanguage") if bio else None,
+    json.dumps(
+        {
+            "id": str(user["id"]),
+            "account_based_in": user.get("accountBasedIn"),
+            "username_changes": user.get("usernameChanges"),
+            "engagement_rate": insights.get("engagementRate"),
+            "median_views": insights.get("medianViews"),
+            "bio_language": bio.get("sourceLanguage") if bio else None,
+        }
+    )
 )
 ```
 
@@ -242,15 +307,19 @@ Add `GET /api/v1/x/users/{id}/follower-audit` and `GET /api/v1/x/users/{id}/shad
 
 Create a 1-second account monitor on `POST /api/v1/monitors` to catch handle renames, bio edits, or verification changes immediately.
 Subscribe to `profile.username.changed`, `profile.name.changed`, `profile.bio.changed`, `profile.location.changed`, `profile.url.changed`, `profile.verified.changed`, `profile.avatar.changed`, `profile.banner.changed`, `profile.protected.changed`, and `profile.unavailable.changed`.
-Active monitors bill 30 credits per active hour (720 credits per day, USD 0.108 a day PAYG) with webhook delivery included.
+Active monitors bill 30 credits per active hour, 720 credits per day or USD 0.108 a day PAYG, with webhook delivery included.
 Xquik retries failed webhook deliveries for up to 30 days.
-Always enforce an empty-secret guard before computing the HMAC-SHA256 digest.
+Always reject blank secrets and enforce ASCII-digit timestamp validation up to 16 characters before computing HMAC-SHA256.
+Claim nonces only after signature verification passes.
 
 <CodeGroup>
 
 ```bash cURL
-curl -s -X POST "https://xquik.com/api/v1/monitors" \
-  -H "x-api-key: xq_your_api_key_here" \
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
+
+MONITOR=$(curl -sS --fail-with-body -X POST "https://xquik.com/api/v1/monitors" \
+  -H "x-api-key: $XQUIK_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "username": "nasa",
@@ -262,13 +331,15 @@ curl -s -X POST "https://xquik.com/api/v1/monitors" \
       "profile.verified.changed",
       "profile.location.changed"
     ]
-  }' | jq
+  }')
+printf '%s\n' "$MONITOR" | jq -c '{id, username, xUserId, eventTypes, isActive}'
 ```
 
 ```ts TypeScript
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const TIMESTAMP_DIGITS = /^\d{1,16}$/u;
 const seenNonces = new Map<string, number>();
 
 export function verifyProvenanceWebhook(
@@ -276,19 +347,24 @@ export function verifyProvenanceWebhook(
   headers: Record<string, string | undefined>,
   secret: string | undefined,
 ): boolean {
-  if (!secret || secret.trim().length === 0) return false;
+  const signingKey = secret?.trim();
+  if (!signingKey) return false;
 
-  const timestamp = headers["x-xquik-timestamp"] ?? "";
-  const nonce = headers["x-xquik-nonce"] ?? "";
-  const signature = headers["x-xquik-signature"] ?? "";
-  if (!timestamp || !nonce || !signature) return false;
+  const lowered = Object.fromEntries(
+    Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]),
+  );
+  const timestamp = lowered["x-xquik-timestamp"] ?? "";
+  const nonce = lowered["x-xquik-nonce"] ?? "";
+  const signature = lowered["x-xquik-signature"] ?? "";
+  if (!TIMESTAMP_DIGITS.test(timestamp) || !nonce.trim() || !signature) return false;
 
   const ts = Number(timestamp);
-  if (!Number.isSafeInteger(ts) || Math.abs(Date.now() - ts) > FIVE_MINUTES_MS) {
+  const now = Date.now();
+  if (!Number.isSafeInteger(ts) || Math.abs(now - ts) > FIVE_MINUTES_MS) {
     return false;
   }
 
-  const digest = createHmac("sha256", secret)
+  const digest = createHmac("sha256", signingKey)
     .update(`${timestamp}.${nonce}.`)
     .update(rawBody)
     .digest("hex");
@@ -298,7 +374,6 @@ export function verifyProvenanceWebhook(
     return false;
   }
 
-  const now = Date.now();
   for (const [key, expiresAt] of seenNonces) {
     if (expiresAt <= now) seenNonces.delete(key);
   }
@@ -320,27 +395,32 @@ seen_nonces: dict[str, int] = {}
 def verify_provenance_webhook(
     raw_body: bytes, headers: dict[str, str], secret: str | None
 ) -> bool:
-    if not secret or not secret.strip():
+    signing_key = (secret or "").strip().encode("utf-8")
+    if not signing_key:
         return False
 
-    timestamp = headers.get("x-xquik-timestamp", "")
-    nonce = headers.get("x-xquik-nonce", "")
-    signature = headers.get("x-xquik-signature", "")
-    if not timestamp or not nonce or not signature:
+    lowered = {k.lower(): v for k, v in headers.items()}
+    timestamp = lowered.get("x-xquik-timestamp", "")
+    nonce = lowered.get("x-xquik-nonce", "")
+    signature = lowered.get("x-xquik-signature", "")
+    if not (
+        timestamp
+        and len(timestamp) <= 16
+        and timestamp.isascii()
+        and timestamp.isdigit()
+        and nonce.strip()
+        and signature
+    ):
         return False
 
-    try:
-        ts = int(timestamp)
-    except ValueError:
-        return False
-
+    ts = int(timestamp)
     now_ms = int(time.time() * 1000)
     if abs(now_ms - ts) > FIVE_MINUTES_MS:
         return False
 
     payload = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
-    expected = "sha256=" + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, signature):
+    expected = "sha256=" + hmac.new(signing_key, payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
         return False
 
     for key in [k for k, exp in seen_nonces.items() if exp <= now_ms]:
@@ -364,57 +444,81 @@ Log `streamEventId` and `deliveryId` so retried deliveries stay idempotent acros
 
 ## Bulk provenance screening with extractions and batch lookups
 
-Screen up to dozens of handles at once with `GET /api/v1/x/users/batch` and inspect `not_found_ids`, `suspended_ids`, and `unavailable_ids`.
-For large keyword-sourced account cohorts, run a `people_search` extraction job with `POST /api/v1/extractions` and a persisted UUID v4 `Idempotency-Key`.
-Poll `GET /api/v1/extractions/{id}?wait=10` until `job.status` is `"completed"`, `"failed"`, or `"canceled"`.
+Screen multiple handles at once with `GET /api/v1/x/users/batch` and inspect `not_found_ids`, `suspended_ids`, and `unavailable_ids`.
+For large keyword-sourced account cohorts, estimate credits on `POST /api/v1/extractions/estimate` and check balances with `BigInt`.
+Persist a mode-`0600` UUID v4 `Idempotency-Key`, then start a `people_search` job on `POST /api/v1/extractions`.
+Poll `GET /api/v1/extractions/{id}?wait=10&limit=1` with a bounded loop and throw on `"failed"`, `"canceled"`, or timeout so pipelines never succeed on incomplete exports.
+Keep the saved `Idempotency-Key` file until polling and any export downloads finish, or until `job.status` reaches terminal `failed` or `canceled`.
+Keep the file on `402`, `409`, timeouts, or network errors because `POST /api/v1/extractions` checks billing before looking up the key.
 
 ```ts TypeScript
-import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
-const apiKey = process.env.XQUIK_API_KEY ?? "";
-const keyFile = "security-researchers.idempotency-key";
-if (!existsSync(keyFile)) writeFileSync(keyFile, randomUUID(), { mode: 0o600 });
-const idempotencyKey = readFileSync(keyFile, "utf8");
-const createRes = await fetch("https://xquik.com/api/v1/extractions", {
-  method: "POST",
-  headers: {
-    "x-api-key": apiKey,
-    "Content-Type": "application/json",
-    "Idempotency-Key": idempotencyKey,
-  },
-  body: JSON.stringify({
-    toolType: "people_search",
-    searchQuery: "security researcher",
-    resultsLimit: 250,
-    minAccountAgeDays: 90,
-    enrichProfiles: true,
-  }),
-});
-if (!createRes.ok) throw new Error(await createRes.text());
-const job = await createRes.json();
+const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY.");
+const keyFile = process.env.XQUIK_EXTRACT_KEY_FILE?.trim() || "people-search-provenance.key";
+const payload = {
+  toolType: "people_search",
+  searchQuery: "security researcher",
+  resultsLimit: 250,
+  minAccountAgeDays: 90,
+  enrichProfiles: true,
+};
 
-while (true) {
-  const res = await fetch(`https://xquik.com/api/v1/extractions/${job.id}?wait=10&limit=100`, {
-    headers: { "x-api-key": apiKey },
+async function call<T>(path: string, body?: object, key?: string): Promise<T> {
+  const res = await fetch(`https://xquik.com/api/v1/extractions${path}`, {
+    method: body ? "POST" : "GET",
+    headers: {
+      "x-api-key": apiKey,
+      "Content-Type": "application/json",
+      ...(key ? { "Idempotency-Key": key } : {}),
+    },
+    body: body && JSON.stringify(body),
   });
-  const data = await res.json();
-  if (["completed", "failed", "canceled"].includes(data.job.status)) {
-    process.stdout.write(
-      `${JSON.stringify({
-        status: data.job.status,
-        reason: data.job.completionReason ?? null,
-        totalResults: data.job.totalResults,
-      })}\n`,
-    );
-    rmSync(keyFile);
-    break;
-  }
+  if (!res.ok) throw new Error(`${String(res.status)} ${await res.text()}`);
+  return (await res.json()) as T;
 }
+
+if (!existsSync(keyFile)) {
+  const estimate = await call<{ allowed: boolean }>("/estimate", payload);
+  if (!estimate.allowed) throw new Error(`Insufficient credits. ${JSON.stringify(estimate)}`);
+  writeFileSync(keyFile, crypto.randomUUID(), { mode: 0o600, flag: "wx" });
+}
+const { id } = await call<{ id: string }>("", payload, readFileSync(keyFile, "utf8").trim());
+
+let job = { status: "pending" };
+for (let polls = 0; ["pending", "running"].includes(job.status); polls += 1) {
+  if (polls >= 120) throw new Error(`Extraction ${id} timed out.`);
+  if (polls > 0) await new Promise((r) => setTimeout(r, 1000));
+  ({ job } = await call<{ job: { status: string } }>(`/${id}?wait=10&limit=1`));
+}
+process.stdout.write(`${JSON.stringify(job)}\n`);
+if (["completed", "failed", "canceled"].includes(job.status)) rmSync(keyFile);
+if (job.status !== "completed") throw new Error(`Extraction ${id} ended ${job.status}.`);
 ```
 
-Pass `enrichProfiles=true` on `people_search` extractions when your workflow needs full profile metadata.
+Pass `enrichProfiles: true` on `people_search` extractions when your workflow needs full profile metadata.
 Export the finished table for free as CSV, JSON, or XLSX through `GET /api/v1/extractions/{id}/export`.
+
+</section>
+
+<section>
+
+## Scopes, parameter validation, and error recovery
+
+Profile lookups, insights, bio translations, follower audits, and shadowban checks accept `read` or Full access keys.
+They also accept OAuth bearer tokens and guest `paid_reads` keys.
+`POST /api/v1/monitors` requires `monitors` or Full access, and `POST /api/v1/extractions` requires `exports` or Full access.
+Standard accounts receive 500 reads per second under the `read` tier, and partner keys receive 5,000 reads per second under `partner-read`.
+
+| HTTP status and error code | Route                                   | Cause                                              | Recovery action                                                |
+| -------------------------- | --------------------------------------- | -------------------------------------------------- | -------------------------------------------------------------- |
+| `400` invalid language     | `GET /api/v1/x/users/{id}/translation`  | Missing or unsupported `language` ISO code         | Pass a documented language code such as `language=en`.         |
+| `400 invalid_user_ids`     | `GET /api/v1/x/users/batch`             | Sent both `ids` and `usernames` or invalid handles | Send either `ids` or `usernames`, not both.                    |
+| `402 insufficient_credits` | Any paid lookup, monitor, or extraction | Balance cannot cover read or 30-credit monitor min | Top up credits or fund the guest wallet before retrying.       |
+| `403 insufficient_scope`   | Scoped key on monitor or extraction     | Missing `monitors`, `exports`, or `billing` scope  | Add the required scope or enable Full access on the dashboard. |
+| `404` on single user route | `GET /api/v1/x/users/{id}` or insights  | Account is deleted, suspended, or unavailable      | Store the status at 0 credits and skip retries.                |
+| `429 rate_limit_exceeded`  | Any read or change route                | Exceeded account rate limit bucket                 | Wait `Retry-After` seconds before sending the next call.       |
 
 </section>
 
@@ -425,14 +529,39 @@ Export the finished table for free as CSV, JSON, or XLSX through `GET /api/v1/ex
 `GET /api/v1/x/users/{id}` is one of 21 fixed-price GET routes accepting direct MPP `402` Tempo USDC payments at USD 0.00015 per call.
 Direct MPP excludes batch lookups, user insights, bio translations, follower audits, and shadowban checks.
 Use a prepaid guest wallet covering 93 eligible paid-read routes for those multi-field checks without creating an account.
-Confirm USD 10 to USD 250 with the user first, then create a checkout on `POST /api/v1/guest-wallets` with a stored UUID v4 `Idempotency-Key`.
+Confirm USD 10 to USD 250 with the user first, then create a checkout on `POST /api/v1/guest-wallets` with a mode-`0600` persisted UUID v4 `Idempotency-Key`.
 
-```bash
-idempotency_key=$(uuidgen | tr '[:upper:]' '[:lower:]')
-curl -sS -X POST "https://xquik.com/api/v1/guest-wallets" \
+```bash cURL
+set -euo pipefail
+KEY_FILE="${XQUIK_GUEST_IDEMPOTENCY_FILE:-guest-wallet-idempotency.key}"
+SECRET_FILE="${XQUIK_GUEST_API_KEY_FILE:-guest-wallet-api.key}"
+
+IDEMPOTENCY_KEY=""
+if [ -f "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "$KEY_FILE")
+fi
+if [ -z "$IDEMPOTENCY_KEY" ]; then
+  umask 077
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IDEMPOTENCY_KEY=$(cat /proc/sys/kernel/random/uuid)
+  else
+    IDEMPOTENCY_KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  fi
+  printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+fi
+
+RESPONSE=$(curl -sS --fail-with-body -X POST "https://xquik.com/api/v1/guest-wallets" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $idempotency_key" \
-  -d '{"amount_minor": 1000, "currency": "usd"}' | jq '{wallet_id, checkout_url, status}'
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -d '{"amount_minor": 1000, "currency": "usd"}')
+GUEST_KEY=$(printf '%s' "$RESPONSE" | jq -r '(.api_key // "") | gsub("^\\s+|\\s+$"; "")')
+if [ -z "$GUEST_KEY" ]; then
+  printf 'Guest wallet creation returned no API key\n' >&2
+  exit 1
+fi
+umask 077
+printf '%s\n' "$GUEST_KEY" > "$SECRET_FILE"
+printf '%s\n' "$RESPONSE" | jq -c '{wallet_id, checkout_url, status, status_url}'
 ```
 
 Connect Claude, ChatGPT, Cursor, or Codex to `https://xquik.com/mcp` to vet accounts interactively.
