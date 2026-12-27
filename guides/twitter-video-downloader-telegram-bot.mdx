@@ -1,0 +1,631 @@
+---
+title: "Build a Twitter video downloader Telegram bot"
+sidebarTitle: "Telegram video bot"
+description: "Build a Telegram bot that downloads X (Twitter) HD MP4 videos, GIFs, and captions with Xquik REST API. Pay USD 0.00015 per fresh tweet and 0 credits cached."
+keywords:
+  [
+    "twitter video downloader telegram bot",
+    "twitter video download telegram bot",
+    "twitter video downloader bot",
+    "twitter video download bot",
+    "twitter video downloader bot telegram",
+    "twitter download bot",
+    "twitter downloader bot",
+    "x video downloader telegram bot",
+    "telegram twitter video bot",
+    "download twitter video api",
+    "twitter mp4 telegram bot",
+    "twitter gif telegram bot",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build an interactive Telegram bot that accepts any X (Twitter) post link.
+Your bot replies with an HD MP4 video, animated GIF, photo, or WebVTT caption file.
+Bots built around local `yt-dlp` binaries or browser scrapers break whenever X changes video manifests.
+They also need constant binary updates and burn container CPU on every download.
+With Xquik, your bot calls `POST /api/v1/x/media/download` with one `x-api-key` header and receives structured MP4 quality variants, file sizes, poster thumbnails, and a hosted `galleryUrl`.
+All media lookups run on Xquik's own infrastructure with zero X account or login cookie needed.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, matching result regardless of rival list prices.
+Fresh tweets processed with media cost 1 credit (USD 0.00015 on pay-as-you-go top-ups, down to USD 0.00012 on Business).
+Repeat lookups of the same tweet return `cacheHit: true` at 0 credits, so viral videos shared by many Telegram users cost nothing after the first lookup.
+Tweets with no media, removed media, invalid URLs, and failed requests cost 0 credits.
+No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
+
+<Info>
+
+This guide builds a request-reply Telegram media downloader bot where chat users paste X post URLs.
+For push-only real-time tweet alerts into Telegram via `@XquikBot`, read [Twitter Telegram bot for real-time tweet alerts](/guides/twitter-telegram-bot).
+For raw REST, CLI, MCP, and MPP video downloads outside Telegram, read [Twitter video, GIF, and subtitles downloader API](/guides/twitter-video-downloader-api).
+
+</Info>
+
+<section>
+
+## Architecture and Xquik endpoints for a media bot
+
+Your Telegram bot receives updates from the Telegram Bot API and extracts an X post URL or `t.co` link.
+It resolves media through Xquik and picks an MP4 rendition that fits Telegram's delivery limits.
+
+| Bot step                              | Xquik endpoint                        | Key response fields                                      | Credit cost                      |
+| ------------------------------------- | ------------------------------------- | -------------------------------------------------------- | -------------------------------- |
+| Check remaining bot credits           | `GET /api/v1/credits`                 | `balance`, `auto_topup_enabled`                          | 0 credits                        |
+| Expand a pasted `t.co` short link     | `GET /api/v1/x/links/resolve`         | `links[].resolvedUrl`, `unprocessedUrls`                 | 1 credit per resolved URL        |
+| Fetch MP4 variants, GIFs, and gallery | `POST /api/v1/x/media/download`       | `tweetId`, `galleryUrl`, `cacheHit`, `items[].qualities` | 1 credit fresh, 0 credits cached |
+| Read full tweet video metadata        | `GET /api/v1/x/tweets/{id}`           | `tweet.media[].videoVariants`, `durationMillis`          | 1 credit per call                |
+| Fetch WebVTT subtitles and cues       | `GET /api/v1/x/tweets/{id}/subtitles` | `subtitles.tracks[].url`, `language`, `text`, `cues`     | 1 credit if present, 0 if none   |
+
+{"\n"}
+
+For most Telegram downloader bots, `POST /api/v1/x/media/download` is the only paid call per message.
+It accepts a full X or Twitter status URL in `tweetInput`, handles photos, MP4 videos, and animated GIFs, and returns `items[].qualities` sorted highest bitrate first.
+Each quality object includes `bitrate`, `width`, `height`, and a direct `url` ready for Telegram delivery.
+
+</section>
+
+<section>
+
+## Prerequisites and credential setup
+
+Create a Telegram bot token via `@BotFather`.
+Generate a Full access Xquik API key in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and cap it with `monthlyBudgetCredits`.
+`POST /api/v1/x/media/download` requires the `full` scope, and `GET /api/v1/credits` requires `billing` or `full`.
+A `paid_reads` key returns `403 insufficient_scope` on gallery downloads.
+Export both secrets in your runtime environment and verify your balance with a free preflight check.
+
+```bash cURL
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running this command}"
+: "${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN before running this command}"
+
+curl -fsS "https://xquik.com/api/v1/credits" \
+  -H "x-api-key: ${XQUIK_API_KEY}" | jq '{balance, lifetime_used}'
+
+curl -fsS -X POST "https://xquik.com/api/v1/x/media/download" \
+  -H "x-api-key: ${XQUIK_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"tweetInput": "https://x.com/NASA/status/2102882545427714266"}' |
+  jq '{tweetId, cacheHit, galleryUrl, itemsCount: (.items | length)}'
+```
+
+Prepaid [Guest wallets](/guides/guest-wallets) issue `paid_reads` keys and cannot call `POST /api/v1/x/media/download`.
+Use a guest wallet only for direct tweet metadata (`GET /api/v1/x/tweets/{id}`) and subtitles (`GET /api/v1/x/tweets/{id}/subtitles`).
+You can also pay per tweet lookup with [MPP 402](/mpp/machine-payments-protocol) on `GET /api/v1/x/tweets/{id}`.
+
+</section>
+
+<section>
+
+## Choose an MP4 variant under Telegram size caps
+
+The standard Telegram Bot API caps `sendVideo` and `sendAnimation` by URL at 20 MB and `sendPhoto` by URL at 5 MB.
+Multipart uploads cap at 50 MB, and higher limits require hosting your own local Bot API server.
+Use the `fileSize` and `qualities` fields returned by `POST /api/v1/x/media/download` to select a variant without downloading blind streams.
+
+1. Check `item.mediaType` (`video`, `animated_gif`, or `photo`) for each entry in `items`.
+2. For `video`, inspect `item.qualities`, which lists MP4 encodings highest bitrate first with `bitrate`, `width`, `height`, and `url`.
+3. Parse `item.fileSize` only when it is a non-empty numeric string above zero, because `fileSize` can be `null`.
+4. If `fileSize` is `null` or exceeds 20,000,000 bytes, pick a 720p or smaller variant from `item.qualities` or send `galleryUrl`.
+5. For `animated_gif`, pass `item.mediaUrl` to Telegram's `sendAnimation` method and fall back to `galleryUrl` on failure.
+6. For `photo`, respect Telegram's 5 MB URL cap on `sendPhoto` and fall back to `galleryUrl` if Telegram rejects the upload.
+
+{"\n"}
+
+Always inspect `cacheHit` and the `X-Xquik-Credits-Charged` response header after each download call.
+When `cacheHit` is `true`, Xquik served the saved manifest at 0 credits, so you can track true per-chat cost accurately.
+
+</section>
+
+<section>
+
+## Build the Telegram webhook handler
+
+The TypeScript and Python (`httpx`) handlers below accept Telegram webhook updates and expand pasted `t.co` short links.
+Each handler resolves video variants through `POST /api/v1/x/media/download` and replies with the video or gallery fallback.
+
+<CodeGroup>
+
+```typescript TypeScript
+import { timingSafeEqual } from "node:crypto";
+
+const BASE = "https://xquik.com/api/v1";
+const KEY = process.env.XQUIK_API_KEY ?? "";
+const BOT = process.env.TELEGRAM_BOT_TOKEN ?? "";
+const SECRET = process.env.TELEGRAM_WEBHOOK_SECRET ?? "";
+if (!KEY || !BOT || !SECRET) {
+  throw new Error("Set XQUIK_API_KEY, TELEGRAM_BOT_TOKEN, and TELEGRAM_WEBHOOK_SECRET.");
+}
+
+const STATUS_RE = /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/[^\s/]+\/status\/(\d+)/i;
+const TCO_RE = /https?:\/\/t\.co\/[A-Za-z0-9]+/i;
+const BAD_URL = "Send a valid x.com or twitter.com post URL.";
+const BUSY = "Download service is busy. Try again shortly.";
+
+interface MediaItem {
+  mediaType: "photo" | "video" | "animated_gif";
+  mediaUrl: string;
+  qualities: { bitrate: number; width: number; height: number; url: string }[];
+  fileSize: string | null;
+  authorUsername: string;
+}
+
+interface MediaResponse {
+  tweetId: string;
+  galleryUrl: string;
+  cacheHit: boolean;
+  items?: MediaItem[];
+}
+
+interface ErrorBody {
+  error?: string | { code?: string };
+  code?: string;
+}
+
+function verifySecret(header: string | null): boolean {
+  if (header === null) return false;
+  const a = Buffer.from(header, "utf8");
+  const b = Buffer.from(SECRET, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+async function xquikFetch(path: string, body?: unknown): Promise<Response | null> {
+  try {
+    return await fetch(`${BASE}${path}`, {
+      method: body ? "POST" : "GET",
+      headers: body
+        ? { "x-api-key": KEY, "Content-Type": "application/json" }
+        : { "x-api-key": KEY },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(90_000),
+    });
+  } catch (err) {
+    process.stderr.write(`Xquik network error ${String(err)}\n`);
+    return null;
+  }
+}
+
+async function readErrorCode(res: Response): Promise<string> {
+  try {
+    const body = (await res.json()) as ErrorBody | null;
+    if (!body || typeof body !== "object") return "";
+    if (typeof body.error === "string") return body.error;
+    return body.error?.code ?? body.code ?? "";
+  } catch {
+    return "";
+  }
+}
+
+async function serviceErrorReply(res: Response, code?: string): Promise<string> {
+  const errCode = code ?? (await readErrorCode(res));
+  if (res.status === 401 || res.status === 402 || res.status === 403) {
+    process.stderr.write(`Xquik auth or credit error HTTP ${res.status} ${errCode}\n`);
+    return "Bot media downloads are temporarily unavailable.";
+  }
+  if (res.status === 429) {
+    const wait = res.headers.get("retry-after")?.trim() || "a few";
+    return `Rate limit reached. Try again in ${wait} seconds.`;
+  }
+  process.stderr.write(`Xquik service error HTTP ${res.status} ${errCode}\n`);
+  return BUSY;
+}
+
+async function resolveStatusUrl(text: string): Promise<{ url: string } | { reply: string }> {
+  const direct = STATUS_RE.exec(text);
+  if (direct) return { url: direct[0] };
+  const short = TCO_RE.exec(text);
+  if (!short) return { reply: BAD_URL };
+
+  const params = new URLSearchParams({ urls: short[0].replace(/^http:/i, "https:") });
+  const res = await xquikFetch(`/x/links/resolve?${params}`);
+  if (!res) return { reply: BUSY };
+  if (!res.ok) {
+    if (res.status === 400 || res.status === 404 || res.status === 422) return { reply: BAD_URL };
+    return { reply: await serviceErrorReply(res) };
+  }
+
+  let data: { links?: { resolvedUrl?: string }[]; unprocessedUrls?: string[] } | null;
+  try {
+    data = (await res.json()) as typeof data;
+  } catch {
+    return { reply: BUSY };
+  }
+  const match = STATUS_RE.exec(data?.links?.[0]?.resolvedUrl ?? "");
+  if (match) return { url: match[0] };
+  return { reply: (data?.unprocessedUrls?.length ?? 0) > 0 ? BUSY : BAD_URL };
+}
+
+async function tgCall(method: string, payload: Record<string, unknown>): Promise<boolean> {
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${BOT}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(30_000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function replyOk(chatId: number, text: string): Promise<Response> {
+  await tgCall("sendMessage", { chat_id: chatId, text });
+  return new Response("OK", { status: 200 });
+}
+
+function parseBytes(fileSize: string | null): number | null {
+  if (!fileSize || fileSize.trim() === "") return null;
+  const n = Number(fileSize);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function pickVideoUrl(item: MediaItem): string {
+  if (item.qualities.length === 0) return item.mediaUrl;
+  const bytes = parseBytes(item.fileSize);
+  if (bytes !== null && bytes <= 20_000_000) return item.qualities[0]!.url;
+  const mid = item.qualities.find((q) => q.height <= 720);
+  return mid?.url ?? item.qualities[item.qualities.length - 1]!.url;
+}
+
+export async function handleTelegramWebhook(request: Request): Promise<Response> {
+  if (!verifySecret(request.headers.get("x-telegram-bot-api-secret-token"))) {
+    return new Response("Forbidden", { status: 403 });
+  }
+
+  let update: { message?: { chat?: { id: number }; text?: string } } | null;
+  try {
+    update = (await request.json()) as typeof update;
+  } catch {
+    return new Response("Bad Request", { status: 400 });
+  }
+  const chatId = update?.message?.chat?.id;
+  const text = update?.message?.text ?? "";
+  if (!chatId || !text) return new Response("OK", { status: 200 });
+
+  const resolved = await resolveStatusUrl(text);
+  if ("reply" in resolved) return replyOk(chatId, resolved.reply);
+
+  const res = await xquikFetch("/x/media/download", { tweetInput: resolved.url });
+  if (!res) return replyOk(chatId, BUSY);
+
+  if (!res.ok) {
+    const code = await readErrorCode(res);
+    if (res.status === 400) {
+      return replyOk(chatId, code === "no_media" ? "No downloadable media found." : BAD_URL);
+    }
+    if (res.status === 404) return replyOk(chatId, "Post is deleted, protected, or unavailable.");
+    return replyOk(chatId, await serviceErrorReply(res, code));
+  }
+
+  let data: MediaResponse | null;
+  try {
+    data = (await res.json()) as MediaResponse | null;
+  } catch {
+    return replyOk(chatId, BUSY);
+  }
+  if (!data || typeof data !== "object" || !data.galleryUrl) return replyOk(chatId, BUSY);
+
+  for (const item of data.items ?? []) {
+    const caption = `@${item.authorUsername} | Gallery ${data.galleryUrl}`;
+    let ok = false;
+    if (item.mediaType === "video") {
+      ok = await tgCall("sendVideo", {
+        chat_id: chatId,
+        video: pickVideoUrl(item),
+        caption,
+        supports_streaming: true,
+      });
+    } else if (item.mediaType === "animated_gif") {
+      ok = await tgCall("sendAnimation", { chat_id: chatId, animation: item.mediaUrl, caption });
+    } else {
+      const bytes = parseBytes(item.fileSize);
+      if (bytes === null || bytes <= 5_000_000) {
+        ok = await tgCall("sendPhoto", { chat_id: chatId, photo: item.mediaUrl, caption });
+      }
+    }
+    if (!ok) await replyOk(chatId, `Download media ${data.galleryUrl}`);
+  }
+
+  const creditsCharged = res.headers.get("x-xquik-credits-charged") ?? "0";
+  process.stdout.write(
+    `${JSON.stringify({ tweetId: data.tweetId, cacheHit: data.cacheHit, creditsCharged })}\n`,
+  );
+  return new Response("OK", { status: 200 });
+}
+```
+
+```python Python
+import hmac
+import json
+import os
+import re
+import httpx
+
+BASE = "https://xquik.com/api/v1"
+KEY = os.environ["XQUIK_API_KEY"]
+BOT = os.environ["TELEGRAM_BOT_TOKEN"]
+SECRET = os.environ["TELEGRAM_WEBHOOK_SECRET"]
+if not KEY or not BOT or not SECRET:
+    raise RuntimeError("Set XQUIK_API_KEY, TELEGRAM_BOT_TOKEN, and TELEGRAM_WEBHOOK_SECRET.")
+
+STATUS_RE = re.compile(
+    r"https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/[^\s/]+/status/(\d+)", re.I
+)
+TCO_RE = re.compile(r"https?://t\.co/[A-Za-z0-9]+", re.I)
+BAD_URL = "Send a valid x.com or twitter.com post URL."
+BUSY = "Download service is busy. Try again shortly."
+
+
+def xquik_req(client: httpx.Client, method: str, path: str, **kw) -> httpx.Response | None:
+    try:
+        return client.request(method, f"{BASE}{path}", **kw)
+    except httpx.HTTPError as err:
+        print(json.dumps({"error": "network_error", "detail": str(err)}))
+        return None
+
+
+def read_error_code(res: httpx.Response) -> str:
+    try:
+        body = res.json()
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    err = body.get("error")
+    if isinstance(err, str):
+        return err
+    return str((err.get("code") if isinstance(err, dict) else body.get("code")) or "")
+
+
+def service_error_reply(res: httpx.Response, code: str | None = None) -> str:
+    err = read_error_code(res) if code is None else code
+    if res.status_code in (401, 402, 403):
+        print(json.dumps({"error": err, "status": res.status_code}))
+        return "Bot media downloads are temporarily unavailable."
+    if res.status_code == 429:
+        wait = (res.headers.get("retry-after") or "").strip() or "a few"
+        return f"Rate limit reached. Try again in {wait} seconds."
+    print(json.dumps({"error": err, "status": res.status_code}))
+    return BUSY
+
+
+def resolve_status_url(client: httpx.Client, text: str) -> tuple[str | None, str]:
+    direct = STATUS_RE.search(text)
+    if direct:
+        return (direct.group(0), "")
+    short = TCO_RE.search(text)
+    if not short:
+        return (None, BAD_URL)
+    url = re.sub(r"^http:", "https:", short.group(0), flags=re.I)
+    res = xquik_req(client, "GET", "/x/links/resolve", params={"urls": url})
+    if res is None:
+        return (None, BUSY)
+    if res.status_code != 200:
+        if res.status_code in (400, 404, 422):
+            return (None, BAD_URL)
+        return (None, service_error_reply(res))
+    try:
+        body = res.json()
+    except ValueError:
+        return (None, BUSY)
+    if not isinstance(body, dict):
+        return (None, BUSY)
+    links = body.get("links") or []
+    resolved = links[0].get("resolvedUrl", "") if links and isinstance(links[0], dict) else ""
+    match = STATUS_RE.search(resolved) if isinstance(resolved, str) else None
+    if match:
+        return (match.group(0), "")
+    return (None, BUSY if body.get("unprocessedUrls") else BAD_URL)
+
+
+def parse_bytes(file_size: str | None) -> int | None:
+    if not isinstance(file_size, str) or not file_size.strip().isdigit():
+        return None
+    n = int(file_size)
+    return n if n > 0 else None
+
+
+def pick_video_url(item: dict) -> str:
+    qualities = item.get("qualities") or []
+    if not qualities:
+        return item["mediaUrl"]
+    size = parse_bytes(item.get("fileSize"))
+    if size is not None and size <= 20_000_000:
+        return qualities[0]["url"]
+    for v in qualities:
+        if v.get("height", 9999) <= 720:
+            return v["url"]
+    return qualities[-1]["url"]
+
+
+def send_tg(tg: httpx.Client, method: str, payload: dict) -> bool:
+    try:
+        return tg.post(f"https://api.telegram.org/bot{BOT}/{method}", json=payload).status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+def reply_ok(tg: httpx.Client, chat_id: int, text: str) -> tuple[int, str]:
+    send_tg(tg, "sendMessage", {"chat_id": chat_id, "text": text})
+    return (200, "OK")
+
+
+def handle_telegram_webhook(headers: dict[str, str], raw_body: bytes) -> tuple[int, str]:
+    normalized = {k.lower(): v for k, v in headers.items()}
+    secret = normalized.get("x-telegram-bot-api-secret-token") or ""
+    if not hmac.compare_digest(secret.encode("utf-8", "replace"), SECRET.encode("utf-8")):
+        return (403, "Forbidden")
+
+    try:
+        update = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return (400, "Bad Request")
+    if not isinstance(update, dict):
+        return (400, "Bad Request")
+    msg = update.get("message") or {}
+    chat_id, text = (msg.get("chat") or {}).get("id"), msg.get("text") or ""
+    if not chat_id or not text:
+        return (200, "OK")
+
+    with (
+        httpx.Client(headers={"x-api-key": KEY}, timeout=90.0) as xquik,
+        httpx.Client(timeout=30.0) as tg,
+    ):
+        status_url, err_reply = resolve_status_url(xquik, text)
+        if err_reply or not status_url:
+            return reply_ok(tg, chat_id, err_reply)
+
+        res = xquik_req(xquik, "POST", "/x/media/download", json={"tweetInput": status_url})
+        if res is None:
+            return reply_ok(tg, chat_id, BUSY)
+        if res.status_code != 200:
+            code = read_error_code(res)
+            if res.status_code == 400:
+                return reply_ok(tg, chat_id, "No downloadable media found." if code == "no_media" else BAD_URL)
+            if res.status_code == 404:
+                return reply_ok(tg, chat_id, "Post is deleted, protected, or unavailable.")
+            return reply_ok(tg, chat_id, service_error_reply(res, code))
+
+        try:
+            data = res.json()
+        except ValueError:
+            return reply_ok(tg, chat_id, BUSY)
+        if not isinstance(data, dict) or not data.get("galleryUrl"):
+            return reply_ok(tg, chat_id, BUSY)
+
+        gallery = data["galleryUrl"]
+        for item in data.get("items") or []:
+            caption = f"@{item['authorUsername']} | Gallery {gallery}"
+            mtype, ok = item["mediaType"], False
+            if mtype == "video":
+                ok = send_tg(tg, "sendVideo", {"chat_id": chat_id, "video": pick_video_url(item), "caption": caption, "supports_streaming": True})
+            elif mtype == "animated_gif":
+                ok = send_tg(tg, "sendAnimation", {"chat_id": chat_id, "animation": item["mediaUrl"], "caption": caption})
+            else:
+                size = parse_bytes(item.get("fileSize"))
+                if size is None or size <= 5_000_000:
+                    ok = send_tg(tg, "sendPhoto", {"chat_id": chat_id, "photo": item["mediaUrl"], "caption": caption})
+            if not ok:
+                reply_ok(tg, chat_id, f"Download media {gallery}")
+
+        print(json.dumps({
+            "tweetId": data.get("tweetId"),
+            "cacheHit": data.get("cacheHit"),
+            "creditsCharged": res.headers.get("x-xquik-credits-charged", "0"),
+        }))
+        return (200, "OK")
+```
+
+</CodeGroup>
+
+Register your HTTPS webhook URL with Telegram and include `secret_token` so your handler rejects spoofed traffic before spending Xquik credits.
+
+```bash cURL
+set -euo pipefail
+: "${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN before running this command}"
+: "${TELEGRAM_WEBHOOK_SECRET:?Set TELEGRAM_WEBHOOK_SECRET before running this command}"
+
+curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"url\": \"https://example.com/telegram/webhook\",
+    \"secret_token\": \"${TELEGRAM_WEBHOOK_SECRET}\"
+  }" | jq '{ok, description}'
+```
+
+</section>
+
+<section>
+
+## Add optional captions and batch media commands
+
+Add a `/captions <tweet-url>` command that calls [Get tweet subtitles](/api-reference/x/tweet-subtitles) to return WebVTT links and full transcript text.
+When a video has no caption track, Xquik returns an empty `tracks` array and charges 0 credits.
+
+```bash cURL
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running this command}"
+
+curl -fsS "https://xquik.com/api/v1/x/tweets/2104593672624886205/subtitles" \
+  -H "x-api-key: ${XQUIK_API_KEY}" |
+  jq '{tweetId: .subtitles.tweetId, tracks: [.subtitles.tracks[] | {language, url, text}]}'
+```
+
+Users can also paste a list of links in one message.
+Send any number of tweet URLs or IDs in the `tweetIds` array to `POST /api/v1/x/media/download`.
+Bulk mode returns one combined `galleryUrl` and bills only fresh tweets processed with media.
+Posts with no media, read failures, or timeouts come back in `noMediaTweetIds`, `failedTweetIds`, and `unprocessedTweetIds` at 0 credits.
+To let users browse a profile's recent videos before downloading, query `GET /api/v1/x/users/{id}/media?mediaType=videos&pageSize=20` and continue with `next_cursor` while `has_next_page` is `true`.
+
+</section>
+
+<section>
+
+## Protect bot credits and handle errors cleanly
+
+Public Telegram bots can receive bursts of duplicate or invalid URLs in group chats.
+Add four lightweight guardrails before deploying your bot to production.
+
+- **Deduplicate per tweet ID.** Keep a short in-memory or Redis map of recently resolved `tweetId` values, and rely on Xquik's `cacheHit: true` 0-credit responses for repeat downloads across workers.
+- **Cap your Full access API key.** Create a Full access key via [Create API key](/api-reference/api-keys/create) with `monthlyBudgetCredits` set. `POST /api/v1/x/media/download` requires the `full` scope and returns `403 insufficient_scope` for `paid_reads` keys.
+- **Handle `400 no_media` and `404` cleanly.** Validate status URLs before calling Xquik. Treat `400 no_media`, `400 invalid_tweet_id`, and `404` (`tweet_not_found` or `media_unavailable`) as 0-credit replies without retrying.
+- **Respect `Retry-After` on bursts.** On HTTP `429` or `503`, check `X-Should-Retry`, pause for `Retry-After` seconds, and reply politely if the queue is saturated.
+
+{"\n"}
+
+Review full credit budgets and top-up tiers in [Xquik billing](/guides/billing) and rate-limit headers in [Rate limits](/guides/rate-limits).
+
+</section>
+
+<section>
+
+## Frequently asked questions
+
+### How much does a Telegram Twitter video downloader bot cost to run?
+
+Each fresh tweet processed with media costs 1 credit (USD 0.00015 on PAYG top-ups, or USD 0.00012 on Business).
+Repeat requests for the same tweet return `cacheHit: true` at 0 credits, and posts with no media or removed media cost 0 credits.
+
+### Do I need to connect an X account or supply cookies to download videos?
+
+No. `POST /api/v1/x/media/download`, `GET /api/v1/x/tweets/{id}`, and `GET /api/v1/x/tweets/{id}/subtitles` read public X media on Xquik's own infrastructure with zero X login or cookies.
+Connected X accounts serve only posting and write actions.
+
+### What should my bot do when an HD MP4 exceeds Telegram's 20 MB URL cap?
+
+Pick a lower-resolution rendition such as 720p from `items[].qualities`.
+You can also send `galleryUrl` so the user downloads the full-resolution MP4 directly in their browser.
+
+### Can the bot also deliver video transcripts or audio?
+
+Yes. Call `GET /api/v1/x/tweets/{id}/subtitles` for timed WebVTT captions at 1 credit when tracks exist and 0 credits when none exist.
+For audio extraction workflows, read [Twitter audio, MP3, and video transcription API](/guides/twitter-audio-mp3-transcription-api).
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Download media API" icon="download" href="/api-reference/x/download-media">
+    Inspect single and bulk request fields, `qualities`, and `imageShows` filtering.
+  </Card>
+  <Card title="Tweet subtitles API" icon="captions" href="/api-reference/x/tweet-subtitles">
+    Fetch timed WebVTT cues and full transcripts for public X videos.
+  </Card>
+  <Card title="Resolve links API" icon="link" href="/api-reference/x/resolve-links">
+    Expand pasted `t.co` short links to canonical X status URLs.
+  </Card>
+  <Card title="User media API" icon="film" href="/api-reference/x/user-media">
+    List recent video, GIF, or photo tweets from any public profile.
+  </Card>
+</CardGroup>
+
+</section>
