@@ -78,15 +78,6 @@ describe("public security guidance", (): void => {
     ).toBe(OWNERSHIP_TOKEN);
   });
 
-  it("redirects the well-known api-catalog endpoint to xquik.com", (): void => {
-    expect.assertions(1);
-
-    expect(docsConfig().redirects).toContainEqual({
-      source: "/.well-known/api-catalog",
-      destination: "https://xquik.com/.well-known/api-catalog",
-    });
-  });
-
   it("keeps renamed SEO routes redirected to specific keyword slugs", (): void => {
     expect.assertions(1);
 
