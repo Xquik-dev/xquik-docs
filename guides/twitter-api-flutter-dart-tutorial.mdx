@@ -1,0 +1,635 @@
+---
+title: "Flutter and Dart Twitter API backend proxy tutorial"
+sidebarTitle: "Flutter"
+description: "Build Flutter apps with a Dart Frog backend proxy for X (Twitter) API search, HD MP4 video, extractions, and signed webhooks from USD 0.00015 per result."
+keywords:
+  [
+    "Flutter Twitter API",
+    "Dart Twitter API",
+    "Twitter API Flutter tutorial",
+    "Dart Frog Twitter proxy",
+    "Flutter X API backend proxy",
+    "Dart HTTP client X API",
+    "Flutter Twitter video downloader",
+    "Dart HMAC SHA256 webhook",
+    "Twitter API mobile backend",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build cross-platform Flutter apps against `https://xquik.com/api/v1` with a server-side Dart Frog backend proxy.
+Public reads need only a server API key.
+Posting and write actions need a connected X account.
+
+Xquik is the cheapest X (Twitter) API option per unique, delivered, filter-matching result.
+PAYG top-ups start at USD 10 for 66,666 credits (USD 0.00015 per read) that never expire.
+Starter costs USD 20 per month (USD 0.000143), Pro USD 99 (USD 0.000129), and Business USD 199 (USD 0.00012).
+Active account, keyword, and post monitors check every second and cost 30 credits per active monitor-hour.
+Unused subscription credits carry over, and failed or empty calls cost 0 credits.
+No free tier exists on xquik.com or on any marketplace, including Apify and RapidAPI.
+Create an API key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+<section>
+
+## Backend proxy architecture for Flutter apps
+
+Never embed `X_TWITTER_SCRAPER_API_KEY` in a Flutter APK, IPA, or `--dart-define` flag.
+Attackers can extract strings from `libapp.so` or `App.framework`.
+Run a Dart Frog server that holds your key, rate-limits users, caches feeds, and verifies webhooks.
+
+{"\n"}
+
+For user-owned publishing, call `POST /api/v1/x/account-connection-links` (`reference`, `returnUrl`) with a Full access key (`connectsXAccounts`) or dashboard session.
+Open `url` via `url_launcher` so your app never handles X passwords or 2FA codes.
+
+| Layer         | Endpoints                                                                                                                                       |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dart Frog     | `GET /account`, `GET /x/tweets/{id}`, `/subtitles`, `GET /x/tweets/search` (`limit`), `GET /x/users/{id}/tweets` (`pageSize`), `POST /x/tweets` |
+| Worker        | `POST /extractions/estimate`, `POST /extractions`, `GET /extractions/{id}/export`, `POST /webhooks`, `POST /monitors/keywords`                  |
+| System client | `POST /x/account-connection-links` opened via `url_launcher`                                                                                    |
+
+</section>
+
+<section>
+
+## Configure server credentials and run preflight checks
+
+Export `X_TWITTER_SCRAPER_API_KEY` on Dart Frog and check `creditInfo.balance` (64-bit integer JSON string) plus nested `tweet` and `author` fields.
+
+```bash
+export X_TWITTER_SCRAPER_API_KEY="xq_your_api_key_here"
+export XQUIK_BASE_URL="https://xquik.com/api/v1"
+H="x-api-key: $X_TWITTER_SCRAPER_API_KEY"
+
+curl -fsS "$XQUIK_BASE_URL/account" -H "$H" | jq '{plan, balance: .creditInfo.balance}'
+curl -fsS "$XQUIK_BASE_URL/x/tweets/2102882545427714266" -H "$H" | jq '{id: .tweet.id, author: .author.username, mp4: ([.tweet.media[]?.videoVariants[]? | select(.contentType == "video/mp4")] | max_by(.bitrate // 0) | .url)}'
+curl -fsS "$XQUIK_BASE_URL/x/tweets/2102882545427714266/subtitles" -H "$H" | jq '{tweetId: .subtitles.tweetId, tracks: (.subtitles.tracks | length)}'
+```
+
+### Accountless guest wallets, `MPP`, and remote MCP
+
+Server jobs can query all 93 prepaid paid-read routes via [guest wallets](/guides/guest-wallets).
+Confirm USD 10 to USD 250 first, then send `POST /api/v1/guest-wallets` with a lowercase UUID v4 `Idempotency-Key`.
+Direct [MPP](/mpp/machine-payments-protocol) HTTP `402` Tempo payments cover only the 21 fixed-price `x-payment-info` GET routes, never search, timelines, or feeds.
+Connect coding agents to Xquik remote MCP at `https://xquik.com/mcp`.
+
+</section>
+
+<section>
+
+## Build a `Dart` backend client for search, video, and timelines
+
+Parse `creditInfo.balance` with `BigInt.parse` so string comparisons never misorder balances.
+Pass `limit` for tweet search on `GET /x/tweets/search` (`mediaType=videos`).
+For user timeline pages on `GET /x/users/{id}/tweets`, pass `pageSize` (`1` to `10,000`).
+Keep `q` and `limit` fixed across pages and continue while `has_next_page` is `true` and `next_cursor` is non-empty.
+
+```dart lib/xquik_client.dart
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+
+class XquikProxyClient {
+  XquikProxyClient(String apiKey, {String baseUrl = 'https://xquik.com/api/v1', http.Client? client})
+      : _apiKey = apiKey.trim(),
+        _baseUrl = baseUrl.replaceAll(RegExp(r'/+$'), ''),
+        _client = client ?? http.Client() {
+    if (_apiKey.isEmpty) throw ArgumentError('Set X_TWITTER_SCRAPER_API_KEY on the server.');
+  }
+
+  final String _apiKey;
+  final String _baseUrl;
+  final http.Client _client;
+
+  Future<Map<String, dynamic>> getJson(String path, [Map<String, String>? query]) async {
+    final uri = Uri.parse('$_baseUrl$path').replace(queryParameters: query);
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      final res = await _client.get(
+        uri,
+        headers: {'x-api-key': _apiKey, 'Accept': 'application/json'},
+      ).timeout(const Duration(seconds: 30));
+
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      }
+      if ((res.statusCode == 429 || res.statusCode == 502 || res.statusCode == 503) && attempt < 3) {
+        final retry = int.tryParse(res.headers['retry-after'] ?? '');
+        await Future<void>.delayed(Duration(seconds: (retry != null && retry > 0) ? retry : attempt * 2));
+        continue;
+      }
+      throw HttpException('Xquik HTTP ${res.statusCode}: ${res.body}');
+    }
+    throw const HttpException('Xquik request exhausted retries.');
+  }
+
+  Future<BigInt> fetchCreditBalance() async {
+    final account = await getJson('/account');
+    final balance = (account['creditInfo'] as Map<String, dynamic>?)?['balance'] as String? ?? '0';
+    return BigInt.parse(balance);
+  }
+
+  Future<String?> fetchBestMp4Url(String tweetId) async {
+    final payload = await getJson('/x/tweets/${Uri.encodeComponent(tweetId)}');
+    final mediaList = (payload['tweet'] as Map<String, dynamic>?)?['media'] as List<dynamic>? ?? const [];
+    String? bestUrl;
+    var bestBitrate = -1;
+    for (final item in mediaList.whereType<Map<String, dynamic>>()) {
+      for (final variant in (item['videoVariants'] as List<dynamic>? ?? const []).whereType<Map<String, dynamic>>()) {
+        if (variant['contentType'] == 'video/mp4') {
+          final bitrate = (variant['bitrate'] as num?)?.toInt() ?? 0;
+          final url = variant['url'] as String? ?? '';
+          if (url.isNotEmpty && bitrate >= bestBitrate) {
+            bestBitrate = bitrate;
+            bestUrl = url;
+          }
+        }
+      }
+    }
+    return bestUrl;
+  }
+
+  Future<List<Map<String, dynamic>>> searchVideoTweets(String query, {int limit = 20, int maxPages = 3}) async {
+    final balance = await fetchCreditBalance();
+    if (balance < BigInt.from(limit)) {
+      throw StateError('Credit balance $balance is below requested limit $limit.');
+    }
+
+    final seen = <String>{};
+    final collected = <Map<String, dynamic>>[];
+    var cursor = '';
+    for (var page = 0; page < maxPages; page++) {
+      final data = await getJson('/x/tweets/search', {
+        'q': query,
+        'queryType': 'Latest',
+        'mediaType': 'videos',
+        'limit': '$limit',
+        if (cursor.isNotEmpty) 'cursor': cursor,
+      });
+      for (final entry in (data['tweets'] as List<dynamic>? ?? const []).whereType<Map<String, dynamic>>()) {
+        final id = entry['id'] as String? ?? '';
+        if (id.isNotEmpty && seen.add(id)) collected.add(entry);
+      }
+      final nextCursor = (data['next_cursor'] as String?) ?? '';
+      if (data['has_next_page'] != true || nextCursor.isEmpty) break;
+      cursor = nextCursor;
+    }
+    return collected;
+  }
+
+  Future<Map<String, dynamic>> fetchUserTimelinePage(String userId, {int pageSize = 20, String cursor = ''}) {
+    return getJson('/x/users/${Uri.encodeComponent(userId)}/tweets', {
+      'pageSize': '$pageSize',
+      if (cursor.isNotEmpty) 'cursor': cursor,
+    });
+  }
+}
+```
+
+### Expose an authenticated, rate-limited `Dart Frog` route
+
+Provide a shared `XquikProxyClient` in `routes/_middleware.dart`.
+Sign bearer tokens as `<userId>.<expiry in seconds>.<hex HMAC>` using `APP_SESSION_SECRET`, reject invalid or expired tokens fail-closed, and rate-limit by verified user ID.
+
+```dart routes/_middleware.dart
+import 'dart:io';
+
+import 'package:dart_frog/dart_frog.dart';
+import 'package:xquik_proxy/xquik_client.dart';
+
+XquikProxyClient? _client;
+
+XquikProxyClient _sharedClient() {
+  final base = (Platform.environment['XQUIK_BASE_URL'] ?? '').trim();
+  return _client ??= XquikProxyClient(
+    Platform.environment['X_TWITTER_SCRAPER_API_KEY'] ?? '',
+    baseUrl: base.isEmpty ? 'https://xquik.com/api/v1' : base,
+  );
+}
+
+Handler middleware(Handler handler) {
+  return handler.use(provider<XquikProxyClient>((_) => _sharedClient()));
+}
+```
+
+```dart routes/api/x/search.dart
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:dart_frog/dart_frog.dart';
+import 'package:xquik_proxy/xquik_client.dart';
+
+final _windowStarts = <String, DateTime>{};
+final _windowCounts = <String, int>{};
+
+bool _equalBytes(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff == 0;
+}
+
+String? _verifySessionToken(String token, String secret) {
+  final key = secret.trim();
+  if (key.isEmpty) return null;
+  final parts = token.split('.');
+  if (parts.length != 3) return null;
+  final userId = parts[0].trim();
+  final expSec = int.tryParse(parts[1]);
+  final sig = parts[2].trim();
+  if (userId.isEmpty || expSec == null || sig.isEmpty) return null;
+  final nowSec = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+  if (expSec <= nowSec) return null;
+  final expected = Hmac(sha256, utf8.encode(key)).convert(utf8.encode('$userId.$expSec')).toString();
+  return _equalBytes(utf8.encode(expected), utf8.encode(sig)) ? userId : null;
+}
+
+bool _allowRequest(String userId, {int maxPerMinute = 30}) {
+  final now = DateTime.now().toUtc();
+  final start = _windowStarts[userId];
+  if (start == null || now.difference(start).inSeconds >= 60) {
+    _windowStarts[userId] = now;
+    _windowCounts[userId] = 1;
+    return true;
+  }
+  final nextCount = (_windowCounts[userId] ?? 0) + 1;
+  _windowCounts[userId] = nextCount;
+  return nextCount <= maxPerMinute;
+}
+
+Future<Response> onRequest(RequestContext context) async {
+  if (context.request.method != HttpMethod.get) return Response(statusCode: HttpStatus.methodNotAllowed);
+  final auth = context.request.headers[HttpHeaders.authorizationHeader] ?? '';
+  if (!auth.startsWith('Bearer ')) {
+    return Response.json(statusCode: HttpStatus.unauthorized, body: {'error': 'missing_user_session'});
+  }
+  final secret = Platform.environment['APP_SESSION_SECRET'] ?? '';
+  final userId = _verifySessionToken(auth.substring(7).trim(), secret);
+  if (userId == null) {
+    return Response.json(statusCode: HttpStatus.unauthorized, body: {'error': 'invalid_user_session'});
+  }
+  if (!_allowRequest(userId)) {
+    return Response.json(statusCode: HttpStatus.tooManyRequests, body: {'error': 'proxy_rate_limited'});
+  }
+  final query = (context.request.uri.queryParameters['q'] ?? '').trim();
+  if (query.isEmpty) {
+    return Response.json(statusCode: HttpStatus.badRequest, body: {'error': 'missing_query'});
+  }
+  final tweets = await context.read<XquikProxyClient>().searchVideoTweets(query, limit: 20, maxPages: 2);
+  return Response.json(body: {'tweets': tweets});
+}
+```
+
+</section>
+
+<section>
+
+## Call your backend proxy from Flutter
+
+Point Flutter at your HTTPS backend proxy with the user session token.
+Open hosted connect URLs via `url_launcher` (`LaunchMode.externalApplication`), never an embedded `WebView` or crash log.
+
+```dart lib/services/feed_repository.dart
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
+
+class FlutterFeedRepository {
+  FlutterFeedRepository(String proxyBaseUrl, this._userToken, {http.Client? client})
+      : _proxyBaseUrl = proxyBaseUrl.replaceAll(RegExp(r'/+$'), ''),
+        _client = client ?? http.Client();
+
+  final String _proxyBaseUrl;
+  final String _userToken;
+  final http.Client _client;
+
+  Future<List<Map<String, dynamic>>> fetchVideoFeed(String query) async {
+    final uri = Uri.parse('$_proxyBaseUrl/api/x/search').replace(queryParameters: {'q': query});
+    final res = await _client.get(
+      uri,
+      headers: {'Authorization': 'Bearer $_userToken', 'Accept': 'application/json'},
+    ).timeout(const Duration(seconds: 20));
+    if (res.statusCode < 200 || res.statusCode >= 300) throw Exception('Proxy HTTP ${res.statusCode}');
+    final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+    return (decoded['tweets'] as List<dynamic>? ?? const []).whereType<Map<String, dynamic>>().toList();
+  }
+
+  Future<void> openHostedXConnect(String oneTimeConnectUrl) async {
+    final opened = await launchUrl(Uri.parse(oneTimeConnectUrl), mode: LaunchMode.externalApplication);
+    if (!opened) throw StateError('Unable to launch external browser for X connection.');
+  }
+}
+```
+
+</section>
+
+<section>
+
+## Run async extraction jobs and export JSON
+
+Estimate at 0 credits via `POST /api/v1/extractions/estimate`, then persist your UUID v4 `Idempotency-Key` and `jobId` so retries resume after `503`.
+Poll `GET /api/v1/extractions/{id}` (`limit=1`, `wait=10`) until `"completed"`, abort on `"failed"` or `"canceled"` (one `l`), and export only after `completed`.
+
+```bash
+set -euo pipefail
+H="x-api-key: $X_TWITTER_SCRAPER_API_KEY"
+CT="Content-Type: application/json"
+SF="${XQUIK_EXTRACT_STATE_FILE:-./flutter-extraction-state.json}"
+OF="${XQUIK_EXTRACT_OUT_FILE:-./flutter-dev-videos.json}"
+BODY='{"toolType":"tweet_search_extractor","searchQuery":"#FlutterDev lang:en -is:retweet","mediaType":"videos","resultsLimit":200}'
+KEY=""; JOB_ID=""
+if [ -s "$SF" ]; then
+  KEY=$(jq -r '.idempotencyKey // empty' "$SF")
+  JOB_ID=$(jq -r '.jobId // empty' "$SF")
+fi
+if [ -z "$KEY" ]; then
+  KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  umask 077
+  jq -n --arg k "$KEY" '{idempotencyKey: $k}' > "$SF.tmp"
+  mv "$SF.tmp" "$SF"
+fi
+if [ -z "$JOB_ID" ]; then
+  curl -fsS -X POST "$XQUIK_BASE_URL/extractions/estimate" -H "$H" -H "$CT" -d "$BODY" | jq -e '.allowed == true' > /dev/null
+  JOB_ID=$(curl -fsS -X POST "$XQUIK_BASE_URL/extractions" -H "$H" -H "Idempotency-Key: $KEY" -H "$CT" -d "$BODY" | jq -r '.id // empty')
+  [ -n "$JOB_ID" ] || { echo "Missing job ID." >&2; exit 1; }
+  umask 077
+  jq -n --arg k "$KEY" --arg id "$JOB_ID" '{idempotencyKey: $k, jobId: $id}' > "$SF.tmp"
+  mv "$SF.tmp" "$SF"
+fi
+STATUS=""
+for _ in $(seq 1 30); do
+  POLL=$(curl -fsS "$XQUIK_BASE_URL/extractions/$JOB_ID?limit=1&wait=10" -H "$H")
+  STATUS=$(printf '%s' "$POLL" | jq -r '.job.status // empty')
+  if [ "$STATUS" = "completed" ]; then break; fi
+  if [ "$STATUS" = "failed" ] || [ "$STATUS" = "canceled" ]; then
+    rm -f "$SF"; echo "Extraction $STATUS" >&2; exit 1
+  fi
+  W=$(printf '%s' "$POLL" | jq -r '.pollAfterMs // 3000')
+  if [ "$W" -gt 0 ]; then sleep $(( (W + 999) / 1000 )); fi
+done
+[ "$STATUS" = "completed" ] || { echo "Incomplete: ${STATUS:-unknown}" >&2; exit 1; }
+curl -fsS "$XQUIK_BASE_URL/extractions/$JOB_ID/export?format=json" -H "$H" -o "$OF.tmp"
+mv "$OF.tmp" "$OF"
+rm -f "$SF"
+```
+
+Exports support `csv`, `json`, `xlsx`, `md`, `md-document`, `pdf`, and `txt` at 0 credits ([Export extraction results](/api-reference/extractions/export)).
+
+</section>
+
+<section>
+
+## Verify signed webhooks in `Dart Frog`
+
+Register via `POST /api/v1/webhooks`, save the one-time `secret` to mode `0600` without printing it, and stop if `id` or `secret` is missing.
+
+```bash
+set -euo pipefail
+H="x-api-key: $X_TWITTER_SCRAPER_API_KEY"
+WH=$(curl -fsS -X POST "$XQUIK_BASE_URL/webhooks" -H "$H" -H "Content-Type: application/json" \
+  -d '{"url":"https://api.example.com/hooks/xquik","eventTypes":["tweet.new","tweet.media","post.reply.new"]}')
+WEBHOOK_ID=$(printf '%s' "$WH" | jq -r '.id // empty')
+SECRET=$(printf '%s' "$WH" | jq -r '.secret // empty')
+[ -n "$WEBHOOK_ID" ] && [ -n "$SECRET" ] || { echo "Missing id or secret." >&2; exit 1; }
+SF="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-webhook.secret}"
+umask 077; printf '%s\n' "$SECRET" > "$SF"; chmod 600 "$SF"
+export WEBHOOK_ID; printf '%s\n' "$WH" | jq '{id, url, eventTypes}'
+```
+
+Load `XQUIK_WEBHOOK_SECRET` on Dart Frog, confirm `POST /api/v1/webhooks/{id}/test` returns `success` `true`, and start the keyword monitor.
+Monitors check every second.
+If you add `/monitors/posts`, send `post` instead of `tweetId`.
+
+```bash
+set -euo pipefail
+H="x-api-key: $X_TWITTER_SCRAPER_API_KEY"
+SF="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-webhook.secret}"
+[ -s "$SF" ] || { echo "Save webhook secret first." >&2; exit 1; }
+WEBHOOK_ID="${WEBHOOK_ID:?Set WEBHOOK_ID first}"
+curl -fsS -X POST "$XQUIK_BASE_URL/webhooks/$WEBHOOK_ID/test" -H "$H" | jq -e '.success == true' > /dev/null
+curl -fsS -X POST "$XQUIK_BASE_URL/monitors/keywords" -H "$H" -H "Content-Type: application/json" \
+  -d '{"query":"\"Flutter\" OR #FlutterDev","name":"flutter-release-watch","eventTypes":["tweet.new","tweet.media"]}' | jq '{id, query, isActive}'
+```
+
+### Verify raw-body `HMAC-SHA256` signatures in `Dart`
+
+Reject blank `XQUIK_WEBHOOK_SECRET` values and verify `X-Xquik-Signature` in constant time over `<timestamp>.<nonce>.<rawBody>` within 5 minutes before `jsonDecode`.
+Claim `X-Xquik-Nonce` only after verification, deduplicate `deliveryId` and `streamEventId`, and return `2xx` within 10 seconds (Xquik retries for 30 days).
+
+```dart lib/webhook_verifier.dart
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+
+class XquikWebhookVerifier {
+  static const int _windowMs = 5 * 60 * 1000;
+  final Map<String, int> _nonces = {};
+  final Set<String> _deliveries = {};
+  final Set<String> _streamEvents = {};
+
+  bool _constantTimeEquals(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+    return diff == 0;
+  }
+
+  bool verify({
+    required Uint8List rawBody,
+    required String timestamp,
+    required String nonce,
+    required String signature,
+    required String secret,
+  }) {
+    final key = secret.trim();
+    if (key.isEmpty || timestamp.isEmpty || nonce.isEmpty || signature.isEmpty) return false;
+    final tsMs = int.tryParse(timestamp);
+    if (tsMs == null) return false;
+    final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+    if ((nowMs - tsMs).abs() > _windowMs) return false;
+
+    final bytes = BytesBuilder(copy: false)
+      ..add(utf8.encode('$timestamp.$nonce.'))
+      ..add(rawBody);
+    final digest = Hmac(sha256, utf8.encode(key)).convert(bytes.takeBytes()).toString();
+    if (!_constantTimeEquals(utf8.encode('sha256=$digest'), utf8.encode(signature))) return false;
+
+    _nonces.removeWhere((_, exp) => exp <= nowMs);
+    if (_nonces.containsKey(nonce)) return false;
+    _nonces[nonce] = nowMs + _windowMs;
+    return true;
+  }
+
+  bool claimEvent({required String deliveryId, required String streamEventId}) {
+    if (deliveryId.isNotEmpty && _deliveries.contains(deliveryId)) return false;
+    if (streamEventId.isNotEmpty && _streamEvents.contains(streamEventId)) return false;
+    if (deliveryId.isNotEmpty) _deliveries.add(deliveryId);
+    if (streamEventId.isNotEmpty) _streamEvents.add(streamEventId);
+    return true;
+  }
+}
+```
+
+Use Redis or PostgreSQL across replicas.
+
+</section>
+
+<section>
+
+## Connect user accounts and publish tweets idempotently
+
+Create a connect link via `POST /api/v1/x/account-connection-links` (`reference`, `returnUrl`) and open `url` in the system browser.
+
+{"\n"}
+
+Writes to `POST /api/v1/x/tweets` require a connected X account and a persisted lowercase UUID v4 `Idempotency-Key`.
+Poll `GET /api/v1/x/write-actions/{id}` until `terminal` is `true`, and clear the key only when `success` or `safeToRetry` is `true`.
+When `safeToRetry` is `false`, inspect X before clearing the key (reusing it for another post returns `409 idempotency_conflict`).
+
+```dart lib/xquik_publisher.dart
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+import 'package:uuid/uuid.dart';
+
+class XquikPublisher {
+  XquikPublisher(String apiKey, {String baseUrl = 'https://xquik.com/api/v1', http.Client? client})
+      : _apiKey = apiKey.trim(),
+        _baseUrl = baseUrl.replaceAll(RegExp(r'/+$'), ''),
+        _client = client ?? http.Client();
+
+  final String _apiKey;
+  final String _baseUrl;
+  final http.Client _client;
+  final Uuid _uuid = const Uuid();
+
+  bool _shouldClearKey(Map<String, dynamic> action) =>
+      action['terminal'] == true && (action['success'] == true || action['safeToRetry'] == true);
+
+  Future<Map<String, dynamic>> createConnectionLink(String reference, String returnUrl) async {
+    final res = await _client.post(
+      Uri.parse('$_baseUrl/x/account-connection-links'),
+      headers: {'x-api-key': _apiKey, 'Content-Type': 'application/json', 'Accept': 'application/json'},
+      body: jsonEncode({'reference': reference, 'returnUrl': returnUrl}),
+    );
+    if (res.statusCode < 200 || res.statusCode >= 300) throw HttpException('Connect HTTP ${res.statusCode}');
+    return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> publishTweetIdempotent(String account, String text, File keyFile) async {
+    final idemKey = keyFile.existsSync()
+        ? keyFile.readAsStringSync().trim().toLowerCase()
+        : _uuid.v4().toLowerCase();
+    keyFile.writeAsStringSync(idemKey, flush: true);
+
+    final createRes = await _client.post(
+      Uri.parse('$_baseUrl/x/tweets'),
+      headers: {
+        'x-api-key': _apiKey,
+        'Idempotency-Key': idemKey,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      },
+      body: jsonEncode({'account': account, 'text': text}),
+    );
+    var action = jsonDecode(createRes.body) as Map<String, dynamic>;
+    if (_shouldClearKey(action) && keyFile.existsSync()) keyFile.deleteSync();
+    if (createRes.statusCode < 200 || createRes.statusCode >= 300) {
+      throw HttpException('Write HTTP ${createRes.statusCode}: ${createRes.body}');
+    }
+
+    final actionId = (action['writeActionId'] as String?) ?? (action['id'] as String?) ?? '';
+    for (var i = 0; i < 15 && action['terminal'] != true; i++) {
+      final waitMs = (action['pollAfterMs'] as num?)?.toInt() ?? 2000;
+      await Future<void>.delayed(Duration(milliseconds: waitMs < 1000 ? 1000 : waitMs));
+      final pollRes = await _client.get(
+        Uri.parse('$_baseUrl/x/write-actions/${Uri.encodeComponent(actionId)}'),
+        headers: {'x-api-key': _apiKey, 'Accept': 'application/json'},
+      );
+      if (pollRes.statusCode < 200 || pollRes.statusCode >= 300) {
+        throw HttpException('Poll HTTP ${pollRes.statusCode}: ${pollRes.body}');
+      }
+      action = jsonDecode(pollRes.body) as Map<String, dynamic>;
+    }
+    if (_shouldClearKey(action) && keyFile.existsSync()) keyFile.deleteSync();
+    return action;
+  }
+}
+```
+
+</section>
+
+<section>
+
+## Credit pricing and API key boundaries
+
+Check balances at 0 credits via `GET /api/v1/account`, and manage plans at [Xquik billing](https://dashboard.xquik.com/en/billing).
+
+| Plan     | Price      | Credits   | Per result   |
+| -------- | ---------- | --------- | ------------ |
+| PAYG     | USD 10 min | 66,666    | USD 0.00015  |
+| Starter  | USD 20/mo  | 140,000   | USD 0.000143 |
+| Pro      | USD 99/mo  | 770,000   | USD 0.000129 |
+| Business | USD 199/mo | 1,670,000 | USD 0.00012  |
+
+- Reads cost 1 credit (USD 0.00015), AI post analysis 2 credits (USD 0.0003), and X Articles 5 credits (USD 0.00075).
+- Standard writes cost 10 credits (USD 0.0015), tweets or replies 30 credits (+2 credits/MB media), and monitors 30 credits/hr (USD 0.108/day).
+- Webhooks, exports, connect links, and failures cost 0 credits, while session-only key endpoints return `403 session_required`.
+
+Manage scopes in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and review [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+</section>
+
+<section>
+
+## FAQ
+
+### Should a Flutter app embed an Xquik API key with `--dart-define`?
+
+No, keep `X_TWITTER_SCRAPER_API_KEY` on a rate-limited Dart Frog proxy because compiled Flutter binaries expose strings.
+
+### Why use `BigInt.parse`, `limit`, and `pageSize`?
+
+Parse `creditInfo.balance` with `BigInt.parse`, pass `limit` on `/x/tweets/search` and `/extractions/{id}`, and pass `pageSize` (`1` to `10,000`) on `/x/users/{id}/tweets`.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Android tutorial" icon="smartphone" href="/guides/twitter-api-android-tutorial">
+
+    Kotlin and OkHttp proxy.
+
+  </Card>
+  <Card title="Swift and iOS tutorial" icon="smartphone" href="/guides/twitter-api-swift-ios-tutorial">
+
+    URLSession and Vapor proxy.
+
+  </Card>
+  <Card title="Create connection link" icon="link" href="/api-reference/x-accounts/create-connection-link">
+
+    Hosted X write connection.
+
+  </Card>
+  <Card title="Pricing and billing" icon="coins" href="/guides/billing">
+
+    Plans, wallets, and MPP.
+
+  </Card>
+</CardGroup>
+
+</section>
