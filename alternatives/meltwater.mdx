@@ -139,7 +139,9 @@ You manage separate credentials and separate request quotas across both APIs.
 {"\n"}
 
 Xquik eliminates that second pipeline for X data.
-Every `GET /api/v1/x/tweets/search`, `POST /api/v1/x/analysis/brand`, and `POST /api/v1/extractions` response includes full post text, timestamps, engagement metrics, media URLs, and author profiles directly.
+Every `GET /api/v1/x/tweets/search` and `POST /api/v1/x/analysis/brand` response includes full post text, timestamps, engagement metrics, media URLs, and author profiles directly.
+`POST /api/v1/extractions` returns HTTP `202` with job metadata including `id`, `status`, and `statusUrl`.
+Read the full extracted rows from `GET /api/v1/extractions/{id}` or `GET /api/v1/extractions/{id}/export`.
 Public reads run on Xquik's own infrastructure at up to 500 reads per second with 1 API key.
 Public Apify benchmarks on 2026-10-15 measured Xquik's X Tweet Scraper at 172.4 useful tweets per second across 67 structured fields.
 Inspect every verified run on [Xquik benchmarks](https://xquik.com/en/benchmarks#benchmark-x-tweet-scraper).
@@ -175,8 +177,10 @@ On `GET /api/v1/extractions/{id}`, pass `limit` up to `10,000` rows per page and
 
 ## Run full-text X brand monitoring and bulk exports in code
 
-Score live X brand mentions with `POST /api/v1/x/analysis/brand`, create continuous keyword webhooks, and run idempotent bulk mention exports without X API rehydration.
-Every sample validates inputs, checks HTTP and I/O errors, bounds polling, verifies webhook signatures in constant time, and keeps idempotency keys until export completion.
+Score live X brand mentions with `POST /api/v1/x/analysis/brand`, create continuous keyword monitors with signed webhooks, and export bulk mentions without X API rehydration.
+The cURL script saves the one-time webhook secret with mode `0600` and handles `409 monitor_already_exists` without re-billing an existing brand scan.
+The TypeScript sample validates inputs and honors `Retry-After` headers.
+The Python samples persist an extraction idempotency key until export completion and verify webhook signatures in constant time.
 
 <CodeGroup>
 
@@ -185,21 +189,21 @@ set -euo pipefail
 
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
+WEBHOOK_URL="${XQUIK_WEBHOOK_URL:-https://your-service.example.com/webhooks/xquik}"
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-xquik-webhook.secret}"
+BRAND_OUT="${XQUIK_BRAND_OUT:-brand-scan.json}"
 
-brand_json="$(curl --fail-with-body -sS --connect-timeout 10 --max-time 120 -X POST "${BASE_URL}/api/v1/x/analysis/brand" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "query": "(AcmeCloud OR @AcmeCloud) lang:en -filter:nativeretweets",
-    "limit": 25,
-    "analysis": {
-      "targets": [{ "name": "AcmeCloud", "aliases": ["@AcmeCloud"] }],
-      "context": "Cloud infrastructure brand monitoring and outage detection."
-    }
-  }')"
-printf '%s\n' "$brand_json" | jq '{count: (.results | length), summary: .analysisSummary.targets[0].choices.sentiment, next_cursor}'
+[ ! -e "${SECRET_FILE}" ] || {
+  echo "${SECRET_FILE} already holds a secret." >&2
+  exit 1
+}
 
-monitor_json="$(curl --fail-with-body -sS --connect-timeout 10 --max-time 30 -X POST "${BASE_URL}/api/v1/monitors/keywords" \
+tmp_body="$(mktemp)"
+tmp_brand=""
+trap 'rm -f "${tmp_body}" ${tmp_brand:+"${tmp_brand}"}' EXIT
+
+monitor_status="$(curl -sS --connect-timeout 10 --max-time 30 -o "${tmp_body}" -w '%{http_code}' \
+  -X POST "${BASE_URL}/api/v1/monitors/keywords" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
@@ -207,16 +211,65 @@ monitor_json="$(curl --fail-with-body -sS --connect-timeout 10 --max-time 30 -X 
     "name": "AcmeCloud mentions",
     "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]
   }')"
-printf '%s\n' "$monitor_json" | jq '{id, query, isActive, nextBillingAt}'
+if [ "${monitor_status}" = "200" ] || [ "${monitor_status}" = "201" ]; then
+  jq '{id, query, isActive, nextBillingAt}' "${tmp_body}"
+elif [ "${monitor_status}" = "409" ] && [ "$(jq -r '.error // empty' "${tmp_body}" 2>/dev/null || true)" = "monitor_already_exists" ]; then
+  echo "Keyword monitor already exists; continuing." >&2
+else
+  echo "Monitor creation failed with HTTP ${monitor_status}." >&2
+  cat "${tmp_body}" >&2
+  exit 1
+fi
 
-webhook_json="$(curl --fail-with-body -sS --connect-timeout 10 --max-time 30 -X POST "${BASE_URL}/api/v1/webhooks" \
+webhook_status="$(curl -sS --connect-timeout 10 --max-time 30 -o "${tmp_body}" -w '%{http_code}' \
+  -X POST "${BASE_URL}/api/v1/webhooks" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{
-    "url": "https://your-service.example.com/webhooks/xquik",
-    "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]
-  }')"
-printf '%s\n' "$webhook_json" | jq '{id, url, eventTypes}'
+  -d "$(jq -nc --arg url "${WEBHOOK_URL}" '{url: $url, eventTypes: ["tweet.new", "tweet.reply", "tweet.quote"]}')")"
+if [ "${webhook_status}" != "200" ] && [ "${webhook_status}" != "201" ]; then
+  echo "Webhook creation failed with HTTP ${webhook_status}." >&2
+  cat "${tmp_body}" >&2
+  exit 1
+fi
+
+secret="$(jq -r '(.secret // "") | gsub("^\\s+|\\s+$"; "")' "${tmp_body}")"
+if [ -z "${secret}" ]; then
+  echo "Webhook creation returned no signing secret." >&2
+  exit 1
+fi
+(
+  umask 077
+  set -C
+  printf '%s\n' "${secret}" > "${SECRET_FILE}"
+)
+jq '{id, url, eventTypes, createdAt}' "${tmp_body}"
+
+if [ -s "${BRAND_OUT}" ]; then
+  echo "Using existing ${BRAND_OUT} to avoid re-billing brand analysis." >&2
+else
+  brand_status="$(curl -sS --connect-timeout 10 --max-time 120 -o "${tmp_body}" -w '%{http_code}' \
+    -X POST "${BASE_URL}/api/v1/x/analysis/brand" \
+    -H "x-api-key: ${XQUIK_API_KEY}" \
+    -H "Content-Type: application/json" \
+    -d '{
+      "query": "(AcmeCloud OR @AcmeCloud) lang:en -filter:nativeretweets",
+      "limit": 25,
+      "analysis": {
+        "targets": [{ "name": "AcmeCloud", "aliases": ["@AcmeCloud"] }],
+        "context": "Cloud infrastructure brand monitoring and outage detection."
+      }
+    }')"
+  if [ "${brand_status}" != "200" ]; then
+    echo "Brand analysis failed with HTTP ${brand_status}." >&2
+    cat "${tmp_body}" >&2
+    exit 1
+  fi
+  tmp_brand="$(mktemp "${BRAND_OUT}.tmp.XXXXXX")"
+  cp "${tmp_body}" "${tmp_brand}"
+  mv "${tmp_brand}" "${BRAND_OUT}"
+  tmp_brand=""
+fi
+jq '{count: (.results | length), summary: .analysisSummary.targets[0].choices.sentiment, next_cursor}' "${BRAND_OUT}"
 ```
 
 ```typescript TypeScript
@@ -258,6 +311,24 @@ function parseOrigin(rawUrl: string): string {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseRetryAfterMs(headerValue: string | null, defaultSeconds = 2): number {
+  if (!headerValue) {
+    return defaultSeconds * 1000;
+  }
+  const trimmed = headerValue.trim();
+  if (trimmed !== "") {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.max(1, seconds) * 1000;
+    }
+  }
+  const retryAtMs = Date.parse(trimmed);
+  if (Number.isFinite(retryAtMs)) {
+    return Math.max(1000, retryAtMs - Date.now());
+  }
+  return defaultSeconds * 1000;
 }
 
 async function scanBrandMentions(
@@ -310,11 +381,7 @@ async function scanBrandMentions(
     }
     if ((response.status === 429 || response.status === 503) && retries < 3) {
       retries += 1;
-      const waitSec = Math.max(
-        1,
-        Math.min(Number(response.headers.get("Retry-After") ?? "2") || 2, 10),
-      );
-      await sleep(waitSec * 1000);
+      await sleep(parseRetryAfterMs(response.headers.get("Retry-After")));
       pageIndex -= 1;
       continue;
     }
@@ -355,7 +422,10 @@ export { scanBrandMentions };
 ```
 
 ```python Python (bulk export)
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
+import math
 import os
 import pathlib
 import time
@@ -364,14 +434,25 @@ import uuid
 import requests
 
 
-def _retry_after_seconds(raw_header: str | None) -> float:
+def _retry_after_seconds(raw_header: str | None, default_seconds: float = 2.0) -> float:
     if not raw_header:
-        return 2.0
+        return default_seconds
+    raw = raw_header.strip()
+    if not raw:
+        return default_seconds
     try:
-        parsed = float(raw_header.strip())
+        seconds = float(raw)
+        if math.isfinite(seconds) and seconds >= 0:
+            return max(1.0, seconds)
     except ValueError:
-        return 2.0
-    return max(1.0, min(parsed, 10.0))
+        pass
+    try:
+        retry_at = parsedate_to_datetime(raw)
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(1.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError):
+        return default_seconds
 
 
 def _load_or_create_key(key_file: pathlib.Path) -> str:
@@ -569,8 +650,13 @@ def verify_xquik_webhook(
     if not (timestamp.isascii() and timestamp.isdigit()):
         return False
 
+    try:
+        ts_ms = int(timestamp)
+    except ValueError:
+        return False
+
     now_ms = int(time.time() * 1000)
-    if abs(now_ms - int(timestamp)) > FIVE_MINUTES_MS:
+    if abs(now_ms - ts_ms) > FIVE_MINUTES_MS:
         return False
 
     signing_input = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
