@@ -191,29 +191,64 @@ if [ "${terminal}" != "true" ]; then
   exit 1
 fi
 
-rm -f "${key_file}"
-printf '%s' "${write_res}" | jq '{writeActionId, status, safeToRetry, tweetId: .result.id}'
+status=$(printf '%s' "${write_res}" | jq -r '.status')
+safe_to_retry=$(printf '%s' "${write_res}" | jq -r '.safeToRetry')
+
+if [ "${status}" = "succeeded" ]; then
+  rm -f "${key_file}"
+  printf '%s' "${write_res}" | jq '{writeActionId, status, safeToRetry, tweetId: .result.id}'
+elif [ "${safe_to_retry}" = "true" ]; then
+  rm -f "${key_file}"
+  printf 'Write action %s ended with status %s (safeToRetry=true); key cleared for a fresh retry\n' "${action_id}" "${status}" >&2
+  exit 1
+else
+  printf 'Write action %s ended with status %s (safeToRetry=%s); keep %s and verify on X before retrying\n' "${action_id}" "${status}" "${safe_to_retry}" "${key_file}" >&2
+  exit 1
+fi
 ```
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
+import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const fullKey = (process.env.XQUIK_FULL_KEY ?? "").trim();
 const writeKey = (process.env.XQUIK_WRITE_KEY ?? "").trim();
 const account = (process.env.XQUIK_X_ACCOUNT ?? "").trim();
+const keyFile = process.env.XQUIK_IDEMPOTENCY_KEY_FILE ?? "publish-q1-release.idempotency-key";
 if (!fullKey || !writeKey || !account) {
   throw new Error("XQUIK_FULL_KEY, XQUIK_WRITE_KEY, and XQUIK_X_ACCOUNT are required");
 }
 
+function loadOrCreateIdempotencyKey(path: string): string {
+  try {
+    const existing = readFileSync(path, "utf8").trim();
+    if (existing !== "") return existing;
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+  }
+  const fresh = randomUUID();
+  try {
+    writeFileSync(path, `${fresh}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    chmodSync(path, 0o600);
+    return fresh;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+      const existing = readFileSync(path, "utf8").trim();
+      if (existing !== "") return existing;
+    }
+    throw error;
+  }
+}
+
 function retryDelayMs(header: string | null, attempt: number): number {
   if (header !== null) {
-    const seconds = Number(header);
-    if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 60_000);
-    const parsedDate = Date.parse(header);
-    if (Number.isFinite(parsedDate)) {
-      const waitMs = parsedDate - Date.now();
-      if (waitMs > 0) return Math.min(waitMs, 60_000);
+    const raw = header.trim();
+    if (raw !== "") {
+      const seconds = Number(raw);
+      if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+      const parsedDate = Date.parse(raw);
+      if (Number.isFinite(parsedDate)) return Math.max(0, parsedDate - Date.now());
     }
   }
   return Math.min(1000 * 2 ** attempt, 30_000);
@@ -278,7 +313,7 @@ type WriteAction = {
   result: { id?: string } | null;
 };
 
-const idempotencyKey = randomUUID();
+const idempotencyKey = loadOrCreateIdempotencyKey(keyFile);
 let action = await callApi<WriteAction>(
   `${baseUrl}/x/tweets`,
   writeKey,
@@ -306,7 +341,16 @@ for (let poll = 0; !action.terminal && poll < maxPolls; poll += 1) {
 }
 
 if (!action.terminal) {
-  throw new Error(`Write action ${action.writeActionId} still pending after ${maxPolls} polls`);
+  throw new Error(`Pending after ${maxPolls} polls (${action.writeActionId}); keep ${keyFile}`);
+}
+
+if (action.status === "succeeded") {
+  rmSync(keyFile, { force: true });
+} else if (action.safeToRetry) {
+  rmSync(keyFile, { force: true });
+  throw new Error(`${action.writeActionId} ${action.status} (safeToRetry=true); key cleared`);
+} else {
+  throw new Error(`${action.writeActionId} ${action.status} (safeToRetry=false); keep ${keyFile}`);
 }
 
 console.log({
@@ -351,7 +395,7 @@ curl -fsS --max-time 30 -X POST "${BASE_URL}/monitors/keywords" \
   -H "x-api-key: ${MONITORS_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
-    "query": "from:NASA launch OR Artemis",
+    "query": "from:NASA",
     "name": "Author keyword watch",
     "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]
   }' | jq '{id, query, isActive}'
