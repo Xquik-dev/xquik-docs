@@ -132,6 +132,8 @@ Each handler resolves video variants through `POST /api/v1/x/media/download` and
 <CodeGroup>
 
 ```typescript TypeScript
+import { timingSafeEqual } from "node:crypto";
+
 const XQUIK_BASE = "https://xquik.com/api/v1";
 const XQUIK_API_KEY = process.env.XQUIK_API_KEY;
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
@@ -145,6 +147,8 @@ const STATUS_URL_RE = /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/[^\s/]+
 const TCO_URL_RE = /https?:\/\/t\.co\/[A-Za-z0-9]+/i;
 const TELEGRAM_URL_VIDEO_MAX_BYTES = 20_000_000;
 const TELEGRAM_URL_PHOTO_MAX_BYTES = 5_000_000;
+const XQUIK_TIMEOUT_MS = 90_000;
+const TELEGRAM_TIMEOUT_MS = 30_000;
 
 interface MediaQuality {
   bitrate: number;
@@ -171,26 +175,33 @@ interface MediaDownloadResponse {
   items: DownloadedMediaItem[];
 }
 
-async function resolveStatusUrl(text: string): Promise<string | null> {
-  const direct = STATUS_URL_RE.exec(text);
-  if (direct) return direct[0];
+interface ResolveLinksResponse {
+  links?: { url: string; resolvedUrl?: string }[];
+  unprocessedUrls?: string[];
+}
 
-  const shortMatch = TCO_URL_RE.exec(text);
-  if (!shortMatch) return null;
+interface ErrorBody {
+  error?: string | { code?: string };
+  code?: string;
+}
 
-  const params = new URLSearchParams({ urls: shortMatch[0] });
-  const res = await fetch(`${XQUIK_BASE}/x/links/resolve?${params.toString()}`, {
-    headers: { "x-api-key": XQUIK_API_KEY! },
-  });
-  if (!res.ok) return null;
-  const data = (await res.json()) as { links: { url: string; resolvedUrl: string }[] };
-  const resolved = data.links[0]?.resolvedUrl ?? "";
-  return STATUS_URL_RE.test(resolved) ? resolved : null;
+type ResolveStatusResult =
+  | { kind: "resolved"; url: string }
+  | { kind: "missing" }
+  | { kind: "invalid" }
+  | { kind: "service_error"; reply: string };
+
+function verifyWebhookSecret(headerValue: string | null): boolean {
+  if (headerValue === null) return false;
+  const provided = Buffer.from(headerValue, "utf8");
+  const expected = Buffer.from(TELEGRAM_SECRET!, "utf8");
+  return provided.length === expected.length && timingSafeEqual(provided, expected);
 }
 
 async function readErrorCode(res: Response): Promise<string> {
   try {
-    const body = (await res.json()) as { error?: string | { code?: string }; code?: string };
+    const body = (await res.json()) as ErrorBody | null;
+    if (!body || typeof body !== "object") return "";
     if (typeof body.error === "string") return body.error;
     return body.error?.code ?? body.code ?? "";
   } catch {
@@ -198,11 +209,82 @@ async function readErrorCode(res: Response): Promise<string> {
   }
 }
 
+function serviceErrorReply(status: number, code: string, retryAfter: string | null): string {
+  if (status === 401 || status === 402 || status === 403) {
+    process.stderr.write(`Xquik auth or credit error HTTP ${status} ${code}\n`);
+    return "Bot media downloads are temporarily unavailable.";
+  }
+  if (status === 429) {
+    const wait = retryAfter?.trim() || "a few";
+    return `Rate limit reached. Try again in ${wait} seconds.`;
+  }
+  process.stderr.write(`Xquik service error HTTP ${status} ${code}\n`);
+  return "The download service is busy right now. Try again shortly.";
+}
+
+async function resolveStatusUrl(text: string): Promise<ResolveStatusResult> {
+  const direct = STATUS_URL_RE.exec(text);
+  if (direct) return { kind: "resolved", url: direct[0] };
+
+  const shortMatch = TCO_URL_RE.exec(text);
+  if (!shortMatch) return { kind: "missing" };
+
+  const shortUrl = shortMatch[0].replace(/^http:/i, "https:");
+  const params = new URLSearchParams({ urls: shortUrl });
+  let res: Response;
+  try {
+    res = await fetch(`${XQUIK_BASE}/x/links/resolve?${params.toString()}`, {
+      headers: { "x-api-key": XQUIK_API_KEY! },
+      signal: AbortSignal.timeout(XQUIK_TIMEOUT_MS),
+    });
+  } catch (error) {
+    process.stderr.write(`Xquik link resolve network error ${String(error)}\n`);
+    return {
+      kind: "service_error",
+      reply: "Could not reach the download service right now. Try again shortly.",
+    };
+  }
+
+  if (!res.ok) {
+    const code = await readErrorCode(res);
+    if (res.status === 400 || res.status === 404 || res.status === 422) {
+      return { kind: "invalid" };
+    }
+    return {
+      kind: "service_error",
+      reply: serviceErrorReply(res.status, code, res.headers.get("retry-after")),
+    };
+  }
+
+  let data: ResolveLinksResponse | null;
+  try {
+    data = (await res.json()) as ResolveLinksResponse | null;
+  } catch (error) {
+    process.stderr.write(`Xquik link resolve parse error ${String(error)}\n`);
+    return {
+      kind: "service_error",
+      reply: "The download service is busy right now. Try again shortly.",
+    };
+  }
+
+  const resolved = data?.links?.[0]?.resolvedUrl ?? "";
+  const resolvedMatch = STATUS_URL_RE.exec(resolved);
+  if (resolvedMatch) return { kind: "resolved", url: resolvedMatch[0] };
+  if ((data?.unprocessedUrls?.length ?? 0) > 0) {
+    return {
+      kind: "service_error",
+      reply: "The download service is busy right now. Try again shortly.",
+    };
+  }
+  return { kind: "invalid" };
+}
+
 async function telegramCall(method: string, payload: Record<string, unknown>): Promise<void> {
   const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new Error(`Telegram ${method} failed with HTTP ${res.status}`);
@@ -234,7 +316,7 @@ function pickVideoUrl(item: DownloadedMediaItem): string {
 }
 
 export async function handleTelegramWebhook(request: Request): Promise<Response> {
-  if (request.headers.get("x-telegram-bot-api-secret-token") !== TELEGRAM_SECRET) {
+  if (!verifyWebhookSecret(request.headers.get("x-telegram-bot-api-secret-token"))) {
     return new Response("Forbidden", { status: 403 });
   }
 
@@ -245,27 +327,43 @@ export async function handleTelegramWebhook(request: Request): Promise<Response>
     return new Response("Bad Request", { status: 400 });
   }
 
-  const chatId = update.message?.chat?.id;
-  const text = update.message?.text ?? "";
+  const chatId = update?.message?.chat?.id;
+  const text = update?.message?.text ?? "";
   if (!chatId || !text) return new Response("OK", { status: 200 });
 
-  const statusUrl = await resolveStatusUrl(text);
-  if (!statusUrl) {
+  const resolved = await resolveStatusUrl(text);
+  if (resolved.kind === "missing") {
     await replyText(
       chatId,
       "Send an x.com or twitter.com post URL to download its video, GIF, or photos.",
     );
     return new Response("OK", { status: 200 });
   }
+  if (resolved.kind === "invalid") {
+    await replyText(chatId, "Send a valid x.com or twitter.com post URL.");
+    return new Response("OK", { status: 200 });
+  }
+  if (resolved.kind === "service_error") {
+    await replyText(chatId, resolved.reply);
+    return new Response("OK", { status: 200 });
+  }
 
-  const res = await fetch(`${XQUIK_BASE}/x/media/download`, {
-    method: "POST",
-    headers: {
-      "x-api-key": XQUIK_API_KEY!,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ tweetInput: statusUrl }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${XQUIK_BASE}/x/media/download`, {
+      method: "POST",
+      headers: {
+        "x-api-key": XQUIK_API_KEY!,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ tweetInput: resolved.url }),
+      signal: AbortSignal.timeout(XQUIK_TIMEOUT_MS),
+    });
+  } catch (error) {
+    process.stderr.write(`Xquik media download network error ${String(error)}\n`);
+    await replyText(chatId, "Could not reach the download service right now. Try again shortly.");
+    return new Response("OK", { status: 200 });
+  }
 
   if (!res.ok) {
     const code = await readErrorCode(res);
@@ -275,20 +373,26 @@ export async function handleTelegramWebhook(request: Request): Promise<Response>
       await replyText(chatId, "Send a valid x.com or twitter.com post URL.");
     } else if (res.status === 404) {
       await replyText(chatId, "That post was deleted, protected, or has unavailable media.");
-    } else if (res.status === 401 || res.status === 403) {
-      process.stderr.write(`Xquik auth or scope error HTTP ${res.status} ${code}\n`);
-      await replyText(chatId, "Bot media downloads are temporarily unavailable.");
-    } else if (res.status === 429) {
-      const retryAfter = res.headers.get("retry-after") ?? "a few";
-      await replyText(chatId, `Rate limit reached. Try again in ${retryAfter} seconds.`);
     } else {
-      await replyText(chatId, "The download service is busy right now. Try again shortly.");
+      const reply = serviceErrorReply(res.status, code, res.headers.get("retry-after"));
+      await replyText(chatId, reply);
     }
     return new Response("OK", { status: 200 });
   }
 
   const creditsCharged = res.headers.get("x-xquik-credits-charged") ?? "0";
-  const data = (await res.json()) as MediaDownloadResponse;
+  let data: MediaDownloadResponse | null;
+  try {
+    data = (await res.json()) as MediaDownloadResponse | null;
+  } catch (error) {
+    process.stderr.write(`Xquik media download parse error ${String(error)}\n`);
+    await replyText(chatId, "The download service is busy right now. Try again shortly.");
+    return new Response("OK", { status: 200 });
+  }
+  if (!data || typeof data !== "object" || !data.galleryUrl) {
+    await replyText(chatId, "The download service is busy right now. Try again shortly.");
+    return new Response("OK", { status: 200 });
+  }
 
   for (const item of data.items ?? []) {
     const caption = `@${item.authorUsername} | Gallery ${data.galleryUrl}`;
@@ -356,6 +460,11 @@ XQUIK_API_KEY = os.environ["XQUIK_API_KEY"]
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_WEBHOOK_SECRET = os.environ["TELEGRAM_WEBHOOK_SECRET"]
 
+if not XQUIK_API_KEY or not TELEGRAM_BOT_TOKEN or not TELEGRAM_WEBHOOK_SECRET:
+    raise RuntimeError(
+        "Set XQUIK_API_KEY, TELEGRAM_BOT_TOKEN, and TELEGRAM_WEBHOOK_SECRET."
+    )
+
 STATUS_URL_RE = re.compile(
     r"https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/[^\s/]+/status/(\d+)",
     re.IGNORECASE,
@@ -363,21 +472,82 @@ STATUS_URL_RE = re.compile(
 TCO_URL_RE = re.compile(r"https?://t\.co/[A-Za-z0-9]+", re.IGNORECASE)
 TELEGRAM_URL_VIDEO_MAX_BYTES = 20_000_000
 TELEGRAM_URL_PHOTO_MAX_BYTES = 5_000_000
+XQUIK_TIMEOUT_SECONDS = 90.0
+TELEGRAM_TIMEOUT_SECONDS = 30.0
 
 
-def resolve_status_url(client: httpx.Client, text: str) -> str | None:
+def read_error_code(res: httpx.Response) -> str:
+    try:
+        body = res.json()
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error")
+    if isinstance(error, str):
+        return error
+    if isinstance(error, dict):
+        return str(error.get("code") or "")
+    return str(body.get("code") or "")
+
+
+def service_error_reply(res: httpx.Response, code: str) -> str:
+    if res.status_code in (401, 402, 403):
+        print(json.dumps({"error": code, "status": res.status_code}))
+        return "Bot media downloads are temporarily unavailable."
+    if res.status_code == 429:
+        retry_after = (res.headers.get("retry-after") or "").strip() or "a few"
+        return f"Rate limit reached. Try again in {retry_after} seconds."
+    print(json.dumps({"error": code, "status": res.status_code}))
+    return "The download service is busy right now. Try again shortly."
+
+
+def resolve_status_url(client: httpx.Client, text: str) -> tuple[str, str]:
     direct = STATUS_URL_RE.search(text)
     if direct:
-        return direct.group(0)
+        return ("resolved", direct.group(0))
     short = TCO_URL_RE.search(text)
     if not short:
-        return None
-    res = client.get(f"{XQUIK_BASE}/x/links/resolve", params={"urls": short.group(0)})
+        return ("missing", "")
+    short_url = re.sub(r"^http:", "https:", short.group(0), flags=re.IGNORECASE)
+    try:
+        res = client.get(f"{XQUIK_BASE}/x/links/resolve", params={"urls": short_url})
+    except httpx.HTTPError as error:
+        print(json.dumps({"error": "network_error", "detail": str(error)}))
+        return (
+            "service_error",
+            "Could not reach the download service right now. Try again shortly.",
+        )
     if res.status_code != 200:
-        return None
-    links = res.json().get("links", [])
-    resolved = links[0].get("resolvedUrl", "") if links else ""
-    return resolved if STATUS_URL_RE.search(resolved) else None
+        code = read_error_code(res)
+        if res.status_code in (400, 404, 422):
+            return ("invalid", "")
+        return ("service_error", service_error_reply(res, code))
+    try:
+        body = res.json()
+    except ValueError:
+        return (
+            "service_error",
+            "The download service is busy right now. Try again shortly.",
+        )
+    if not isinstance(body, dict):
+        return (
+            "service_error",
+            "The download service is busy right now. Try again shortly.",
+        )
+    links = body.get("links") or []
+    resolved = (
+        links[0].get("resolvedUrl", "") if links and isinstance(links[0], dict) else ""
+    )
+    matched = STATUS_URL_RE.search(resolved) if isinstance(resolved, str) else None
+    if matched:
+        return ("resolved", matched.group(0))
+    if body.get("unprocessedUrls"):
+        return (
+            "service_error",
+            "The download service is busy right now. Try again shortly.",
+        )
+    return ("invalid", "")
 
 
 def parse_byte_size(file_size: str | None) -> int | None:
@@ -400,19 +570,6 @@ def pick_video_url(item: dict) -> str:
     return qualities[-1]["url"]
 
 
-def read_error_code(res: httpx.Response) -> str:
-    try:
-        body = res.json()
-    except ValueError:
-        return ""
-    error = body.get("error")
-    if isinstance(error, str):
-        return error
-    if isinstance(error, dict):
-        return str(error.get("code") or "")
-    return str(body.get("code") or "")
-
-
 def send_telegram(tg_client: httpx.Client, method: str, payload: dict) -> bool:
     try:
         reply = tg_client.post(
@@ -428,13 +585,18 @@ def handle_telegram_webhook(
     headers: dict[str, str], raw_body: bytes
 ) -> tuple[int, str]:
     normalized = {key.lower(): value for key, value in headers.items()}
-    secret = normalized.get("x-telegram-bot-api-secret-token", "")
-    if not hmac.compare_digest(secret, TELEGRAM_WEBHOOK_SECRET):
+    secret = normalized.get("x-telegram-bot-api-secret-token") or ""
+    if not hmac.compare_digest(
+        secret.encode("utf-8", "replace"),
+        TELEGRAM_WEBHOOK_SECRET.encode("utf-8"),
+    ):
         return (403, "Forbidden")
 
     try:
         update = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
+        return (400, "Bad Request")
+    if not isinstance(update, dict):
         return (400, "Bad Request")
 
     message = update.get("message") or {}
@@ -444,19 +606,53 @@ def handle_telegram_webhook(
         return (200, "OK")
 
     with (
-        httpx.Client(headers={"x-api-key": XQUIK_API_KEY}, timeout=30.0) as xquik,
-        httpx.Client(timeout=30.0) as tg,
+        httpx.Client(
+            headers={"x-api-key": XQUIK_API_KEY},
+            timeout=XQUIK_TIMEOUT_SECONDS,
+        ) as xquik,
+        httpx.Client(timeout=TELEGRAM_TIMEOUT_SECONDS) as tg,
     ):
-        status_url = resolve_status_url(xquik, text)
-        if not status_url:
+        outcome, value = resolve_status_url(xquik, text)
+        if outcome == "missing":
             send_telegram(
                 tg,
                 "sendMessage",
-                {"chat_id": chat_id, "text": "Paste an x.com or twitter.com post URL."},
+                {
+                    "chat_id": chat_id,
+                    "text": "Send an x.com or twitter.com post URL to download its video, GIF, or photos.",
+                },
+            )
+            return (200, "OK")
+        if outcome == "invalid":
+            send_telegram(
+                tg,
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": "Send a valid x.com or twitter.com post URL.",
+                },
+            )
+            return (200, "OK")
+        if outcome == "service_error":
+            send_telegram(tg, "sendMessage", {"chat_id": chat_id, "text": value})
+            return (200, "OK")
+
+        try:
+            res = xquik.post(
+                f"{XQUIK_BASE}/x/media/download", json={"tweetInput": value}
+            )
+        except httpx.HTTPError as error:
+            print(json.dumps({"error": "network_error", "detail": str(error)}))
+            send_telegram(
+                tg,
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": "Could not reach the download service right now. Try again shortly.",
+                },
             )
             return (200, "OK")
 
-        res = xquik.post(f"{XQUIK_BASE}/x/media/download", json={"tweetInput": status_url})
         if res.status_code != 200:
             code = read_error_code(res)
             if res.status_code == 400 and code == "no_media":
@@ -465,18 +661,34 @@ def handle_telegram_webhook(
                 reply_text = "Send a valid x.com or twitter.com post URL."
             elif res.status_code == 404:
                 reply_text = "That post was deleted, protected, or has unavailable media."
-            elif res.status_code in (401, 403):
-                print(json.dumps({"error": code, "status": res.status_code}))
-                reply_text = "Bot media downloads are temporarily unavailable."
-            elif res.status_code == 429:
-                retry_after = res.headers.get("retry-after", "a few")
-                reply_text = f"Rate limit reached. Try again in {retry_after} seconds."
             else:
-                reply_text = "The download service is busy. Try again shortly."
+                reply_text = service_error_reply(res, code)
             send_telegram(tg, "sendMessage", {"chat_id": chat_id, "text": reply_text})
             return (200, "OK")
 
-        data = res.json()
+        try:
+            data = res.json()
+        except ValueError:
+            send_telegram(
+                tg,
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": "The download service is busy right now. Try again shortly.",
+                },
+            )
+            return (200, "OK")
+        if not isinstance(data, dict) or not data.get("galleryUrl"):
+            send_telegram(
+                tg,
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": "The download service is busy right now. Try again shortly.",
+                },
+            )
+            return (200, "OK")
+
         gallery_url = data["galleryUrl"]
         credits_charged = res.headers.get("x-xquik-credits-charged", "0")
 
@@ -532,8 +744,8 @@ def handle_telegram_webhook(
         print(
             json.dumps(
                 {
-                    "tweetId": data["tweetId"],
-                    "cacheHit": data["cacheHit"],
+                    "tweetId": data.get("tweetId"),
+                    "cacheHit": data.get("cacheHit"),
                     "creditsCharged": credits_charged,
                 }
             )
