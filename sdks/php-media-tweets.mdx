@@ -35,16 +35,12 @@ import SdkMediaRoutes from "/snippets/sdk-media-routes.mdx";
 <LlmsDirective />
 
 Post X (Twitter) media tweets and replies in PHP 8.1+ with `$client->x->tweets->create()`.
-Upload media with `$client->x->media->upload()` and attach it in `$client->x->dm->send()`.
+Upload media to `POST /x/media` and attach it in `$client->x->dm->send()`.
 Connect an X account in [X accounts](https://dashboard.xquik.com/en/x-accounts) first.
-Connected X accounts serve only posting and write actions, never read requests.
-Create a key on the [API keys page](https://dashboard.xquik.com/en/api-keys).
-Xquik is the cheapest X (Twitter) API service.
-Text-only tweets and replies cost 30 credits.
-Attached media adds 2 credits per started MB.
-Media uploads, DMs, and standard writes cost 10 credits each.
-PAYG credits cost USD 0.00015 each.
-Starter is USD 20 (140,000 credits), Pro is USD 99 (770,000), and Business is USD 199 (1,670,000).
+Public reads run on Xquik's own infrastructure, and you need no X account for reads. Posting tweets, uploading media, and sending DMs require a connected X account.
+Create an API key with Full access or `write` scope on the [API keys page](https://dashboard.xquik.com/en/api-keys).
+Xquik is the cheapest X (Twitter) API and offers no free tier on xquik.com or marketplaces.
+Starter is USD 20 for 140,000 credits, Pro is USD 99 for 770,000 credits, and Business is USD 199 for 1,670,000 credits.
 Failed writes cost 0 credits.
 Install and authenticate first in [PHP SDK setup](/sdks/php).
 
@@ -58,12 +54,13 @@ Compare write credit charges across [Xquik billing](/guides/billing).
 | --------------------------- | -------------------------------------- | --------------------------------------- | ----------------------- | --------------------------- |
 | Text-only tweet or reply    | `$client->x->tweets->create()`         | 30 credits                              | USD 0.0045              | USD 0.0036                  |
 | Attached tweet media        | `$client->x->tweets->create()`         | +2 credits per started MB               | +USD 0.0003 per MB      | +USD 0.00024 per MB         |
-| Upload media URL or file    | `$client->x->media->upload()`          | 10 credits                              | USD 0.0015              | USD 0.0012                  |
+| Upload media URL or file    | `$client->request('post', 'x/media')`  | 10 credits                              | USD 0.0015              | USD 0.0012                  |
 | Send direct message         | `$client->x->dm->send()`               | 10 credits                              | USD 0.0015              | USD 0.0012                  |
 | Fresh X sign-in when needed | Automatic on write                     | 10 credits (refunded on failed sign-in) | USD 0.0015              | USD 0.0012                  |
 | Poll status or failed write | `$client->x->writeActions->retrieve()` | 0 credits                               | USD 0.00                | USD 0.00                    |
 
-Active monitors cost 30 credits per monitor-hour.
+Bank transfers over USD 1,000 buy credits at USD 0.00010 each. Active monitors cost 30 credits per monitor-hour.
+Write routes use the write rate-limit tier at 120 X actions per minute with `RateLimit-Policy` set to `"write";q=120;w=60`.
 
 </section>
 
@@ -76,18 +73,23 @@ It also covers uploading media and sending one DM attachment.
 `POST /x/tweets` accepts public HTTPS URLs through `media`.
 Mix up to 20 photos, GIFs, and MP4 videos up to 100 MB each.
 For replies, set `replyToTweetID` to the parent tweet ID.
-Every write requires a unique `idempotencyKey` (`Idempotency-Key` header) so retries never double-post.
-`$client->x->media->upload()` maps to `POST /x/media` and returns `$media->mediaID` for `mediaIDs`.
+Every write requires a persisted dynamic UUID v4 `Idempotency-Key` so dropped connections never double-post.
+Send hosted HTTPS URLs as JSON via `$client->request()` instead of `$client->x->media->upload()`, which sends multipart.
+Pass the returned `$media->mediaID` in `mediaIDs`.
 
 {"\n"}
 
+Persist each UUID v4 `Idempotency-Key` to a mode `0600` file before calling the API.
+Reuse that key across retries.
+Delete a saved key file only when `terminal` is `true`, `nextAction.type` is not `verify_result`, and every later step finishes.
+Keep the key file on any untracked error or HTTP status code because `400`, `402`, `409`, and `503` replies also carry `safeToRetry: true` without `terminal: true`.
 Use `$client->x->tweets->raw->create()` to capture the durable write action.
-Send a unique `Idempotency-Key` in `idempotencyKey`.
-Store `id`, `request.hash`, `billing`, `result`, and `statusUrl`.
+Send a unique `Idempotency-Key` on every new write attempt, and store `id`, `request.hash`, `billing`, `result`, and `statusUrl`.
 Poll `$client->x->writeActions->retrieve()` while `terminal` is false.
+Once `terminal` is `true`, check `safeToRetry`.
 Retry only when `safeToRetry` is true, using a new key.
 
-```php
+```php PHP
 <?php
 
 declare(strict_types=1);
@@ -95,36 +97,45 @@ declare(strict_types=1);
 require __DIR__ . '/vendor/autoload.php';
 
 use XTwitterScraper\Client;
+use XTwitterScraper\X\Media\MediaUploadResponse;
 use XTwitterScraper\X\WriteActions\WriteActionGetResponse;
 
-/**
- * @return WriteActionGetResponse
- */
+function loadOrCreateIdempotencyKey(string $path): string
+{
+  if (is_file($path) && '' !== ($existing = trim((string) file_get_contents($path)))) {
+    return $existing;
+  }
+  $bytes = random_bytes(16);
+  $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40);
+  $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
+  $key = vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
+  $oldUmask = umask(0077);
+  try {
+    file_put_contents($path, $key . "\n", LOCK_EX);
+    chmod($path, 0600);
+  } finally {
+    umask($oldUmask);
+  }
+  return $key;
+}
+
 function pollUntilTerminal(Client $client, string $actionID): WriteActionGetResponse
 {
-  while (true) {
+  for ($attempt = 0; $attempt < 60; $attempt++) {
     $status = $client->x->writeActions->retrieve($actionID);
     if ($status->terminal) {
       return $status;
     }
-    $delayMs = max($status->pollAfterMs ?? 2000, 500);
-    usleep($delayMs * 1000);
+    usleep(max($status->pollAfterMs ?? 2000, 500) * 1000);
   }
+  throw new RuntimeException('Timed out polling write action ' . $actionID);
 }
 
-/**
- * @param array<string,mixed> $payload
- *
- * @return array<string,mixed>
- */
+/** @param array<string,mixed> $payload @return array<string,mixed> */
 function createTweetHandoff(Client $client, array $payload): array
 {
   $response = $client->x->tweets->raw->create(params: $payload);
-  $action = json_decode(
-    (string) $response->getBody(),
-    true,
-    flags: JSON_THROW_ON_ERROR,
-  );
+  $action = json_decode((string) $response->getBody(), true, flags: JSON_THROW_ON_ERROR);
   $result = $action['result'] ?? [];
   $handoff = [
     'status' => $action['status'],
@@ -137,7 +148,6 @@ function createTweetHandoff(Client $client, array $payload): array
     'charged_credits' => $action['billing']['chargedCredits'],
     'poll' => $action['terminal'] ? null : $action['statusUrl'],
   ];
-
   if (!$handoff['terminal']) {
     $final = pollUntilTerminal($client, (string) $handoff['write_action_id']);
     $handoff['status'] = $final->status;
@@ -146,7 +156,6 @@ function createTweetHandoff(Client $client, array $payload): array
     $handoff['tweet_id'] = $final->result?->id ?? $final->tweetID ?? $handoff['tweet_id'];
     $handoff['poll'] = null;
   }
-
   return $handoff;
 }
 
@@ -154,50 +163,66 @@ $apiKey = getenv('X_TWITTER_SCRAPER_API_KEY') ?: '';
 if ('' === $apiKey) {
   throw new RuntimeException('Set X_TWITTER_SCRAPER_API_KEY before running.');
 }
-
 $client = new Client(apiKey: $apiKey);
 
+$mediaKeyFile = getenv('MEDIA_IDEMPOTENCY_FILE') ?: '.php-media.idempotency-key';
+$mediaRes = $client->request(
+  method: 'post',
+  path: 'x/media',
+  headers: ['Content-Type' => 'application/json', 'Idempotency-Key' => loadOrCreateIdempotencyKey($mediaKeyFile)],
+  body: ['account' => '@username', 'url' => 'https://static.example.com/reports/handoff.png'],
+  convert: MediaUploadResponse::class,
+);
+/** @var MediaUploadResponse $media */
+$media = $mediaRes->parse();
+$finalMedia = $media->terminal ? $media : pollUntilTerminal($client, $media->id);
+$mediaID = $finalMedia->mediaID ?? $finalMedia->result?->id;
+if ('success' !== $finalMedia->status || null === $mediaID || '' === $mediaID) {
+  throw new RuntimeException('Media upload ended with status ' . $finalMedia->status . '.');
+}
+@unlink($mediaKeyFile);
+
+$tweetKeyFile = getenv('TWEET_IDEMPOTENCY_FILE') ?: '.php-tweet.idempotency-key';
 $tweetHandoff = createTweetHandoff($client, [
   'account' => '@username',
-  'idempotencyKey' => 'tweet-' . bin2hex(random_bytes(16)),
+  'idempotencyKey' => loadOrCreateIdempotencyKey($tweetKeyFile),
   'text' => 'Shipping the weekly X API video.',
   'media' => ['https://static.example.com/reports/x-api-export.mp4'],
 ]);
+if ('success' !== $tweetHandoff['status'] || !is_string($tweetHandoff['tweet_id']) || '' === $tweetHandoff['tweet_id']) {
+  throw new RuntimeException('Initial tweet ended with status ' . (string) $tweetHandoff['status'] . '.');
+}
+@unlink($tweetKeyFile);
 
+$replyKeyFile = getenv('REPLY_IDEMPOTENCY_FILE') ?: '.php-reply.idempotency-key';
 $replyHandoff = createTweetHandoff($client, [
   'account' => '@username',
-  'idempotencyKey' => 'reply-' . bin2hex(random_bytes(16)),
+  'idempotencyKey' => loadOrCreateIdempotencyKey($replyKeyFile),
   'text' => 'Here is the chart behind the update.',
   'media' => ['https://static.example.com/reports/reply-chart.png'],
-  'replyToTweetID' => $tweetHandoff['tweet_id'] ?? '2106061652617568263',
+  'replyToTweetID' => $tweetHandoff['tweet_id'],
 ]);
-
-$media = $client->x->media->upload(
-  account: '@username',
-  url: 'https://static.example.com/reports/handoff.png',
-  idempotencyKey: 'media-' . bin2hex(random_bytes(16)),
-);
-
-$mediaID = $media->mediaID;
-if (!$media->terminal) {
-  $finalMedia = pollUntilTerminal($client, $media->id);
-  $mediaID = $finalMedia->mediaID;
+if ('success' !== $replyHandoff['status']) {
+  throw new RuntimeException('Reply tweet ended with status ' . (string) $replyHandoff['status'] . '.');
 }
+@unlink($replyKeyFile);
 
-if (null === $mediaID || '' === $mediaID) {
-  throw new RuntimeException('Media upload did not return a media ID.');
-}
-
+$dmKeyFile = getenv('DM_IDEMPOTENCY_FILE') ?: '.php-dm.idempotency-key';
 $dm = $client->x->dm->send(
   '44196397',
   account: '@username',
   text: 'Here is the requested asset.',
-  idempotencyKey: 'dm-' . bin2hex(random_bytes(16)),
+  idempotencyKey: loadOrCreateIdempotencyKey($dmKeyFile),
   mediaIDs: [$mediaID],
 );
+$finalDM = $dm->terminal ? $dm : pollUntilTerminal($client, $dm->id);
+if ('success' !== $finalDM->status) {
+  throw new RuntimeException('DM send ended with status ' . $finalDM->status . '.');
+}
+@unlink($dmKeyFile);
 
 $dmHandoff = [
-  'message_id' => $dm->messageID,
+  'message_id' => $finalDM->messageID ?? $finalDM->result?->id,
   'media_id' => $mediaID,
   'user_id' => '44196397',
   'account' => '@username',
@@ -212,17 +237,17 @@ fwrite(
       'reply_handoff' => $replyHandoff,
       'dm_handoff' => $dmHandoff,
     ],
-    JSON_THROW_ON_ERROR
-  ) . PHP_EOL
+    JSON_THROW_ON_ERROR,
+  ) . PHP_EOL,
 );
 ```
 
 ### Upload a local file from disk in PHP
 
-`$client->x->media->upload()` requires `url` for hosted HTTPS assets.
-To upload local binary files up to 95 MB, send `multipart/form-data` with `FileParam::fromResource()`.
+Send hosted HTTPS assets as JSON with `$client->request()`.
+For local binary files up to 95 MB, send `multipart/form-data` with `FileParam::fromResource()` and a persisted UUID v4 `Idempotency-Key`.
 
-```php
+```php PHP
 <?php
 
 declare(strict_types=1);
@@ -230,36 +255,31 @@ declare(strict_types=1);
 use XTwitterScraper\Core\FileParam;
 use XTwitterScraper\X\Media\MediaUploadResponse;
 
-$localFile = fopen('handoff.png', 'rb');
-if (false === $localFile) {
-  throw new RuntimeException('Could not open handoff.png');
-}
-
+$localFile = fopen('handoff.png', 'rb') ?: throw new RuntimeException('Could not open handoff.png');
+$localMediaKeyFile = '.php-local-media.idempotency-key';
 try {
-  $uploadResponse = $client->request(
+  $res = $client->request(
     method: 'post',
     path: 'x/media',
-    headers: [
-      'Content-Type' => 'multipart/form-data',
-      'Idempotency-Key' => 'local-media-' . bin2hex(random_bytes(16)),
-    ],
-    body: [
-      'account' => '@username',
-      'file' => FileParam::fromResource($localFile, 'handoff.png', 'image/png'),
-    ],
+    headers: ['Content-Type' => 'multipart/form-data', 'Idempotency-Key' => loadOrCreateIdempotencyKey($localMediaKeyFile)],
+    body: ['account' => '@your_connected_account', 'file' => FileParam::fromResource($localFile, 'handoff.png', 'image/png')],
     convert: MediaUploadResponse::class,
   );
-
   /** @var MediaUploadResponse $uploaded */
-  $uploaded = $uploadResponse->parse();
-  $localMediaID = $uploaded->mediaID;
+  $uploaded = $res->parse();
+  $finalLocal = $uploaded->terminal ? $uploaded : pollUntilTerminal($client, $uploaded->id);
+  $localMediaID = $finalLocal->mediaID ?? $finalLocal->result?->id;
+  if ('success' !== $finalLocal->status || null === $localMediaID || '' === $localMediaID) {
+    throw new RuntimeException('Local upload ended with status ' . $finalLocal->status . '.');
+  }
+  @unlink($localMediaKeyFile);
 } finally {
   fclose($localFile);
 }
 ```
 
 Store `write_action_id` and `charged_credits` after every write call.
-Write responses return `chargedCredits` as a decimal string (`string`).
+Write responses return `chargedCredits` as a decimal string.
 Before retrying a pending tweet or reply, poll [Get Write Action Status](/api-reference/x-write/get-write-action-status).
 Store `tweet_id` on your CMS, queue job, or agent state after confirmed writes.
 Store `$dm->messageID`, `$mediaID`, `account`, `user_id`, and send status on tickets.
@@ -273,13 +293,11 @@ Leave generated `replyToMessageID` unset even if SDK params expose it. The REST 
 {"\n"}
 
 `$client->x->dm->deleteMessage()` [deletes a DM](/api-reference/x-write/delete-dm).
-To undo a repost, call `$client->x->tweets->retweet->delete()` with the source tweet ID (`retweeted_tweet.id`).
+To undo a repost, call `$client->x->tweets->retweet->delete()` with the source tweet ID from `retweeted_tweet.id`.
 
 {"\n"}
 
 Text-only tweet and reply writes cost 30 credits.
-Tweet media adds 2 credits per started MB across attached files.
-Uploading media costs 10 credits, and sending a DM costs 10 credits.
 Do not pass uploaded `$media->mediaID` values to `$client->x->tweets->create()` inside `media`.
 That parameter accepts public media URLs.
 Pass uploaded tweet media IDs in `mediaIDs` within 24 hours, never alongside `media`.
@@ -287,6 +305,323 @@ Pass uploaded tweet media IDs in `mediaIDs` within 24 hours, never alongside `me
 ### REST routes
 
 <SdkMediaRoutes />
+
+</section>
+
+<section>
+
+## REST wire parity with persisted UUID v4 Idempotency-Key
+
+Check your balance on `GET /credits` before queueing media uploads and posts.
+`GET /credits` accepts Full access or `billing` scope, while `GET /account` requires Full access for `creditInfo.balance`.
+Parse string balances with `bccomp()` in PHP, `BigInt()` in TypeScript, or `int()` in Python so values past 53-bit integer limits stay exact.
+Each snippet persists a dynamic UUID v4 `Idempotency-Key` on disk and reuses it across retries.
+It polls `GET /x/write-actions/{id}` until `terminal` is `true` and exits non-zero on `failed` or `expired`.
+Delete the key file only after `terminal` is `true`, `nextAction.type` is not `verify_result`, and all steps finish.
+
+<CodeGroup>
+
+```php PHP
+<?php
+
+declare(strict_types=1);
+
+$apiKey = getenv('XQUIK_API_KEY') ?: '';
+if ('' === $apiKey) {
+  throw new RuntimeException('Set XQUIK_API_KEY before running.');
+}
+
+$keyFile = getenv('WRITE_IDEMPOTENCY_FILE') ?: '.php-rest-tweet.idempotency-key';
+if (is_file($keyFile) && '' !== trim((string) file_get_contents($keyFile))) {
+  $idempotencyKey = trim((string) file_get_contents($keyFile));
+} else {
+  $bytes = random_bytes(16);
+  $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40);
+  $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
+  $idempotencyKey = vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
+  $oldUmask = umask(0077);
+  try {
+    file_put_contents($keyFile, $idempotencyKey . "\n", LOCK_EX);
+    chmod($keyFile, 0600);
+  } finally {
+    umask($oldUmask);
+  }
+}
+
+$send = static function (string $method, string $url, array $headers, ?string $body = null): array {
+  $ch = curl_init($url);
+  $opts = [
+    CURLOPT_CUSTOMREQUEST => $method,
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_TIMEOUT => 30,
+    CURLOPT_HTTPHEADER => $headers,
+  ];
+  if (null !== $body) {
+    $opts[CURLOPT_POSTFIELDS] = $body;
+  }
+  curl_setopt_array($ch, $opts);
+  $raw = (string) curl_exec($ch);
+  $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+  curl_close($ch);
+  return [$code, $raw];
+};
+
+[$creditsStatus, $creditsRaw] = $send('GET', 'https://xquik.com/api/v1/credits', ['x-api-key: ' . $apiKey]);
+if ($creditsStatus !== 200) {
+  throw new RuntimeException('Credits check failed with HTTP ' . $creditsStatus);
+}
+$creditsData = json_decode($creditsRaw, true, flags: JSON_THROW_ON_ERROR);
+$balance = (string) ($creditsData['balance'] ?? '0');
+if (bccomp($balance, '34', 0) < 0) {
+  throw new RuntimeException('Need at least 34 credits, have ' . $balance);
+}
+
+$payload = json_encode(
+  [
+    'account' => '@your_connected_account',
+    'text' => 'Shipping the weekly X API update.',
+    'media' => ['https://static.example.com/reports/reply-chart.png'],
+  ],
+  JSON_THROW_ON_ERROR,
+);
+
+[$postStatus, $postRaw] = $send(
+  'POST',
+  'https://xquik.com/api/v1/x/tweets',
+  ['x-api-key: ' . $apiKey, 'Idempotency-Key: ' . $idempotencyKey, 'Content-Type: application/json'],
+  $payload,
+);
+if ($postStatus !== 200 && $postStatus !== 202) {
+  throw new RuntimeException('Post tweet failed with HTTP ' . $postStatus . ' ' . $postRaw);
+}
+$action = json_decode($postRaw, true, flags: JSON_THROW_ON_ERROR);
+
+for ($attempt = 0; $attempt < 60 && empty($action['terminal']); $attempt++) {
+  $delayMs = max((int) ($action['pollAfterMs'] ?? 1000), 250);
+  usleep($delayMs * 1000);
+  [$pollStatus, $pollRaw] = $send(
+    'GET',
+    'https://xquik.com/api/v1/x/write-actions/' . rawurlencode((string) $action['id']),
+    ['x-api-key: ' . $apiKey],
+  );
+  if ($pollStatus !== 200 && $pollStatus !== 202) {
+    throw new RuntimeException('Write status poll failed with HTTP ' . $pollStatus);
+  }
+  $action = json_decode($pollRaw, true, flags: JSON_THROW_ON_ERROR);
+}
+
+if (empty($action['terminal'])) {
+  throw new RuntimeException('Timed out polling write action ' . (string) $action['id']);
+}
+if (($action['status'] ?? '') !== 'success') {
+  throw new RuntimeException('Post tweet ended with status ' . (string) ($action['status'] ?? 'unknown'));
+}
+
+@unlink($keyFile);
+fwrite(STDOUT, json_encode(['id' => $action['id'], 'status' => $action['status']], JSON_THROW_ON_ERROR) . PHP_EOL);
+```
+
+```bash cURL
+set -euo pipefail
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
+KEY_FILE="${WRITE_IDEMPOTENCY_FILE:-.php-curl-tweet.idempotency-key}"
+
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY="$(tr -d '\r\n' < "$KEY_FILE")"
+else
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IDEMPOTENCY_KEY="$(cat /proc/sys/kernel/random/uuid)"
+  else
+    IDEMPOTENCY_KEY="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  fi
+  (
+    umask 077
+    printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE"
+  )
+fi
+
+ACTION_JSON="$(curl -fsS -X POST "https://xquik.com/api/v1/x/tweets" \
+  -H "x-api-key: $XQUIK_API_KEY" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"account":"@your_connected_account","text":"Shipping the weekly X API update.","media":["https://static.example.com/reports/reply-chart.png"]}')"
+
+ACTION_ID="$(printf '%s' "$ACTION_JSON" | jq -er '.id')"
+TERMINAL="$(printf '%s' "$ACTION_JSON" | jq -r '.terminal')"
+
+for _ in $(seq 1 60); do
+  if [ "$TERMINAL" = "true" ]; then
+    break
+  fi
+  POLL_MS="$(printf '%s' "$ACTION_JSON" | jq -r '.pollAfterMs // 1000')"
+  python3 -c "import time; time.sleep(max(int(${POLL_MS}), 250) / 1000.0)"
+  ACTION_JSON="$(curl -fsS "https://xquik.com/api/v1/x/write-actions/${ACTION_ID}" \
+    -H "x-api-key: $XQUIK_API_KEY")"
+  TERMINAL="$(printf '%s' "$ACTION_JSON" | jq -r '.terminal')"
+done
+
+if [ "$TERMINAL" != "true" ]; then
+  printf 'Timed out waiting for write action %s\n' "$ACTION_ID" >&2
+  exit 1
+fi
+STATUS="$(printf '%s' "$ACTION_JSON" | jq -er '.status')"
+if [ "$STATUS" != "success" ]; then
+  printf 'Write action %s ended with %s\n' "$ACTION_ID" "$STATUS" >&2
+  exit 1
+fi
+
+rm -f -- "$KEY_FILE"
+printf '%s' "$ACTION_JSON" | jq '{ id, status, terminal, tweet_id: (.result.id // .tweetId // null) }'
+```
+
+```typescript TypeScript
+import { randomUUID } from "node:crypto";
+import { readFile, unlink, writeFile } from "node:fs/promises";
+
+interface WriteActionPayload {
+  readonly id: string;
+  readonly status: string;
+  readonly terminal: boolean;
+  readonly pollAfterMs?: number;
+  readonly tweetId?: string;
+  readonly result?: { readonly id?: string };
+}
+
+const apiKey = process.env["XQUIK_API_KEY"] ?? "";
+if (apiKey === "") throw new Error("Set XQUIK_API_KEY before running.");
+
+const keyFile = process.env["WRITE_IDEMPOTENCY_FILE"] ?? ".php-ts-tweet.idempotency-key";
+let idempotencyKey = await readFile(keyFile, "utf8")
+  .then((raw) => raw.trim())
+  .catch(() => "");
+if (idempotencyKey === "") {
+  idempotencyKey = randomUUID();
+  await writeFile(keyFile, `${idempotencyKey}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
+const creditsRes = await fetch("https://xquik.com/api/v1/credits", {
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(30_000),
+});
+if (!creditsRes.ok) throw new Error(`Credits check failed with HTTP ${String(creditsRes.status)}`);
+const { balance: rawBalance } = (await creditsRes.json()) as { readonly balance: string };
+if (BigInt(rawBalance) < 34n) throw new Error(`Need at least 34 credits, have ${rawBalance}`);
+
+const postRes = await fetch("https://xquik.com/api/v1/x/tweets", {
+  method: "POST",
+  headers: {
+    "x-api-key": apiKey,
+    "Idempotency-Key": idempotencyKey,
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    account: "@your_connected_account",
+    text: "Shipping the weekly X API update.",
+    media: ["https://static.example.com/reports/reply-chart.png"],
+  }),
+  signal: AbortSignal.timeout(30_000),
+});
+if (!postRes.ok) throw new Error(`Post tweet failed with HTTP ${String(postRes.status)}`);
+let action = (await postRes.json()) as WriteActionPayload;
+
+for (let attempt = 0; attempt < 60 && !action.terminal; attempt += 1) {
+  await new Promise((resolve) => setTimeout(resolve, Math.max(action.pollAfterMs ?? 1000, 250)));
+  const pollRes = await fetch(
+    `https://xquik.com/api/v1/x/write-actions/${encodeURIComponent(action.id)}`,
+    { headers: { "x-api-key": apiKey }, signal: AbortSignal.timeout(30_000) },
+  );
+  if (!pollRes.ok) throw new Error(`Write status poll failed with HTTP ${String(pollRes.status)}`);
+  action = (await pollRes.json()) as WriteActionPayload;
+}
+if (!action.terminal) throw new Error(`Timed out waiting for write action ${action.id}`);
+if (action.status !== "success") {
+  throw new Error(`Write action ${action.id} ended with ${action.status}`);
+}
+
+await unlink(keyFile).catch(() => undefined);
+process.stdout.write(
+  `${JSON.stringify({ id: action.id, status: action.status, tweet_id: action.result?.id ?? action.tweetId ?? null })}\n`,
+);
+```
+
+```python Python
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+import requests
+
+api_key = os.environ["XQUIK_API_KEY"]
+headers = {"x-api-key": api_key}
+key_path = Path(os.environ.get("WRITE_IDEMPOTENCY_FILE", ".php-py-tweet.idempotency-key"))
+
+if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
+    idempotency_key = key_path.read_text(encoding="utf-8").strip()
+else:
+    idempotency_key = str(uuid.uuid4())
+    fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, f"{idempotency_key}\n".encode("utf-8"))
+    finally:
+        os.close(fd)
+
+credits_response = requests.get("https://xquik.com/api/v1/credits", headers=headers, timeout=30)
+credits_response.raise_for_status()
+balance = int(credits_response.json()["balance"])
+if balance < 34:
+    raise RuntimeError(f"Need at least 34 credits, have {balance}")
+
+post_response = requests.post(
+    "https://xquik.com/api/v1/x/tweets",
+    json={
+        "account": "@your_connected_account",
+        "text": "Shipping the weekly X API update.",
+        "media": ["https://static.example.com/reports/reply-chart.png"],
+    },
+    headers={**headers, "Idempotency-Key": idempotency_key},
+    timeout=30,
+)
+post_response.raise_for_status()
+action = post_response.json()
+
+for _ in range(60):
+    if action.get("terminal"):
+        break
+    time.sleep(max(int(action.get("pollAfterMs", 1000)), 250) / 1000.0)
+    poll_response = requests.get(
+        f"https://xquik.com/api/v1/x/write-actions/{action['id']}",
+        headers=headers,
+        timeout=30,
+    )
+    poll_response.raise_for_status()
+    action = poll_response.json()
+
+if not action.get("terminal"):
+    raise RuntimeError(f"Timed out waiting for write action {action['id']}")
+if action.get("status") != "success":
+    raise RuntimeError(f"Write action {action['id']} ended with {action.get('status')}")
+
+key_path.unlink(missing_ok=True)
+print(json.dumps({"id": action["id"], "status": action["status"]}))
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Write error recovery
+
+| HTTP status | Error code                                    | Credit charge | Recovery step                                                        |
+| ----------- | --------------------------------------------- | ------------- | -------------------------------------------------------------------- |
+| `400`       | `missing_idempotency_key` or `invalid_input`  | 0             | Send a valid UUID v4 `Idempotency-Key` and valid media fields.       |
+| `403`       | `insufficient_scope`                          | 0             | Use a Full access key or add the `write` scope on the API key.       |
+| `404`       | `account_not_found`                           | 0             | Connect the target X account at `dashboard.xquik.com/en/x-accounts`. |
+| `409`       | Idempotency conflict                          | 0             | Reuse the key only with the identical payload or poll `statusUrl`.   |
+| `413`/`415` | `media_too_large` or `unsupported_media_type` | 0             | Keep files within limits and send JPEG, PNG, GIF, WebP, or MP4.      |
+| `429`       | `rate_limit_exceeded`                         | 0             | Wait `Retry-After` seconds because writes cap at 120 per minute.     |
 
 </section>
 
@@ -318,6 +653,8 @@ Generate a new key and retry only when `safeToRetry` is true.
 <section>
 
 ## Next steps
+
+All limits and the choice between `mediaUrl` and `mediaId` stand in the [media upload guide](/guides/media-upload-workflow).
 
 - [Create an API key](https://dashboard.xquik.com/en/api-keys)
 - [PHP SDK setup](/sdks/php)

@@ -1,0 +1,649 @@
+---
+title: "Fastify, Hono, and NestJS Twitter API webhooks"
+sidebarTitle: "Fastify and NestJS API"
+description: "Integrate X and Twitter API search, bulk extractions, signed webhooks, and writes in NestJS, Fastify, and Hono backends from USD 0.00015 per tweet row."
+keywords:
+  [
+    "NestJS Twitter API",
+    "Fastify Twitter API",
+    "Hono Twitter API",
+    "NestJS Twitter webhook HMAC",
+    "Fastify raw body webhook verification",
+    "Hono Web Crypto webhook signature",
+    "Node.js Twitter API webhooks",
+    "TypeScript X API backend",
+    "Twitter webhook API",
+    "X API TypeScript",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build production X and Twitter API backends in NestJS, Fastify, and Hono against `https://xquik.com/api/v1`.
+This guide covers BigInt credit guards, cursor pagination, async extractions, raw-byte HMAC-SHA256 webhooks, and idempotent writes.
+Public reads run on Xquik's own infrastructure with only an API key.
+Connected X accounts serve only posting and other write actions.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+PAYG top-ups start at USD 10 for 66,666 non-expiring credits (USD 0.00015 per read).
+Starter is USD 20/month (140,000, USD 0.000143), Pro is USD 99 (770,000, USD 0.000129), and Business is USD 199 (1,670,000, USD 0.00012), with rollover.
+Standard writes cost 10 credits, and text tweets cost 30 (+2 per started MB media). Active monitors check every second and cost 30 credits/hour (720/day).
+Failed requests, empty searches, estimates, polls, exports, webhook tests, and 30-day webhook deliveries cost 0 credits. No free tier exists on xquik.com or marketplaces.
+Manage keys at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and endpoints at [Xquik webhooks](https://dashboard.xquik.com/en/webhooks).
+
+<section>
+
+## Backend architecture and REST endpoint map
+
+Keep Xquik API keys on your server and route reads, exports, and webhooks through dedicated controllers in NestJS, Fastify, or Hono.
+
+| Task             | Endpoint                              | Idempotency      | PAYG cost       |
+| ---------------- | ------------------------------------- | ---------------- | --------------- |
+| Credit balance   | `GET /api/v1/account`                 | None             | 0 credits       |
+| Search tweets    | `GET /api/v1/x/tweets/search`         | None             | 1 credit/tweet  |
+| Bulk extraction  | `POST /api/v1/extractions`            | Optional UUID v4 | 1 credit/row    |
+| Poll job status  | `GET /api/v1/extractions/{id}`        | None             | 0 credits       |
+| Export CSV       | `GET /api/v1/extractions/{id}/export` | None             | 0 credits       |
+| Keyword monitor  | `POST /api/v1/monitors/keywords`      | Never send       | 30 credits/hour |
+| Register webhook | `POST /api/v1/webhooks`               | Never send       | 0 credits       |
+| Publish tweet    | `POST /api/v1/x/tweets`               | Required UUID v4 | 30 credits text |
+
+{"\n"}
+
+Never send `Idempotency-Key` on `POST /api/v1/monitors`, `POST /api/v1/monitors/keywords`, or `POST /api/v1/webhooks`.
+For accountless reads, see [guest wallets](/guides/guest-wallets) (93 read routes) or [Machine Payments Protocol](/mpp/machine-payments-protocol) (21 HTTP `402` GET routes).
+Monitors, webhooks, extractions, and writes require an Xquik API key.
+
+</section>
+
+<section>
+
+## Provision credentials and save the webhook secret
+
+Store the API key in your backend environment and save the webhook signing secret in a mode `0600` file.
+Calling `GET /api/v1/account` requires a `full` key, while a `monitors`-only key receives HTTP `403`.
+Verify a non-blank `secret` and pass `POST /api/v1/webhooks/{id}/test` before creating any paid monitor.
+
+```bash Provision monitor and webhook with cURL
+set -euo pipefail
+BASE="${XQUIK_BASE_URL:-https://xquik.com/api/v1}"
+KEY="${X_TWITTER_SCRAPER_API_KEY:?Set X_TWITTER_SCRAPER_API_KEY}"
+SEC_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-webhook.secret}"
+WH_URL="${XQUIK_WEBHOOK_TARGET_URL:-https://api.example.com/webhooks/xquik}"
+
+curl -fsS "$BASE/account" -H "x-api-key: $KEY" | jq '{plan, balance: .creditInfo.balance}'
+WH=$(curl -fsS -X POST "$BASE/webhooks" -H "x-api-key: $KEY" -H "Content-Type: application/json" \
+  -d "{\"url\":\"$WH_URL\",\"eventTypes\":[\"tweet.new\"]}")
+WH_ID=$(printf '%s' "$WH" | jq -r 'if (.id | type) == "string" then .id else "" end')
+WH_SEC=$(printf '%s' "$WH" | jq -r 'if (.secret | type) == "string" then .secret else "" end')
+[ -n "${WH_ID//[[:space:]]/}" ] && [ -n "${WH_SEC//[[:space:]]/}" ] || { echo "Blank id or secret." >&2; exit 1; }
+(umask 077 && printf '%s' "$WH_SEC" > "$SEC_FILE")
+chmod 600 "$SEC_FILE"
+TEST=$(curl -fsS -X POST "$BASE/webhooks/$WH_ID/test" -H "x-api-key: $KEY")
+printf '%s' "$TEST" | jq -e '.success == true' >/dev/null || { echo "Webhook test failed." >&2; exit 1; }
+curl -fsS -X POST "$BASE/monitors/keywords" -H "x-api-key: $KEY" -H "Content-Type: application/json" \
+  -d '{"query":"\"nestjs\" OR \"fastify\"","name":"Node framework mentions","eventTypes":["tweet.new"]}' \
+  | jq '{id, query, isActive}'
+```
+
+The script exits non-zero if `secret` is blank or `null`, or if the test probe fails.
+Never print `secret` to logs.
+
+</section>
+
+<section>
+
+## Share one typed TypeScript client across frameworks
+
+Save this shared module as `xquik-service.ts` for NestJS, Fastify, and Hono.
+Parse `creditInfo.balance` as `BigInt`, keep `q` and `limit` fixed across pages, and persist each UUID v4 `Idempotency-Key` before calling extraction or write routes.
+
+```ts Save as xquik-service.ts
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+export const WEBHOOK_WINDOW_MS = 300_000;
+
+export function verifyNodeHmac(
+  rawBody: Buffer,
+  ts: string,
+  nonce: string,
+  sig: string,
+  secret: string,
+): boolean {
+  if (!secret.trim() || !ts || !nonce || !sig.startsWith("sha256=")) return false;
+  const tsMs = Number(ts);
+  if (!Number.isSafeInteger(tsMs) || Math.abs(Date.now() - tsMs) > WEBHOOK_WINDOW_MS) return false;
+  const hex = createHmac("sha256", secret)
+    .update(Buffer.from(`${ts}.${nonce}.`, "utf8"))
+    .update(rawBody)
+    .digest("hex");
+  const a = Buffer.from(`sha256=${hex}`, "utf8");
+  const b = Buffer.from(sig, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export class ReplayGuard {
+  private readonly nonces = new Map<string, number>();
+  private readonly events = new Set<string>();
+
+  claimNonce(nonce: string): boolean {
+    const now = Date.now();
+    for (const [k, exp] of this.nonces) if (exp <= now) this.nonces.delete(k);
+    if (this.nonces.has(nonce)) return false;
+    this.nonces.set(nonce, now + WEBHOOK_WINDOW_MS);
+    return true;
+  }
+
+  claimEvent(streamEventId: string): boolean {
+    if (this.events.has(streamEventId)) return false;
+    this.events.add(streamEventId);
+    return true;
+  }
+}
+
+export type WebhookDispatch =
+  | { kind: "test" }
+  | { kind: "missing_ids" }
+  | { kind: "duplicate" }
+  | { kind: "queued"; streamEventId: string };
+
+export function dispatchWebhookPayload(raw: Uint8Array, guard: ReplayGuard): WebhookDispatch {
+  const ev = JSON.parse(new TextDecoder().decode(raw)) as {
+    eventType?: string;
+    deliveryId?: string;
+    streamEventId?: string;
+  };
+  if (ev.eventType === "webhook.test") return { kind: "test" };
+  if (!ev.deliveryId || !ev.streamEventId) return { kind: "missing_ids" };
+  if (!guard.claimEvent(ev.streamEventId)) return { kind: "duplicate" };
+  return { kind: "queued", streamEventId: ev.streamEventId };
+}
+
+export function loadOrCreateIdempotencyKey(keyPath: string): string {
+  const saved = existsSync(keyPath) ? readFileSync(keyPath, "utf8").trim() : "";
+  if (saved) return saved;
+  const key = randomUUID();
+  writeFileSync(keyPath, `${key}\n`, { mode: 0o600 });
+  chmodSync(keyPath, 0o600);
+  return key;
+}
+
+export function retireIdempotencyKey(keyPath: string): void {
+  rmSync(keyPath, { force: true });
+}
+
+export interface AccountResponse {
+  plan: "active" | "inactive";
+  creditInfo?: { balance: string };
+}
+export interface SearchTweet {
+  id: string;
+  text: string;
+}
+export interface SearchPage {
+  tweets: SearchTweet[];
+  has_next_page: boolean;
+  next_cursor: string;
+}
+export interface ExtractionAccepted {
+  id: string;
+  pollAfterMs: number;
+  waitUrl: string;
+}
+export interface ExtractionPoll {
+  job: { id: string; status: "pending" | "running" | "canceled" | "completed" | "failed" };
+  pollAfterMs: number;
+  waitUrl: string;
+}
+export interface WriteActionResponse {
+  writeActionId: string;
+  status: string;
+  terminal: boolean;
+  safeToRetry: boolean;
+  statusUrl: string;
+  pollAfterMs: number;
+  tweetId?: string;
+  result?: { id?: string } | null;
+  nextAction?: { type?: string } | null;
+}
+
+export class AccountRequiredError extends Error {
+  override name = "AccountRequiredError";
+}
+export class TerminalExtractionError extends Error {
+  override name = "TerminalExtractionError";
+}
+export class XquikApiError extends Error {
+  readonly status: number;
+  readonly body: Record<string, unknown>;
+  readonly terminal: boolean;
+  readonly keySpent: boolean;
+  constructor(status: number, body: Record<string, unknown>, raw: string) {
+    super(`Xquik HTTP ${status}: ${raw}`);
+    this.name = "XquikApiError";
+    this.status = status;
+    this.body = body;
+    const na = body.nextAction as { type?: unknown } | null | undefined;
+    this.terminal = body.terminal === true;
+    this.keySpent = this.terminal && na?.type !== "verify_result";
+  }
+}
+
+export class XquikClient {
+  private readonly origin: string;
+  private readonly basePath: string;
+  private readonly apiKey: string;
+
+  constructor(
+    baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com/api/v1",
+    apiKey = process.env.X_TWITTER_SCRAPER_API_KEY ?? "",
+  ) {
+    if (!apiKey.trim()) throw new Error("Set X_TWITTER_SCRAPER_API_KEY.");
+    const u = new URL(baseUrl);
+    this.origin = u.origin;
+    this.basePath = u.pathname.replace(/\/+$/, "");
+    this.apiKey = apiKey.trim();
+  }
+
+  private resolveUrl(p: string): string {
+    if (p.startsWith("http://") || p.startsWith("https://")) return p;
+    return p.startsWith("/api/v1/") ? `${this.origin}${p}` : `${this.origin}${this.basePath}${p}`;
+  }
+
+  async requestJson<T>(p: string, init: RequestInit = {}): Promise<{ status: number; data: T }> {
+    const url = this.resolveUrl(p);
+    for (let i = 1; i <= 3; i += 1) {
+      const res = await fetch(url, {
+        ...init,
+        headers: { "x-api-key": this.apiKey, Accept: "application/json", ...init.headers },
+        signal: AbortSignal.timeout(30_000),
+      });
+      const raw = await res.text();
+      let parsed: Record<string, unknown> = {};
+      if (raw) {
+        try {
+          parsed = JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          parsed = {};
+        }
+      }
+      const isTerm = parsed.terminal === true;
+      if (!isTerm && (res.status === 429 || res.status === 502 || res.status === 503) && i < 3) {
+        const ra = Number(res.headers.get("Retry-After") ?? "0");
+        await new Promise((r) =>
+          setTimeout(r, Number.isFinite(ra) && ra > 0 ? ra * 1000 : i * 100),
+        );
+        continue;
+      }
+      if (
+        (res.status === 404 && parsed.error === "account_not_found") ||
+        (res.status === 424 && parsed.error === "account_required")
+      ) {
+        throw new AccountRequiredError(
+          "Connect an X account via POST /api/v1/x/account-connection-links.",
+        );
+      }
+      if (!res.ok) throw new XquikApiError(res.status, parsed, raw);
+      return { status: res.status, data: parsed as T };
+    }
+    throw new Error("Xquik request exhausted retries.");
+  }
+
+  async assertCreditBalance(minCredits: bigint): Promise<bigint> {
+    const { data } = await this.requestJson<AccountResponse>("/account");
+    const bal = BigInt(data.creditInfo?.balance ?? "0");
+    if (bal < minCredits) throw new Error(`Balance ${bal.toString()} < ${minCredits.toString()}.`);
+    return bal;
+  }
+
+  async searchTweets(query: string, limit = 20, maxPages = 3): Promise<SearchTweet[]> {
+    const seen = new Set<string>();
+    const out: SearchTweet[] = [];
+    let cursor = "";
+    for (let page = 0; page < maxPages; page += 1) {
+      const q = new URLSearchParams({ q: query, queryType: "Latest", limit: String(limit) });
+      if (cursor) q.set("cursor", cursor);
+      const { data } = await this.requestJson<SearchPage>(`/x/tweets/search?${q.toString()}`);
+      for (const t of data.tweets ?? []) {
+        if (t.id && !seen.has(t.id)) {
+          seen.add(t.id);
+          out.push(t);
+        }
+      }
+      if (!data.has_next_page || !data.next_cursor) break;
+      cursor = data.next_cursor;
+    }
+    return out;
+  }
+
+  async runSearchExtractionCsv(
+    searchQuery: string,
+    resultsLimit: number,
+    idempotencyKey: string,
+  ): Promise<string> {
+    const key = idempotencyKey.trim();
+    if (!key) throw new Error("Pass a saved UUID v4 Idempotency-Key.");
+    const body = JSON.stringify({ toolType: "tweet_search_extractor", searchQuery, resultsLimit });
+    const { data: est } = await this.requestJson<{ allowed: boolean; creditsRequired: number }>(
+      "/extractions/estimate",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body },
+    );
+    if (!est.allowed) throw new Error(`Extraction requires ${est.creditsRequired} credits.`);
+    const { data: created } = await this.requestJson<ExtractionAccepted>("/extractions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+      body,
+    });
+    let nextWait = created.waitUrl;
+    let pollMs = created.pollAfterMs;
+    while (true) {
+      if (pollMs > 0) await new Promise((r) => setTimeout(r, Math.min(pollMs, 5_000)));
+      const { data: snap } = await this.requestJson<ExtractionPoll>(nextWait);
+      if (snap.job.status === "completed") break;
+      if (snap.job.status === "failed" || snap.job.status === "canceled") {
+        throw new TerminalExtractionError(`Extraction ${snap.job.id} ended ${snap.job.status}.`);
+      }
+      nextWait = snap.waitUrl;
+      pollMs = snap.pollAfterMs;
+    }
+    const exp = await fetch(this.resolveUrl(`/extractions/${created.id}/export?format=csv`), {
+      headers: { "x-api-key": this.apiKey },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!exp.ok) throw new Error(`CSV export HTTP ${exp.status}`);
+    return exp.text();
+  }
+
+  async publishTweet(
+    account: string,
+    text: string,
+    idempotencyKey: string,
+  ): Promise<WriteActionResponse> {
+    const key = idempotencyKey.trim();
+    if (!key) throw new Error("Pass a saved UUID v4 Idempotency-Key.");
+    let { data: act } = await this.requestJson<WriteActionResponse>("/x/tweets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+      body: JSON.stringify({ account, text }),
+    });
+    while (!act.terminal) {
+      await new Promise((r) => setTimeout(r, Math.min(act.pollAfterMs || 500, 5_000)));
+      act = (await this.requestJson<WriteActionResponse>(act.statusUrl)).data;
+    }
+    return act;
+  }
+}
+
+export async function runPersistedExtractionCsv(
+  client: XquikClient,
+  searchQuery: string,
+  resultsLimit: number,
+  keyPath: string,
+): Promise<string> {
+  const key = loadOrCreateIdempotencyKey(keyPath);
+  try {
+    const csv = await client.runSearchExtractionCsv(searchQuery, resultsLimit, key);
+    retireIdempotencyKey(keyPath);
+    return csv;
+  } catch (err) {
+    if (err instanceof TerminalExtractionError) retireIdempotencyKey(keyPath);
+    throw err;
+  }
+}
+
+export async function publishPersistedTweet(
+  client: XquikClient,
+  account: string,
+  text: string,
+  keyPath: string,
+): Promise<WriteActionResponse> {
+  const key = loadOrCreateIdempotencyKey(keyPath);
+  try {
+    const act = await client.publishTweet(account, text, key);
+    if (act.nextAction?.type !== "verify_result") retireIdempotencyKey(keyPath);
+    return act;
+  } catch (err) {
+    if (err instanceof XquikApiError && err.keySpent) retireIdempotencyKey(keyPath);
+    throw err;
+  }
+}
+```
+
+When `POST /api/v1/x/tweets` returns `404` (`account_not_found`) or another write route returns `424` (`account_required`), catch `AccountRequiredError` and create a connect link via `POST /api/v1/x/account-connection-links`.
+Creating a connect link needs a Full access key with `connectsXAccounts` turned on.
+See [error handling and idempotency](/guides/twitter-api-error-handling-idempotency).
+
+</section>
+
+<section>
+
+## NestJS signed webhooks with `rawBody`
+
+Pass `rawBody: true` to `NestFactory.create`, verify HMAC-SHA256 on `request.rawBody` before claiming the nonce, and return `202` on `webhook.test`.
+
+```ts NestJS webhook controller
+import {
+  Controller,
+  Headers,
+  HttpCode,
+  Injectable,
+  Post,
+  Req,
+  UnauthorizedException,
+} from "@nestjs/common";
+import type { RawBodyRequest } from "@nestjs/common";
+import type { IncomingMessage } from "node:http";
+import { ReplayGuard, dispatchWebhookPayload, verifyNodeHmac } from "./xquik-service";
+
+@Injectable()
+export class XquikWebhookVerifier {
+  readonly guard = new ReplayGuard();
+
+  verify(rawBody: Buffer, ts: string, nonce: string, sig: string, secret: string): boolean {
+    return verifyNodeHmac(rawBody, ts, nonce, sig, secret) && this.guard.claimNonce(nonce);
+  }
+}
+
+@Controller("webhooks/xquik")
+export class XquikWebhookController {
+  constructor(private readonly verifier: XquikWebhookVerifier) {}
+
+  @Post()
+  @HttpCode(202)
+  handleDelivery(
+    @Req() req: RawBodyRequest<IncomingMessage>,
+    @Headers("x-xquik-timestamp") ts = "",
+    @Headers("x-xquik-nonce") nonce = "",
+    @Headers("x-xquik-signature") sig = "",
+  ): { status: string; duplicate?: boolean } {
+    const raw = req.rawBody;
+    if (
+      !Buffer.isBuffer(raw) ||
+      !this.verifier.verify(raw, ts, nonce, sig, process.env.XQUIK_WEBHOOK_SECRET ?? "")
+    ) {
+      throw new UnauthorizedException("Invalid webhook signature");
+    }
+    const res = dispatchWebhookPayload(raw, this.verifier.guard);
+    if (res.kind === "test") return { status: "test_accepted" };
+    if (res.kind === "missing_ids") {
+      throw new UnauthorizedException("Missing webhook idempotency fields");
+    }
+    return { status: res.kind, duplicate: res.kind === "duplicate" };
+  }
+}
+```
+
+In multi-replica NestJS apps, replace in-memory replay state with Redis `SET NX EX 300` or PostgreSQL unique constraints.
+See [webhook signature verification](/webhooks/verification).
+
+</section>
+
+<section>
+
+## Fastify raw-body webhooks and search routes
+
+Scope Fastify's `application/json` `parseAs: "buffer"` parser to a webhook plugin so JSON routes stay parsed normally.
+
+```ts Fastify webhook and search plugin
+import Fastify from "fastify";
+import { ReplayGuard, XquikClient, dispatchWebhookPayload, verifyNodeHmac } from "./xquik-service";
+
+export function buildFastifyServer(client: XquikClient, secret: string) {
+  const app = Fastify();
+  const guard = new ReplayGuard();
+
+  app.register(async function webhookPlugin(inst) {
+    inst.addContentTypeParser("application/json", { parseAs: "buffer" }, (_r, body, done) =>
+      done(null, body),
+    );
+    inst.post("/webhooks/xquik", async (req, reply) => {
+      const raw = req.body;
+      const ts = String(req.headers["x-xquik-timestamp"] ?? "");
+      const nonce = String(req.headers["x-xquik-nonce"] ?? "");
+      const sig = String(req.headers["x-xquik-signature"] ?? "");
+      if (!Buffer.isBuffer(raw) || !verifyNodeHmac(raw, ts, nonce, sig, secret)) {
+        return reply.code(401).send({ error: "invalid_signature" });
+      }
+      if (!guard.claimNonce(nonce)) return reply.code(401).send({ error: "replayed_nonce" });
+      const res = dispatchWebhookPayload(raw, guard);
+      if (res.kind === "test") return reply.code(200).send({ ok: true, mode: "test" });
+      if (res.kind === "missing_ids") return reply.code(400).send({ error: "missing_event_ids" });
+      if (res.kind === "duplicate") return reply.code(200).send({ ok: true, duplicate: true });
+      return reply.code(202).send({ ok: true, streamEventId: res.streamEventId });
+    });
+  });
+
+  app.get("/api/x/search", async (req, reply) => {
+    const query = req.query as { q?: string; limit?: string };
+    const q = (query.q ?? "").trim();
+    if (!q) return reply.code(400).send({ error: "missing_query" });
+    const limit = Math.min(Math.max(Number(query.limit ?? "20") || 20, 1), 100);
+    await client.assertCreditBalance(BigInt(limit));
+    const tweets = await client.searchTweets(q, limit, 2);
+    return reply.code(200).send({ count: tweets.length, tweets });
+  });
+  return app;
+}
+```
+
+</section>
+
+<section>
+
+## Hono webhooks and search using `crypto.subtle`
+
+Hono reads exact bytes with `c.req.arrayBuffer()` and computes HMAC-SHA256 via `crypto.subtle` on Node.js, Workers, Deno, and Bun.
+
+```ts Hono Web Crypto webhook and search router
+import { Hono } from "hono";
+import {
+  ReplayGuard,
+  WEBHOOK_WINDOW_MS,
+  XquikClient,
+  dispatchWebhookPayload,
+} from "./xquik-service";
+
+async function verifyWebCrypto(
+  raw: Uint8Array,
+  ts: string,
+  nonce: string,
+  sig: string,
+  secret: string,
+): Promise<boolean> {
+  if (!secret.trim() || !ts || !nonce || !sig.startsWith("sha256=")) return false;
+  const tsMs = Number(ts);
+  if (!Number.isSafeInteger(tsMs) || Math.abs(Date.now() - tsMs) > WEBHOOK_WINDOW_MS) return false;
+  const enc = new TextEncoder();
+  const prefix = enc.encode(`${ts}.${nonce}.`);
+  const payload = new Uint8Array(prefix.length + raw.length);
+  payload.set(prefix, 0);
+  payload.set(raw, prefix.length);
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, payload));
+  const expected = enc.encode(
+    `sha256=${Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("")}`,
+  );
+  const actual = enc.encode(sig);
+  if (expected.length !== actual.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i += 1) diff |= (expected[i] ?? 0) ^ (actual[i] ?? 0);
+  return diff === 0;
+}
+
+export function createHonoApp(client: XquikClient, secret: string) {
+  const app = new Hono();
+  const guard = new ReplayGuard();
+
+  app.post("/webhooks/xquik", async (c) => {
+    const raw = new Uint8Array(await c.req.arrayBuffer());
+    const ts = c.req.header("x-xquik-timestamp") ?? "";
+    const nonce = c.req.header("x-xquik-nonce") ?? "";
+    const sig = c.req.header("x-xquik-signature") ?? "";
+    if (!(await verifyWebCrypto(raw, ts, nonce, sig, secret)))
+      return c.json({ error: "invalid_signature" }, 401);
+    if (!guard.claimNonce(nonce)) return c.json({ error: "replayed_nonce" }, 401);
+    const res = dispatchWebhookPayload(raw, guard);
+    if (res.kind === "test") return c.json({ ok: true, mode: "test" }, 200);
+    if (res.kind === "missing_ids") return c.json({ error: "missing_event_ids" }, 400);
+    if (res.kind === "duplicate") return c.json({ ok: true, duplicate: true }, 200);
+    return c.json({ ok: true, streamEventId: res.streamEventId }, 202);
+  });
+
+  app.get("/api/x/search", async (c) => {
+    const q = (c.req.query("q") ?? "").trim();
+    if (!q) return c.json({ error: "missing_query" }, 400);
+    await client.assertCreditBalance(20n);
+    const tweets = await client.searchTweets(q, 20, 2);
+    return c.json({ count: tweets.length, tweets }, 200);
+  });
+  return app;
+}
+```
+
+Respond with `2xx` within 10 seconds after verifying HMAC and queueing work.
+
+</section>
+
+<section>
+
+## Framework comparison and troubleshooting
+
+- **NestJS.** Enable `rawBody: true` in `NestFactory.create` and verify with `node:crypto`.
+- **Fastify.** Register `addContentTypeParser` with `parseAs: "buffer"` inside a scoped plugin.
+- **Hono.** Read `c.req.arrayBuffer()` before parsing JSON and verify with Web Crypto `crypto.subtle`.
+
+Xquik retries failed deliveries for 30 days and never pauses or disables a webhook.
+Check `deliveryStatus` for `needs_attention`, inspect `GET /api/v1/webhooks/{id}/deliveries`, fix your receiver, and call `POST /api/v1/webhooks/{id}/resume`.
+See [pagination and rate limits](/guides/twitter-api-pagination-cursors-rate-limits) and the [TypeScript SDK](/sdks/typescript).
+
+</section>
+
+<section>
+
+## FAQ
+
+### Why must I parse `creditInfo.balance` with `BigInt`?
+
+Xquik returns `creditInfo.balance` as a decimal string so balances above `Number.MAX_SAFE_INTEGER` keep exact precision.
+
+### Should I send `Idempotency-Key` when creating monitors or webhooks?
+
+No.
+Send `Idempotency-Key` on X writes and optional extractions, never on `POST /api/v1/monitors`, `POST /api/v1/monitors/keywords`, or `POST /api/v1/webhooks`.
+
+### How do I handle a missing connected X account in my backend?
+
+`POST /api/v1/x/tweets` returns `404` (`account_not_found`), and other write routes return `424` (`account_required`).
+Create a connect URL via `POST /api/v1/x/account-connection-links` using a Full access key with `connectsXAccounts` turned on.
+
+</section>

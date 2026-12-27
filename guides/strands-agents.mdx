@@ -33,14 +33,15 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 <LlmsDirective />
 
 Connect a Strands Agents Python agent to Xquik remote MCP at `https://xquik.com/mcp`.
-Code Mode loads 4 tools (`docs`, `search`, `execute`, and `whoami`) in 2,000 tokens.
+Code Mode loads 4 tools, `docs`, `search`, `execute`, and `whoami`, in 2,000 tokens.
 Streamable HTTP carries every call.
 Strands runs the MCP client.
 Xquik hosts every X (Twitter) read, monitor, and write route.
 
-Public reads need no X developer keys, no browser, and no X account.
-Each public tweet, profile, or follower read costs 1 credit ($0.00015 PAYG).
-Business plans drop that cost to USD 0.00012 per result.
+Public reads run on Xquik's own infrastructure and need only an API key.
+Posting and other write actions require a connected X account.
+Xquik is the cheapest X (Twitter) API at USD 0.00015 per unique, delivered, filter-matching result on pay-as-you-go top-ups.
+Business plans drop that cost to USD 0.00012 per result, and no free tier exists on xquik.com or marketplaces.
 Official X API pay-per-usage bills USD 0.005 per post read.
 Empty searches, bad input, and failed calls cost 0 credits.
 Create a key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and check proofs on [Xquik benchmarks](https://xquik.com/en/benchmarks).
@@ -70,15 +71,13 @@ Use the [Python SDK](/sdks/python) for fixed batch scripts or scheduled exports.
 ## Prerequisites
 
 - Python 3.10 or later
-- An [Xquik API key](https://dashboard.xquik.com/en/api-keys) beginning with `xq_` (see [quickstart](/x-api-quickstart))
-- Xquik credits (top-ups start at USD 10, plans start at USD 20)
+- An [Xquik API key](https://dashboard.xquik.com/en/api-keys) beginning with `xq_` from the [quickstart](/x-api-quickstart)
+- Xquik credits, starting at USD 10 for pay-as-you-go top-ups or USD 20 for Starter
 - A model provider that Strands supports
-- A connected X account for write actions or account-scoped routes
+- A connected X account for posting and write actions
 
-Public reads need only an Xquik API key and no X Developer credentials.
-Write actions and account-scoped routes require a connected X account.
-Account-scoped routes cover DMs, bookmarks, notifications, home timeline, likes, likers, and mutual followers.
-Without one, they return `account_required`.
+Public reads need only an Xquik API key and run on Xquik's own infrastructure.
+Posting and other write actions require a connected X account.
 
 </section>
 
@@ -142,7 +141,7 @@ The block closes the remote connection when it ends.
 ## Return typed tweet handoffs with Pydantic
 
 Pass a Pydantic `BaseModel` to `structured_output_model` to keep exact tweet IDs and cursors.
-The MCP sandbox normalizes `createdAt` to the Unix-second field `created`.
+The MCP sandbox normalizes X's native `createdAt` string to the Unix-second field `created`.
 
 ```python
 import os
@@ -201,6 +200,235 @@ with xquik:
 
 Store `result.structured_output` rather than free-form chat text.
 Pass `next_cursor` back unchanged and stop if a cursor repeats.
+
+</section>
+
+<section>
+
+## Verify webhook triggers and persist write keys
+
+Event-driven Strands workers often subscribe to Xquik monitor webhooks and trigger gated write actions.
+Persist the one-time webhook signing secret from `POST /api/v1/webhooks` in a mode-0600 file and never delete that file on exit.
+Verify `X-Xquik-Signature` fail-closed before passing event payloads into a Strands agent.
+Reject blank or whitespace-only secrets, verify `X-Xquik-Timestamp` holds 1 to 16 ASCII digits within 5 minutes, and compare HMAC-SHA256 over `${timestamp}.${nonce}.${rawBody}` in constant time.
+
+{"\n"}
+
+For write calls such as `POST /api/v1/x/tweets`, check `GET /api/v1/credits` with `BigInt` or `int` first.
+Persist a dynamic UUID v4 `Idempotency-Key` to a mode-0600 file before sending the request.
+Delete the key file only when `terminal` is `true`, `nextAction.type` is not `verify_result`, and later steps finished.
+Keep the key file on `expired`, network errors, or untracked `400`, `402`, `403`, `404`, `409`, and `503` responses.
+
+<CodeGroup>
+
+```ts TypeScript fail-closed webhook verifier
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { chmodSync, writeFileSync } from "node:fs";
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const ASCII_TIMESTAMP = /^[0-9]{1,16}$/u;
+
+export function persistWebhookSecret(filePath: string, secret: string): void {
+  const trimmed = secret.trim();
+  if (trimmed.length === 0) {
+    throw new Error("Refusing to save blank or whitespace-only webhook secret.");
+  }
+  writeFileSync(filePath, `${trimmed}\n`, { encoding: "utf8", mode: 0o600 });
+  chmodSync(filePath, 0o600);
+}
+
+export function verifyWebhookSignature(params: {
+  secret: string | undefined;
+  timestamp: string;
+  nonce: string;
+  signature: string;
+  rawBody: string;
+  nowMs?: number;
+}): boolean {
+  if (typeof params.secret !== "string") {
+    return false;
+  }
+  const secret = params.secret.trim();
+  if (secret.length === 0) {
+    return false;
+  }
+  if (!ASCII_TIMESTAMP.test(params.timestamp) || params.nonce.length === 0) {
+    return false;
+  }
+  const timestampMs = Number(params.timestamp);
+  const nowMs = params.nowMs ?? Date.now();
+  if (!Number.isSafeInteger(timestampMs) || Math.abs(nowMs - timestampMs) > FIVE_MINUTES_MS) {
+    return false;
+  }
+  const expected = Buffer.from(
+    `sha256=${createHmac("sha256", secret)
+      .update(`${params.timestamp}.${params.nonce}.${params.rawBody}`)
+      .digest("hex")}`,
+    "utf8",
+  );
+  const received = Buffer.from(params.signature, "utf8");
+  return expected.length === received.length && timingSafeEqual(expected, received);
+}
+```
+
+```ts TypeScript persisted write helper
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+
+interface CreditsResponse {
+  balance: string;
+}
+
+interface WriteActionResponse {
+  id: string;
+  status: string;
+  terminal: boolean;
+  safeToRetry: boolean;
+  pollAfterMs: number | null;
+  statusUrl: string;
+  tweetId?: string;
+  result?: { id?: string } | null;
+  nextAction?: { requiresNewIdempotencyKey?: boolean; type?: string } | null;
+}
+
+const apiKey = process.env.XQUIK_API_KEY ?? "xq_YOUR_KEY_HERE";
+const keyFile = "strands-tweet.idem.key";
+
+function loadOrCreateKey(filePath: string): string {
+  if (existsSync(filePath)) {
+    const saved = readFileSync(filePath, "utf8").trim();
+    if (saved.length > 0) {
+      return saved;
+    }
+  }
+  const generated = randomUUID();
+  writeFileSync(filePath, `${generated}\n`, { encoding: "utf8", mode: 0o600 });
+  chmodSync(filePath, 0o600);
+  return generated;
+}
+
+const creditsRes = await fetch("https://xquik.com/api/v1/credits", {
+  headers: { "x-api-key": apiKey },
+  signal: AbortSignal.timeout(15_000),
+});
+if (!creditsRes.ok) {
+  throw new Error(`Credits check failed with HTTP ${creditsRes.status}`);
+}
+const credits = (await creditsRes.json()) as CreditsResponse;
+if (BigInt(credits.balance) < 30n) {
+  throw new Error(`Need at least 30 credits to post, have ${credits.balance}`);
+}
+
+const idempotencyKey = loadOrCreateKey(keyFile);
+const writeRes = await fetch("https://xquik.com/api/v1/x/tweets", {
+  method: "POST",
+  headers: {
+    "x-api-key": apiKey,
+    "Idempotency-Key": idempotencyKey,
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    account: "@username",
+    text: "Strands agent verified report.",
+  }),
+  signal: AbortSignal.timeout(30_000),
+});
+
+if (writeRes.status >= 500 || writeRes.status === 429) {
+  throw new Error(`Transient write error HTTP ${writeRes.status}; keeping ${keyFile} for replay.`);
+}
+
+let action = (await writeRes.json()) as WriteActionResponse & {
+  error?: string;
+  message?: string;
+};
+if (!writeRes.ok) {
+  if (
+    action.nextAction?.requiresNewIdempotencyKey === true ||
+    (action.status === "failed" && action.safeToRetry === true)
+  ) {
+    unlinkSync(keyFile);
+  }
+  throw new Error(`Terminal write refusal HTTP ${writeRes.status} ${action.error ?? ""}`);
+}
+
+for (let attempt = 0; !action.terminal; attempt += 1) {
+  if (attempt >= 60) {
+    throw new Error(`Timed out waiting for write action ${action.id}`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, Math.max(action.pollAfterMs ?? 1000, 10)));
+  const pollRes = await fetch(`https://xquik.com${action.statusUrl}`, {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!pollRes.ok) {
+    throw new Error(`Write status poll failed with HTTP ${pollRes.status}`);
+  }
+  action = (await pollRes.json()) as WriteActionResponse;
+}
+
+if (action.status !== "success") {
+  if (
+    action.status === "failed" &&
+    (action.safeToRetry === true || action.nextAction?.requiresNewIdempotencyKey === true)
+  ) {
+    unlinkSync(keyFile);
+  }
+  throw new Error(`Write action ${action.id} ended with status ${action.status}`);
+}
+
+unlinkSync(keyFile);
+process.stdout.write(
+  `${JSON.stringify({ id: action.id, status: action.status, tweetId: action.tweetId ?? action.result?.id ?? null })}\n`,
+);
+```
+
+```python Python fail-closed webhook verifier
+import hashlib
+import hmac
+import os
+import re
+import time
+
+FIVE_MINUTES_MS = 5 * 60 * 1000
+ASCII_TIMESTAMP = re.compile(r"^[0-9]{1,16}$")
+
+
+def persist_webhook_secret(file_path: str, secret: str) -> None:
+    trimmed = secret.strip()
+    if not trimmed:
+        raise ValueError("Refusing to save blank or whitespace-only webhook secret.")
+    fd = os.open(file_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{trimmed}\n")
+    os.chmod(file_path, 0o600)
+
+
+def verify_webhook_signature(
+    secret: str | None,
+    timestamp: str,
+    nonce: str,
+    signature: str,
+    raw_body: str,
+    now_ms: int | None = None,
+) -> bool:
+    if not isinstance(secret, str):
+        return False
+    trimmed_secret = secret.strip()
+    if not trimmed_secret:
+        return False
+    if not ASCII_TIMESTAMP.fullmatch(timestamp) or not nonce:
+        return False
+    ts_ms = int(timestamp)
+    current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if abs(current_ms - ts_ms) > FIVE_MINUTES_MS:
+        return False
+    signed = f"{timestamp}.{nonce}.{raw_body}".encode("utf-8")
+    expected = "sha256=" + hmac.new(trimmed_secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+```
+
+</CodeGroup>
 
 </section>
 
@@ -295,16 +523,21 @@ Set monthly credit budgets per key on [API keys](https://dashboard.xquik.com/en/
 
 ## Handle X (Twitter) API errors and rate limits
 
-Branch on each documented HTTP status before retrying.
+Branch on each documented HTTP status and error code before retrying.
 
-| Status | Meaning                                 | Agent action                    |
-| ------ | --------------------------------------- | ------------------------------- |
-| `400`  | Missing or invalid search query         | Fix `q` before retrying         |
-| `401`  | Invalid key or missing X account        | Verify `XQUIK_API_KEY`          |
-| `402`  | Account lacks credits                   | Top up or check plan balance    |
-| `424`  | Upstream X dependency failed            | Retry with bounded backoff      |
-| `429`  | X (Twitter) API rate limit exceeded     | Keep `next_cursor` and wait     |
-| `502`  | Upstream X returned an invalid response | Retry up to your configured cap |
+| Status | Error code               | Meaning                                       | Agent action                                                                               |
+| ------ | ------------------------ | --------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `400`  | `invalid_input`          | Missing or invalid search query or body field | Fix the query or payload before retrying.                                                  |
+| `401`  | `unauthenticated`        | Missing, revoked, or invalid API key          | Verify `XQUIK_API_KEY` or OAuth token.                                                     |
+| `402`  | `insufficient_credits`   | Account lacks credits for billable rows       | Top up or inspect `GET /api/v1/credits` with `int`.                                        |
+| `403`  | `insufficient_scope`     | API key lacks the route's required scope      | Grant the scope in `requiredScope` at [API keys](https://dashboard.xquik.com/en/api-keys). |
+| `403`  | `api_key_budget_reached` | API key hit its monthly credit cap            | Raise or remove the key budget at [API keys](https://dashboard.xquik.com/en/api-keys).     |
+| `403`  | `account_needs_reauth`   | Connected X account needs fresh credentials   | Run [Re-authenticate](/api-reference/x-accounts/reauth).                                   |
+| `404`  | `account_not_found`      | Target `account` on an X write is not linked  | Confirm the linked handle with `GET /api/v1/x/accounts`.                                   |
+| `424`  | `x_api_unavailable`      | X read dependency failed under v1 contract    | Retry with bounded backoff at 0 prior credit cost.                                         |
+| `429`  | `rate_limit_exceeded`    | Rate limit exceeded for the route tier        | Wait `Retry-After` seconds and keep `next_cursor`.                                         |
+| `502`  | `x_api_unavailable`      | Temporary X read failure                      | Retry up to your configured cap at 0 prior credit cost.                                    |
+| `503`  | `x_api_unavailable`      | Service is busy                               | Wait `Retry-After` seconds, then send one retry.                                           |
 
 Never restart pagination after `429`.
 Read [Error Handling](/guides/error-handling) and [Rate Limits](/guides/rate-limits) for recovery rules.
