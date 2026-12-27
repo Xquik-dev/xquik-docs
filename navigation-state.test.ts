@@ -71,6 +71,23 @@ const PRIORITY_API_ROUTES = [
   "/api-reference/x/retweeters",
 ] as const;
 
+const HOME_HUB_ROUTES = [
+  "/x-api-quickstart",
+  "/webhooks/overview",
+  "/mcp/tools",
+  "/sdks",
+  "/sdks/typescript",
+  "/sdks/python",
+  "/sdks/go",
+  "/sdks/java",
+  "/sdks/kotlin",
+  "/sdks/csharp-x-api-sdk",
+  "/sdks/ruby",
+  "/sdks/php",
+  "/sdks/cli",
+  "/sdks/terraform",
+] as const;
+
 const ACCOUNT_GROUPS = [
   "API keys",
   "Account",
@@ -259,11 +276,22 @@ describe("navigation default state", (): void => {
     expect(findings).toStrictEqual([]);
   });
 
+  it("links high-value hub pages directly from the docs home page", (): void => {
+    expect.assertions(1);
+
+    const home = readFileSync("index.mdx", "utf8");
+    const missingRoutes = HOME_HUB_ROUTES.filter(
+      (route): boolean => !home.includes(`](${route})`) && !home.includes(`href="${route}"`),
+    );
+
+    expect(missingRoutes).toStrictEqual([]);
+  });
+
   it("preserves precise SEO routes and their historical redirects", (): void => {
     expect.assertions(5);
 
     const home = readFileSync("index.mdx", "utf8");
-    expect(home).toMatch(/^canonical: "https:\/\/docs\.xquik\.com\/api-reference\/overview"$/mu);
+    expect(home).not.toMatch(/^canonical:/mu);
     expect(home).not.toMatch(/^noindex:/mu);
     expect(docsConfig().redirects).toContainEqual({
       source: "/alternatives",
