@@ -120,7 +120,7 @@ See full per-operation credit rates in [Xquik billing](/guides/billing).
 ## Quid products, multi-source coverage, and MCP integrations
 
 Quid operates Quid Terminal, Quid Discover, Quid Monitor, Q Platform, and Q Agents across enterprise research workflows.
-Its public integration docs describe over 2 petabytes of data across X, TikTok, Reddit, Instagram, YouTube, and Facebook.
+Its public integration docs describe over 2 petabytes of licensed data across X, TikTok, Reddit, Instagram, YouTube, and Facebook.
 Quid also ingests 2 million blogs, forums, 580,000 news sources, 1,500 broadcast channels, company databases, patents, product reviews, and internal CRM feedback.
 Its Q Agents library includes pre-built workflows such as Brand Sentiment Analysis, Topic Sentiment Analysis, and Author Communities for X.
 
@@ -135,8 +135,10 @@ However, teams building X-specific data pipelines or agent tools often need inst
 Xquik focuses exclusively on X (Twitter) with transparent credit metering and instant API keys.
 Public searches, AI classifiers, trend archives, and continuous monitors run on Xquik's own infrastructure with zero connected X accounts.
 Active account monitors check every 1 to 3 seconds for accounts that posted within 2 hours and about every 10 seconds for quieter accounts.
-Post monitors check every 2 to 4 seconds.
-Keyword searches can take an hour or more between checks, or 30 seconds for author-filtered keyword monitors.
+Post monitors check post counts every 2 to 4 seconds and post reply and quote feeds every 5 to 15 seconds.
+Author-filtered keyword monitors check every 30 seconds, while general keyword searches can take an hour or more between checks.
+Account `follower.added` events report within about 1 minute, and `follower.removed` arrives in 15 minutes to 2 hours.
+Lost followers are named up to 100,000 followers, and among the newest 5,000 above 100,000.
 
 </section>
 
@@ -167,8 +169,9 @@ On `GET /api/v1/x/tweets/search`, pass `limit` from `1` to `10,000` (default `20
 
 ## Classify brand sentiment and export X mentions in code
 
-Run zero-shot topic classification with `POST /api/v1/x/analysis/classify`, score brand mentions with `POST /api/v1/x/analysis/brand`, and trigger idempotent bulk exports with `POST /api/v1/extractions`.
-Each sample clamps batch limits to your remaining credit budget, honors `Retry-After`, and returns exact completion states.
+Run zero-shot topic classification with `POST /api/v1/x/analysis/classify`, score brand mentions with `POST /api/v1/x/analysis/brand`, and export bulk mentions with `POST /api/v1/extractions`.
+Brand and classify calls accept `read` or guest `paid_reads` keys, while extractions require an account key with `exports` scope.
+Each sample enforces a 90-second request timeout, catches network errors, clamps credit budgets, honors `Retry-After`, and exports CSV only when status equals `completed`.
 
 <CodeGroup>
 
@@ -178,7 +181,7 @@ set -euo pipefail
 BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running.}"
 
-curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/x/analysis/brand" \
+curl --fail-with-body -sS --max-time 90 -X POST "${BASE_URL}/api/v1/x/analysis/brand" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
@@ -188,13 +191,14 @@ curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/x/analysis/brand" \
       "targets": [{ "name": "Acme Retail", "aliases": ["@acmeretail"] }],
       "context": "Consumer product quality, shipping feedback, and brand risk."
     }
-  }' | jq '{count: (.results | length), target: .analysisSummary.targets[0], next_cursor}'
+  }' | jq '{count: (.results | length), target: (.analysisSummary.targets | if length > 0 then .[0] else null end), next_cursor}'
 
 key_file="quid-export.idempotency-key"
+umask 077
 [ -s "$key_file" ] || (uuidgen || cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())') 2>/dev/null | tr '[:upper:]' '[:lower:]' > "$key_file"
 idempotency_key=$(cat "$key_file")
 
-curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/extractions" \
+create_raw=$(curl -sS --max-time 90 -w '\n%{http_code}' -X POST "${BASE_URL}/api/v1/extractions" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Idempotency-Key: ${idempotency_key:?no key saved}" \
   -H "Content-Type: application/json" \
@@ -202,13 +206,64 @@ curl --fail-with-body -sS -X POST "${BASE_URL}/api/v1/extractions" \
     "toolType": "tweet_search_extractor",
     "searchQuery": "\"Acme Retail\" lang:en -filter:nativeretweets",
     "resultsLimit": 500
-  }' | jq '{id, status, statusUrl}'
+  }')
+create_code=$(printf '%s\n' "$create_raw" | tail -n 1)
+create_body=$(printf '%s\n' "$create_raw" | sed '$d')
+if [ "$create_code" -ne 200 ] && [ "$create_code" -ne 202 ]; then
+  printf 'Extraction create failed with HTTP %s: %s\n' "$create_code" "$create_body" >&2
+  exit 1
+fi
+
+job_id=$(printf '%s' "$create_body" | jq -r '.id')
+wait_path=$(printf '%s' "$create_body" | jq -r '.waitUrl // .statusUrl')
+poll_ms=$(printf '%s' "$create_body" | jq -r '.pollAfterMs // 2000')
+case "$wait_path" in /*) ;; *) echo "Unexpected waitUrl path." >&2; exit 1 ;; esac
+
+for _ in $(seq 1 30); do
+  sleep_sec=$(( (poll_ms + 999) / 1000 ))
+  [ "$sleep_sec" -lt 1 ] && sleep_sec=1
+  sleep "$sleep_sec"
+
+  poll_raw=$(curl -sS --max-time 90 -w '\n%{http_code}' "${BASE_URL}${wait_path}" \
+    -H "x-api-key: ${XQUIK_API_KEY}")
+  poll_code=$(printf '%s\n' "$poll_raw" | tail -n 1)
+  poll_body=$(printf '%s\n' "$poll_raw" | sed '$d')
+  if [ "$poll_code" -eq 429 ] || [ "$poll_code" -ge 500 ]; then
+    retry_sec=$(printf '%s' "$poll_body" | jq -r '((.retryAfter // 5) | tonumber? // 5 | ceil) | if . < 1 then 1 else . end' 2>/dev/null || echo 5)
+    if [ "$retry_sec" -gt 60 ]; then
+      echo "Retry wait exceeded 60s cap." >&2
+      exit 1
+    fi
+    poll_ms=$((retry_sec * 1000))
+    continue
+  fi
+  if [ "$poll_code" -ge 400 ]; then
+    printf 'Extraction poll failed with HTTP %s: %s\n' "$poll_code" "$poll_body" >&2
+    exit 1
+  fi
+
+  job_status=$(printf '%s' "$poll_body" | jq -r '.job.status')
+  poll_ms=$(printf '%s' "$poll_body" | jq -r '.pollAfterMs // 2000')
+  if [ "$job_status" = "completed" ]; then
+    curl --fail-with-body -sS --max-time 90 "${BASE_URL}/api/v1/extractions/${job_id}/export?format=csv" \
+      -H "x-api-key: ${XQUIK_API_KEY}" \
+      -o "quid-mentions.csv"
+    printf '%s\n' "$poll_body" | jq '{id: .job.id, status: .job.status, totalResults: .job.totalResults, file: "quid-mentions.csv"}'
+    exit 0
+  fi
+  if [ "$job_status" = "failed" ] || [ "$job_status" = "canceled" ]; then
+    printf 'Extraction ended as %s.\n' "$job_status" >&2
+    exit 1
+  fi
+done
+echo "Extraction polling reached cap before completion." >&2
+exit 1
 ```
 
 ```typescript TypeScript
 interface ClassifyRow {
-  readonly tweet: { readonly id: string; readonly text: string };
-  readonly answers: { readonly theme?: string; readonly urgency?: number };
+  readonly tweet?: { readonly id?: string; readonly text?: string };
+  readonly answers?: { readonly theme?: string; readonly urgency?: number };
 }
 
 interface ClassifyResponse {
@@ -221,7 +276,9 @@ type ClassifyStatus =
   | "complete"
   | "page_cap_reached"
   | "budget_exhausted"
+  | "unauthenticated"
   | "insufficient_credits"
+  | "network_error"
   | "retry_exhausted"
   | "retry_wait_exceeded";
 
@@ -269,6 +326,9 @@ async function classifyConsumerThemes(
 ): Promise<ClassifySummary> {
   if (apiKey.trim() === "") {
     throw new Error("Set XQUIK_API_KEY before calling Xquik.");
+  }
+  if (maxPages < 1) {
+    throw new Error("maxPages must be at least 1.");
   }
   const baseUrl = parseBaseOrigin(rawBaseUrl);
   const seenIds = new Set<string>();
@@ -320,15 +380,38 @@ async function classifyConsumerThemes(
 
     let response: Response | null = null;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
-      const candidate = await fetch(`${baseUrl}/api/v1/x/analysis/classify`, {
-        method: "POST",
-        headers: {
-          "x-api-key": apiKey,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(bodyPayload),
-        signal: AbortSignal.timeout(120_000),
-      });
+      let candidate: Response;
+      try {
+        candidate = await fetch(`${baseUrl}/api/v1/x/analysis/classify`, {
+          method: "POST",
+          headers: {
+            "x-api-key": apiKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(bodyPayload),
+          signal: AbortSignal.timeout(90_000),
+        });
+      } catch {
+        if (attempt === 3) {
+          return {
+            status: "network_error",
+            classified: seenIds.size,
+            creditsUsed,
+            nextCursor: cursor,
+          };
+        }
+        await new Promise((resolve) => setTimeout(resolve, Math.min(2 ** attempt, 30) * 1_000));
+        continue;
+      }
+
+      if (candidate.status === 401) {
+        return {
+          status: "unauthenticated",
+          classified: seenIds.size,
+          creditsUsed,
+          nextCursor: cursor,
+        };
+      }
       if (candidate.status === 402) {
         return {
           status: "insufficient_credits",
@@ -337,7 +420,9 @@ async function classifyConsumerThemes(
           nextCursor: cursor,
         };
       }
-      if (candidate.status !== 429 && candidate.status !== 502 && candidate.status !== 503) {
+      const isRetryable =
+        candidate.status === 429 || (candidate.status >= 500 && candidate.status < 600);
+      if (!isRetryable) {
         response = candidate;
         break;
       }
@@ -368,11 +453,14 @@ async function classifyConsumerThemes(
     const data = (await response.json()) as ClassifyResponse;
     const rows = data.results ?? [];
     for (const row of rows) {
-      seenIds.add(row.tweet.id);
+      if (row.tweet?.id) {
+        seenIds.add(row.tweet.id);
+      }
     }
-    const chargedHeader = Number(response.headers.get("X-Xquik-Credits-Charged") ?? "0");
+    const rawCharged = response.headers.get("X-Xquik-Credits-Charged");
+    const parsedCharged = rawCharged !== null ? Number(rawCharged) : Number.NaN;
     creditsUsed +=
-      Number.isFinite(chargedHeader) && chargedHeader > 0 ? chargedHeader : rows.length * 2;
+      Number.isFinite(parsedCharged) && parsedCharged >= 0 ? parsedCharged : rows.length * 2;
 
     const nextCursor = data.next_cursor ?? "";
     if (data.has_next_page !== true || nextCursor === "" || seenCursors.has(nextCursor)) {
@@ -426,6 +514,8 @@ def analyze_brand_mentions(
     api_key = os.environ.get("XQUIK_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("Set XQUIK_API_KEY before calling Xquik.")
+    if max_pages < 1:
+        raise ValueError("max_pages must be at least 1.")
     base_url = parse_base_origin(os.environ.get("XQUIK_BASE_URL", "https://xquik.com"))
     seen_ids: set[str] = set()
     seen_cursors: set[str] = set()
@@ -457,12 +547,33 @@ def analyze_brand_mentions(
 
         response = None
         for attempt in range(1, 4):
-            candidate = requests.post(
-                f"{base_url}/api/v1/x/analysis/brand",
-                headers={"x-api-key": api_key, "Content-Type": "application/json"},
-                json=body,
-                timeout=120,
-            )
+            try:
+                candidate = requests.post(
+                    f"{base_url}/api/v1/x/analysis/brand",
+                    headers={"x-api-key": api_key, "Content-Type": "application/json"},
+                    json=body,
+                    timeout=90,
+                )
+            except requests.RequestException:
+                if attempt == 3:
+                    return {
+                        "status": "network_error",
+                        "analyzed": len(seen_ids),
+                        "negative_ids": negative_ids,
+                        "credits_used": credits_used,
+                        "next_cursor": cursor,
+                    }
+                time.sleep(min(2**attempt, 30))
+                continue
+
+            if candidate.status_code == 401:
+                return {
+                    "status": "unauthenticated",
+                    "analyzed": len(seen_ids),
+                    "negative_ids": negative_ids,
+                    "credits_used": credits_used,
+                    "next_cursor": cursor,
+                }
             if candidate.status_code == 402:
                 return {
                     "status": "insufficient_credits",
@@ -471,7 +582,8 @@ def analyze_brand_mentions(
                     "credits_used": credits_used,
                     "next_cursor": cursor,
                 }
-            if candidate.status_code not in (429, 502, 503):
+            is_retryable = candidate.status_code == 429 or 500 <= candidate.status_code < 600
+            if not is_retryable:
                 response = candidate
                 break
             retry_after = parse_retry_after_seconds(candidate.headers.get("Retry-After"))
@@ -500,13 +612,18 @@ def analyze_brand_mentions(
         payload = response.json()
         rows = payload.get("results") or []
         for row in rows:
-            tweet_id = str(row["tweet"]["id"])
-            if tweet_id not in seen_ids:
+            tweet = row.get("tweet") or {}
+            tweet_id = str(tweet.get("id") or "")
+            if tweet_id and tweet_id not in seen_ids:
                 seen_ids.add(tweet_id)
-                if row.get("answers", {}).get("sentiment") == "negative":
+                if (row.get("answers") or {}).get("sentiment") == "negative":
                     negative_ids.append(tweet_id)
-        charged = int(response.headers.get("X-Xquik-Credits-Charged") or len(rows) * 2)
-        credits_used += charged
+        raw_charged = response.headers.get("X-Xquik-Credits-Charged")
+        try:
+            charged = int(raw_charged) if raw_charged is not None else len(rows) * 2
+        except ValueError:
+            charged = len(rows) * 2
+        credits_used += max(0, charged)
 
         next_cursor = str(payload.get("next_cursor") or "")
         if not payload.get("has_next_page") or not next_cursor or next_cursor in seen_cursors:
@@ -535,8 +652,8 @@ if __name__ == "__main__":
 
 </CodeGroup>
 
-Keep the extraction `Idempotency-Key` file until the job finishes and your export completes.
-Poll `statusUrl` from `POST /api/v1/extractions`, then fetch CSV, JSON, or XLSX via `GET /api/v1/extractions/{id}/export`.
+Keep the extraction `Idempotency-Key` file until the job finishes as `completed`, `failed`, or `canceled`.
+Poll `waitUrl` from `POST /api/v1/extractions` while honoring `pollAfterMs`, then fetch CSV, JSON, or XLSX only after `status` equals `completed`.
 
 </section>
 
@@ -546,7 +663,7 @@ Poll `statusUrl` from `POST /api/v1/extractions`, then fetch CSV, JSON, or XLSX 
 
 Fund a [guest wallet](/guides/guest-wallets) from USD 10 to USD 250 to run public X search and AI brand classification without an account.
 Confirm the amount with your user first, call `POST /api/v1/guest-wallets` with a persisted UUID v4 `Idempotency-Key`, and poll `GET /api/v1/guest-wallets/status` until `usable` is `true`.
-Guest keys cover eligible paid-read routes, including `GET /api/v1/x/tweets/search` and all 6 `POST /api/v1/x/analysis/*` routes.
+Guest keys cover all 93 eligible paid-read routes, including `GET /api/v1/x/tweets/search` and all 6 `POST /api/v1/x/analysis/*` routes.
 For single fixed-price lookups without signup, use direct [MPP](/mpp/machine-payments-protocol) HTTP 402 in Tempo USDC across 21 GET routes.
 Direct MPP excludes tweet search and timelines.
 
@@ -565,14 +682,15 @@ For warehouse jobs, create scoped keys on [Xquik API keys](https://dashboard.xqu
 
 Xquik allows 500 reads per second, 6,000 changes per minute, and 120 X write actions per minute on every funded account.
 
-| HTTP status | Error code                                       | Cause                                              | Recovery action                                                                         |
-| ----------- | ------------------------------------------------ | -------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `400`       | `invalid_input`                                  | Bad search syntax, classifier schema, or job body. | Fix the query or question definition before retrying.                                   |
-| `401`       | `unauthenticated`                                | Missing, expired, or revoked `x-api-key`.          | Replace the key from [Xquik API keys](https://dashboard.xquik.com/en/api-keys).         |
-| `402`       | `insufficient_credits`                           | Balance cannot cover the search, analysis, or job. | Add credits in [Xquik billing](https://dashboard.xquik.com/en/billing) before retrying. |
-| `403`       | `insufficient_scope` or `api_key_budget_reached` | Key lacks `exports` or `monitors`, or hit cap.     | Grant the needed scope or raise `monthlyBudgetCredits` in the dashboard.                |
-| `429`       | `rate_limit_exceeded`                            | Request pace exceeded the account read rate tier.  | Honor `Retry-After` seconds before sending the next request.                            |
-| `502`/`503` | `x_api_rate_limited` or temporary service state  | Upstream read throttling or busy worker state.     | Wait `Retry-After` when present, or use bounded backoff without reporting completion.   |
+| HTTP status            | Error code                                       | Cause                                                 | Recovery action                                                                         |
+| ---------------------- | ------------------------------------------------ | ----------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `400`                  | `invalid_input`                                  | Bad search syntax, classifier schema, or job body.    | Fix the query or question definition before retrying.                                   |
+| `401`                  | `unauthenticated`                                | Missing, expired, or revoked `x-api-key`.             | Replace the key from [Xquik API keys](https://dashboard.xquik.com/en/api-keys).         |
+| `402`                  | `insufficient_credits`                           | Balance cannot cover the search, analysis, or job.    | Add credits in [Xquik billing](https://dashboard.xquik.com/en/billing) before retrying. |
+| `403`                  | `insufficient_scope` or `api_key_budget_reached` | Key lacks `exports` or `monitors`, or hit cap.        | Grant the needed scope or raise `monthlyBudgetCredits` in the dashboard.                |
+| `409`                  | `idempotency_conflict`                           | Same `Idempotency-Key` reused with a different body.  | Generate a new UUID key for a different extraction payload.                             |
+| `429`                  | `rate_limit_exceeded`                            | Request pace exceeded the account read rate tier.     | Honor `Retry-After` seconds before sending the next request.                            |
+| `424`, `502`, or `503` | `x_api_unavailable` or `x_api_rate_limited`      | Upstream failure (`424` under `2026-04-29` contract). | Wait `Retry-After` when present, or use bounded backoff without reporting completion.   |
 
 </section>
 
@@ -594,8 +712,10 @@ Use `POST /api/v1/x/analysis/brand`, `sentiment`, `market-signals`, or `news` fo
 ### How often do Xquik monitors check for brand mentions?
 
 Active account monitors check every 1 to 3 seconds for accounts that posted within 2 hours and about every 10 seconds for quieter accounts.
-Post monitors check every 2 to 4 seconds.
-Keyword searches can take an hour or more between checks, or 30 seconds for author-filtered keyword monitors.
+Post monitors check post counts every 2 to 4 seconds and post reply and quote feeds every 5 to 15 seconds.
+Author-filtered keyword monitors check every 30 seconds, while general keyword searches can take an hour or more between checks.
+Account `follower.added` events report within about 1 minute, and `follower.removed` arrives in 15 minutes to 2 hours.
+Lost followers are named up to 100,000 followers, and among the newest 5,000 above 100,000.
 Monitors bill 30 credits per active hour and include a 30-day webhook delivery retry window.
 
 ### Do public listening and trend calls require a connected X account?
