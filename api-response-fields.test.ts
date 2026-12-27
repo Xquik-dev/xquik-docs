@@ -19,7 +19,6 @@ interface PageContract {
 }
 
 const PAGINATED_TWEET_PAGES = [
-  "api-reference/x/batch-tweets.mdx",
   "api-reference/x/search-tweets.mdx",
   "api-reference/x/user-tweets.mdx",
   "api-reference/x/user-replies.mdx",
@@ -56,6 +55,7 @@ const PAGINATED_USER_PAGES = [
   "api-reference/x/search-users.mdx",
 ] as const;
 
+const BATCH_TWEETS_PAGE = "api-reference/x/batch-tweets.mdx";
 const NOTIFICATION_PAGE = "api-reference/x/notifications.mdx";
 const TWEET_REPLIES_PAGE = "api-reference/x/tweet-replies.mdx";
 const COMMUNITY_INFO_PAGE = "api-reference/x/community-info.mdx";
@@ -304,6 +304,7 @@ function prefixedFields(prefix: string, fields: readonly string[]): readonly str
 
 function pageContracts(spec: OpenApiDocument): readonly PageContract[] {
   const paginatedTweets = schemaPropertyNames(spec, "PaginatedTweets");
+  const batchTweets = responseFieldNamesFromSchema(spec, responseSchema(spec, "/x/tweets", "get"));
   const paginatedUsers = schemaPropertyNames(spec, "PaginatedUsers");
   const searchTweet = schemaPropertyNames(spec, "SearchTweet");
   const userProfile = schemaPropertyNames(spec, "UserProfile");
@@ -451,6 +452,16 @@ function pageContracts(spec: OpenApiDocument): readonly PageContract[] {
 
   return [
     ...paginatedTweetContracts,
+    {
+      allowedFields: uniqueSorted([
+        ...batchTweets,
+        ...searchTweet,
+        ...userProfile,
+        ...searchTweetMedia,
+      ]),
+      page: BATCH_TWEETS_PAGE,
+      requiredFields: paginatedTweetRequired,
+    },
     {
       allowedFields: uniqueSorted([...schemaPropertyNames(spec, "BatchUsers"), ...userProfile]),
       page: "api-reference/x/batch-users.mdx",
