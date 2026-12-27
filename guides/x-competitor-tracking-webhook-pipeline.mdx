@@ -1,0 +1,812 @@
+---
+title: "Build an X competitor tracking webhook pipeline"
+sidebarTitle: "Competitor webhook pipeline"
+description: "Track competitor X (Twitter) launches, bio edits, follower changes, and post spikes with monitors, HMAC-SHA256 webhooks, and PostgreSQL from USD 0.00015."
+keywords:
+  [
+    "X competitor tracking webhook pipeline",
+    "Twitter competitor monitoring webhooks",
+    "X account monitor PostgreSQL",
+    "Twitter bio change webhook alerts",
+    "X follower change monitor API",
+    "Twitter post spike monitor API",
+    "HMAC-SHA256 Twitter webhook verification",
+    "Xquik monitors webhooks PostgreSQL",
+    "competitor launch tracking X API",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a webhook pipeline that captures competitor X (Twitter) launches, bio edits, follower changes, and post spikes into PostgreSQL.
+Pair Xquik account monitors and post monitors with signed HTTPS webhooks and atomic PostgreSQL deduplication.
+Public reads, monitors, and webhooks run on Xquik infrastructure with only an API key.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) API regardless of rival list prices, billed per unique delivered matching result.
+Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 never-expiring credits at USD 0.00015 per credit.
+Active monitors cost 30 credits per active monitor-hour, or 720 credits per day (USD 0.108 daily PAYG).
+Starter costs USD 20 a month for 140,000 credits (USD 0.000143).
+Pro costs USD 99 for 770,000 credits (USD 0.000129), and Business costs USD 199 for 1,670,000 (USD 0.00012) with rollover.
+Webhook setup, signed deliveries, tests, delivery logs, stored events, hourly post metrics, and 30-day replays cost 0 credits.
+No free tier exists on xquik.com or any marketplace, including Apify and RapidAPI.
+Manage keys on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and endpoints on [Xquik webhooks](https://dashboard.xquik.com/en/webhooks).
+
+<Info>
+
+Need batch timelines, AI competitor tagging, or follower diff exports instead?
+Read [Competitor tracking API](/guides/twitter-competitor-tracking-api) or [PostgreSQL real-time archive](/guides/twitter-postgresql-realtime-archive-pipeline).
+
+</Info>
+
+<section>
+
+## Architecture, scopes, and verified monitor cadence
+
+Account monitors emit launch posts, bio edits, pinned-tweet swaps, and follower changes.
+Post monitors capture engagement spikes, replies, quotes, edits, and deletions on a rival launch post.
+Each event arrives as a signed HTTPS `POST` that your receiver verifies and commits to PostgreSQL.
+
+```text
+Account monitors + Launch post monitors
+  -> Signed HTTPS POST (X-Xquik-Timestamp, X-Xquik-Nonce, X-Xquik-Signature)
+    -> Verify raw body + 5-minute window + HMAC-SHA256
+      -> PostgreSQL transaction (claim nonce -> dedupe deliveryId / streamEventId -> route table)
+```
+
+{"\n"}
+
+One `monitors` scope covers all monitor, webhook, and event endpoints.
+There is no separate webhook scope.
+Credit balance checks on `GET /api/v1/credits` require `billing` or `full`.
+
+| Pipeline task             | Xquik REST endpoint                        | Required scope       | Credit cost                     |
+| ------------------------- | ------------------------------------------ | -------------------- | ------------------------------- |
+| Check credit balance      | `GET /api/v1/credits`                      | `billing` or `full`  | 0 credits                       |
+| Register HTTPS webhook    | `POST /api/v1/webhooks`                    | `monitors` or `full` | 0 credits                       |
+| Send signed test event    | `POST /api/v1/webhooks/{id}/test`          | `monitors` or `full` | 0 credits                       |
+| Create account monitor    | `POST /api/v1/monitors`                    | `monitors` or `full` | 30 credits per active hour      |
+| Upsert monitor by handle  | `PUT /api/v1/monitors/username/{username}` | `monitors` or `full` | 30 credits per active hour      |
+| Track launch post spikes  | `POST /api/v1/monitors/posts`              | `monitors` or `full` | 30 credits per active hour      |
+| Read hourly post metrics  | `GET /api/v1/monitors/posts/{id}/metrics`  | `monitors` or `full` | 0 credits (`hours` 1 to 17,520) |
+| Pause an inactive monitor | `PATCH /api/v1/monitors/{id}`              | `monitors` or `full` | 0 credits                       |
+| Audit delivery attempts   | `GET /api/v1/webhooks/{id}/deliveries`     | `monitors` or `full` | 0 credits                       |
+| Replay missed events      | `POST /api/v1/webhooks/{id}/replay`        | `monitors` or `full` | 0 credits (within 30 days)      |
+
+{"\n"}
+
+Default v1 returns `camelCase` keys and HTTP `502` on transient X read failures.
+Sending `xquik-api-contract: 2026-04-29` returns `snake_case` keys, Unix seconds, and HTTP `424` on upstream failures.
+
+### Verified monitor polling cadence
+
+Plan alert latency targets around each monitor type's real production cadence.
+
+| Monitor signal                                 | Production cadence    | Delivery notes                                                |
+| ---------------------------------------------- | --------------------- | ------------------------------------------------------------- |
+| Active account monitor (posted within 2 hours) | 1 to 3 seconds        | Covers new posts, replies, quotes, and profile edits.         |
+| Quieter account monitor                        | About 10 seconds      | Applies when the account has not posted in 2 hours.           |
+| Post monitor count reads                       | 2 to 4 seconds        | Metric change events emit at most once per minute per metric. |
+| Post monitor reply and quote feeds             | 5 to 15 seconds       | Emits `post.reply.new` and `post.quote.new` per new match.    |
+| Keyword monitor (author-only query)            | 30 seconds            | Supports the 10 `tweet.*` event types.                        |
+| Keyword monitor (general or mixed keywords)    | An hour or more       | Use account monitors for fast rival launch capture.           |
+| Follower additions (`follower.added`)          | About 1 minute        | Skip `followKind === "return"` to drop X visibility noise.    |
+| Follower removals (`follower.removed`)         | 15 minutes to 2 hours | Named up to 100,000 followers, or newest 5,000 above 100,000. |
+
+{"\n"}
+
+Account monitors support 30 event types total.
+`profile.followers.changed` and post metric events emit at most once per minute with `previous`, `current`, and `change`.
+
+</section>
+
+<section>
+
+## Step 1. Create the PostgreSQL schema
+
+Store every X ID as `TEXT` so 64-bit Snowflake IDs never lose precision.
+Separate nonce replay guards, delivery deduplication, launch posts, and competitor signals cleanly.
+
+```sql competitor_pipeline.sql
+CREATE TABLE IF NOT EXISTS competitor_webhook_nonces (
+  webhook_id TEXT NOT NULL, nonce_sha256 TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (webhook_id, nonce_sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_comp_nonces_exp ON competitor_webhook_nonces (expires_at);
+
+CREATE TABLE IF NOT EXISTS competitor_webhook_deliveries (
+  webhook_id TEXT NOT NULL, delivery_id TEXT NOT NULL, stream_event_id TEXT NOT NULL,
+  event_type TEXT NOT NULL, occurred_at TIMESTAMPTZ NOT NULL, is_replay BOOLEAN NOT NULL DEFAULT false,
+  PRIMARY KEY (webhook_id, delivery_id), UNIQUE (stream_event_id)
+);
+
+CREATE TABLE IF NOT EXISTS competitor_launches (
+  tweet_id TEXT PRIMARY KEY, monitor_id TEXT NOT NULL, x_user_id TEXT NOT NULL,
+  x_username TEXT NOT NULL DEFAULT '', event_type TEXT NOT NULL, tweet_text TEXT NOT NULL DEFAULT '',
+  occurred_at TIMESTAMPTZ NOT NULL, stream_event_id TEXT NOT NULL, is_deleted BOOLEAN NOT NULL DEFAULT false
+);
+
+CREATE TABLE IF NOT EXISTS competitor_signals (
+  stream_event_id TEXT PRIMARY KEY, category TEXT NOT NULL CHECK (category IN ('profile', 'follower', 'post')),
+  x_user_id TEXT NOT NULL DEFAULT '', x_username TEXT NOT NULL DEFAULT '', post_id TEXT NOT NULL DEFAULT '',
+  event_type TEXT NOT NULL, signal_key TEXT NOT NULL DEFAULT '', delta BIGINT, current_num BIGINT,
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb, occurred_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_comp_signals_cat ON competitor_signals (category, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_comp_signals_post ON competitor_signals (post_id, occurred_at DESC);
+```
+
+{"\n"}
+
+Prune expired rows from `competitor_webhook_nonces` where `expires_at < now()`.
+Keep `competitor_webhook_deliveries` for 30 days to match Xquik's webhook retry window.
+
+</section>
+
+<section>
+
+## Step 2. Provision monitors and save the webhook secret
+
+Check credits, create the webhook, and save its one-time secret at mode `0600` without overwriting an existing file.
+Confirm `POST /api/v1/webhooks/{id}/test` returns `success: true` with a `2xx` `statusCode` before starting monitors.
+Every client below catches network errors, uses 90-second timeouts, bounds retries, and parses numeric and HTTP-date `Retry-After`.
+
+<CodeGroup>
+
+```ts TypeScript
+import { open } from "node:fs/promises";
+
+const BASE = (process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1").replace(/\/+$/u, "");
+const KEY = (process.env.XQUIK_API_KEY ?? "").trim();
+const HOOK = (process.env.COMPETITOR_WEBHOOK_URL ?? "").trim();
+const SECRET_FILE = process.env.XQUIK_WEBHOOK_SECRET_FILE ?? "./competitor-webhook.secret";
+const ACC_EV = [
+  "tweet.new",
+  "tweet.quote",
+  "tweet.deleted",
+  "profile.bio.changed",
+  "profile.pinned_tweet.changed",
+  "profile.followers.changed",
+  "follower.added",
+  "follower.removed",
+] as const;
+const POST_EV = ["post.views.changed", "post.likes.changed", "post.reply.new", "post.quote.new"];
+
+function retryMs(hdr: string | null, fallback: number): number {
+  if (!hdr) return fallback;
+  const raw = hdr.trim();
+  if (/^\d+(?:\.\d+)?$/u.test(raw)) return Math.min(Math.max(Number(raw) * 1000, 250), 60_000);
+  const ts = Date.parse(raw);
+  return Number.isNaN(ts) ? fallback : Math.min(Math.max(ts - Date.now(), 250), 60_000);
+}
+
+async function xquikJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  if (!KEY) throw new Error("Set XQUIK_API_KEY.");
+  for (let i = 1; i <= 4; i += 1) {
+    let res: Response;
+    try {
+      res = await fetch(`${BASE}${path}`, {
+        ...init,
+        headers: { "x-api-key": KEY, "Content-Type": "application/json", ...init.headers },
+        signal: AbortSignal.timeout(90_000),
+      });
+    } catch (err) {
+      if (i === 4) throw new Error(`Network/timeout on ${path}: ${String(err)}`);
+      await new Promise((ok) => setTimeout(ok, 1000 * 2 ** (i - 1)));
+      continue;
+    }
+    const text = await res.text();
+    let body: Record<string, unknown> = {};
+    try {
+      body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      body = { raw: text.slice(0, 120) };
+    }
+    if (res.status === 401) throw new Error("401 unauthenticated.");
+    if (res.status === 402) throw new Error("402 insufficient credits.");
+    if (res.status === 403) throw new Error(`403 forbidden: ${String(body.error)}`);
+    if (res.status === 424 || res.status === 429 || res.status >= 500) {
+      if (i === 4) throw new Error(`HTTP ${res.status} on ${path}.`);
+      await new Promise((ok) => setTimeout(ok, retryMs(res.headers.get("retry-after"), 1000 * i)));
+      continue;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${JSON.stringify(body)}`);
+    return body as T;
+  }
+  throw new Error(`Retries exhausted on ${path}`);
+}
+
+export async function provisionPipeline(rivals: readonly string[], launchPost?: string) {
+  if (!HOOK.startsWith("https://")) throw new Error("Set HTTPS COMPETITOR_WEBHOOK_URL.");
+  const bal = BigInt((await xquikJson<{ balance?: string }>("/credits")).balance ?? "0");
+  const need = BigInt((rivals.length + (launchPost ? 1 : 0)) * 30);
+  if (bal < need) throw new Error(`Need ${need} credits.`);
+
+  const wh = await xquikJson<{ id: string; secret?: string }>("/webhooks", {
+    method: "POST",
+    body: JSON.stringify({ url: HOOK, eventTypes: [...ACC_EV, ...POST_EV] }),
+  });
+  const secret = (wh.secret ?? "").trim();
+  if (!secret) throw new Error("Empty webhook secret.");
+  const fh = await open(SECRET_FILE, "wx", 0o600);
+  try {
+    await fh.writeFile(`${secret}\n`, "utf8");
+  } finally {
+    await fh.close();
+  }
+
+  const probe = await xquikJson<{ success?: boolean; statusCode?: number }>(
+    `/webhooks/${encodeURIComponent(wh.id)}/test`,
+    { method: "POST" },
+  );
+  if (!probe.success || (probe.statusCode ?? 0) < 200 || (probe.statusCode ?? 0) >= 300) {
+    throw new Error(`Webhook test failed (${String(probe.statusCode ?? 0)}).`);
+  }
+  for (const handle of rivals) {
+    const clean = handle.replace(/^@/u, "").trim();
+    await xquikJson(`/monitors/username/${encodeURIComponent(clean)}`, {
+      method: "PUT",
+      body: JSON.stringify({ name: `rival-${clean.toLowerCase()}`, eventTypes: ACC_EV }),
+    });
+  }
+  if (launchPost) {
+    await xquikJson("/monitors/posts", {
+      method: "POST",
+      body: JSON.stringify({ post: launchPost, name: "rival-launch", eventTypes: POST_EV }),
+    });
+  }
+  return wh.id;
+}
+```
+
+```python Python
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import os
+from pathlib import Path
+import time
+from typing import Any
+from urllib.parse import quote
+import requests
+
+BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1").rstrip("/")
+KEY = os.environ.get("XQUIK_API_KEY", "").strip()
+HOOK = os.environ.get("COMPETITOR_WEBHOOK_URL", "").strip()
+SECRET_FILE = Path(os.environ.get("XQUIK_WEBHOOK_SECRET_FILE", "./competitor-webhook.secret"))
+ACC_EV = [
+    "tweet.new", "tweet.quote", "tweet.deleted", "profile.bio.changed",
+    "profile.pinned_tweet.changed", "profile.followers.changed", "follower.added", "follower.removed",
+]
+POST_EV = ["post.views.changed", "post.likes.changed", "post.reply.new", "post.quote.new"]
+
+
+def retry_secs(hdr: str | None, fallback: float) -> float:
+    if not hdr:
+        return fallback
+    raw = hdr.strip()
+    try:
+        return min(max(float(raw), 0.25), 60.0)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return min(max((dt - datetime.now(timezone.utc)).total_seconds(), 0.25), 60.0)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+
+
+def xquik_json(method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not KEY:
+        raise RuntimeError("Set XQUIK_API_KEY.")
+    hdrs = {"x-api-key": KEY, "Content-Type": "application/json"}
+    for i in range(1, 5):
+        try:
+            r = requests.request(method, f"{BASE}{path}", headers=hdrs, json=payload, timeout=90)
+        except requests.RequestException as exc:
+            if i == 4:
+                raise RuntimeError(f"Network/timeout on {path}: {exc}") from exc
+            time.sleep(2.0 ** (i - 1))
+            continue
+        body = r.json() if r.content else {}
+        if r.status_code == 401:
+            raise RuntimeError("401 unauthenticated.")
+        if r.status_code == 402:
+            raise RuntimeError("402 insufficient credits.")
+        if r.status_code == 403:
+            raise RuntimeError(f"403 forbidden: {body.get('error')}")
+        if r.status_code in (424, 429) or r.status_code >= 500:
+            if i == 4:
+                raise RuntimeError(f"HTTP {r.status_code} on {path}.")
+            time.sleep(retry_secs(r.headers.get("Retry-After"), float(i)))
+            continue
+        if not r.ok:
+            raise RuntimeError(f"HTTP {r.status_code}: {body}")
+        return body
+    raise RuntimeError(f"Retries exhausted on {path}")
+
+
+def provision_pipeline(rivals: list[str], launch_post: str | None = None) -> str:
+    if not HOOK.startswith("https://"):
+        raise RuntimeError("Set HTTPS COMPETITOR_WEBHOOK_URL.")
+    need = (len(rivals) + (1 if launch_post else 0)) * 30
+    if int(xquik_json("GET", "/credits").get("balance") or "0") < need:
+        raise RuntimeError(f"Need {need} credits.")
+    wh = xquik_json("POST", "/webhooks", {"url": HOOK, "eventTypes": ACC_EV + POST_EV})
+    secret = str(wh.get("secret") or "").strip()
+    if not secret:
+        raise RuntimeError("Empty webhook secret.")
+    fd = os.open(SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(f"{secret}\n")
+
+    wid = str(wh["id"])
+    probe = xquik_json("POST", f"/webhooks/{quote(wid, safe='')}/test")
+    code = int(probe.get("statusCode") or 0)
+    if not probe.get("success") or code < 200 or code >= 300:
+        raise RuntimeError(f"Webhook test failed ({code}).")
+    for h in rivals:
+        clean = h.lstrip("@").strip()
+        xquik_json("PUT", f"/monitors/username/{quote(clean, safe='')}", {"name": f"rival-{clean.lower()}", "eventTypes": ACC_EV})
+    if launch_post:
+        xquik_json("POST", "/monitors/posts", {"post": launch_post, "name": "rival-launch", "eventTypes": POST_EV})
+    return wid
+```
+
+```bash cURL
+set -euo pipefail
+BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"; BASE="${BASE%/}"
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"; : "${COMPETITOR_WEBHOOK_URL:?Set COMPETITOR_WEBHOOK_URL}"
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./competitor-webhook.secret}"
+if [ -e "$SECRET_FILE" ]; then printf 'Refusing to overwrite %s\n' "$SECRET_FILE" >&2; exit 1; fi
+HDR=$(mktemp); BODY=$(mktemp); trap 'rm -f "$HDR" "$BODY"' EXIT
+
+retry_secs() {
+  local raw parsed diff fallback="${1:-2}"
+  raw=$(awk 'tolower($1)=="retry-after:"{sub(/^[^:]*:[ \t]*/,""); gsub(/\r/,""); v=$0} END{print v}' "$HDR")
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then diff="$raw"
+  elif [ -n "$raw" ] && parsed=$(date -u -d "$raw" +%s 2>/dev/null); then diff=$((parsed - $(date -u +%s)))
+  else diff="$fallback"; fi
+  [ "$diff" -lt 1 ] && diff=1; [ "$diff" -gt 60 ] && diff=60; printf '%s' "$diff"
+}
+
+xquik_call() {
+  local m="$1" p="$2" d="${3:-}" i st
+  for i in 1 2 3 4; do
+    st=$(curl -sS --max-time 90 -D "$HDR" -o "$BODY" -w '%{http_code}' -X "$m" "${BASE}${p}" \
+      -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" ${d:+-d "$d"}) || st=0
+    case "$st" in
+      401|402|403|404|422) printf 'HTTP %s on %s\n' "$st" "$p" >&2; return 1 ;;
+      424|429|5??|0) [ "$i" -eq 4 ] && return 1; sleep "$(retry_secs $((i * 2)))" ;;
+      2??) return 0 ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+xquik_call GET "/credits"
+[ "$(jq -r '.balance // "0"' "$BODY")" -ge 60 ] || exit 1
+WH=$(jq -n --arg u "$COMPETITOR_WEBHOOK_URL" '{url:$u,eventTypes:["tweet.new","tweet.quote","tweet.deleted","profile.bio.changed","profile.pinned_tweet.changed","profile.followers.changed","follower.added","follower.removed","post.views.changed","post.likes.changed","post.reply.new","post.quote.new"]}')
+xquik_call POST "/webhooks" "$WH"
+WID=$(jq -er '.id' "$BODY"); SECRET=$(jq -er '.secret | select(type=="string" and test("\\S"))' "$BODY")
+(umask 077 && set -C && printf '%s\n' "$SECRET" > "$SECRET_FILE")
+xquik_call POST "/webhooks/${WID}/test"
+jq -e '.success == true and .statusCode >= 200 and .statusCode < 300' "$BODY" >/dev/null
+xquik_call PUT "/monitors/username/openai" '{"name":"rival-openai","eventTypes":["tweet.new","tweet.quote","tweet.deleted","profile.bio.changed","profile.pinned_tweet.changed","profile.followers.changed","follower.added","follower.removed"]}'
+jq --arg wid "$WID" '{webhook_id:$wid,monitor_id:.id,x_user_id:.xUserId}' "$BODY"
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 3. Verify HMAC-SHA256 webhooks and store events
+
+Read the exact raw request body bytes before parsing JSON.
+Reject empty secrets, timestamps outside 5 minutes, and mismatched signatures before claiming the nonce in PostgreSQL.
+In Python, encode both signatures to UTF-8 bytes before calling `hmac.compare_digest`.
+Return `200` or `202` within 10 seconds so Xquik marks delivery complete.
+
+<CodeGroup>
+
+```ts TypeScript
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage } from "node:http";
+import { Pool } from "pg";
+
+const WID = (process.env.XQUIK_WEBHOOK_ID ?? "").trim();
+const SECRET = (process.env.XQUIK_WEBHOOK_SECRET ?? "").trim();
+const PG_URL = (process.env.COMPETITOR_POSTGRES_URL ?? "").trim();
+if (!WID || !SECRET || !PG_URL) throw new Error("Missing webhook or DB env vars.");
+const pool = new Pool({ connectionString: PG_URL });
+
+function verifyHmac(raw: Buffer, ts: string, nonce: string, sig: string, secret: string): boolean {
+  if (!secret.trim() || !/^\d+$/u.test(ts) || !nonce || !sig.startsWith("sha256=")) return false;
+  const tsMs = Number(ts);
+  if (!Number.isSafeInteger(tsMs) || Math.abs(Date.now() - tsMs) > 300_000) return false;
+  const hex = createHmac("sha256", secret).update(`${ts}.${nonce}.`).update(raw).digest("hex");
+  const expected = Buffer.from(`sha256=${hex}`, "utf8");
+  const received = Buffer.from(sig, "utf8");
+  return expected.length === received.length && timingSafeEqual(expected, received);
+}
+
+const asObj = (v: unknown): Record<string, unknown> =>
+  v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+const asInt = (v: unknown): number | null =>
+  typeof v === "number" && Number.isFinite(v) ? Math.trunc(v) : null;
+
+function readRaw(req: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    req.on("data", (c: Buffer) => {
+      bytes += c.length;
+      if (bytes > 1_048_576) {
+        req.destroy();
+        reject(new Error("Too large"));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+createServer(async (req, res) => {
+  if (req.method !== "POST" || req.url !== "/ingest/xquik-competitors") {
+    res.writeHead(404).end();
+    return;
+  }
+  let raw: Buffer;
+  try {
+    raw = await readRaw(req);
+  } catch {
+    res.writeHead(413).end();
+    return;
+  }
+  const ts = typeof req.headers["x-xquik-timestamp"] === "string" ? req.headers["x-xquik-timestamp"] : "";
+  const nonce = typeof req.headers["x-xquik-nonce"] === "string" ? req.headers["x-xquik-nonce"] : "";
+  const sig = typeof req.headers["x-xquik-signature"] === "string" ? req.headers["x-xquik-signature"] : "";
+  if (!verifyHmac(raw, ts, nonce, sig, SECRET)) {
+    res.writeHead(401).end("Invalid signature");
+    return;
+  }
+  let ev: Record<string, unknown>;
+  try {
+    ev = asObj(JSON.parse(raw.toString("utf8")));
+  } catch {
+    res.writeHead(400).end("Invalid JSON");
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const nHash = createHash("sha256").update(nonce, "utf8").digest("hex");
+    const claimed = await client.query(
+      "INSERT INTO competitor_webhook_nonces VALUES ($1,$2,now()+interval '5 minutes') ON CONFLICT DO NOTHING RETURNING nonce_sha256",
+      [WID, nHash],
+    );
+    if (claimed.rowCount === 0) {
+      await client.query("ROLLBACK");
+      res.writeHead(401).end("Replay");
+      return;
+    }
+    const evType = String(ev.eventType ?? "");
+    if (evType === "webhook.test") {
+      await client.query("COMMIT");
+      res.writeHead(200).end("OK");
+      return;
+    }
+    const did = String(ev.deliveryId ?? "");
+    const sid = String(ev.streamEventId ?? "");
+    const occ = String(ev.occurredAt ?? "");
+    if (!did || !sid || !occ) {
+      await client.query("ROLLBACK");
+      res.writeHead(400).end("Missing IDs");
+      return;
+    }
+    const dedupe = await client.query(
+      "INSERT INTO competitor_webhook_deliveries VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING delivery_id",
+      [WID, did, sid, evType, occ, Boolean(ev.replay)],
+    );
+    if (dedupe.rowCount === 0) {
+      await client.query("COMMIT");
+      res.writeHead(200).end("Duplicate");
+      return;
+    }
+
+    const d = asObj(ev.data);
+    const uid = String(ev.xUserId ?? d.userId ?? "");
+    const uname = String(ev.username ?? d.username ?? "");
+    if ((evType === "tweet.new" || evType === "tweet.quote") && typeof d.id === "string") {
+      const a = asObj(d.author);
+      await client.query(
+        "INSERT INTO competitor_launches (tweet_id,monitor_id,x_user_id,x_username,event_type,tweet_text,occurred_at,stream_event_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (tweet_id) DO NOTHING",
+        [d.id, String(ev.monitorId ?? ""), String(a.id ?? uid), String(a.username ?? uname), evType, String(d.text ?? ""), occ, sid],
+      );
+    } else if (evType === "tweet.deleted" && typeof d.id === "string") {
+      await client.query("UPDATE competitor_launches SET is_deleted=true WHERE tweet_id=$1", [d.id]);
+    } else if (evType.startsWith("profile.") || evType.startsWith("post.")) {
+      const isPost = evType.startsWith("post.");
+      await client.query(
+        "INSERT INTO competitor_signals (stream_event_id,category,x_user_id,x_username,post_id,event_type,signal_key,delta,current_num,payload,occurred_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11) ON CONFLICT DO NOTHING",
+        [
+          sid,
+          isPost ? "post" : "profile",
+          isPost ? String(ev.authorId ?? "") : uid,
+          isPost ? String(ev.authorUsername ?? "") : uname,
+          isPost ? String(ev.postId ?? "") : "",
+          evType,
+          String(isPost ? (d.metric ?? "") : (d.field ?? evType)),
+          asInt(d.change),
+          asInt(d.current),
+          JSON.stringify(d),
+          occ,
+        ],
+      );
+    } else if ((evType === "follower.added" || evType === "follower.removed") && typeof d.id === "string") {
+      const noise =
+        (evType === "follower.removed" && d.reason === "unavailable") ||
+        (evType === "follower.added" && d.followKind === "return");
+      if (!noise) {
+        await client.query(
+          "INSERT INTO competitor_signals (stream_event_id,category,x_user_id,x_username,event_type,signal_key,payload,occurred_at) VALUES ($1,'follower',$2,$3,$4,$5,$6::jsonb,$7) ON CONFLICT DO NOTHING",
+          [sid, uid, uname, evType, d.id, JSON.stringify(d), occ],
+        );
+      }
+    }
+    await client.query("COMMIT");
+    res.writeHead(202).end("Accepted");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    res.writeHead(500).end("Storage error");
+    process.stderr.write(`Webhook error: ${String(err)}\n`);
+  } finally {
+    client.release();
+  }
+}).listen(Number(process.env.PORT ?? "8080"));
+```
+
+```python Python
+import hashlib
+import hmac
+import json
+import os
+import time
+from typing import Any
+from fastapi import FastAPI, HTTPException, Request, Response
+import psycopg
+
+app = FastAPI()
+WID = os.environ["XQUIK_WEBHOOK_ID"].strip()
+SECRET = os.environ["XQUIK_WEBHOOK_SECRET"].strip()
+PG_URL = os.environ["COMPETITOR_POSTGRES_URL"].strip()
+
+
+def verify_hmac(raw: bytes, ts: str, nonce: str, sig: str, secret: str) -> bool:
+    if not secret.strip() or not (ts and nonce and sig):
+        return False
+    if not (ts.isascii() and ts.isdigit()) or not sig.startswith("sha256="):
+        return False
+    if abs(int(time.time() * 1000) - int(ts)) > 300_000:
+        return False
+    msg = f"{ts}.{nonce}.".encode("utf-8") + raw
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig.encode("utf-8", "replace"), expected.encode("utf-8"))
+
+
+def as_int(v: Any) -> int | None:
+    return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+@app.post("/ingest/xquik-competitors")
+async def ingest_webhook(request: Request) -> Response:
+    raw = await request.body()
+    ts = request.headers.get("x-xquik-timestamp", "")
+    nonce = request.headers.get("x-xquik-nonce", "")
+    sig = request.headers.get("x-xquik-signature", "")
+    if not verify_hmac(raw, ts, nonce, sig, SECRET):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+    try:
+        ev = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+    if not isinstance(ev, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object")
+
+    n_hash = hashlib.sha256(nonce.encode("utf-8", "replace")).hexdigest()
+    with psycopg.connect(PG_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO competitor_webhook_nonces VALUES (%s,%s,now()+interval '5 minutes') "
+                "ON CONFLICT DO NOTHING RETURNING nonce_sha256",
+                (WID, n_hash),
+            )
+            if cur.fetchone() is None:
+                conn.rollback()
+                raise HTTPException(status_code=401, detail="Replayed nonce")
+            ev_type = str(ev.get("eventType") or "")
+            if ev_type == "webhook.test":
+                conn.commit()
+                return Response(content="OK", status_code=200)
+            did, sid, occ = str(ev.get("deliveryId") or ""), str(ev.get("streamEventId") or ""), str(ev.get("occurredAt") or "")
+            if not (did and sid and occ):
+                conn.rollback()
+                raise HTTPException(status_code=400, detail="Missing IDs")
+            cur.execute(
+                "INSERT INTO competitor_webhook_deliveries VALUES (%s,%s,%s,%s,%s,%s) "
+                "ON CONFLICT DO NOTHING RETURNING delivery_id",
+                (WID, did, sid, ev_type, occ, bool(ev.get("replay"))),
+            )
+            if cur.fetchone() is None:
+                conn.commit()
+                return Response(content="Duplicate", status_code=200)
+
+            d = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            uid = str(ev.get("xUserId") or d.get("userId") or "")
+            uname = str(ev.get("username") or d.get("username") or "")
+            if ev_type in ("tweet.new", "tweet.quote") and d.get("id"):
+                a = d.get("author") if isinstance(d.get("author"), dict) else {}
+                cur.execute(
+                    "INSERT INTO competitor_launches (tweet_id,monitor_id,x_user_id,x_username,event_type,tweet_text,occurred_at,stream_event_id) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (tweet_id) DO NOTHING",
+                    (str(d["id"]), str(ev.get("monitorId") or ""), str(a.get("id") or uid), str(a.get("username") or uname), ev_type, str(d.get("text") or ""), occ, sid),
+                )
+            elif ev_type == "tweet.deleted" and d.get("id"):
+                cur.execute("UPDATE competitor_launches SET is_deleted=true WHERE tweet_id=%s", (str(d["id"]),))
+            elif ev_type.startswith(("profile.", "post.")):
+                is_post = ev_type.startswith("post.")
+                cur.execute(
+                    "INSERT INTO competitor_signals (stream_event_id,category,x_user_id,x_username,post_id,event_type,signal_key,delta,current_num,payload,occurred_at) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT DO NOTHING",
+                    (sid, "post" if is_post else "profile", str(ev.get("authorId") or "") if is_post else uid, str(ev.get("authorUsername") or "") if is_post else uname, str(ev.get("postId") or "") if is_post else "", ev_type, str(d.get("metric") or "") if is_post else str(d.get("field") or ev_type), as_int(d.get("change")), as_int(d.get("current")), json.dumps(d), occ),
+                )
+            elif ev_type in ("follower.added", "follower.removed") and d.get("id"):
+                noise = (ev_type == "follower.removed" and d.get("reason") == "unavailable") or (ev_type == "follower.added" and d.get("followKind") == "return")
+                if not noise:
+                    cur.execute(
+                        "INSERT INTO competitor_signals (stream_event_id,category,x_user_id,x_username,event_type,signal_key,payload,occurred_at) "
+                        "VALUES (%s,'follower',%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT DO NOTHING",
+                        (sid, uid, uname, ev_type, str(d["id"]), json.dumps(d), occ),
+                    )
+        conn.commit()
+    return Response(content="Accepted", status_code=202)
+```
+
+```bash cURL
+set -euo pipefail
+RECEIVER="${COMPETITOR_LOCAL_URL:-http://127.0.0.1:8080/ingest/xquik-competitors}"
+SECRET="$(tr -d '\r\n' < "${XQUIK_WEBHOOK_SECRET_FILE:-./competitor-webhook.secret}")"
+[ -n "$SECRET" ] || exit 1
+TS="$(date +%s)000"; NONCE="$(openssl rand -hex 16)"
+BODY='{"eventType":"webhook.test","data":{"message":"Test delivery from Xquik"},"timestamp":"2026-12-27T12:00:00.000Z"}'
+SIG=$(printf '%s.%s.%s' "$TS" "$NONCE" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/.*= /sha256=/')
+curl -fsS --max-time 15 -i -X POST "$RECEIVER" \
+  -H "Content-Type: application/json" -H "X-Xquik-Timestamp: ${TS}" \
+  -H "X-Xquik-Nonce: ${NONCE}" -H "X-Xquik-Signature: ${SIG}" -d "$BODY"
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 4. Query spikes, audit deliveries, and replay gaps
+
+Query PostgreSQL for recent bio edits and launch posts crossing velocity thresholds at 0 extra credits.
+
+```sql competitor_queries.sql
+SELECT x_username, signal_key, payload->>'previous' AS prev_val, payload->>'current' AS curr_val, delta, occurred_at
+FROM competitor_signals WHERE category = 'profile' AND occurred_at >= now() - interval '7 days'
+ORDER BY occurred_at DESC LIMIT 50;
+
+SELECT post_id, x_username, signal_key AS metric, MAX(current_num) AS peak, SUM(COALESCE(delta, 0)) AS gain
+FROM competitor_signals WHERE category = 'post' AND occurred_at >= now() - interval '6 hours' AND signal_key IN ('views', 'likes')
+GROUP BY post_id, x_username, signal_key HAVING SUM(COALESCE(delta, 0)) >= 500 ORDER BY gain DESC;
+```
+
+{"\n"}
+
+Audit deliveries, replay exhausted events inside the 30-day window, read hourly post buckets, or pause monitors at 0 credits.
+
+```bash
+curl -fsS --max-time 90 "https://xquik.com/api/v1/webhooks/42/deliveries?limit=50" -H "x-api-key: ${XQUIK_API_KEY}" | jq '{count: (.deliveries | length), hasMore}'
+curl -fsS --max-time 90 -X POST "https://xquik.com/api/v1/webhooks/42/replay" -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" \
+  -d '{"from":"2026-12-26T00:00:00Z","to":"2026-12-27T00:00:00Z","status":"exhausted"}' | jq '{queued}'
+curl -fsS --max-time 90 "https://xquik.com/api/v1/monitors/posts/31/metrics?hours=24" -H "x-api-key: ${XQUIK_API_KEY}" | jq '{hours, buckets: (.buckets | length)}'
+curl -fsS --max-time 30 -X PATCH "https://xquik.com/api/v1/monitors/10" -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" -d '{"isActive":false}' | jq '{id, isActive}'
+```
+
+</section>
+
+<section>
+
+## Handle HTTP errors and retry safely
+
+Handle authentication, billing, scope, and transient failures distinctly so retries never waste credits or loop forever.
+
+| HTTP status  | Error code or cause                       | Retry policy and fix                                                              |
+| ------------ | ----------------------------------------- | --------------------------------------------------------------------------------- |
+| `400`        | `invalid_input`                           | Fix invalid event names, non-HTTPS URLs, or malformed JSON first.                 |
+| `401`        | `unauthenticated` or receiver signature   | Fix `x-api-key` for REST, or raw body and secret checks on the receiver.          |
+| `402`        | `insufficient_credits` or `no_credits`    | Top up at least 30 credits per active monitor before starting monitors.           |
+| `403`        | `insufficient_scope` or `api_key_paused`  | Grant `monitors` (and `billing` for `/credits`), or resume the key.               |
+| `409`        | `monitor_already_exists`                  | Use `PUT /api/v1/monitors/username/{username}` or inspect `GET /api/v1/monitors`. |
+| `422`        | `post_unavailable`                        | Target post is protected or restricted. Pick a public post.                       |
+| `424`        | `x_api_unavailable` (`2026-04-29` header) | Honor numeric or HTTP-date `Retry-After` with bounded backoff.                    |
+| `429`        | `rate_limit_exceeded`                     | Honor numeric or HTTP-date `Retry-After` with bounded retries.                    |
+| `502`, `503` | `x_api_unavailable` (default v1)          | Retry with bounded backoff after `Retry-After`. Failed calls cost 0 credits.      |
+
+</section>
+
+<section>
+
+## FAQ
+
+### Do competitor monitors require a connected X account?
+
+No.
+Public account monitors, post monitors, and signed webhooks run on Xquik infrastructure with only an API key.
+Connected X accounts serve only posting and write actions.
+
+### Which API key scopes do monitors and webhooks need?
+
+Use the `monitors` scope (or `full`) for all monitor, webhook, and event routes.
+Add the `billing` scope if your setup script reads `GET /api/v1/credits`.
+
+### How fast do competitor account, post, and follower alerts arrive?
+
+Active account monitors that posted within 2 hours check every 1 to 3 seconds, and quieter accounts check about every 10 seconds.
+Post monitors check counts every 2 to 4 seconds and replies or quotes every 5 to 15 seconds.
+Follower additions arrive in about 1 minute, and removals arrive in 15 minutes to 2 hours.
+
+### How long does Xquik retry failed webhook deliveries?
+
+Xquik retries failed deliveries for up to 30 days until your endpoint returns a `2xx` status within 10 seconds.
+Stored monitor events also stay replayable for 30 days from creation at 0 credits.
+
+### Why must Python compare UTF-8 bytes in `hmac.compare_digest`?
+
+Encoding both sides to UTF-8 bytes with `"replace"` on the untrusted header avoids `TypeError` and `UnicodeEncodeError`.
+It guarantees a constant-time byte comparison against the lowercase `sha256=<hex>` digest.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Webhooks overview" icon="webhook" href="/webhooks/overview">
+
+    Review all 30 account monitor event types and 10 post monitor event types.
+
+  </Card>
+  <Card title="Signature verification" icon="shield-check" href="/webhooks/verification">
+
+    Inspect header formats, replay protection, and zero-downtime secret rotation.
+
+  </Card>
+  <Card title="Competitor tracking API" icon="telescope" href="/guides/twitter-competitor-tracking-api">
+
+    Combine batch timelines, engagement insights, and AI competitor classification.
+
+  </Card>
+  <Card title="Archive account timeline" icon="database" href="/guides/archive-x-account-timeline-to-postgres">
+
+    Backfill and incrementally sync any public X account timeline into PostgreSQL.
+
+  </Card>
+</CardGroup>
+
+</section>
