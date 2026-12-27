@@ -201,7 +201,7 @@ MCP returns normalized snake_case fields, Unix timestamps, structured errors,
 `has_more`, and `next_cursor`. Continue through empty pages while the cursor
 advances. Stop and report partial progress when a cursor is missing or repeats.
 
-API-key lifecycle, saved-payment quick top-up, the account top-up redirect, and all 3 guest wallet credential routes are unavailable through MCP. Private support downloads are discoverable, but their binary responses require REST. Never start checkout or top-up after `401` or `402`. Ask the user to choose an amount. Wait for confirmation.
+API-key lifecycle, saved-payment quick top-up, the account top-up redirect, and all 3 guest wallet credential routes are unavailable through MCP. Webhook destination routes (`POST /api/v1/webhooks`, `POST /api/v1/webhooks/telegram`, and `PATCH /api/v1/webhooks/{id}`) also stay out of MCP. Add, pause, or remove webhooks and connect Telegram chats in the dashboard, or call those routes directly over REST. Private support downloads are discoverable, but their binary responses require REST. Never start checkout or top-up after `401` or `402`. Ask the user to choose an amount. Wait for confirmation.
 
 ### Connect Codex with OAuth
 

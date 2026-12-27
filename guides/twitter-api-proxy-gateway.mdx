@@ -1,0 +1,604 @@
+---
+title: "Twitter API proxy gateway for X (Twitter) reads"
+sidebarTitle: "Twitter API proxy"
+description: "Build a backend Twitter API proxy gateway for X (Twitter) reads with Xquik. Cache responses, protect keys, clamp limits, and pay USD 0.00015 per result."
+keywords:
+  [
+    "twitter api proxy",
+    "twitter proxy",
+    "proxy for twitter",
+    "proxy on twitter",
+    "http proxy for twitter",
+    "x twitter proxy",
+    "twitter api gateway",
+    "twitter api reverse proxy",
+    "x api proxy server",
+    "twitter api 429 error",
+    "twitter rate limit exceeded fix",
+    "cache twitter api responses",
+    "hide twitter api key backend",
+    "X API alternative",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a backend Twitter API proxy gateway in front of Xquik for browsers, mobile clients, and internal services.
+Your clients read public X (Twitter) data without exposing API keys or maintaining custom HTTP scraping proxies.
+Developers search for a Twitter API proxy for two distinct reasons.
+Some teams run custom HTTP proxies to scrape public posts and profiles directly, then spend engineering time fixing broken HTML parsers and blocked requests.
+Other teams call a REST API and need a thin backend proxy to keep `x-api-key` off client code.
+That layer caches repeat queries, bounds page sizes, and normalizes `429` or `503` retries.
+
+Xquik removes the first problem because public X reads run on Xquik's own infrastructure.
+You authenticate with an API key, OAuth bearer token, prepaid guest wallet, or direct MPP `402` payment on eligible lookup routes.
+Connected X accounts serve only posting and write actions, never public reads.
+This guide shows how to build that backend gateway layer.
+Your gateway protects credentials, cuts duplicate read spend to zero, and keeps response latency predictable.
+
+Xquik is the cheapest X (Twitter) API regardless of rival list prices.
+Pay-as-you-go (PAYG) top-ups cost USD 0.00015 per unique, delivered, matching result, starting at USD 10 for 66,666 credits that never expire.
+Monthly plans range from USD 0.00012 to USD 0.00015 per result.
+Starter costs USD 20 a month for 140,000 credits, Pro costs USD 99 for 770,000 credits, and Business costs USD 199 for 1,670,000 credits.
+Unused subscription credits carry over between billing cycles.
+Trends requests cost 1 credit per request, and active monitors cost 30 credits per active monitor-hour.
+Failed calls, empty searches, bad inputs, duplicates, and filtered rows cost 0 credits.
+No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
+
+<Info>
+
+Create read-only credentials with monthly credit caps in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and check balances in [Xquik billing](https://dashboard.xquik.com/en/billing).
+Review [Rate limits](/guides/rate-limits) and [Error handling](/guides/error-handling) before deploying retries in production.
+
+</Info>
+
+<section>
+
+## Compare custom HTTP proxies, direct calls, and a backend gateway
+
+Choose the right architecture before writing proxy code.
+Never ship an `x-api-key` inside frontend JavaScript, mobile binaries, or browser extensions.
+
+| Architecture choice           | Custom HTTP scraping proxy    | Direct client calls to API   | Backend gateway over Xquik                       |
+| ----------------------------- | ----------------------------- | ---------------------------- | ------------------------------------------------ |
+| Key exposure risk             | Proxy credentials in workers  | Leaks `x-api-key` to users   | Keeps `x-api-key` strictly server-side           |
+| Scraper maintenance           | Constant parser and proxy ops | None                         | None, public reads run on Xquik infrastructure   |
+| Repeat query cost             | Paid bandwidth on every hit   | Paid credits on every hit    | 0 credits on local cache hits                    |
+| Result cap enforcement        | Client parses raw HTML        | Client can pass huge `limit` | Gateway clamps `limit`, `pageSize`, and `fields` |
+| Rate-limit and 429 visibility | Unpredictable HTML blocks     | Raw upstream errors in UI    | Centralized `Retry-After` backoff and telemetry  |
+| Read pricing model            | Proxy bandwidth plus failures | Per delivered result         | USD 0.00015 PAYG, USD 0.00012 to USD 0.00015/mo  |
+
+{"\n"}
+
+Standard Xquik read limits allow 500 requests per second per account.
+A backend proxy with a short TTL cache absorbs traffic spikes from dashboards, search bars, and public embeds while sending only cache misses upstream.
+
+</section>
+
+<section>
+
+## Allowlist public read endpoints and lock down scopes
+
+Never build a wildcard reverse proxy that forwards arbitrary paths to `https://xquik.com/api/v1/*`.
+Create a dedicated API key with only `["read"]` scope and set `monthlyBudgetCredits` in the dashboard.
+Allowlist only the exact read paths your product needs.
+Keep write endpoints such as `POST /api/v1/x/tweets` on a separate authenticated service that holds a separate key and a connected X account.
+
+| Public read route                 | Purpose in your proxy gateway  | Credit rule                     | Suggested cache TTL |
+| --------------------------------- | ------------------------------ | ------------------------------- | ------------------- |
+| `GET /api/v1/x/tweets/search`     | Keyword and operator search    | 1 credit per matching tweet     | 30 to 120 seconds   |
+| `GET /api/v1/x/tweets/{id}`       | Single post lookup by tweet ID | 1 credit per tweet lookup       | 5 to 15 minutes     |
+| `GET /api/v1/x/users/{id}`        | Public profile lookup          | 1 credit per profile lookup     | 10 to 60 minutes    |
+| `GET /api/v1/x/users/{id}/tweets` | Recent public user timeline    | 1 credit per matching tweet     | 60 to 300 seconds   |
+| `GET /api/v1/trends`              | Regional trending topics       | 1 credit per request            | 5 to 15 minutes     |
+| `GET /api/v1/credits`             | Internal balance health check  | 0 credits (use `billing` scope) | 30 seconds          |
+
+{"\n"}
+
+Strip unused fields on every proxied route by passing `fields` or `omit` so JSON responses stay small over mobile networks.
+Read [Choose response fields](/guides/choose-response-fields) for the exact selector syntax.
+Clamp `limit` on `GET /api/v1/x/tweets/search` and `pageSize` on `GET /api/v1/x/users/{id}/tweets` so an untrusted caller cannot trigger huge page fetches.
+Valid `pageSize` values run from `1` through `100` in standard mode, or `1` through `10,000` in automatic mode.
+
+</section>
+
+<section>
+
+## Build a caching Twitter API proxy gateway
+
+The examples below accept narrow proxy routes, clamp query bounds, and attach `x-api-key` server-side.
+They cache `200` responses by normalized query key, map internal errors to generic `503` replies, and forward `Retry-After` on `429` or `503`.
+They also log `X-Xquik-Credits-Charged` from upstream responses so your team tracks spend per route without querying the billing endpoint on every request.
+
+<CodeGroup>
+
+```ts TypeScript
+import { createServer } from "node:http";
+
+const API_KEY = process.env.XQUIK_API_KEY?.trim() ?? "";
+if (!API_KEY) throw new Error("Set XQUIK_API_KEY before starting the gateway.");
+const BASE_URL = (process.env.XQUIK_BASE_URL ?? "https://xquik.com").replace(/\/+$/u, "");
+const PORT = Number(process.env.PORT ?? "8787");
+const MAX_LIMIT = 50;
+const CACHE_TTL_MS = 60_000;
+
+interface CacheEntry {
+  readonly expiresAt: number;
+  readonly status: number;
+  readonly body: string;
+}
+
+const cache = new Map<string, CacheEntry>();
+
+function buildUpstreamUrl(reqUrl: URL): string | null {
+  if (reqUrl.pathname === "/proxy/search") {
+    const q = (reqUrl.searchParams.get("q") ?? "").trim();
+    if (!q || q.length > 256) return null;
+    const rawLimit = Number(reqUrl.searchParams.get("limit") ?? "20");
+    const limit = Math.min(
+      MAX_LIMIT,
+      Math.max(1, Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 20),
+    );
+    const params = new URLSearchParams({
+      q,
+      queryType: reqUrl.searchParams.get("queryType") === "Top" ? "Top" : "Latest",
+      limit: String(limit),
+    });
+    const cursor = reqUrl.searchParams.get("cursor");
+    if (cursor) params.set("cursor", cursor);
+    return `${BASE_URL}/api/v1/x/tweets/search?${params.toString()}`;
+  }
+
+  const userMatch = /^\/proxy\/users\/([A-Za-z0-9_]{1,20})$/u.exec(reqUrl.pathname);
+  if (userMatch) {
+    return `${BASE_URL}/api/v1/x/users/${encodeURIComponent(userMatch[1])}`;
+  }
+
+  if (reqUrl.pathname === "/proxy/trends") {
+    const woeid = reqUrl.searchParams.get("woeid") ?? "1";
+    if (!/^\d{1,10}$/u.test(woeid)) return null;
+    return `${BASE_URL}/api/v1/trends?woeid=${woeid}`;
+  }
+
+  return null;
+}
+
+function mapUpstreamError(status: number): { readonly status: number; readonly error: string } {
+  if (status === 400) return { status: 400, error: "invalid_request" };
+  if (status === 404) return { status: 404, error: "not_found" };
+  if (status === 429) return { status: 429, error: "rate_limited" };
+  return { status: 503, error: "upstream_unavailable" };
+}
+
+const server = createServer(async (req, res) => {
+  if (req.method !== "GET" || !req.url) {
+    res.writeHead(405, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "method_not_allowed" }));
+    return;
+  }
+
+  let reqUrl: URL;
+  try {
+    reqUrl = new URL(req.url, `http://localhost:${PORT}`);
+  } catch {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "invalid_request" }));
+    return;
+  }
+  const upstreamUrl = buildUpstreamUrl(reqUrl);
+  if (!upstreamUrl) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "invalid_route_or_query" }));
+    return;
+  }
+
+  const hit = cache.get(upstreamUrl);
+  if (hit && hit.expiresAt > Date.now()) {
+    res.writeHead(hit.status, {
+      "Content-Type": "application/json",
+      "X-Proxy-Cache": "HIT",
+    });
+    res.end(hit.body);
+    return;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const upstream = await fetch(upstreamUrl, {
+      headers: {
+        "x-api-key": API_KEY,
+        "xquik-api-contract": "2026-04-29",
+      },
+      signal: controller.signal,
+    });
+    const body = await upstream.text();
+    const charged = upstream.headers.get("x-xquik-credits-charged") ?? "0";
+    const retryAfter = upstream.headers.get("retry-after");
+    process.stdout.write(
+      `${JSON.stringify({ route: reqUrl.pathname, status: upstream.status, charged })}\n`,
+    );
+    if (upstream.status === 200) {
+      cache.set(upstreamUrl, {
+        expiresAt: Date.now() + CACHE_TTL_MS,
+        status: 200,
+        body,
+      });
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "X-Proxy-Cache": "MISS",
+      });
+      res.end(body);
+      return;
+    }
+    const mapped = mapUpstreamError(upstream.status);
+    const errorHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Proxy-Cache": "MISS",
+    };
+    if (retryAfter && (mapped.status === 429 || mapped.status === 503)) {
+      errorHeaders["Retry-After"] = retryAfter;
+    }
+    res.writeHead(mapped.status, errorHeaders);
+    res.end(JSON.stringify({ error: mapped.error }));
+  } catch {
+    res.writeHead(504, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "gateway_timeout" }));
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
+server.listen(PORT);
+```
+
+```python Python
+import json
+import os
+import re
+import time
+from fastapi import FastAPI, HTTPException, Query, Response
+import httpx
+
+API_KEY = os.environ.get("XQUIK_API_KEY", "").strip()
+if not API_KEY:
+    raise RuntimeError("Set XQUIK_API_KEY before starting the gateway.")
+BASE_URL = os.environ.get("XQUIK_BASE_URL", "https://xquik.com").rstrip("/")
+CACHE_TTL_SECONDS = 60
+USER_PATTERN = re.compile(r"^[A-Za-z0-9_]{1,20}$")
+
+app = FastAPI()
+cache: dict[str, tuple[float, bytes]] = {}
+
+
+def map_upstream_error(status_code: int) -> tuple[int, str]:
+    if status_code == 400:
+        return 400, "invalid_request"
+    if status_code == 404:
+        return 404, "not_found"
+    if status_code == 429:
+        return 429, "rate_limited"
+    return 503, "upstream_unavailable"
+
+
+async def forward_get(path: str, params: dict[str, str]) -> Response:
+    cache_key = f"{path}?{sorted(params.items())}"
+    now = time.monotonic()
+    cached = cache.get(cache_key)
+    if cached and cached[0] > now:
+        return Response(
+            content=cached[1],
+            media_type="application/json",
+            headers={"X-Proxy-Cache": "HIT"},
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            upstream = await client.get(
+                f"{BASE_URL}{path}",
+                params=params,
+                headers={
+                    "x-api-key": API_KEY,
+                    "xquik-api-contract": "2026-04-29",
+                },
+            )
+    except httpx.RequestError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail={"error": "gateway_timeout"},
+            headers={"X-Proxy-Cache": "MISS"},
+        ) from exc
+
+    charged = upstream.headers.get("x-xquik-credits-charged", "0")
+    print(json.dumps({"route": path, "status": upstream.status_code, "charged": charged}))
+    headers = {"X-Proxy-Cache": "MISS"}
+    if upstream.status_code == 200:
+        cache[cache_key] = (now + CACHE_TTL_SECONDS, upstream.content)
+        return Response(
+            content=upstream.content,
+            media_type="application/json",
+            headers=headers,
+        )
+
+    client_status, error_code = map_upstream_error(upstream.status_code)
+    retry_after = upstream.headers.get("retry-after")
+    if retry_after and client_status in (429, 503):
+        headers["Retry-After"] = retry_after
+    raise HTTPException(
+        status_code=client_status,
+        detail={"error": error_code},
+        headers=headers,
+    )
+
+
+@app.get("/proxy/search")
+async def proxy_search(
+    q: str = Query(min_length=1, max_length=256),
+    limit: int = Query(default=20, ge=1, le=50),
+    query_type: str = Query(default="Latest", pattern="^(Latest|Top)$"),
+    cursor: str | None = Query(default=None),
+):
+    params = {"q": q, "limit": str(limit), "queryType": query_type}
+    if cursor:
+        params["cursor"] = cursor
+    return await forward_get("/api/v1/x/tweets/search", params)
+
+
+@app.get("/proxy/users/{handle}")
+async def proxy_user(handle: str):
+    if not USER_PATTERN.match(handle):
+        raise HTTPException(status_code=400, detail={"error": "invalid_handle"})
+    return await forward_get(f"/api/v1/x/users/{handle}", {})
+```
+
+```go Go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type cacheItem struct {
+	expires time.Time
+	body    []byte
+}
+
+func mapUpstreamError(status int) (int, string) {
+	switch status {
+	case http.StatusBadRequest:
+		return http.StatusBadRequest, `{"error":"invalid_request"}`
+	case http.StatusNotFound:
+		return http.StatusNotFound, `{"error":"not_found"}`
+	case http.StatusTooManyRequests:
+		return http.StatusTooManyRequests, `{"error":"rate_limited"}`
+	default:
+		return http.StatusServiceUnavailable, `{"error":"upstream_unavailable"}`
+	}
+}
+
+func main() {
+	apiKey := strings.TrimSpace(os.Getenv("XQUIK_API_KEY"))
+	if apiKey == "" {
+		panic("Set XQUIK_API_KEY before starting the gateway.")
+	}
+	baseURL := strings.TrimRight(os.Getenv("XQUIK_BASE_URL"), "/")
+	if baseURL == "" {
+		baseURL = "https://xquik.com"
+	}
+
+	var mu sync.RWMutex
+	store := map[string]cacheItem{}
+	client := &http.Client{Timeout: 15 * time.Second}
+
+	http.HandleFunc("/proxy/search", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, `{"error":"method_not_allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		if q == "" || len(q) > 256 {
+			http.Error(w, `{"error":"invalid_query"}`, http.StatusBadRequest)
+			return
+		}
+		limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+		if err != nil || limit < 1 {
+			limit = 20
+		}
+		if limit > 50 {
+			limit = 50
+		}
+
+		params := url.Values{}
+		params.Set("q", q)
+		params.Set("limit", strconv.Itoa(limit))
+		params.Set("queryType", "Latest")
+		upstreamURL := fmt.Sprintf("%s/api/v1/x/tweets/search?%s", baseURL, params.Encode())
+
+		mu.RLock()
+		hit, ok := store[upstreamURL]
+		mu.RUnlock()
+		if ok && time.Now().Before(hit.expires) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Proxy-Cache", "HIT")
+			_, _ = w.Write(hit.body)
+			return
+		}
+
+		req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, upstreamURL, nil)
+		req.Header.Set("x-api-key", apiKey)
+		req.Header.Set("xquik-api-contract", "2026-04-29")
+		resp, err := client.Do(req)
+		if err != nil {
+			http.Error(w, `{"error":"gateway_timeout"}`, http.StatusGatewayTimeout)
+			return
+		}
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Proxy-Cache", "MISS")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"upstream_read_failed"}`))
+			return
+		}
+		charged := resp.Header.Get("X-Xquik-Credits-Charged")
+		if charged == "" {
+			charged = "0"
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"route":   r.URL.Path,
+			"status":  resp.StatusCode,
+			"charged": charged,
+		})
+		if resp.StatusCode == http.StatusOK {
+			mu.Lock()
+			store[upstreamURL] = cacheItem{expires: time.Now().Add(60 * time.Second), body: body}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Proxy-Cache", "MISS")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+		clientStatus, clientBody := mapUpstreamError(resp.StatusCode)
+		if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" &&
+			(clientStatus == http.StatusTooManyRequests || clientStatus == http.StatusServiceUnavailable) {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Proxy-Cache", "MISS")
+		w.WriteHeader(clientStatus)
+		_, _ = w.Write([]byte(clientBody))
+	})
+
+	_ = http.ListenAndServe(":8787", nil)
+}
+```
+
+</CodeGroup>
+
+{"\n"}
+
+Replace the in-memory `Map` with Redis when you run multiple gateway replicas.
+Shared caching lets every replica serve cache hits and cut credit spend.
+Normalize query parameters before building the cache key so `q=xquik&limit=20` and `limit=20&q=xquik` hit the same entry.
+Add request coalescing (singleflight) in front of the upstream `fetch` call.
+With coalescing, 50 simultaneous cache misses for one hot profile trigger only 1 Xquik request.
+
+</section>
+
+<section>
+
+## Handle 429, 503, and upstream headers cleanly
+
+A good Twitter API proxy never blind-retries every non-`200` status code.
+Inspect the HTTP status, `error` field, and Xquik headers before deciding whether to wait, fail fast, or serve a stale cached copy.
+
+| Upstream signal                                                     | Meaning                                                                              | Proxy gateway action                                                          |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| `X-Xquik-Credits-Charged`                                           | Exact credits billed for the response                                                | Increment route and tenant spend metrics in your observability store          |
+| `429 rate_limit_exceeded`                                           | Account crossed the 500 reads per second bucket                                      | Pause the bucket for `Retry-After` seconds and return `429` to caller         |
+| `429`, `424` (`2026-04-29` contract), or `502` `x_api_rate_limited` | Upstream read route returned a temporary throttle (`2026-04-29` maps `502` to `424`) | Honor `Retry-After`, serve stale cache, or retry with bounded jitter          |
+| `503` with `X-Xquik-Busy`                                           | Service temporarily saturated (`X-Xquik-Busy-Reason`)                                | Respect `Retry-After` and pause retries for that route                        |
+| `402 insufficient_credits`                                          | Xquik balance cannot fund the requested page                                         | Alert billing operations immediately and stop retries (0 credits)             |
+| `403 api_key_budget_reached`                                        | Scoped key reached its `monthlyBudgetCredits` cap                                    | Return `429` or `503` to clients and notify the platform owner                |
+| `403 ip_not_allowed`                                                | Gateway egress IP is missing from key allowlist                                      | Add the gateway NAT IP in [API keys](https://dashboard.xquik.com/en/api-keys) |
+
+{"\n"}
+
+Never forward internal Xquik account error details such as `api_key_budget_reached` or `insufficient_credits` verbatim to anonymous browser users.
+Map those internal operational errors to a generic `503 Service Unavailable` response for public callers while alerting your own on-call channel.
+
+</section>
+
+<section>
+
+## Harden gateway security and credit controls
+
+Apply these five guardrails before opening your proxy route to browser or partner traffic.
+
+1. Authenticate callers with your own session cookie, JWT, or per-customer token and enforce per-IP rate limits at the edge.
+2. Restrict your Xquik key to `["read"]` scope and bind it to your gateway egress IP allowlist in [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+3. Set `monthlyBudgetCredits` on the gateway key to cap spend. A runaway client loop then hits `403 api_key_budget_reached` at 0 credits instead of draining your main balance.
+4. Keep write endpoints on a separate backend service with its own `["write"]` key and connected X account. Connected X accounts serve only posting and write actions.
+5. For anonymous automation or per-call micropayments without shared keys, evaluate [Guest wallets](/guides/guest-wallets) and [Machine Payments Protocol](/mpp/machine-payments-protocol) alongside [Multi-tenant SaaS credit metering](/guides/multi-tenant-saas-twitter-api-credit-metering).
+
+</section>
+
+<section>
+
+## FAQ
+
+### Do I need custom HTTP proxies to read public X data with Xquik?
+
+No. Public reads, searches, profile lookups, timelines, and trends run on Xquik's own infrastructure behind `https://xquik.com/api/v1`.
+You call the REST API from your server using an API key, OAuth token, prepaid guest wallet, or direct MPP `402` on eligible lookup routes.
+
+### Why should I still run a backend proxy in front of Xquik?
+
+A backend proxy keeps your `x-api-key` off client code and enforces maximum `limit` and `pageSize` values.
+It also caches hot reads so repeat browser loads cost 0 credits, and converts upstream headers into clean responses.
+
+### How much do cached proxy hits cost on Xquik?
+
+Requests served from your own proxy cache never reach Xquik and cost 0 credits.
+Cache misses bill 1 credit per unique, delivered, matching result and 1 credit per `GET /api/v1/trends` request.
+Credits cost USD 0.00015 on PAYG or USD 0.00012 to USD 0.00015 on monthly plans.
+Empty searches and failed calls cost 0 credits.
+
+### Can my proxy route forward both public reads and tweet posting through one key?
+
+Split them across two keys and two services.
+Give the read gateway a `["read"]` key with an IP allowlist and monthly budget cap.
+Keep posting and write actions on a separate authenticated backend with a `["write"]` key and a connected X account.
+
+### How do I track per-route credit spend inside my proxy?
+
+Read the `X-Xquik-Credits-Charged` response header on every upstream reply.
+Emit that value to your metrics backend tagged by proxy route and tenant ID.
+Use a separate `["billing"]` key to poll `GET /api/v1/credits` on a background schedule for low-balance alerts.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+
+  <Card title="Rate limits and 429 fixes" icon="gauge" href="/guides/rate-limits">
+
+    Review Xquik's 500 reads per second bucket, `Retry-After`, and backoff rules.
+
+  </Card>
+  <Card title="API keys and monthly budgets" icon="key" href="/guides/twitter-oauth2-api-keys-budgets-api">
+
+    Configure scoped read keys, IP allowlists, and `monthlyBudgetCredits` caps.
+
+  </Card>
+  <Card title="Multi-tenant credit metering" icon="layers" href="/guides/multi-tenant-saas-twitter-api-credit-metering">
+
+    Attribute `X-Xquik-Credits-Charged` across customer workspaces safely.
+
+  </Card>
+  <Card title="Search tweets API reference" icon="search" href="/api-reference/x/search-tweets">
+
+    Inspect query filters, `limit`, cursors, and field selectors for proxy routes.
+
+  </Card>
+</CardGroup>
+
+</section>
