@@ -1,0 +1,529 @@
+---
+title: "Twitter snowflake ID backfill and checkpoint guide"
+sidebarTitle: "Snowflake backfills"
+description: "Build high-throughput X (Twitter) API backfill pipelines with snowflake ID timestamps, cursor checkpoints, backoff, and 0-credit exports at USD 0.00015."
+keywords:
+  [
+    "x api snowflake id timestamp epoch 1288834974657",
+    "twitter historical data",
+    "historical twitter data",
+    "historical twitter search",
+    "historical tweets",
+    "tweets in chronological order",
+    "x api cursor pagination docs",
+    "twitter backfill pipeline",
+    "twitter cursor checkpoint",
+    "twitter deduplication",
+    "twitter extraction export",
+    "Xquik",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build X (Twitter) API historical backfill pipelines with snowflake ID timestamps, cursor checkpoints, and idempotent deduplication.
+Pairing snowflake epoch timestamps with persistent cursors and extraction exports keeps historical Twitter data resumable without losing 64-bit ID precision.
+
+Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
+PAYG starts at USD 10 for 66,666 non-expiring credits (USD 0.00015/read), and Starter is USD 20/month for 140,000 (USD 0.000143).
+Pro is USD 99 for 770,000 credits (USD 0.000129), and Business is USD 199 for 1,670,000 (USD 0.00012) with rollover.
+AI analysis costs 2 credits per post, X Articles 5, standard writes 10, and posts 30 plus 2 per MB of media. Active monitors check every second and cost 30 credits per active monitor-hour.
+Bad input, failed calls, empty filtered pages, estimates, polls, and exports cost 0 credits.
+No free tier exists on xquik.com, Apify, RapidAPI, or any marketplace.
+Public reads run on Xquik infrastructure with an API key.
+Connected X accounts serve only posting and other write actions.
+
+<Info>
+
+Official X API pay-per-usage rates (USD 0.005/post, USD 0.01/user) were verified on 2026-12-22 at [docs.x.com/x-api/getting-started/pricing](https://docs.x.com/x-api/getting-started/pricing).
+See [Xquik benchmarks](https://xquik.com/en/benchmarks) and [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+</Info>
+
+<section>
+
+## Decode snowflake IDs for UTC day bucketing and deduplication
+
+Posts from 2010-11-04 onward use 64-bit snowflake strings in `id`, exceeding `Number.MAX_SAFE_INTEGER` from 2010-11-28.
+The upper 42 bits encode milliseconds since Twitter epoch `1288834974657` (`2010-11-04T01:42:54.657Z`).
+Earlier posts used sequential IDs below `100000000000` (shifting post `20` from March 2006 collapses it onto 2010-11-04), so read `createdAt` when `BigInt(id) < 100000000000n`.
+Otherwise shift `BigInt(id)` right by 22 bits and add `1288834974657n` for UTC milliseconds, then deduplicate by `tweet.id`.
+
+| Artifact      | Storage or formula                                            | Guarantee                              |
+| ------------- | ------------------------------------------------------------- | -------------------------------------- |
+| `tweet.id`    | `TEXT` or `String`, never float                               | Exact primary key across resumes       |
+| UTC timestamp | `createdAt` if `id < 100000000000`, else `(id >> 22) + epoch` | Exact UTC day buckets for all eras     |
+| Checkpoint    | `window_key`, `cursor`, `high_water_id`, `credits`            | Resume crashed workers at saved cursor |
+| Empty page    | `tweets.length === 0` and `has_next_page === true`            | 0 credits. Save `next_cursor` and loop |
+
+</section>
+
+<section>
+
+## Choose `limit`, `pageSize`, or async extractions per backfill lane
+
+Twitter search responses return up to 10,000 rows per page via `limit`, while timeline and follower routes accept `pageSize` up to 10,000.
+Offload deep archives to `POST /api/v1/extractions` for server-side pagination and 0-credit exports.
+
+| Workload        | Canonical route                       | Control               | Max/page | Credits       |
+| --------------- | ------------------------------------- | --------------------- | -------- | ------------- |
+| Keyword archive | `GET /api/v1/x/tweets/search`         | `limit` + `cursor`    | 10,000   | 1/tweet       |
+| Post history    | `GET /api/v1/x/users/{id}/tweets`     | `pageSize` + `cursor` | 10,000   | 1/tweet       |
+| Followers       | `GET /api/v1/x/users/{id}/followers`  | `pageSize` + `cursor` | 10,000   | 1/profile     |
+| ID re-hydration | `GET /api/v1/x/tweets`                | `ids` list            | URL cap  | 1/tweet       |
+| Bulk extraction | `POST /api/v1/extractions`            | `resultsLimit`        | Job cap  | 1 (5 article) |
+| File export     | `GET /api/v1/extractions/{id}/export` | `format` + filters    | Archive  | 0             |
+
+{"\n"}
+
+For 100,000 historical tweets, official X API pay-per-usage bills USD 500.00 (USD 1,000.00 for users), while Xquik bills USD 15.00 PAYG or USD 12.00 Business.
+Read [pagination and rate limits](/guides/twitter-api-pagination-cursors-rate-limits) and [extraction jobs API](/guides/twitter-extraction-jobs-api).
+
+</section>
+
+<section>
+
+## Handle backoff, empty pages, and `410` cursor recovery
+
+- **Empty page (`200`, `tweets: []`).** Continue while `has_next_page` is `true` and `next_cursor` changes (0 credits).
+- **In-progress or throttled (`409`, `429`, `503`).** Sleep `Retry-After` with 10% to 25% jitter and keep the saved `cursor`.
+- **Expired cursor (`410`).** Drop `cursor`, restart the active date range from page one, and deduplicate by `tweet.id`.
+- **Low balance (`402 insufficient_credits`).** Save checkpoint at 0 credits, fund balance, and resume from that cursor.
+
+</section>
+
+<section>
+
+## Checkpointed backfill collector with snowflake deduplication
+
+Each sample loads saved rows and the cursor, appends rows per page, and writes checkpoints atomically.
+On `402`, it saves progress and exits non-zero. On `410`, it clears the expired cursor, keeps saved IDs, and restarts from page one.
+
+<CodeGroup>
+
+```typescript TypeScript
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+
+const base = (process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1").replace(/\/+$/, "");
+const headers = { "x-api-key": process.env.XQUIK_API_KEY ?? "" };
+const cpFile = process.env.XQUIK_CHECKPOINT_FILE ?? "backfill-checkpoint.json";
+const rowsFile = process.env.XQUIK_ROWS_FILE ?? "backfill-rows.ndjson";
+const EPOCH = 1288834974657n;
+const MIN_SF = 100_000_000_000n;
+
+type Page = {
+  tweets: { id: string; text: string; createdAt?: string }[];
+  has_next_page?: boolean;
+  next_cursor?: string;
+};
+type State = { cursor: string; totalCredits: number; uniqueTweets: number };
+
+function tsIso(id: string, createdAt?: string): string {
+  const n = BigInt(id);
+  if (n < MIN_SF) {
+    if (createdAt?.trim()) return new Date(createdAt).toISOString();
+    throw new Error(`Pre-snowflake post ${id} requires createdAt`);
+  }
+  return new Date(Number((n >> 22n) + EPOCH)).toISOString();
+}
+
+function loadSeen(): Set<string> {
+  const seen = new Set<string>();
+  if (!existsSync(rowsFile)) return seen;
+  for (const line of readFileSync(rowsFile, "utf8").split("\n")) {
+    const id = line.trim() ? (JSON.parse(line) as { id?: string }).id : undefined;
+    if (id) seen.add(id);
+  }
+  return seen;
+}
+
+const save = (st: State) => {
+  writeFileSync(`${cpFile}.tmp`, `${JSON.stringify(st)}\n`, "utf8");
+  renameSync(`${cpFile}.tmp`, cpFile);
+};
+
+async function getRetry(url: string, max = 3): Promise<Response> {
+  for (let i = 1; i <= max; i += 1) {
+    const r = await fetch(url, { headers });
+    if (![409, 429, 503].includes(r.status) || i === max) return r;
+    const ms = Math.max(
+      100,
+      Number(r.headers.get("retry-after") ?? "1") * 1000 * (1 + Math.random() * 0.25),
+    );
+    await new Promise((ok) => setTimeout(ok, ms));
+  }
+  throw new Error("Exhausted retries");
+}
+
+async function runBackfill(q: string, maxPages: number) {
+  const seen = loadSeen();
+  const st: State = existsSync(cpFile)
+    ? (JSON.parse(readFileSync(cpFile, "utf8")) as State)
+    : { cursor: "", totalCredits: 0, uniqueTweets: 0 };
+  let resets = 0;
+  let firstTimestampIso: string | null = null;
+  for (let p = 0; p < maxPages; p += 1) {
+    const qs = new URLSearchParams({ q, limit: "100", queryType: "Latest" });
+    if (st.cursor) qs.set("cursor", st.cursor);
+    const r = await getRetry(`${base}/x/tweets/search?${qs}`);
+    if (r.status === 402) {
+      st.uniqueTweets = seen.size;
+      save(st);
+      throw new Error(`HTTP 402. Saved ${seen.size} rows.`);
+    }
+    if (r.status === 410) {
+      if (resets >= 1) throw new Error("HTTP 410 twice");
+      resets += 1;
+      st.cursor = "";
+      st.uniqueTweets = seen.size;
+      save(st);
+      p -= 1;
+      continue;
+    }
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    st.totalCredits += Number(r.headers.get("x-xquik-credits-charged") ?? "0");
+    const body = (await r.json()) as Page;
+    const lines: string[] = [];
+    for (const t of body.tweets) {
+      if (seen.has(t.id)) continue;
+      const timestampIso = tsIso(t.id, t.createdAt);
+      if (!firstTimestampIso) firstTimestampIso = timestampIso;
+      seen.add(t.id);
+      lines.push(JSON.stringify({ id: t.id, text: t.text, timestampIso }));
+    }
+    if (lines.length) appendFileSync(rowsFile, `${lines.join("\n")}\n`, "utf8");
+    const nxt = body.next_cursor ?? "";
+    const more = body.has_next_page === true && nxt !== "" && nxt !== st.cursor;
+    st.cursor = more ? nxt : "";
+    st.uniqueTweets = seen.size;
+    save(st);
+    if (!more) break;
+  }
+  return {
+    uniqueTweets: seen.size,
+    totalCredits: st.totalCredits,
+    savedCursor: st.cursor,
+    firstTimestampIso,
+  };
+}
+
+process.stdout.write(`${JSON.stringify(await runBackfill("from:NASA", 3))}\n`);
+```
+
+```python Python
+import datetime, email.utils, json, os, random, time, urllib.error, urllib.parse, urllib.request
+
+BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1").rstrip("/")
+HDR = {"x-api-key": os.environ["XQUIK_API_KEY"]}
+CP = os.environ.get("XQUIK_CHECKPOINT_FILE", "backfill-checkpoint.json")
+ROWS = os.environ.get("XQUIK_ROWS_FILE", "backfill-rows.ndjson")
+EPOCH, MIN_SF = 1288834974657, 100_000_000_000
+
+
+def ts_iso(tid: str, created_at: str | None = None) -> str:
+    n = int(tid)
+    if n < MIN_SF:
+        raw = (created_at or "").strip()
+        if not raw: raise ValueError(f"Pre-snowflake {tid} needs createdAt")
+        try: dt = datetime.datetime.fromisoformat(f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw)
+        except ValueError: dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None: dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return datetime.datetime.fromtimestamp(((n >> 22) + EPOCH) / 1000, tz=datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def save(st: dict) -> None:
+    with open(f"{CP}.tmp", "w", encoding="utf-8") as fh: json.dump(st, fh); fh.write("\n")
+    os.replace(f"{CP}.tmp", CP)
+
+
+def get_page(url: str) -> tuple[int, dict, dict[str, str]]:
+    for i in range(1, 4):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=HDR), timeout=30) as r:
+                return r.status, json.loads(r.read().decode("utf-8")), {k.lower(): v for k, v in r.headers.items()}
+        except urllib.error.HTTPError as e:
+            if e.code in (409, 429, 503) and i < 3:
+                time.sleep(max(0.1, float(e.headers.get("Retry-After", "1")) * (1.0 + random.random() * 0.25)))
+                continue
+            return e.code, {"error": e.read().decode("utf-8", errors="replace")}, {k.lower(): v for k, v in e.headers.items()}
+    raise RuntimeError("Exhausted retries")
+
+
+def run_backfill(q: str, max_pages: int) -> dict:
+    seen = {str(r["id"]) for l in open(ROWS, encoding="utf-8") if l.strip() and (r := json.loads(l)).get("id")} if os.path.exists(ROWS) else set()
+    st = json.load(open(CP, encoding="utf-8")) if os.path.exists(CP) else {"cursor": "", "total_credits": 0, "unique_tweets": 0}
+    resets, first_iso, p = 0, None, 0
+    while p < max_pages:
+        cur = str(st.get("cursor") or "")
+        qs = urllib.parse.urlencode({"q": q, "limit": "100", "queryType": "Latest", **({"cursor": cur} if cur else {})})
+        code, body, hdrs = get_page(f"{BASE}/x/tweets/search?{qs}")
+        if code == 402:
+            st["unique_tweets"] = len(seen); save(st); raise RuntimeError(f"HTTP 402. Saved {len(seen)} rows.")
+        if code == 410:
+            if resets >= 1: raise RuntimeError("HTTP 410 twice")
+            resets += 1; st["cursor"] = ""; st["unique_tweets"] = len(seen); save(st); continue
+        if code < 200 or code >= 300: raise RuntimeError(f"HTTP {code}: {body}")
+        st["total_credits"] = int(st.get("total_credits", 0)) + int(hdrs.get("x-xquik-credits-charged", "0"))
+        out = []
+        for t in body.get("tweets", []):
+            tid = str(t["id"])
+            if tid in seen: continue
+            iso = ts_iso(tid, t.get("createdAt"))
+            first_iso = first_iso or iso; seen.add(tid); out.append(json.dumps({"id": tid, "text": t["text"], "timestamp_iso": iso}))
+        if out:
+            with open(ROWS, "a", encoding="utf-8") as fh: fh.write("\n".join(out) + "\n")
+        nxt = str(body.get("next_cursor") or "")
+        more = bool(body.get("has_next_page")) and bool(nxt) and nxt != cur
+        st["cursor"], st["unique_tweets"] = (nxt if more else ""), len(seen); save(st); p += 1
+        if not more: break
+    return {"unique_tweets": len(seen), "total_credits": st["total_credits"], "saved_cursor": st["cursor"], "first_timestamp_iso": first_iso}
+
+
+print(json.dumps(run_backfill("from:NASA", 3)))
+```
+
+```bash cURL
+set -euo pipefail
+BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"; BASE="${BASE%/}"
+CP="${XQUIK_CHECKPOINT_FILE:-backfill-checkpoint.json}"; ROWS="${XQUIK_ROWS_FILE:-backfill-rows.ndjson}"
+MAX_R="${XQUIK_MAX_RETRIES:-5}"; B=$(mktemp); H=$(mktemp); S=$(mktemp)
+trap 'rm -f "$B" "$H" "$S" "${CP}.tmp"' EXIT
+save() { jq -n --arg cursor "$1" '{cursor:$cursor}' > "${CP}.tmp" && mv "${CP}.tmp" "$CP"; }
+touch "$ROWS"; CUR=""; [ -s "$CP" ] && CUR=$(jq -r '.cursor // ""' "$CP")
+P=0; RES=0; RET=0
+while [ "$P" -lt 3 ]; do
+  A=(-sS -D "$H" -o "$B" -w '%{http_code}' -G "$BASE/x/tweets/search" -H "x-api-key: $XQUIK_API_KEY" --data-urlencode "q=from:NASA" --data-urlencode "limit=100" --data-urlencode "queryType=Latest")
+  [ -n "$CUR" ] && A+=(--data-urlencode "cursor=$CUR")
+  ST=$(curl "${A[@]}")
+  if [ "$ST" -eq 402 ]; then save "$CUR"; echo "HTTP 402" >&2; exit 1; fi
+  if [ "$ST" -eq 410 ]; then [ "$RES" -ge 1 ] && exit 1; RES=$((RES+1)); RET=0; CUR=""; save ""; continue; fi
+  if [ "$ST" -eq 409 ] || [ "$ST" -eq 429 ] || [ "$ST" -eq 503 ]; then
+    RET=$((RET+1)); [ "$RET" -gt "$MAX_R" ] && exit 1
+    RA=$(awk 'tolower($1)=="retry-after:"{gsub(/\r/,"",$2);v=$2}END{print v}' "$H")
+    case "$RA" in ''|*[!0-9]*) W=1 ;; *) W="$RA" ;; esac; [ "$W" -lt 1 ] && W=1; sleep "$W"; continue
+  fi
+  [ "$ST" -ge 200 ] && [ "$ST" -lt 300 ] || exit 1; RET=0
+  jq -r '.id // empty' "$ROWS" > "$S"
+  jq -c --rawfile seen "$S" '($seen|split("\n")|reduce .[] as $id ({};if $id=="" then . else .[$id]=true end)) as $m|(.tweets//[])|unique_by(.id)[]|select(($m[.id]//false)|not)|{id,text,createdAt}' "$B" >> "$ROWS"
+  MORE=$(jq -r '.has_next_page // false' "$B"); NXT=$(jq -r '.next_cursor // ""' "$B")
+  if [ "$MORE" = "true" ] && [ -n "$NXT" ] && [ "$NXT" != "$CUR" ]; then CUR="$NXT"; save "$CUR"; P=$((P+1)); else CUR=""; save ""; break; fi
+done
+jq -n --arg cursor "$CUR" --argjson rows "$(wc -l < "$ROWS")" '{saved_cursor:$cursor,saved_rows:$rows}'
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Offload deep archives to extractions and 0-credit exports
+
+Estimate credits with `POST /api/v1/extractions/estimate` first, then save a UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions`.
+Keep that key and `jobId` until export finishes or the job ends as `failed` or `canceled`.
+Poll `GET /api/v1/extractions/{id}?wait=10&limit=1` or `waitUrl` until `completed`, stop on `failed` or `canceled`, and export CSV, JSON, or XLSX at 0 credits.
+
+<CodeGroup>
+
+```typescript TypeScript
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+const base = (process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1").replace(/\/+$/, "");
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+const sf = process.env.XQUIK_EXTRACT_STATE_FILE ?? "extraction-state.json";
+type State = { idempotencyKey: string; jobId?: string };
+type Detail = {
+  job: { id: string; status: string; totalResults: number };
+  pollAfterMs?: number;
+  waitUrl?: string;
+};
+
+const st: State = existsSync(sf)
+  ? (JSON.parse(readFileSync(sf, "utf8")) as State)
+  : { idempotencyKey: crypto.randomUUID() };
+if (!existsSync(sf)) writeFileSync(sf, `${JSON.stringify(st)}\n`, "utf8");
+const pollOf = (id: string, w?: string) =>
+  !w
+    ? `${base}/extractions/${id}?wait=10&limit=1&outputMode=compact`
+    : /^https?:\/\//.test(w)
+      ? w
+      : `${base}${w.startsWith("/api/v1/") ? w.slice(7) : w}`;
+const body = JSON.stringify({
+  toolType: "tweet_search_extractor",
+  searchQuery: "from:NASA",
+  resultsLimit: 500,
+});
+
+if (!st.jobId) {
+  const est = await fetch(`${base}/extractions/estimate`, {
+    method: "POST",
+    headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
+    body,
+  });
+  if (!est.ok || !((await est.json()) as { allowed: boolean }).allowed)
+    throw new Error("Not allowed");
+  const cr = await fetch(`${base}/extractions`, {
+    method: "POST",
+    headers: {
+      "x-api-key": apiKey,
+      "Content-Type": "application/json",
+      "Idempotency-Key": st.idempotencyKey,
+    },
+    body,
+  });
+  if (!cr.ok) throw new Error(`Create HTTP ${cr.status}`);
+  st.jobId = ((await cr.json()) as { id: string }).id;
+  writeFileSync(sf, `${JSON.stringify(st)}\n`, "utf8");
+}
+
+let url = pollOf(st.jobId);
+let d: Detail | null = null;
+for (let i = 0; i < 60; i += 1) {
+  const r = await fetch(url, { headers: { "x-api-key": apiKey } });
+  if (!r.ok) throw new Error(`Poll HTTP ${r.status}`);
+  d = (await r.json()) as Detail;
+  if (d.job.status === "completed") break;
+  if (d.job.status === "failed" || d.job.status === "canceled") {
+    rmSync(sf, { force: true });
+    throw new Error(`Status ${d.job.status}`);
+  }
+  url = pollOf(st.jobId, d.waitUrl);
+  if ((d.pollAfterMs ?? 2000) > 0)
+    await new Promise((ok) => setTimeout(ok, d?.pollAfterMs ?? 2000));
+}
+if (!d || d.job.status !== "completed") throw new Error("Extraction timed out");
+const exp = await fetch(`${base}/extractions/${st.jobId}/export?format=json`, {
+  headers: { "x-api-key": apiKey },
+});
+if (!exp.ok) throw new Error(`Export HTTP ${exp.status}`);
+const txt = await exp.text();
+rmSync(sf, { force: true });
+process.stdout.write(
+  `${JSON.stringify({ id: st.jobId, status: d.job.status, totalResults: d.job.totalResults, exportBytes: txt.length })}\n`,
+);
+```
+
+```python Python
+import json, os, time, urllib.request, uuid
+
+BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1").rstrip("/")
+KEY = os.environ["XQUIK_API_KEY"]
+SF = os.environ.get("XQUIK_EXTRACT_STATE_FILE", "extraction-state.json")
+BODY = json.dumps({"toolType": "tweet_search_extractor", "searchQuery": "from:NASA", "resultsLimit": 500}).encode("utf-8")
+
+
+def poll_of(jid: str, w: str | None = None) -> str:
+    if not w: return f"{BASE}/extractions/{jid}?wait=10&limit=1&outputMode=compact"
+    return w if w.startswith(("http://", "https://")) else f"{BASE}{w[7:] if w.startswith('/api/v1/') else w}"
+
+
+st = json.load(open(SF, encoding="utf-8")) if os.path.exists(SF) else {"idempotency_key": str(uuid.uuid4())}
+if not os.path.exists(SF): json.dump(st, open(SF, "w", encoding="utf-8"))
+if not st.get("job_id"):
+    h = {"x-api-key": KEY, "Content-Type": "application/json"}
+    with urllib.request.urlopen(urllib.request.Request(f"{BASE}/extractions/estimate", data=BODY, headers=h, method="POST"), timeout=30) as r:
+        if not json.loads(r.read().decode("utf-8")).get("allowed"): raise RuntimeError("Not allowed")
+    with urllib.request.urlopen(urllib.request.Request(f"{BASE}/extractions", data=BODY, headers={**h, "Idempotency-Key": st["idempotency_key"]}, method="POST"), timeout=30) as r:
+        st["job_id"] = str(json.loads(r.read().decode("utf-8"))["id"])
+    json.dump(st, open(SF, "w", encoding="utf-8"))
+
+jid, url, d = st["job_id"], poll_of(st["job_id"]), {}
+for _ in range(60):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"x-api-key": KEY}), timeout=30) as r:
+        d = json.loads(r.read().decode("utf-8"))
+    s = d["job"]["status"]
+    if s == "completed": break
+    if s in ("failed", "canceled"):
+        if os.path.exists(SF): os.remove(SF)
+        raise RuntimeError(f"Status {s}")
+    url = poll_of(jid, d.get("waitUrl"))
+    if int(d.get("pollAfterMs", 2000)) > 0: time.sleep(int(d.get("pollAfterMs", 2000)) / 1000)
+
+if d.get("job", {}).get("status") != "completed": raise RuntimeError("Timed out")
+with urllib.request.urlopen(urllib.request.Request(f"{BASE}/extractions/{jid}/export?format=csv", headers={"x-api-key": KEY}), timeout=30) as r:
+    raw = r.read()
+if os.path.exists(SF): os.remove(SF)
+print(json.dumps({"id": jid, "status": d["job"]["status"], "total_results": d["job"]["totalResults"], "export_bytes": len(raw)}))
+```
+
+```bash cURL
+set -euo pipefail
+BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"; BASE="${BASE%/}"
+SF="${XQUIK_EXTRACT_STATE_FILE:-extraction-state.json}"
+BODY='{"toolType":"tweet_search_extractor","searchQuery":"from:NASA","resultsLimit":500}'
+if [ -s "$SF" ]; then
+  KEY=$(jq -r '.idempotencyKey // empty' "$SF"); JID=$(jq -r '.jobId // empty' "$SF")
+else
+  KEY=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen | tr '[:upper:]' '[:lower:]'); JID=""
+  jq -n --arg k "$KEY" '{idempotencyKey:$k}' > "$SF"
+fi
+if [ -z "$JID" ]; then
+  curl -fsS -X POST "$BASE/extractions/estimate" -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" -d "$BODY" | jq -e '.allowed == true' > /dev/null
+  JID=$(curl -fsS -X POST "$BASE/extractions" -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" -H "Idempotency-Key: $KEY" -d "$BODY" | jq -r '.id // empty')
+  test -n "$JID"; jq -n --arg k "$KEY" --arg id "$JID" '{idempotencyKey:$k,jobId:$id}' > "$SF"
+fi
+URL="$BASE/extractions/$JID?wait=10&limit=1&outputMode=compact"; ST=""
+for _ in $(seq 1 60); do
+  P=$(curl -fsS "$URL" -H "x-api-key: $XQUIK_API_KEY"); ST=$(printf '%s' "$P" | jq -r '.job.status // empty')
+  [ "$ST" = "completed" ] && break
+  if [ "$ST" = "failed" ] || [ "$ST" = "canceled" ]; then rm -f "$SF"; exit 1; fi
+  WURL=$(printf '%s' "$P" | jq -r '.waitUrl // empty'); [ -n "$WURL" ] && URL="$BASE${WURL#/api/v1}"
+  WMS=$(printf '%s' "$P" | jq -r '.pollAfterMs // 2000'); [ "$WMS" -gt 0 ] && sleep $(( (WMS + 999) / 1000 ))
+done
+[ "$ST" = "completed" ] || exit 1
+curl -fsS "$BASE/extractions/$JID/export?format=csv" -H "x-api-key: $XQUIK_API_KEY" | wc -c
+rm -f "$SF"
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## FAQ
+
+### Why decode X snowflake IDs with `BigInt` instead of `Number`?
+
+Tweet IDs exceed `Number.MAX_SAFE_INTEGER` (`9007199254740991`), so use `BigInt` or Python `int` before shifting right by 22 bits and adding `1288834974657`.
+
+### Should a backfill worker stop on an empty `tweets` array?
+
+No. Stop only when `has_next_page` or `has_more` is `false`, or when `next_cursor` is empty or repeats.
+
+### How do I recover if a saved cursor returns `410`?
+
+Drop the expired `cursor`, restart the active date range from page one, and deduplicate by `tweet.id`.
+
+### Do empty filtered pages, estimates, or exports use credits?
+
+No. Invalid parameters, failed calls, empty filtered pages, estimates, polls, and exports cost 0 credits.
+
+<CardGroup cols={2}>
+
+  <Card title="Pagination and rate limits" icon="repeat" href="/guides/twitter-api-pagination-cursors-rate-limits">
+
+    Cursor contracts, limit versus pageSize, and headers.
+
+  </Card>
+  <Card title="Extraction jobs API" icon="archive" href="/guides/twitter-extraction-jobs-api">
+
+    24 async extraction tools with 0-credit exports.
+
+  </Card>
+  <Card title="Error handling and idempotency" icon="shield-alert" href="/guides/twitter-api-error-handling-idempotency">
+
+    HTTP status routing and UUID v4 key reuse.
+
+  </Card>
+  <Card title="Pricing and billing" icon="credit-card" href="/guides/billing">
+
+    PAYG, Starter, Pro, and Business credit rates.
+
+  </Card>
+</CardGroup>
+
+</section>

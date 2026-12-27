@@ -880,6 +880,7 @@ describe("extraction export format copy", (): void => {
 
     expect(format?.schema?.enum).toEqual([
       "csv",
+      "html",
       "json",
       "md",
       "md-document",
@@ -887,7 +888,9 @@ describe("extraction export format copy", (): void => {
       "txt",
       "xlsx",
     ]);
-    expect(guide).toContain("Download CSV, JSON, Markdown, Markdown document, PDF, TXT, or XLSX.");
+    expect(guide).toContain(
+      "Download CSV, HTML, JSON, Markdown, Markdown document, PDF, TXT, or XLSX.",
+    );
     expect(guide).not.toContain("JSONL, Markdown, XML");
     expect(cli).toContain("Write a local JSON Lines file from paginated JSON rows.");
   });

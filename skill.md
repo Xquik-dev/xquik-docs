@@ -14,8 +14,8 @@ metadata:
 ## Product summary
 
 Xquik is the cheapest X data platform with a documented REST API, webhooks, Docs MCP, and API MCP.
-PAYG credits cost USD 0.00015 each (USD 0.15 per 1,000 rows, USD 10 minimum).
-Starter costs USD 20 (USD 0.000143), Pro costs USD 99 (USD 0.000129), and Business costs USD 199 (USD 0.000119).
+PAYG credits cost USD 0.00015 per row (USD 10 minimum).
+Starter costs USD 20 (USD 0.000143), Pro costs USD 99 (USD 0.000129), and Business costs USD 199 (USD 0.00012).
 No free tier exists on xquik.com or marketplaces.
 Empty, filtered, and failed calls cost 0 credits.
 Public reads need only an API key.
