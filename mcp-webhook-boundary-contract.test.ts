@@ -37,15 +37,17 @@ describe("MCP webhook destination boundary", (): void => {
     },
   );
 
-  it("documents route_not_allowed and clarifies monitor PATCH in MCP monitor examples and tools", (): void => {
-    expect.assertions(3);
+  it("documents HTTP 400 route rejections and monitor PATCH in MCP docs", (): void => {
+    expect.assertions(5);
 
     const monitorExamples = read("mcp/execute-monitor-examples.mdx");
     const tools = read("mcp/tools.mdx");
 
     expect(monitorExamples).toContain("`GET /webhooks/{id}/deliveries` & `PATCH /monitors/{id}`");
-    expect(monitorExamples).toContain("`400 route_not_allowed`");
-    expect(tools).toContain("`400 route_not_allowed`");
+    expect(monitorExamples).toContain('`400` `"is not allowed"` message');
+    expect(tools).toContain('`400` `"is not allowed"` message');
+    expect(monitorExamples).not.toContain("route_not_allowed");
+    expect(tools).not.toContain("route_not_allowed");
   });
 
   it.each(WEBHOOK_REFERENCE_EXCLUSIONS)("states that MCP excludes %s (%s)", (file, route): void => {
