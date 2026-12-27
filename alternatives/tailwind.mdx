@@ -61,7 +61,7 @@ Xquik covers X search, public timelines, follower exports, media downloads, cont
 | X support                | None (zero X scheduling, search, analytics, or write support)           | Complete public X reads, 24 extraction tools, continuous monitors, and 25 writes                  |
 | Pricing model            | Free starter and modular Pinterest subscriptions or bundles             | Cheapest X data API at USD 0.00015 PAYG or USD 0.00012 Business per delivered result              |
 | Free tier                | Free starter plan available for Pinterest                               | No free tier on xquik.com, Apify, RapidAPI, or any marketplace                                    |
-| Public REST API          | `https://api-v1.tailwind.ai` (68 Pinterest endpoints, Bearer/OAuth 2.1) | `https://xquik.com/api/v1` with 8 official SDKs, CLI, and Terraform                               |
+| Public REST API          | `https://api-v1.tailwind.ai` (68 OpenAPI paths, Bearer/OAuth 2.1)       | `https://xquik.com/api/v1` with 8 official SDKs, CLI, and Terraform                               |
 | Remote MCP server        | `https://mcp.tailwind.ai/` for Pinterest boards, Pins, and analytics    | Remote [X MCP](/mcp/overview) at `https://xquik.com/mcp` for X search, alerts, and 25 writes      |
 | Webhooks and event feed  | Zero webhook endpoints in Tailwind OpenAPI v1                           | Continuous account, post, and keyword monitors with HMAC-SHA256 webhooks and SSE                  |
 | Open X keyword search    | Not supported (Pinterest keyword tools only)                            | `GET /api/v1/x/tweets/search` with full X operators and `next_cursor` pagination                  |
@@ -94,7 +94,7 @@ Active monitors bill 30 credits per active monitor-hour (USD 0.0045 an hour or U
 {"\n"}
 
 Active account monitors check every 1 to 3 seconds for accounts that posted within 2 hours and about every 10 seconds for quieter accounts.
-Post monitors check every 2 to 4 seconds.
+Post monitors check post counts every 2 to 4 seconds and check reply and quote feeds every 5 to 15 seconds.
 Keyword monitors can take an hour or more between checks, or 30 seconds for author-filtered keyword monitors.
 Xquik retries failed webhook deliveries for up to 30 days and keeps stored monitor events for 30 days.
 
@@ -188,7 +188,17 @@ function retryDelayMs(header: string | null, attempt: number): number {
 
 async function getWithRetry(url: string, maxRetries = 3): Promise<Response | null> {
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    const res = await fetch(url, { headers: { "x-api-key": apiKey } });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        headers: { "x-api-key": apiKey },
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch {
+      if (attempt === maxRetries) return null;
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs(null, attempt)));
+      continue;
+    }
     if (res.ok) return res;
     if (res.status !== 429 && res.status !== 503 && res.status < 500) {
       throw new Error(`Request failed with HTTP ${res.status}`);
@@ -203,9 +213,10 @@ async function getWithRetry(url: string, maxRetries = 3): Promise<Response | nul
 
 const creditRes = await getWithRetry(`${baseUrl}/credits`);
 if (creditRes === null) throw new Error("Credits preflight exhausted retries");
-const { balance } = (await creditRes.json()) as { balance: number };
+const { balance } = (await creditRes.json()) as { balance: string };
+const availableCredits = BigInt(balance);
 
-let remainingBudget = Math.min(balance, 300);
+let remainingBudget = availableCredits > 300n ? 300 : Number(availableCredits);
 let cursor: string | undefined;
 const maxPages = 4;
 const tweets: Array<{ id: string; text: string }> = [];
@@ -254,27 +265,43 @@ console.log({ outcome, stopReason, fetched: tweets.length, nextCursor: cursor ??
 ## Download X media and watch launch posts via webhooks
 
 Visual teams repurposing X videos or images can fetch saved media galleries on [Download Media](/api-reference/x/download-media) with a `full` access API key.
-Check monitor quotas on [Get Account](/api-reference/account/get) (`full` scope).
+Check active monitor billing on [Get Account](/api-reference/account/get) (`full` scope).
+Monitor slots are unlimited.
 Then register a signed HTTPS destination on [Create Webhook](/api-reference/webhooks/create) and track replies on [Create Post Monitor](/api-reference/monitors/create-post) (`monitors` scope).
-Post monitors check every 2 to 4 seconds, and Xquik retries failed webhook deliveries for up to 30 days.
+Post monitors check post counts every 2 to 4 seconds and check reply and quote feeds every 5 to 15 seconds.
+Xquik retries failed webhook deliveries for up to 30 days.
+Save the one-time webhook signing secret to a `0600` file and never print it.
 
 <CodeGroup>
 
 ```bash cURL
 BASE_URL="https://xquik.com/api/v1"
+secret_file="xquik-webhook.secret"
+
+if [ -e "${secret_file}" ]; then
+  printf 'Refusing to overwrite existing %s\n' "${secret_file}" >&2
+  exit 1
+fi
 
 curl -fsS "${BASE_URL}/account" \
-  -H "x-api-key: ${XQUIK_FULL_KEY}" | jq '{plan, monitorsUsed, monitorsAllowed, balance: .creditInfo.balance}'
+  -H "x-api-key: ${XQUIK_FULL_KEY}" | jq '{plan, monitorsUsed, monitorBilling, balance: .creditInfo.balance}'
 
 curl -fsS -X POST "${BASE_URL}/x/media/download" \
   -H "x-api-key: ${XQUIK_FULL_KEY}" \
   -H "Content-Type: application/json" \
   -d '{"tweetId":"1891234567890123456"}' | jq '{tweetId, galleryUrl, totalMedia}'
 
-curl -fsS -X POST "${BASE_URL}/webhooks" \
+webhook_json=$(curl -fsS -X POST "${BASE_URL}/webhooks" \
   -H "x-api-key: ${XQUIK_MONITORS_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"url":"https://hooks.example.com/xquik","eventTypes":["post.reply.new","post.quote.new"]}' | jq '{id, url, eventTypes}'
+  -d '{"url":"https://hooks.example.com/xquik","eventTypes":["post.reply.new","post.quote.new"]}')
+webhook_secret=$(printf '%s' "${webhook_json}" | jq -r '.secret // empty')
+if [ -z "${webhook_secret}" ]; then
+  printf 'Webhook response omitted signing secret\n' >&2
+  exit 1
+fi
+(umask 077 && set -C && printf '%s\n' "${webhook_secret}" > "${secret_file}")
+printf '%s\n' "${webhook_json}" | jq '{id, url, eventTypes}'
 
 curl -fsS -X POST "${BASE_URL}/monitors/posts" \
   -H "x-api-key: ${XQUIK_MONITORS_KEY}" \
@@ -285,11 +312,16 @@ curl -fsS -X POST "${BASE_URL}/monitors/posts" \
 ```python Python
 import json
 import os
+import pathlib
 import urllib.request
 
 BASE_URL = "https://xquik.com/api/v1"
 FULL_KEY = os.environ["XQUIK_FULL_KEY"].strip()
 MONITORS_KEY = os.environ["XQUIK_MONITORS_KEY"].strip()
+SECRET_PATH = pathlib.Path("xquik-webhook.secret")
+
+if SECRET_PATH.exists():
+    raise FileExistsError(f"Refusing to overwrite existing {SECRET_PATH}")
 
 
 def post_json(path: str, api_key: str, body: dict) -> dict:
@@ -312,6 +344,13 @@ webhook = post_json(
         "eventTypes": ["post.reply.new", "post.quote.new"],
     },
 )
+secret = webhook.get("secret")
+if not isinstance(secret, str) or not secret:
+    raise RuntimeError("Webhook response omitted signing secret")
+fd = os.open(SECRET_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    handle.write(f"{secret}\n")
+
 monitor = post_json(
     "/monitors/posts",
     MONITORS_KEY,
@@ -326,6 +365,7 @@ print(
     {
         "gallery_url": media.get("galleryUrl"),
         "webhook_id": webhook["id"],
+        "secret_file": str(SECRET_PATH),
         "monitor_id": monitor["id"],
     }
 )
@@ -372,7 +412,7 @@ Connected X accounts serve only posting and write actions.
 ### How fast do Xquik account, post, and keyword monitors run?
 
 Active account monitors check every 1 to 3 seconds for accounts that posted within 2 hours and about every 10 seconds for quieter accounts.
-Post monitors check every 2 to 4 seconds.
+Post monitors check post counts every 2 to 4 seconds and check reply and quote feeds every 5 to 15 seconds.
 Keyword monitors can take an hour or more between checks, or 30 seconds for author-filtered keyword monitors.
 
 </section>
