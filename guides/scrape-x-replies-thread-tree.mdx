@@ -26,14 +26,14 @@ Call `GET /api/v1/x/tweets/{id}/replies` with `mode=complete` to collect direct 
 Public reply and thread reads run on Xquik's own infrastructure and need only an Xquik API key.
 Connected X accounts serve only posting and other write actions.
 
-Xquik is the cheapest X (Twitter) API.
+Xquik is the cheapest X (Twitter) API regardless of rival list prices.
 Xquik bills 1 credit per unique, delivered, filter-matching result, such as a reply, post, or tweet.
 Pay-as-you-go (PAYG) top-ups start at USD 10 for 66,666 non-expiring credits, or USD 0.00015 per result.
 Starter costs USD 20 a month for 140,000 credits, or USD 0.000143 per result.
 Pro costs USD 99 a month for 770,000 credits, or USD 0.000129 per result.
 Business costs USD 199 a month for 1,670,000 credits, or USD 0.00012 per result.
 Unused subscription credits carry over.
-Official X API pay-per-usage bills USD 0.005 per post read at [X pricing docs](https://docs.x.com/x-api/getting-started/pricing).
+Unlike official developer tiers with higher per-post rates or recurring platform minimums, Xquik bills per unique delivered matching result.
 Bad input, deleted or protected posts (`404 tweet_not_found`), duplicate rows, and empty filtered pages cost 0 credits.
 No free tier exists on xquik.com, Apify, RapidAPI, or other marketplaces.
 Manage keys on [API keys](https://dashboard.xquik.com/en/api-keys), check credits on [billing](https://dashboard.xquik.com/en/billing), and compare tiers on [Xquik plans](https://xquik.com/en).
@@ -58,8 +58,11 @@ Match each conversation-tree task to the exact Xquik route before you write code
 
 Use [Export Twitter replies API](/guides/tweet-replies-export) when analysts need flat CSV or Excel spreadsheets from `reply_extractor`.
 Use [Twitter thread unroll](/guides/twitter-thread-unroll) when you want an author's linear self-thread as PDF or markdown.
-Prepaid [guest wallets](/guides/guest-wallets) cover all 93 public paid-read routes, including replies, hidden replies, threads, and batch tweet lookups.
-Extraction jobs require a full account API key or OAuth token.
+Prepaid [guest wallets](/guides/guest-wallets) (`paid_reads`) cover all 93 public paid-read routes, including replies, hidden replies, threads, search, and batch tweet lookups.
+Account keys with `read` or Full access and OAuth tokens also cover those public read routes.
+Saved `POST /api/v1/extractions` jobs require an account API key with `exports` or Full access, or an OAuth token.
+Credit checks on `GET /api/v1/credits` require `billing` or Full access, while `GET /api/v1/account` requires a Full access account key.
+Guest `paid_reads` keys receive `403` on account and billing routes and check status via `GET /api/v1/guest-wallets/status`.
 Direct [Machine Payments Protocol](/mpp/machine-payments-protocol) HTTP `402` covers only the 21 fixed-price GET routes such as `GET /api/v1/x/tweets/{id}`, never replies or threads.
 
 </section>
@@ -82,8 +85,8 @@ Keeping direct and nested rows in separate arrays lets you measure direct-reply 
 | `excludeOriginalAuthor` | `boolean` | Drop self-replies written by the source post author.                                                                      |
 | `hasMediaOnly`          | `boolean` | Keep only replies with photos, GIFs, or video.                                                                            |
 | `sort`                  | `string`  | `relevance` (default), `latest`, `oldest`, or `likes`. `latest` and `oldest` set `orderPartial` when stopped early.       |
-| `sinceTime`             | `integer` | Unix timestamp in seconds for replies created at or after this time.                                                      |
-| `untilTime`             | `integer` | Unix timestamp in seconds for replies created at or before this time.                                                     |
+| `sinceTime`             | `string`  | Inclusive ISO timestamp or Unix seconds for replies created at or after this time.                                        |
+| `untilTime`             | `string`  | Exclusive ISO timestamp or Unix seconds for replies created strictly before this time.                                    |
 
 {"\n"}
 
@@ -98,8 +101,11 @@ Always join parent and child nodes by `id` and `inReplyToId`, never by array pos
 
 ## Scrape and rebuild a reply tree in cURL, Python, and TypeScript
 
-Each example checks account credits with integer arithmetic and fetches `mode=complete` with `includeOriginalPost=true` and `includeHidden=true`.
-It keeps partial rows on HTTP `424 replies_incomplete`, hydrates missing parent IDs through `GET /api/v1/x/tweets`, and links nodes by `inReplyToId`.
+Each example runs directly with any read-capable account key (`read` or Full access) or prepaid guest `paid_reads` key without calling `GET /api/v1/account`.
+It fetches `mode=complete` with `includeOriginalPost=true` and `includeHidden=true`, keeps partial rows on incomplete HTTP `200` responses, and handles empty HTTP `424 replies_incomplete` responses.
+It hydrates missing parents through `GET /api/v1/x/tweets`, subtracts returned IDs from requested IDs, and links nodes by `inReplyToId`.
+For an optional balance preflight, call `GET /api/v1/credits` with a `billing` or Full access key.
+Prepaid guest `paid_reads` keys check wallet status with `GET /api/v1/guest-wallets/status`.
 
 <CodeGroup>
 
@@ -110,14 +116,6 @@ BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
 API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 ROOT_ID="${1:-2102882545427714266}"
 LIMIT="${XQUIK_REPLY_LIMIT:-2500}"
-
-BALANCE=$(curl -fsS "$BASE_URL/api/v1/account" \
-  -H "x-api-key: $API_KEY" | jq -r '.creditInfo.balance // "0"')
-python3 - "$BALANCE" "$LIMIT" <<'PY'
-import sys
-if int(sys.argv[1]) < min(int(sys.argv[2]), 50):
-    raise SystemExit(f"Balance {sys.argv[1]} is too low for a reply tree read.")
-PY
 
 BODY_FILE=$(mktemp)
 trap 'rm -f "$BODY_FILE"' EXIT
@@ -149,7 +147,7 @@ jq '{
 }' --arg status "$HTTP_STATUS" "$BODY_FILE"
 
 jq -c '
-  ((.tweets // []) + (.nested_replies // []))
+  ((if .original_post then [.original_post] else [] end) + (.tweets // []) + (.nested_replies // []))
   | unique_by(.id)[]
   | {
       id,
@@ -226,15 +224,15 @@ def hydrate_missing_parents(nodes: dict[str, dict[str, Any]], root_id: str) -> l
             and str(row["inReplyToId"]) not in nodes
         }
     )
-    failed_ids: list[str] = []
+    returned_ids: set[str] = set()
     for start in range(0, len(missing), 100):
         chunk = missing[start : start + 100]
         _, batch = request_with_backoff("/api/v1/x/tweets", params={"ids": ",".join(chunk)})
         for tweet in batch.get("tweets", []):
             tid = str(tweet["id"])
+            returned_ids.add(tid)
             nodes.setdefault(tid, tweet)
-        failed_ids.extend(str(fid) for fid in batch.get("failed_ids", []))
-    return failed_ids
+    return sorted(set(missing) - returned_ids)
 
 
 def build_tree(nodes: dict[str, dict[str, Any]], root_id: str) -> dict[str, Any]:
@@ -297,11 +295,6 @@ def build_tree(nodes: dict[str, dict[str, Any]], root_id: str) -> dict[str, Any]
     }
 
 
-_, account = request_with_backoff("/api/v1/account")
-balance = int(str((account.get("creditInfo") or {}).get("balance", "0")))
-if balance < min(LIMIT, 50):
-    raise RuntimeError(f"Insufficient credits ({balance}) before scraping reply tree.")
-
 status, payload = request_with_backoff(
     f"/api/v1/x/tweets/{ROOT_ID}/replies",
     params={
@@ -316,7 +309,13 @@ status, payload = request_with_backoff(
 )
 
 nodes: dict[str, dict[str, Any]] = {}
-for row in [*(payload.get("tweets") or []), *(payload.get("nested_replies") or [])]:
+original_post = payload.get("original_post")
+all_rows = [
+    *([original_post] if isinstance(original_post, dict) else []),
+    *(payload.get("tweets") or []),
+    *(payload.get("nested_replies") or []),
+]
+for row in all_rows:
     tid = str(row.get("id") or "")
     if tid and tid not in nodes:
         nodes[tid] = row
@@ -370,6 +369,7 @@ interface TreeNode {
 }
 
 interface CompleteRepliesResponse {
+  original_post?: ReplyTweet;
   tweets?: ReplyTweet[];
   nested_replies?: ReplyTweet[];
   error?: string;
@@ -417,11 +417,6 @@ function createdMs(value?: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-const { body: account } = await getJson<{ creditInfo?: { balance?: string } }>("/api/v1/account");
-if (BigInt(account.creditInfo?.balance ?? "0") < BigInt(Math.min(LIMIT, 50))) {
-  throw new Error("Insufficient credits before scraping reply tree.");
-}
-
 const { status, body } = await getJson<CompleteRepliesResponse>(
   `/api/v1/x/tweets/${encodeURIComponent(ROOT_ID)}/replies`,
   {
@@ -436,7 +431,11 @@ const { status, body } = await getJson<CompleteRepliesResponse>(
 );
 
 const nodes = new Map<string, ReplyTweet>();
-for (const tweet of [...(body.tweets ?? []), ...(body.nested_replies ?? [])]) {
+for (const tweet of [
+  ...(body.original_post ? [body.original_post] : []),
+  ...(body.tweets ?? []),
+  ...(body.nested_replies ?? []),
+]) {
   if (tweet.id && !nodes.has(tweet.id)) nodes.set(tweet.id, tweet);
 }
 
@@ -451,15 +450,20 @@ const missingParents = [
   ),
 ];
 
+const returnedParentIds = new Set<string>();
 for (let i = 0; i < missingParents.length; i += 100) {
   const batchIds = missingParents.slice(i, i + 100).join(",");
   const { body: batch } = await getJson<{ tweets?: ReplyTweet[] }>("/api/v1/x/tweets", {
     ids: batchIds,
   });
   for (const parent of batch.tweets ?? []) {
-    if (parent.id && !nodes.has(parent.id)) nodes.set(parent.id, parent);
+    if (parent.id) {
+      returnedParentIds.add(parent.id);
+      if (!nodes.has(parent.id)) nodes.set(parent.id, parent);
+    }
   }
 }
+const unhydratedParents = missingParents.filter((id) => !returnedParentIds.has(id));
 
 const childrenByParent = new Map<string, string[]>();
 const orphanIds: string[] = [];
@@ -515,6 +519,7 @@ writeFileSync(
       httpStatus: status,
       reason: body.reason ?? null,
       diagnostic: body.diagnostic ?? null,
+      unhydratedParents,
       nodeCount: nodes.size,
       children,
       orphans,
@@ -543,7 +548,8 @@ Read [Get tweet replies](/api-reference/x/tweet-replies) and [Get hidden replies
 
 Connect Claude, Cursor, Codex, or ChatGPT to `https://xquik.com/mcp` for Code Mode (`docs`, `search`, `execute`, and `whoami`), or `https://xquik.com/mcp?codemode=false` for the native `getTweetReplies` tool.
 Inside MCP `execute`, `xquik.request()` returns `{ success, status, result, errors, messages }` with `snake_case` fields and Unix-second `created` timestamps.
-Because `GET /api/v1/x/tweets/{id}/replies` declares `424` as a returned body status, MCP returns partial rows from `424 replies_incomplete` inside `result` rather than raising a tool error.
+Partial incomplete reads return HTTP `200` with `reason` and `diagnostic`.
+Empty `424 replies_incomplete` responses also return inside `result` rather than raising a tool error.
 
 <CodeGroup>
 
@@ -584,7 +590,11 @@ async () => {
     },
   });
 
-  const allRows = [...(result.tweets ?? []), ...(result.nested_replies ?? [])];
+  const allRows = [
+    ...(result.original_post ? [result.original_post] : []),
+    ...(result.tweets ?? []),
+    ...(result.nested_replies ?? []),
+  ];
   const byId = new Map();
   for (const row of allRows) {
     if (row.id && !byId.has(row.id)) byId.set(row.id, row);
@@ -659,19 +669,20 @@ See [MCP overview](/mcp/overview) and [MCP tools](/mcp/tools) for OAuth 2.1 and 
 
 Inspect the HTTP status, `reason`, and `diagnostic` fields before you retry, hydrate missing parents, or switch to a saved `reply_extractor` job.
 
-| Signal or status                                             | Meaning                                                      | Required client action                                               | Credit charge |
-| ------------------------------------------------------------ | ------------------------------------------------------------ | -------------------------------------------------------------------- | ------------- |
-| `200` with `diagnostic.replyTreeComplete` set to `true`      | Collected replies and child counts match X's visible tree.   | Persist the tree snapshot.                                           | Returned rows |
-| `200` with `limit_reached` set to `true`                     | The post has more matching replies than `limit`.             | Raise `limit` or queue `reply_extractor`.                            | Returned rows |
-| `200` with `hiddenReplies` integer                           | X counts extra replies that it shows to nobody.              | Store the count as metadata. Retrying returns the same rows.         | Returned rows |
-| `424 replies_incomplete` with `reason` `stopped_early`       | Upstream read stopped early while `sourcesEnded` is `false`. | Keep returned rows, wait with backoff, and retry.                    | Returned rows |
-| `424 replies_incomplete` with `reason` `out_of_time`         | Thread exceeded the synchronous complete-mode time budget.   | Keep partial rows and start a saved `reply_extractor` job.           | Returned rows |
-| `424 replies_incomplete` with `old_post` or `replies_hidden` | X hides or no longer serves the remaining replies.           | Keep returned rows and stop retrying.                                | Returned rows |
-| `402 insufficient_credits`                                   | Balance covers zero paid rows for the request.               | Top up credits on [billing](https://dashboard.xquik.com/en/billing). | 0 credits     |
-| `404 tweet_not_found`                                        | Root post is deleted, suspended, or protected.               | Record the missing root post and skip retries.                       | 0 credits     |
-| `409 coverage_cursor_unavailable`                            | Automatic paged coverage cursor was busy.                    | Wait `Retry-After` seconds and retry once.                           | 0 credits     |
-| `410 coverage_cursor_gone`                                   | Automatic paged coverage cursor expired.                     | Restart cursorless and deduplicate by `id`.                          | 0 credits     |
-| `429 rate_limit_exceeded`                                    | Exceeded 500 reads per second across account keys.           | Wait `Retry-After` seconds, add jitter, and retry.                   | 0 credits     |
+| Signal or status                                        | Meaning                                                                                        | Required client action                                                                   | Credit charge |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------- |
+| `200` with `diagnostic.replyTreeComplete` set to `true` | Collected replies and child counts match X's visible tree.                                     | Persist the tree snapshot.                                                               | Returned rows |
+| `200` with `limit_reached` set to `true`                | The post has more matching replies than `limit`.                                               | Raise `limit` or queue `reply_extractor`.                                                | Returned rows |
+| `200` with `hiddenReplies` integer                      | X counts extra replies that it shows to nobody.                                                | Store the count as metadata. Retrying returns the same rows.                             | Returned rows |
+| `200` with `reason` `out_of_time`                       | Timed-out complete-mode read returned partial replies plus `diagnostic`.                       | Keep partial rows and start a saved `reply_extractor` job.                               | Returned rows |
+| `200` with `reason` `stopped_early`                     | Upstream read stopped early with partial rows while `sourcesEnded` is `false`.                 | Keep returned rows, wait with backoff, and retry.                                        | Returned rows |
+| `200` with `reason` `old_post` or `replies_hidden`      | Partial read ended because X hides or no longer serves remaining replies.                      | Keep returned rows and stop retrying.                                                    | Returned rows |
+| `424 replies_incomplete` (zero replies)                 | Incomplete read returned zero replies (`out_of_time`, `stopped_early`, `old_post`, or hidden). | Retry `stopped_early` if `sourcesEnded` is `false`, or run `reply_extractor` on timeout. | 0 credits     |
+| `402 insufficient_credits`                              | Balance covers zero paid rows for the request.                                                 | Top up credits on [billing](https://dashboard.xquik.com/en/billing).                     | 0 credits     |
+| `404 tweet_not_found`                                   | Root post is deleted, suspended, or protected.                                                 | Record the missing root post and skip retries.                                           | 0 credits     |
+| `409 coverage_cursor_unavailable`                       | Automatic paged coverage cursor was busy.                                                      | Wait `Retry-After` seconds and retry once.                                               | 0 credits     |
+| `410 coverage_cursor_gone`                              | Automatic paged coverage cursor expired.                                                       | Restart cursorless and deduplicate by `id`.                                              | 0 credits     |
+| `429 rate_limit_exceeded`                               | Exceeded 500 reads per second across account keys.                                             | Wait `Retry-After` seconds, add jitter, and retry.                                       | 0 credits     |
 
 {"\n"}
 
@@ -679,7 +690,9 @@ Inspect the HTTP status, `reason`, and `diagnostic` fields before you retry, hyd
 
 When an intermediate reply is deleted or belongs to a protected account, its child replies still point to that missing tweet ID in `inReplyToId`.
 First batch-lookup missing parent IDs once through `GET /api/v1/x/tweets`.
-Any post X still omits returns in `failed_ids` at 0 credits.
+Deleted or protected parent posts are omitted from both `tweets` and `failed_ids` at 0 credits.
+Compute `unhydratedParents` by subtracting returned tweet IDs from your requested parent IDs.
+Only transient fetch errors return in `failed_ids` (0 credits, safe to retry), while credit cutoffs return in `unprocessed_ids`.
 Attach remaining orphan subtrees under a top-level `orphans` array instead of dropping them.
 Guard tree traversal with a `visited` set so malformed loops never recurse forever.
 Read [API error handling](/guides/error-handling) and [rate limits](/guides/rate-limits) for full retry rules.
@@ -690,15 +703,16 @@ Read [API error handling](/guides/error-handling) and [rate limits](/guides/rate
 
 ## Reply tree cost math
 
+Xquik is the cheapest X (Twitter) API regardless of rival list prices.
 Xquik charges 1 credit per unique, delivered, filter-matching tweet returned across `tweets[]`, `nested_replies[]`, hidden replies, and batch parent hydrations.
-Failed calls, missing `failed_ids`, `404 tweet_not_found`, and duplicate IDs inside a response cost 0 credits.
+Failed calls, omitted deleted or protected parent IDs, `failed_ids`, `404 tweet_not_found`, and duplicate IDs inside a response cost 0 credits.
 
-| Reply tree size (direct and nested) | Credits required | Official X API (USD 0.005) | Xquik PAYG (USD 0.00015) | Xquik Business (USD 0.00012) |
-| ----------------------------------- | ---------------- | -------------------------- | ------------------------ | ---------------------------- |
-| 500 replies                         | 500              | USD 2.50                   | USD 0.075                | USD 0.06                     |
-| 2,500 replies                       | 2,500            | USD 12.50                  | USD 0.375                | USD 0.30                     |
-| 10,000 replies                      | 10,000           | USD 50.00                  | USD 1.50                 | USD 1.20                     |
-| 25,000 replies                      | 25,000           | USD 125.00                 | USD 3.75                 | USD 3.00                     |
+| Reply tree size (direct and nested) | Credits required | Xquik PAYG (USD 0.00015) | Xquik Business (USD 0.00012) |
+| ----------------------------------- | ---------------- | ------------------------ | ---------------------------- |
+| 500 replies                         | 500              | USD 0.075                | USD 0.06                     |
+| 2,500 replies                       | 2,500            | USD 0.375                | USD 0.30                     |
+| 10,000 replies                      | 10,000           | USD 1.50                 | USD 1.20                     |
+| 25,000 replies                      | 25,000           | USD 3.75                 | USD 3.00                     |
 
 {"\n"}
 
@@ -720,13 +734,14 @@ Sort sibling lists by parsed `createdAt` instead of relying on raw response orde
 
 ### What separates `tweets` from `nested_replies` in complete mode?
 
-`tweets[]` holds direct depth-1 replies to the target post, plus the target post itself when `includeOriginalPost=true`.
+`tweets[]` holds direct depth-1 replies to the target post.
 `nested_replies[]` holds replies at depth 2 and deeper so `diagnostic.coveragePercentage` measures direct replies accurately.
+Passing `includeOriginalPost=true` also returns the root post in `original_post` and counts 1 row toward `limit`.
 
-### Why does a reply tree return HTTP 424 `replies_incomplete`?
+### When does a reply tree return partial HTTP 200 versus HTTP 424 `replies_incomplete`?
 
-Complete mode returns HTTP `424` when direct-reply coverage finishes below 80% without hitting `limit`.
-The response still includes every collected row in `tweets[]` and `nested_replies[]` alongside `reason` and `diagnostic`.
+When an incomplete complete-mode read collects partial replies, Xquik returns HTTP `200` with those rows, `diagnostic.complete` set to `false`, and a `reason`.
+When an incomplete complete-mode read collects zero replies, Xquik returns HTTP `424` with `error` set to `replies_incomplete`, `reason`, and `diagnostic` at 0 credits.
 Retry only when `reason` is `stopped_early` and `diagnostic.sourcesEnded` is `false`.
 Switch to `POST /api/v1/extractions` with `reply_extractor` when `reason` is `out_of_time`.
 
@@ -740,7 +755,9 @@ Paged calls to `GET /api/v1/x/tweets/{id}/replies` reject `includeHidden=true` w
 ### Do I need a connected X account to scrape public reply trees?
 
 No.
-Public reply, hidden-reply, thread, and batch tweet lookups run on Xquik's own infrastructure and need only an Xquik API key or prepaid guest wallet key.
+Public reply, hidden-reply, thread, search, and batch tweet lookups run on Xquik's own infrastructure.
+They work with a `read` or Full access account key, an OAuth token, or a prepaid guest `paid_reads` key.
+Saved `POST /api/v1/extractions` jobs require an account key with `exports` or Full access, while `GET /api/v1/credits` requires `billing` and `GET /api/v1/account` requires Full access.
 Connected X accounts serve only posting and other write actions.
 
 <CardGroup cols={2}>
