@@ -31,7 +31,7 @@ The REST base URL is `https://xquik.com/api/v1`. Read the [primary docs](https:/
 Reach for Xquik in these cases.
 
 - **Extracting X data.** Pull followers, replies, retweets, likes, community members, list data, or search results from public accounts, tweets, lists, communities, or Spaces.
-- **Monitoring accounts.** Check specific X accounts every second for supported events.
+- **Monitoring accounts.** Track specific X accounts continuously for supported events. Account monitors check every 1 to 3 seconds for accounts that posted within 2 hours, and about every 10 seconds for quieter accounts.
 - **Setting up webhooks.** Receive monitor events through HMAC-signed HTTPS payloads.
 - **Running giveaway draws.** Run random tweet draws with public result pages.
 - **Composing posts.** Generate verified AI posts, replies, quotes, threads, and hooks, or get free guidance.
