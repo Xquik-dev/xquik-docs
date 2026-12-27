@@ -28,9 +28,10 @@ Public profile lookups and timeline reads run on Xquik infrastructure with only 
 Connected X accounts serve only posting and write actions.
 
 Xquik is the cheapest X (Twitter) API regardless of rival list prices, billed per unique delivered matching result.
-Every returned post costs 1 credit, or USD 0.00015 PAYG (USD 10 top-up for 66,666 never-expiring credits).
-Starter costs USD 20 a month for 140,000 credits (USD 0.000143).
-Pro costs USD 99 for 770,000 credits (USD 0.000129), and Business costs USD 199 for 1,670,000 (USD 0.00012) with rollover.
+Every returned post costs 1 credit, or USD 0.00015 PAYG.
+Pay-as-you-go top-ups start at USD 10 for 66,666 never-expiring credits.
+Starter costs USD 20 a month for 140,000 credits, or USD 0.000143 per credit.
+Pro costs USD 99 for 770,000 credits at USD 0.000129, and Business costs USD 199 for 1,670,000 at USD 0.00012 with rollover.
 Empty filtered pages, `403 x_account_protected` responses, invalid inputs, and failed calls cost 0 credits.
 No free tier exists on xquik.com or any marketplace, including Apify and RapidAPI.
 Manage keys on [Xquik API keys](https://dashboard.xquik.com/en/api-keys) and inspect route parameters in [Get user timeline](/api-reference/x/user-tweets).
@@ -59,17 +60,20 @@ Resolve the handle once with `GET /api/v1/x/users/{id}` and pass the numeric ID 
 
 Direct HTTP `402` [MPP](/mpp/machine-payments-protocol) covers `GET /api/v1/x/users/{id}`, never variable-size timelines.
 Prepaid [guest wallets](/guides/guest-wallets) cover both routes.
-Scoped `paid_reads` keys cannot read `/credits`, so the worker skips `403 insufficient_scope` and enforces its local credit cap.
+Guest `paid_reads` keys and scoped keys without `billing` receive HTTP `403` with `insufficient_scope` on `/credits`.
+The worker skips `403` on `/credits` and enforces its local credit cap.
 
 ### Pagination, credit caps, and contract headers
 
 Keep these verified rules active across both backfill and incremental runs.
 
-- **`pageSize` bounds.** Automatic pagination accepts `pageSize` from `1` to `10,000` (default `20`). Clamp `pageSize` to remaining credits before every call.
+- **`pageSize` bounds.** Automatic pagination accepts `pageSize` from `1` to `10,000`, with a default of `20`. Clamp `pageSize` to remaining credits before every call.
 - **Empty intermediate pages.** Automatic coverage can return `tweets: []` with `has_next_page: true` at 0 credits. Follow `next_cursor` until `has_next_page` is `false` or `next_cursor` stops changing.
-- **Pinned posts and `sinceId`.** Page 1 opens with any pinned tweet (`isPinned: true`) unless `includeReplies=true`. Compare IDs as 64-bit integers so an older pinned post never lowers `highest_tweet_id`.
+- **Partial `200` versus `424` incomplete.** When an incomplete page returns tweets, Xquik returns `200` with `complete: false` and bills returned rows. When an incomplete read collects 0 rows or hits a retired filter, Xquik returns `424` at 0 credits.
+- **Stop-retry `503` signals.** `503 window_unread`, `503 pagination_stalled`, and `503 x_api_unavailable` waits over 60 seconds send `x-should-retry: false`. Stop automatic retries when `x-should-retry` is `false`.
+- **Pinned posts and `sinceId`.** Page 1 opens with any pinned tweet where `isPinned` is `true` unless `includeReplies=true`. Compare IDs as 64-bit integers so an older pinned post never lowers `highest_tweet_id`.
 - **90-second read timeout.** Set a 90-second HTTP timeout and send `X-Xquik-Page-Budget-Ms: 82000` so slow reads return before abort.
-- **Contract header (`2026-04-29`).** Default v1 returns `camelCase`, `has_next_page`, and `502` on X outages. Sending `xquik-api-contract: 2026-04-29` returns `snake_case`, `has_more`, Unix seconds, and `424`.
+- **Contract header `2026-04-29`.** Default v1 returns `camelCase`, `has_next_page`, and `502` on transient X read failures. Sending `xquik-api-contract: 2026-04-29` returns `snake_case`, `has_more`, Unix seconds, and `424` on `502` dependency errors.
 
 </section>
 
@@ -114,8 +118,10 @@ Crashed workers then resume cleanly without losing rows or skipping pages.
 Run one idempotent worker for both initial backfill and scheduled incremental syncs.
 While `backfill_completed` is `false`, the worker resumes from `backfill_cursor`.
 Once `backfill_completed` turns `true`, later runs pass `sinceId` set to `highest_tweet_id` so only newer posts cost credits.
+During an incremental run, persist the new `highest_tweet_id` only after the final page so partial runs never skip older posts.
 Every sample clamps `pageSize` to remaining credits and uses 90-second timeouts with bounded loops.
-Each client handles `401`, `402`, `424`, `429`, and `5xx` distinctly, parses numeric and HTTP-date `Retry-After`, and writes optional key files exclusively at mode `0600`.
+Each client handles `401`, `402`, `424`, `429`, and `5xx` distinctly, stops on `x-should-retry: false`, and parses `Retry-After`.
+Key file helpers write credentials exclusively at mode `0600` without overwriting existing files.
 
 <CodeGroup>
 
@@ -125,6 +131,11 @@ import { Pool } from "pg";
 
 const BASE = (process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1").replace(/\/+$/u, "");
 const PG_URL = (process.env.ARCHIVE_POSTGRES_URL ?? "").trim();
+const UPSERT_SQL = `INSERT INTO x_timeline_tweets (tweet_id,x_user_id,x_username,tweet_text,tweet_created_at,is_pinned,like_count,retweet_count,reply_count,view_count,media_urls)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb) ON CONFLICT (tweet_id) DO UPDATE SET
+  tweet_text=COALESCE(NULLIF(EXCLUDED.tweet_text,''),x_timeline_tweets.tweet_text), is_pinned=EXCLUDED.is_pinned,
+  like_count=GREATEST(x_timeline_tweets.like_count,EXCLUDED.like_count), retweet_count=GREATEST(x_timeline_tweets.retweet_count,EXCLUDED.retweet_count),
+  reply_count=GREATEST(x_timeline_tweets.reply_count,EXCLUDED.reply_count), view_count=GREATEST(x_timeline_tweets.view_count,EXCLUDED.view_count), updated_at=now()`;
 
 interface TweetRow {
   id?: string;
@@ -139,29 +150,21 @@ interface TweetRow {
   media?: Array<{ mediaUrl?: string | null }> | null;
 }
 
-const UPSERT_SQL = `INSERT INTO x_timeline_tweets (tweet_id,x_user_id,x_username,tweet_text,tweet_created_at,is_pinned,like_count,retweet_count,reply_count,view_count,media_urls)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)
-ON CONFLICT (tweet_id) DO UPDATE SET
-  tweet_text=COALESCE(NULLIF(EXCLUDED.tweet_text,''),x_timeline_tweets.tweet_text), is_pinned=EXCLUDED.is_pinned,
-  like_count=GREATEST(x_timeline_tweets.like_count,EXCLUDED.like_count), retweet_count=GREATEST(x_timeline_tweets.retweet_count,EXCLUDED.retweet_count),
-  reply_count=GREATEST(x_timeline_tweets.reply_count,EXCLUDED.reply_count), view_count=GREATEST(x_timeline_tweets.view_count,EXCLUDED.view_count), updated_at=now()`;
-
-function retryMs(hdr: string | null, fallback: number): number {
-  if (!hdr) return fallback;
-  const raw = hdr.trim();
-  if (/^\d+(?:\.\d+)?$/u.test(raw)) return Math.min(Math.max(Number(raw) * 1000, 250), 60_000);
-  const ts = Date.parse(raw);
-  return Number.isNaN(ts) ? fallback : Math.min(Math.max(ts - Date.now(), 250), 60_000);
-}
-
-const parseTs = (raw: string | number | null | undefined): string | null => {
-  if (typeof raw === "number" && Number.isFinite(raw)) return new Date(raw * 1000).toISOString();
-  if (typeof raw === "string" && raw.trim() && !Number.isNaN(Date.parse(raw))) {
-    return new Date(Date.parse(raw)).toISOString();
-  }
-  return null;
+const retryMs = (hdr: string | null, fb: number) => {
+  const raw = hdr?.trim() ?? "";
+  if (!raw) return fb;
+  const ms = /^\d+(?:\.\d+)?$/u.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
+  return Number.isNaN(ms) ? fb : Math.min(Math.max(ms, 250), 60_000);
 };
-const maxId = (a: string | null, b: string | null): string | null =>
+const parseCharge = (hdr: string | null, fb: number) =>
+  /^\d+$/u.test((hdr ?? "").trim()) ? Number((hdr ?? "").trim()) : fb;
+const parseTs = (raw: string | number | null | undefined): string | null =>
+  typeof raw === "number" && Number.isFinite(raw)
+    ? new Date(raw * 1000).toISOString()
+    : typeof raw === "string" && raw.trim() && !Number.isNaN(Date.parse(raw))
+      ? new Date(Date.parse(raw)).toISOString()
+      : null;
+const maxId = (a: string | null, b: string | null) =>
   !a ? b : !b ? a : BigInt(b) > BigInt(a) ? b : a;
 
 export async function saveKeyExclusive(filePath: string, keyValue: string): Promise<void> {
@@ -177,9 +180,8 @@ export async function saveKeyExclusive(filePath: string, keyValue: string): Prom
 async function resolveKey(): Promise<string> {
   const k = (process.env.XQUIK_API_KEY ?? "").trim();
   if (k) return k;
-  if (process.env.XQUIK_API_KEY_FILE) {
+  if (process.env.XQUIK_API_KEY_FILE)
     return (await readFile(process.env.XQUIK_API_KEY_FILE, "utf8")).trim();
-  }
   throw new Error("Set XQUIK_API_KEY or XQUIK_API_KEY_FILE.");
 }
 
@@ -192,7 +194,7 @@ async function getRetry(url: string, apiKey: string) {
         signal: AbortSignal.timeout(90_000),
       });
     } catch (err) {
-      if (i === 4) throw new Error(`Network/timeout on ${url}: ${String(err)}`);
+      if (i === 4) throw new Error(`Network or timeout on ${url}: ${String(err)}`);
       await new Promise((ok) => setTimeout(ok, 1000 * 2 ** (i - 1)));
       continue;
     }
@@ -207,11 +209,16 @@ async function getRetry(url: string, apiKey: string) {
     const code =
       typeof err === "string" ? err : String((err as { code?: unknown } | undefined)?.code ?? "");
     if (res.status === 401) throw new Error("401 unauthenticated.");
-    if ([402, 403, 404, 410].includes(res.status)) {
+    if ([402, 403, 404, 410].includes(res.status))
       return { status: res.status, body, headers: res.headers };
+    if (
+      res.status === 424 &&
+      (code === "search_unavailable" || res.headers.get("x-should-retry") === "false")
+    ) {
+      throw new Error(`424 non-retryable failure: ${code}`);
     }
-    if (res.status === 424 && code === "search_unavailable") {
-      throw new Error("424 non-retryable filter rejection.");
+    if (res.status === 503 && res.headers.get("x-should-retry") === "false") {
+      return { status: res.status, body, headers: res.headers };
     }
     if (res.status === 409 || res.status === 424 || res.status === 429 || res.status >= 500) {
       if (i === 4) throw new Error(`HTTP ${res.status}: ${JSON.stringify(body)}`);
@@ -234,11 +241,13 @@ export async function syncTimeline(target: string, maxCredits: number, pageSize 
     let remaining = Math.max(0, Math.floor(maxCredits));
     const pageLimit = Math.min(Math.max(pageSize, 1), 10_000);
     const cred = await getRetry(`${BASE}/credits`, apiKey);
-    if (cred.status === 200 && typeof cred.body.balance === "string") {
-      const bal = BigInt(cred.body.balance);
-      if (bal < BigInt(remaining)) remaining = Number(bal);
+    if (
+      cred.status === 200 &&
+      typeof cred.body.balance === "string" &&
+      BigInt(cred.body.balance) < BigInt(remaining)
+    ) {
+      remaining = Number(BigInt(cred.body.balance));
     }
-
     const clean = target.replace(/^@/u, "").trim();
     const prof = await getRetry(
       `${BASE}/x/users/${encodeURIComponent(clean)}?fields=id,username,protected,statusesCount`,
@@ -249,9 +258,8 @@ export async function syncTimeline(target: string, maxCredits: number, pageSize 
     if (!/^[0-9]{1,19}$/u.test(uid)) throw new Error("Invalid user ID.");
     const uname = String(prof.body.username ?? clean);
     const prot = Boolean(prof.body.protected);
-    const lookupCharge = Number(prof.headers.get("x-xquik-credits-charged") ?? "1") || 1;
+    const lookupCharge = parseCharge(prof.headers.get("x-xquik-credits-charged"), 1);
     remaining = Math.max(0, remaining - lookupCharge);
-
     await pool.query(
       "INSERT INTO x_archived_accounts (x_user_id,x_username,is_protected) VALUES ($1,$2,$3) ON CONFLICT (x_user_id) DO UPDATE SET x_username=EXCLUDED.x_username, is_protected=EXCLUDED.is_protected",
       [uid, uname, prot],
@@ -259,7 +267,6 @@ export async function syncTimeline(target: string, maxCredits: number, pageSize 
     if (prot || prof.body.statusesCount === 0 || remaining <= 0) {
       return { userId: uid, synced: 0, credits: lookupCharge, backfillCompleted: false };
     }
-
     const st = await pool.query<{
       backfill_completed: boolean;
       backfill_cursor: string | null;
@@ -268,24 +275,24 @@ export async function syncTimeline(target: string, maxCredits: number, pageSize 
       "SELECT backfill_completed, backfill_cursor, highest_tweet_id FROM x_archived_accounts WHERE x_user_id=$1",
       [uid],
     );
-    let done = st.rows[0]?.backfill_completed ?? false;
+    const wasBackfill = !(st.rows[0]?.backfill_completed ?? false);
+    let done = !wasBackfill;
     let cursor = done ? "" : (st.rows[0]?.backfill_cursor ?? "");
-    let high = st.rows[0]?.highest_tweet_id ?? null;
-    const sinceId = done ? high : null;
-    let synced = 0;
-    let credits = lookupCharge;
-    let resets = 0;
+    const savedHigh = st.rows[0]?.highest_tweet_id ?? null;
+    let [runHigh, synced, credits, resets] = [savedHigh, 0, lookupCharge, 0];
+    const sinceId = done ? savedHigh : null;
     const seen = new Set<string>();
-
     for (let p = 0; p < 200 && remaining > 0; p += 1) {
       const qs = new URLSearchParams({ pageSize: String(Math.min(pageLimit, remaining, 10_000)) });
       if (sinceId) qs.set("sinceId", sinceId);
       if (cursor) qs.set("cursor", cursor);
       const r = await getRetry(`${BASE}/x/users/${encodeURIComponent(uid)}/tweets?${qs}`, apiKey);
-      if (r.status === 402) break;
+      if (r.status === 402 || r.status === 503) break;
       if (r.status === 403) {
         if (r.body.error === "x_account_protected") {
-          await pool.query("UPDATE x_archived_accounts SET is_protected=true WHERE x_user_id=$1", [uid]);
+          await pool.query("UPDATE x_archived_accounts SET is_protected=true WHERE x_user_id=$1", [
+            uid,
+          ]);
         }
         break;
       }
@@ -297,15 +304,17 @@ export async function syncTimeline(target: string, maxCredits: number, pageSize 
         continue;
       }
       if (r.status !== 200) throw new Error(`Timeline HTTP ${r.status}.`);
-
       const tweets = Array.isArray(r.body.tweets) ? (r.body.tweets as TweetRow[]) : [];
-      const spent = Number(r.headers.get("x-xquik-credits-charged") ?? String(tweets.length)) || 0;
+      const spent = parseCharge(r.headers.get("x-xquik-credits-charged"), tweets.length);
       credits += spent;
       remaining = Math.max(0, remaining - spent);
       const next = typeof r.body.next_cursor === "string" ? r.body.next_cursor : "";
-      const more = (r.body.has_next_page === true || r.body.has_more === true) && next !== "" && !seen.has(next);
-      if (!more && !done) done = true;
-
+      const more =
+        (r.body.has_next_page === true || r.body.has_more === true) &&
+        next !== "" &&
+        !seen.has(next);
+      const partial = r.body.complete === false;
+      if (!more && !partial && !done) done = true;
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
@@ -313,19 +322,28 @@ export async function syncTimeline(target: string, maxCredits: number, pageSize 
           const tid = typeof t.id === "string" ? t.id : "";
           if (!/^[0-9]{1,19}$/u.test(tid)) continue;
           const media = Array.isArray(t.media)
-            ? t.media.map((m) => m?.mediaUrl).filter((u): u is string => typeof u === "string" && u.length > 0)
+            ? t.media.map((m) => m?.mediaUrl).filter((u): u is string => Boolean(u))
             : [];
           await client.query(UPSERT_SQL, [
-            tid, uid, String(t.author?.username ?? uname), String(t.text ?? ""), parseTs(t.createdAt),
-            Boolean(t.isPinned), t.likeCount ?? null, t.retweetCount ?? null, t.replyCount ?? null,
-            t.viewCount ?? null, JSON.stringify(media),
+            tid,
+            uid,
+            String(t.author?.username ?? uname),
+            String(t.text ?? ""),
+            parseTs(t.createdAt),
+            Boolean(t.isPinned),
+            t.likeCount ?? null,
+            t.retweetCount ?? null,
+            t.replyCount ?? null,
+            t.viewCount ?? null,
+            JSON.stringify(media),
           ]);
-          high = maxId(high, tid);
+          runHigh = maxId(runHigh, tid);
           synced += 1;
         }
+        const persistedHigh = wasBackfill || (!more && !partial) ? runHigh : savedHigh;
         await client.query(
           "UPDATE x_archived_accounts SET backfill_completed=$2, backfill_cursor=$3, highest_tweet_id=$4, total_credits_used=total_credits_used+$5, last_synced_at=now() WHERE x_user_id=$1",
-          [uid, done, done ? null : more ? next : null, high, spent],
+          [uid, done, done ? null : more ? next : null, persistedHigh, spent],
         );
         await client.query("COMMIT");
       } catch (err) {
@@ -348,61 +366,60 @@ export async function syncTimeline(target: string, maxCredits: number, pageSize 
 ```python Python
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-import json
-import os
+import json, os, time
 from pathlib import Path
-import time
 from typing import Any
 from urllib.parse import quote
-import psycopg
-import requests
+import psycopg, requests
 
 BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1").rstrip("/")
 PG_URL = os.environ.get("ARCHIVE_POSTGRES_URL", "").strip()
-UPSERT_SQL = """
-INSERT INTO x_timeline_tweets (tweet_id,x_user_id,x_username,tweet_text,tweet_created_at,is_pinned,like_count,retweet_count,reply_count,view_count,media_urls)
-VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
-ON CONFLICT (tweet_id) DO UPDATE SET
-  tweet_text=COALESCE(NULLIF(EXCLUDED.tweet_text,''),x_timeline_tweets.tweet_text), is_pinned=EXCLUDED.is_pinned,
-  like_count=GREATEST(x_timeline_tweets.like_count,EXCLUDED.like_count), retweet_count=GREATEST(x_timeline_tweets.retweet_count,EXCLUDED.retweet_count),
-  reply_count=GREATEST(x_timeline_tweets.reply_count,EXCLUDED.reply_count), view_count=GREATEST(x_timeline_tweets.view_count,EXCLUDED.view_count), updated_at=now()
-"""
+UPSERT_SQL = (
+    "INSERT INTO x_timeline_tweets (tweet_id,x_user_id,x_username,tweet_text,tweet_created_at,is_pinned,like_count,retweet_count,reply_count,view_count,media_urls) "
+    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb) ON CONFLICT (tweet_id) DO UPDATE SET "
+    "tweet_text=COALESCE(NULLIF(EXCLUDED.tweet_text,''),x_timeline_tweets.tweet_text), is_pinned=EXCLUDED.is_pinned, "
+    "like_count=GREATEST(x_timeline_tweets.like_count,EXCLUDED.like_count), retweet_count=GREATEST(x_timeline_tweets.retweet_count,EXCLUDED.retweet_count), "
+    "reply_count=GREATEST(x_timeline_tweets.reply_count,EXCLUDED.reply_count), view_count=GREATEST(x_timeline_tweets.view_count,EXCLUDED.view_count), updated_at=now()"
+)
 
 
 def save_key_exclusive(path: Path, key_value: str) -> None:
     cleaned = key_value.strip()
     if not cleaned:
         raise RuntimeError("Empty API key.")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
         fh.write(f"{cleaned}\n")
 
 
 def resolve_key() -> str:
     k = os.environ.get("XQUIK_API_KEY", "").strip()
+    kf = os.environ.get("XQUIK_API_KEY_FILE", "").strip()
     if k:
         return k
-    kf = os.environ.get("XQUIK_API_KEY_FILE", "").strip()
     if kf:
         return Path(kf).read_text(encoding="utf-8").strip()
     raise RuntimeError("Set XQUIK_API_KEY or XQUIK_API_KEY_FILE.")
 
 
-def retry_secs(hdr: str | None, fallback: float) -> float:
-    if not hdr:
-        return fallback
-    raw = hdr.strip()
+def retry_secs(hdr: str | None, fb: float) -> float:
+    raw = (hdr or "").strip()
+    if not raw:
+        return fb
     try:
         return min(max(float(raw), 0.25), 60.0)
     except ValueError:
         pass
     try:
         dt = parsedate_to_datetime(raw)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
         return min(max((dt - datetime.now(timezone.utc)).total_seconds(), 0.25), 60.0)
     except (TypeError, ValueError, OverflowError):
-        return fallback
+        return fb
+
+
+def parse_charge(hdr: str | None, fb: int) -> int:
+    raw = (hdr or "").strip()
+    return int(raw) if raw.isascii() and raw.isdigit() else fb
 
 
 def parse_ts(raw: Any) -> datetime | None:
@@ -432,7 +449,7 @@ def get_retry(session: requests.Session, path: str, params: dict[str, Any] | Non
             r = session.get(f"{BASE}{path}", params=params, timeout=90)
         except requests.RequestException as exc:
             if i == 4:
-                raise RuntimeError(f"Network/timeout on {path}: {exc}") from exc
+                raise RuntimeError(f"Network or timeout on {path}: {exc}") from exc
             time.sleep(2.0 ** (i - 1))
             continue
         body = r.json() if r.content else {}
@@ -442,8 +459,10 @@ def get_retry(session: requests.Session, path: str, params: dict[str, Any] | Non
             raise RuntimeError("401 unauthenticated.")
         if r.status_code in (402, 403, 404, 410):
             return r.status_code, body, r.headers
-        if r.status_code == 424 and code == "search_unavailable":
-            raise RuntimeError("424 non-retryable filter rejection.")
+        if r.status_code == 424 and (code == "search_unavailable" or r.headers.get("x-should-retry") == "false"):
+            raise RuntimeError(f"424 non-retryable failure: {code}")
+        if r.status_code == 503 and r.headers.get("x-should-retry") == "false":
+            return r.status_code, body, r.headers
         if r.status_code in (409, 424, 429) or r.status_code >= 500:
             if i == 4:
                 raise RuntimeError(f"HTTP {r.status_code} on {path}.")
@@ -464,7 +483,6 @@ def sync_timeline(target: str, max_credits: int = 500, page_size: int = 100) -> 
         cst, cbody, _ = get_retry(session, "/credits")
         if cst == 200 and cbody.get("balance"):
             remaining = min(remaining, int(str(cbody["balance"])))
-
         clean = target.lstrip("@").strip()
         pst, prof, phdrs = get_retry(session, f"/x/users/{quote(clean, safe='')}", {"fields": "id,username,protected,statusesCount"})
         if pst != 200:
@@ -473,28 +491,20 @@ def sync_timeline(target: str, max_credits: int = 500, page_size: int = 100) -> 
         if not (uid.isascii() and uid.isdigit()):
             raise RuntimeError("Invalid user ID.")
         uname, prot = str(prof.get("username") or clean), bool(prof.get("protected"))
-        lookup_charge = int(phdrs.get("x-xquik-credits-charged", "1"))
+        lookup_charge = parse_charge(phdrs.get("x-xquik-credits-charged"), 1)
         remaining = max(0, remaining - lookup_charge)
-
         with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO x_archived_accounts (x_user_id,x_username,is_protected) VALUES (%s,%s,%s) "
-                "ON CONFLICT (x_user_id) DO UPDATE SET x_username=EXCLUDED.x_username, is_protected=EXCLUDED.is_protected",
-                (uid, uname, prot),
-            )
+            cur.execute("INSERT INTO x_archived_accounts (x_user_id,x_username,is_protected) VALUES (%s,%s,%s) ON CONFLICT (x_user_id) DO UPDATE SET x_username=EXCLUDED.x_username, is_protected=EXCLUDED.is_protected", (uid, uname, prot))
         conn.commit()
         if prot or prof.get("statusesCount") == 0 or remaining <= 0:
             return {"user_id": uid, "synced": 0, "credits": lookup_charge, "backfill_completed": False}
-
         with conn.cursor() as cur:
             cur.execute("SELECT backfill_completed, backfill_cursor, highest_tweet_id FROM x_archived_accounts WHERE x_user_id=%s", (uid,))
             row = cur.fetchone()
-        done = bool(row and row[0])
-        cursor = "" if done else str((row[1] if row else "") or "")
-        high: str | None = row[2] if row else None
-        since_id = high if done else None
-        synced, credits, resets, seen = 0, lookup_charge, 0, set()
-
+        was_backfill = not bool(row and row[0])
+        done, cursor = not was_backfill, "" if not was_backfill else str((row[1] if row else "") or "")
+        saved_high: str | None = row[2] if row else None
+        run_high, since_id, synced, credits, resets, seen = saved_high, (saved_high if done else None), 0, lookup_charge, 0, set()
         for _ in range(200):
             if remaining <= 0:
                 break
@@ -504,7 +514,7 @@ def sync_timeline(target: str, max_credits: int = 500, page_size: int = 100) -> 
             if cursor:
                 params["cursor"] = cursor
             st, page, hdrs = get_retry(session, f"/x/users/{quote(uid, safe='')}/tweets", params)
-            if st == 402:
+            if st in (402, 503):
                 break
             if st == 403:
                 if page.get("error") == "x_account_protected":
@@ -521,41 +531,25 @@ def sync_timeline(target: str, max_credits: int = 500, page_size: int = 100) -> 
                 continue
             if st != 200:
                 raise RuntimeError(f"Timeline HTTP {st}.")
-
             tweets = page.get("tweets") if isinstance(page.get("tweets"), list) else []
-            spent = int(hdrs.get("x-xquik-credits-charged", str(len(tweets))))
-            credits += spent
-            remaining = max(0, remaining - spent)
+            spent = parse_charge(hdrs.get("x-xquik-credits-charged"), len(tweets))
+            credits, remaining = credits + spent, max(0, remaining - spent)
             nxt = str(page.get("next_cursor") or "")
             more = bool(page.get("has_next_page") or page.get("has_more")) and bool(nxt) and nxt not in seen
-            if not more and not done:
+            partial = page.get("complete") is False
+            if not more and not partial and not done:
                 done = True
-
             with conn.cursor() as cur:
                 for t in tweets:
-                    if not isinstance(t, dict):
-                        continue
-                    tid = str(t.get("id") or "")
+                    tid = str(t.get("id") or "") if isinstance(t, dict) else ""
                     if not (tid.isascii() and tid.isdigit()):
                         continue
                     a = t.get("author") if isinstance(t.get("author"), dict) else {}
-                    raw_m = t.get("media") if isinstance(t.get("media"), list) else []
-                    media = [m["mediaUrl"] for m in raw_m if isinstance(m, dict) and isinstance(m.get("mediaUrl"), str) and m["mediaUrl"]]
-                    cur.execute(
-                        UPSERT_SQL,
-                        (
-                            tid, uid, str(a.get("username") or uname), str(t.get("text") or ""),
-                            parse_ts(t.get("createdAt")), bool(t.get("isPinned")), t.get("likeCount"),
-                            t.get("retweetCount"), t.get("replyCount"), t.get("viewCount"), json.dumps(media),
-                        ),
-                    )
-                    high = max_id(high, tid)
-                    synced += 1
-                cur.execute(
-                    "UPDATE x_archived_accounts SET backfill_completed=%s, backfill_cursor=%s, highest_tweet_id=%s, "
-                    "total_credits_used=total_credits_used+%s, last_synced_at=now() WHERE x_user_id=%s",
-                    (done, None if done else (nxt if more else None), high, spent, uid),
-                )
+                    media = [m["mediaUrl"] for m in (t.get("media") or []) if isinstance(m, dict) and isinstance(m.get("mediaUrl"), str) and m["mediaUrl"]]
+                    cur.execute(UPSERT_SQL, (tid, uid, str(a.get("username") or uname), str(t.get("text") or ""), parse_ts(t.get("createdAt")), bool(t.get("isPinned")), t.get("likeCount"), t.get("retweetCount"), t.get("replyCount"), t.get("viewCount"), json.dumps(media)))
+                    run_high, synced = max_id(run_high, tid), synced + 1
+                persisted_high = run_high if (was_backfill or (not more and not partial)) else saved_high
+                cur.execute("UPDATE x_archived_accounts SET backfill_completed=%s, backfill_cursor=%s, highest_tweet_id=%s, total_credits_used=total_credits_used+%s, last_synced_at=now() WHERE x_user_id=%s", (done, None if done else (nxt if more else None), persisted_high, spent, uid))
             conn.commit()
             if not more:
                 break
@@ -568,7 +562,7 @@ def sync_timeline(target: str, max_credits: int = 500, page_size: int = 100) -> 
 set -euo pipefail
 BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"; BASE="${BASE%/}"
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"; : "${ARCHIVE_POSTGRES_URL:?Set ARCHIVE_POSTGRES_URL}"
-TARGET="${1:-NASA}"; REMAINING="${XQUIK_MAX_CREDITS:-200}"; PAGE_CAP="${XQUIK_PAGE_SIZE:-50}"
+TARGET="${1:-your_brand_handle}"; REMAINING="${XQUIK_MAX_CREDITS:-200}"; PAGE_CAP="${XQUIK_PAGE_SIZE:-50}"
 RESETS=0; HDR=$(mktemp); BODY=$(mktemp); trap 'rm -f "$HDR" "$BODY"' EXIT
 
 retry_secs() {
@@ -580,6 +574,10 @@ retry_secs() {
   [ "$diff" -lt 1 ] && diff=1; [ "$diff" -gt 60 ] && diff=60; printf '%s' "$diff"
 }
 
+should_retry_hdr() {
+  awk 'tolower($1)=="x-should-retry:"{gsub(/\r/,"",$2); v=tolower($2)} END{print v}' "$HDR"
+}
+
 fetch_xquik() {
   local url="$1" i st code
   for i in 1 2 3 4; do
@@ -589,7 +587,10 @@ fetch_xquik() {
       402|403|410|2??) printf '%s' "$st"; return 0 ;;
       424)
         code=$(jq -r 'if (.error | type) == "object" then .error.code else .error // "" end' "$BODY" 2>/dev/null || true)
-        [ "$code" = "search_unavailable" ] && return 1
+        if [ "$code" = "search_unavailable" ] || [ "$(should_retry_hdr)" = "false" ]; then return 1; fi
+        [ "$i" -eq 4 ] && return 1; sleep "$(retry_secs $((i * 2)))" ;;
+      503)
+        if [ "$(should_retry_hdr)" = "false" ]; then printf '%s' "$st"; return 0; fi
         [ "$i" -eq 4 ] && return 1; sleep "$(retry_secs $((i * 2)))" ;;
       409|429|5??|0) [ "$i" -eq 4 ] && return 1; sleep "$(retry_secs $((i * 2)))" ;;
       *) return 1 ;;
@@ -603,8 +604,12 @@ UID_VAL=$(jq -er '.id' "$BODY"); [[ "$UID_VAL" =~ ^[0-9]{1,19}$ ]] || exit 1
 [ "$(jq -r '.protected // false' "$BODY")" = "true" ] && exit 0
 REMAINING=$((REMAINING - 1))
 
-SINCE_ID=$(psql "$ARCHIVE_POSTGRES_URL" -v uid="$UID_VAL" -Atc \
-  "SELECT COALESCE(highest_tweet_id, '') FROM x_archived_accounts WHERE x_user_id = :'uid' AND backfill_completed = true")
+SINCE_ID=$(psql "$ARCHIVE_POSTGRES_URL" -v uid="$UID_VAL" -At <<'SQL'
+SELECT COALESCE(highest_tweet_id, '')
+FROM x_archived_accounts
+WHERE x_user_id = :'uid' AND backfill_completed = true;
+SQL
+)
 CURSOR=""; PAGE=0
 while [ "$PAGE" -lt 20 ] && [ "$REMAINING" -gt 0 ]; do
   CLAMP=$((PAGE_CAP < REMAINING ? PAGE_CAP : REMAINING)); [ "$CLAMP" -gt 10000 ] && CLAMP=10000
@@ -612,7 +617,7 @@ while [ "$PAGE" -lt 20 ] && [ "$REMAINING" -gt 0 ]; do
   [ -n "$SINCE_ID" ] && URL="${URL}&sinceId=${SINCE_ID}"
   [ -n "$CURSOR" ] && URL="${URL}&cursor=$(jq -rn --arg c "$CURSOR" '$c|@uri')"
   ST=$(fetch_xquik "$URL")
-  if [ "$ST" = "402" ] || [ "$ST" = "403" ]; then break; fi
+  if [ "$ST" = "402" ] || [ "$ST" = "403" ] || [ "$ST" = "503" ]; then break; fi
   if [ "$ST" = "410" ]; then [ "$RESETS" -ge 1 ] && exit 1; RESETS=$((RESETS + 1)); CURSOR=""; continue; fi
   [ "$ST" = "200" ] || exit 1
   CHARGED=$(awk 'tolower($1)=="x-xquik-credits-charged:"{gsub(/\r/,"",$2); v=$2} END{print v}' "$HDR")
@@ -641,7 +646,7 @@ SELECT x_username, backfill_completed, highest_tweet_id, total_credits_used, las
 FROM x_archived_accounts ORDER BY last_synced_at DESC NULLS LAST;
 
 SELECT tweet_id, x_username, tweet_created_at, like_count, view_count, is_pinned, left(tweet_text, 140) AS preview
-FROM x_timeline_tweets WHERE x_user_id = '11348282' ORDER BY tweet_id::bigint DESC LIMIT 25;
+FROM x_timeline_tweets WHERE x_user_id = '1234567890' ORDER BY tweet_id::bigint DESC LIMIT 25;
 ```
 
 {"\n"}
@@ -657,18 +662,19 @@ When an account posts nothing since `highest_tweet_id`, Xquik returns an empty p
 
 Map each documented status code to its exact recovery rule before retrying a timeline call.
 
-| HTTP status  | Error code                             | Credit cost | Recovery action                                                                    |
-| ------------ | -------------------------------------- | ----------- | ---------------------------------------------------------------------------------- |
-| `400`        | `invalid_user_id` or `invalid_input`   | 0           | Verify the user ID, `pageSize` (1 to 10,000), and `sinceId` format.                |
-| `401`        | `unauthenticated`                      | 0           | Fix `x-api-key` or `Authorization` credentials before retrying.                    |
-| `402`        | `insufficient_credits` or `no_credits` | 0           | Keep saved rows and checkpoint, top up credits, then resume from the cursor.       |
-| `403`        | `x_account_protected`                  | 0           | Mark `is_protected = true` and stop paging. Resume paused keys in dashboard.       |
-| `404`        | `user_not_found`                       | 0           | Confirm the account still exists before scheduling future syncs.                   |
-| `409`        | `coverage_cursor_unavailable`          | 0           | Wait `Retry-After` seconds and send the exact same `cursor` again.                 |
-| `410`        | `coverage_cursor_gone`                 | 0           | Clear the expired cursor, keep saved rows, and restart without `cursor`.           |
-| `424`        | `x_api_unavailable` (`2026-04-29`)     | 0           | Retry after `Retry-After` with bounded backoff. Fail fast on `search_unavailable`. |
-| `429`        | `rate_limit_exceeded`                  | 0           | Honor numeric or HTTP-date `Retry-After` with bounded retries.                     |
-| `502`, `503` | `x_api_unavailable` (default v1)       | 0           | Retry with bounded backoff after `Retry-After`.                                    |
+| HTTP status  | Error code or state                                        | Credit cost | Recovery action                                                                          |
+| ------------ | ---------------------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------- |
+| `200`        | Partial page with `complete: false`                        | Returned    | Save returned rows and keep paging while `next_cursor` advances.                         |
+| `400`        | `invalid_user_id` or `invalid_input`                       | 0           | Verify the user ID, `pageSize` from 1 to 10,000, and `sinceId` format.                   |
+| `401`        | `unauthenticated`                                          | 0           | Fix `x-api-key` or `Authorization` credentials before retrying.                          |
+| `402`        | `insufficient_credits` or `no_credits`                     | 0           | Keep saved rows and checkpoint, top up credits, then resume from the cursor.             |
+| `403`        | `x_account_protected` or scope refusal                     | 0           | Mark protected accounts and stop. Skip `insufficient_scope` on `/credits` for read keys. |
+| `404`        | `user_not_found`                                           | 0           | Confirm the account still exists before scheduling future syncs.                         |
+| `409`        | `coverage_cursor_unavailable`                              | 0           | Wait `Retry-After` seconds and send the exact same `cursor` again.                       |
+| `410`        | `coverage_cursor_gone`                                     | 0           | Clear the expired cursor, keep saved rows, and restart without `cursor`.                 |
+| `424`        | 0-row incomplete or `2026-04-29` `502`                     | 0           | Fail fast on `search_unavailable`. Retry transient dependency failures after backoff.    |
+| `429`        | `rate_limit_exceeded`                                      | 0           | Honor numeric or HTTP-date `Retry-After` with bounded retries.                           |
+| `502`, `503` | `x_api_unavailable`, `window_unread`, `pagination_stalled` | 0           | Stop automatic retries when `x-should-retry` is `false`. Otherwise honor `Retry-After`.  |
 
 {"\n"}
 
@@ -698,8 +704,8 @@ Track `highest_tweet_id` with 64-bit integer comparison so an older pinned post 
 
 ### What changes when you send the `2026-04-29` contract header?
 
-Default v1 returns `camelCase` keys, `has_next_page`, X wire dates, and HTTP `502` on upstream failures.
-Sending `xquik-api-contract: 2026-04-29` returns `snake_case` keys, `has_more`, Unix seconds, and HTTP `424` on dependency failures.
+Default v1 returns `camelCase` keys, `has_next_page`, X wire dates, and HTTP `502` on transient X failures.
+Sending `xquik-api-contract: 2026-04-29` returns `snake_case` keys, `has_more`, Unix seconds, and HTTP `424` on `502` dependency errors.
 
 ### When should you use user tweets instead of bulk extractions?
 
