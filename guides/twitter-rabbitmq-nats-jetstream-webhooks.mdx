@@ -1,0 +1,586 @@
+---
+title: "RabbitMQ and NATS JetStream X (Twitter) webhooks"
+sidebarTitle: "RabbitMQ NATS webhooks"
+description: "Ingest X (Twitter) monitor webhooks into RabbitMQ and NATS JetStream with raw HMAC-SHA256 verification, replay protection, and deliveryId deduplication."
+keywords:
+  [
+    "RabbitMQ Twitter webhook",
+    "NATS JetStream Twitter webhook",
+    "X webhook message broker",
+    "Twitter monitor webhooks",
+    "HMAC-SHA256 webhook verification",
+    "RabbitMQ topic exchange Twitter",
+    "NATS JetStream deduplication",
+    "Xquik webhooks",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Ingest signed X (Twitter) monitor webhooks into RabbitMQ topic exchanges and NATS JetStream streams.
+Public reads, monitors, and webhooks need only an API key.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) monitoring API regardless of rival list prices.
+You pay per unique, delivered, filter-matching result, with no free tier on xquik.com or marketplaces.
+Pay-as-you-go top-ups start at USD 10 for 66,666 never-expiring credits at USD 0.00015 per credit.
+Starter costs USD 20 a month (USD 0.000143 per credit), Pro costs USD 99 (USD 0.000129), and Business costs USD 199 (USD 0.00012) with rollover.
+Active monitors cost 30 credits per active monitor-hour (720 credits per day, USD 0.108 daily PAYG) and include signed webhooks.
+Webhook registration, test pings, delivery logs, resume calls, and 30-day event replays cost 0 credits.
+Manage endpoints on [Xquik webhooks](https://dashboard.xquik.com/en/webhooks) and keys on [Xquik API keys](https://dashboard.xquik.com/en/api-keys).
+
+<section>
+
+## Architecture and live monitor cadences
+
+Verify `X-Xquik-Signature` over raw bytes, publish to RabbitMQ or NATS JetStream, and return HTTP `202` within 10 seconds.
+
+| Monitor type    | Create endpoint                  | Live check cadence                                                                        | Cost per active monitor-hour |
+| --------------- | -------------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------- |
+| Account monitor | `POST /api/v1/monitors`          | Active accounts (posted within 2 hours) 1 to 3 seconds, quieter accounts about 10 seconds | 30 credits                   |
+| Post monitor    | `POST /api/v1/monitors/posts`    | Count reads 2 to 4 seconds, reply and quote feeds 5 to 15 seconds                         | 30 credits                   |
+| Keyword monitor | `POST /api/v1/monitors/keywords` | Author-only queries 30 seconds, general or mixed keyword queries can take an hour or more | 30 credits                   |
+| Follower events | `POST /api/v1/monitors`          | Additions about 1 minute, removals 15 minutes to 2 hours (named up to 100,000 followers)  | Included in account monitor  |
+
+{"\n"}
+
+For accounts above 100,000 followers, follower events track only the newest 5,000 followers.
+Starting or resuming any active monitor requires at least 30 credits for its first hour.
+Compare this broker pattern with [Kafka and Redpanda streaming](/guides/twitter-kafka-redpanda-event-streaming-pipeline) or [outbound SSE streams](/api-reference/events/stream).
+
+</section>
+
+<section>
+
+## API key scopes and endpoint map
+
+Use a `paid_reads` key with the `monitors` extra scope to manage monitors, webhooks, deliveries, and stored events.
+Add the `billing` extra scope if your setup script checks balance through `GET /api/v1/credits`.
+Guest wallet keys work on paid public reads only and cannot manage monitors or webhooks.
+
+| Task                     | Endpoint                               | Scope                | Status         | Credit cost             |
+| ------------------------ | -------------------------------------- | -------------------- | -------------- | ----------------------- |
+| Check credit balance     | `GET /api/v1/credits`                  | `billing` or `full`  | `200 OK`       | 0 credits               |
+| Register signed webhook  | `POST /api/v1/webhooks`                | `monitors` or `full` | `201 Created`  | 0 credits               |
+| Test or resume webhook   | `POST /api/v1/webhooks/{id}/test`      | `monitors` or `full` | `200 OK`       | 0 credits               |
+| Create account monitor   | `POST /api/v1/monitors`                | `monitors` or `full` | `201 Created`  | 30 credits/monitor-hour |
+| Create keyword monitor   | `POST /api/v1/monitors/keywords`       | `monitors` or `full` | `201 Created`  | 30 credits/monitor-hour |
+| Create post monitor      | `POST /api/v1/monitors/posts`          | `monitors` or `full` | `201 Created`  | 30 credits/monitor-hour |
+| Audit or replay delivery | `GET /api/v1/webhooks/{id}/deliveries` | `monitors` or `full` | `200 OK`       | 0 credits               |
+| Delete webhook / monitor | `DELETE /api/v1/webhooks/{id}`         | `monitors` or `full` | `200` or `202` | 0 credits               |
+
+{"\n"}
+
+`POST /api/v1/webhooks` does not use `Idempotency-Key`.
+`DELETE /api/v1/webhooks/{id}` returns `200 OK`, while `DELETE /api/v1/monitors/{id}` returns `202 Accepted`.
+Review all 16 delivery fields in [webhooks overview](/webhooks/overview).
+
+</section>
+
+<section>
+
+## Step 1. Provision monitors and store the signing secret safely
+
+Check your credit balance before creating monitors.
+Register the webhook first and store its one-time `secret` in a mode `0600` file without overwriting existing files.
+Run a signed test ping before starting paid monitors.
+
+```bash cURL setup
+set -euo pipefail
+umask 077
+
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+WEBHOOK_URL="${XQUIK_WEBHOOK_URL:?Set XQUIK_WEBHOOK_URL}"
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-broker-webhook.secret}"
+
+[ ! -e "$SECRET_FILE" ] || { printf 'Secret file exists: %s\n' "$SECRET_FILE" >&2; exit 1; }
+BALANCE=$(curl -fsS --max-time 30 "$API_BASE/credits" -H "x-api-key: $API_KEY" | jq -er '.balance')
+[ "$BALANCE" -ge 90 ] || { printf 'Need 90 credits for 3 monitors; balance=%s\n' "$BALANCE" >&2; exit 1; }
+
+BODY=$(jq -n --arg url "$WEBHOOK_URL" \
+  '{url: $url, eventTypes: ["tweet.new","tweet.quote","profile.bio.changed","post.reply.new"]}')
+CREATED=$(curl -fsS --max-time 30 -X POST "$API_BASE/webhooks" \
+  -H "x-api-key: $API_KEY" -H "Content-Type: application/json" -d "$BODY")
+WEBHOOK_ID=$(printf '%s' "$CREATED" | jq -er '.id | select(type == "string" and test("\\S"))')
+SECRET=$(printf '%s' "$CREATED" | jq -er '.secret | select(type == "string" and test("\\S"))')
+(set -C && printf '%s\n' "$SECRET" > "$SECRET_FILE")
+chmod 600 "$SECRET_FILE"
+
+curl -fsS --max-time 30 -X POST "$API_BASE/webhooks/$WEBHOOK_ID/test" -H "x-api-key: $API_KEY" \
+  | jq -e '.success == true and .statusCode >= 200 and .statusCode < 300' >/dev/null
+
+curl -fsS --max-time 30 -X POST "$API_BASE/monitors" -H "x-api-key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"username":"NASA","name":"nasa-feed","eventTypes":["tweet.new","tweet.quote","profile.bio.changed"]}' | jq '{id, username, xUserId}'
+curl -fsS --max-time 30 -X POST "$API_BASE/monitors/keywords" -H "x-api-key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"query":"from:NASA launch OR Artemis","name":"nasa-kw","eventTypes":["tweet.new"]}' | jq '{id, query}'
+curl -fsS --max-time 30 -X POST "$API_BASE/monitors/posts" -H "x-api-key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"post":"2102882545427714266","name":"launch-post","eventTypes":["post.reply.new"]}' | jq '{id, postId}'
+```
+
+</section>
+
+<section>
+
+## Step 2. Verify raw HMAC-SHA256 bytes and publish to RabbitMQ
+
+RabbitMQ topic exchanges route each Xquik event type to consumer queues using keys such as `x.account.tweet.new`.
+Always verify `X-Xquik-Signature` over raw request bytes before JSON parsing.
+In Python, encode both sides to UTF-8 bytes before calling `hmac.compare_digest`.
+
+<CodeGroup>
+
+```python Python (FastAPI + RabbitMQ)
+import hashlib, hmac, json, os, time
+from contextlib import asynccontextmanager
+from typing import Any
+import aio_pika
+from fastapi import FastAPI, HTTPException, Request
+
+FIVE_MIN_MS, MAX_BYTES, MAX_NONCES = 300_000, 1_048_576, 50_000
+SECRET = os.environ.get("XQUIK_WEBHOOK_SECRET", "").strip()
+AMQP_URL = os.environ.get("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
+EXCHANGE = os.environ.get("RABBITMQ_EXCHANGE", "xquik.events")
+seen_nonces: dict[str, int] = {}
+state: dict[str, Any] = {}
+
+
+def verify_signature(raw: bytes, ts: str, nonce: str, sig: str, secret: str) -> bool:
+    if not (secret.strip() and ts and nonce.strip() and sig):
+        return False
+    if len(ts) > 16 or not (ts.isascii() and ts.isdigit()):
+        return False
+    now_ms = int(time.time() * 1000)
+    if abs(now_ms - int(ts)) > FIVE_MIN_MS:
+        return False
+    signing = f"{ts}.{nonce}.".encode("utf-8") + raw
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), signing, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig.encode("utf-8", "replace"), expected.encode("utf-8")):
+        return False
+    for k in [k for k, exp in seen_nonces.items() if exp <= now_ms]:
+        seen_nonces.pop(k, None)
+    if nonce in seen_nonces:
+        return False
+    if len(seen_nonces) >= MAX_NONCES:
+        seen_nonces.pop(next(iter(seen_nonces)), None)
+    seen_nonces[nonce] = now_ms + FIVE_MIN_MS
+    return True
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    conn = await aio_pika.connect_robust(AMQP_URL, timeout=10)
+    ch = await conn.channel(publisher_confirms=True)
+    state["ex"] = await ch.declare_exchange(EXCHANGE, aio_pika.ExchangeType.TOPIC, durable=True)
+    try:
+        yield
+    finally:
+        await conn.close()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.post("/webhooks/xquik", status_code=202)
+async def receive_webhook(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if len(raw) > MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Payload too large")
+    if not verify_signature(
+        raw,
+        request.headers.get("x-xquik-timestamp", ""),
+        request.headers.get("x-xquik-nonce", ""),
+        request.headers.get("x-xquik-signature", ""),
+        SECRET,
+    ):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Malformed JSON") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object")
+    if payload.get("eventType") == "webhook.test":
+        return {"status": "test_accepted"}
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    ev_type = str(payload.get("eventType") or "unknown")
+    mon_type = str(payload.get("monitorType") or "account")
+    delivery_id = str(payload.get("deliveryId") or "")
+    stream_id = str(payload.get("streamEventId") or "")
+    msg = aio_pika.Message(
+        body=json.dumps({**payload, "data": data}, ensure_ascii=False).encode("utf-8"),
+        content_type="application/json",
+        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+        message_id=delivery_id or None,
+        headers={"x-stream-event-id": stream_id},
+    )
+    if state.get("ex") is None:
+        raise HTTPException(status_code=503, detail="Broker unavailable")
+    try:
+        await state["ex"].publish(msg, routing_key=f"x.{mon_type}.{ev_type}", timeout=5)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Publish failed") from exc
+    return {"status": "queued", "deliveryId": delivery_id, "streamEventId": stream_id}
+```
+
+```typescript TypeScript (Node.js + amqplib)
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { chmod, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import amqp, { type ConfirmChannel } from "amqplib";
+
+const FIVE_MIN_MS = 300_000;
+const MAX_BYTES = 1_048_576;
+const MAX_NONCES = 50_000;
+const SECRET = (process.env.XQUIK_WEBHOOK_SECRET ?? "").trim();
+const AMQP_URL = process.env.RABBITMQ_URL ?? "amqp://guest:guest@localhost:5672/";
+const EXCHANGE = process.env.RABBITMQ_EXCHANGE ?? "xquik.events";
+const seenNonces = new Map<string, number>();
+
+export async function saveSecretExclusive(filePath: string, secret: string): Promise<void> {
+  const cleaned = secret.trim();
+  if (!cleaned) throw new Error("Webhook secret must not be blank.");
+  await writeFile(filePath, `${cleaned}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  await chmod(filePath, 0o600);
+}
+
+function verifySig(raw: Buffer, headers: IncomingMessage["headers"], secret: string): boolean {
+  if (!secret.trim()) return false;
+  const ts = typeof headers["x-xquik-timestamp"] === "string" ? headers["x-xquik-timestamp"] : "";
+  const nonce = typeof headers["x-xquik-nonce"] === "string" ? headers["x-xquik-nonce"] : "";
+  const sig = typeof headers["x-xquik-signature"] === "string" ? headers["x-xquik-signature"] : "";
+  if (!ts || !nonce.trim() || !sig || !/^\d{1,16}$/u.test(ts)) return false;
+
+  const tsNum = Number(ts);
+  const now = Date.now();
+  if (!Number.isSafeInteger(tsNum) || Math.abs(now - tsNum) > FIVE_MIN_MS) return false;
+  const digest = createHmac("sha256", secret).update(`${ts}.${nonce}.`).update(raw).digest("hex");
+  const expected = Buffer.from(`sha256=${digest}`, "utf8");
+  const received = Buffer.from(sig, "utf8");
+  if (expected.length !== received.length || !timingSafeEqual(expected, received)) return false;
+
+  for (const [k, exp] of seenNonces) {
+    if (exp <= now) seenNonces.delete(k);
+  }
+  if (seenNonces.has(nonce)) return false;
+  if (seenNonces.size >= MAX_NONCES) seenNonces.delete(seenNonces.keys().next().value ?? "");
+  seenNonces.set(nonce, now + FIVE_MIN_MS);
+  return true;
+}
+
+const reply = (res: ServerResponse, code: number, body: Record<string, unknown>): void => {
+  res.writeHead(code, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+};
+
+async function start(): Promise<void> {
+  if (!SECRET) throw new Error("Set XQUIK_WEBHOOK_SECRET.");
+  const conn = await amqp.connect(AMQP_URL);
+  const ch: ConfirmChannel = await conn.createConfirmChannel();
+  await ch.assertExchange(EXCHANGE, "topic", { durable: true });
+
+  createServer(async (req, res) => {
+    if (req.method !== "POST" || req.url !== "/webhooks/xquik") return reply(res, 404, {});
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+        total += buf.length;
+        if (total > MAX_BYTES) return reply(res, 413, { error: "payload_too_large" });
+        chunks.push(buf);
+      }
+    } catch {
+      return reply(res, 400, { error: "body_read_failed" });
+    }
+    const raw = Buffer.concat(chunks);
+    if (!verifySig(raw, req.headers, SECRET)) {
+      return reply(res, 401, { error: "invalid_signature" });
+    }
+    let payload: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(raw.toString("utf8"));
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        return reply(res, 400, { error: "invalid_json_object" });
+      }
+      payload = parsed as Record<string, unknown>;
+    } catch {
+      return reply(res, 400, { error: "malformed_json" });
+    }
+    if (payload.eventType === "webhook.test") return reply(res, 200, { status: "test_accepted" });
+    const ev = typeof payload.eventType === "string" ? payload.eventType : "unknown";
+    const mon = typeof payload.monitorType === "string" ? payload.monitorType : "account";
+    const deliveryId = typeof payload.deliveryId === "string" ? payload.deliveryId : "";
+    const streamEventId = typeof payload.streamEventId === "string" ? payload.streamEventId : "";
+    try {
+      await new Promise<void>((ok, fail) => {
+        ch.publish(
+          EXCHANGE,
+          `x.${mon}.${ev}`,
+          raw,
+          {
+            contentType: "application/json",
+            persistent: true,
+            messageId: deliveryId || undefined,
+            headers: { "x-stream-event-id": streamEventId },
+          },
+          (err) => (err ? fail(err) : ok()),
+        );
+      });
+      reply(res, 202, { status: "queued", deliveryId, streamEventId });
+    } catch {
+      reply(res, 503, { error: "broker_publish_failed" });
+    }
+  }).listen(Number(process.env.PORT ?? "8080"));
+}
+
+void start();
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 3. Publish into NATS JetStream with broker deduplication
+
+NATS JetStream deduplicates messages natively through the `Nats-Msg-Id` header.
+Set `Nats-Msg-Id` to `streamEventId` for single-event deduplication or to `deliveryId` for per-delivery retry deduplication.
+Keep an idempotent database table keyed on `streamEventId` for Xquik's full 30-day retry window.
+
+<CodeGroup>
+
+```python Python (nats-py JetStream)
+import json
+from typing import Any
+import nats
+from nats.js.api import RetentionPolicy, StorageType, StreamConfig
+
+
+async def publish_jetstream(nats_url: str, envelope: dict[str, Any]) -> dict[str, Any]:
+    client = await nats.connect(servers=[nats_url], connect_timeout=10)
+    try:
+        js = client.jetstream()
+        await js.add_stream(
+            config=StreamConfig(
+                name="XQUIK_EVENTS",
+                subjects=["xquik.>"],
+                storage=StorageType.FILE,
+                retention=RetentionPolicy.LIMITS,
+                duplicate_window=7200,
+            )
+        )
+        mon = envelope.get("monitorType") or "account"
+        ev = envelope.get("eventType") or "unknown"
+        msg_id = str(envelope.get("streamEventId") or envelope.get("deliveryId") or "")
+        ack = await js.publish(
+            f"xquik.{mon}.{ev}",
+            json.dumps(envelope, ensure_ascii=False).encode("utf-8"),
+            timeout=5.0,
+            headers={"Nats-Msg-Id": msg_id} if msg_id else None,
+        )
+        return {"stream": ack.stream, "seq": ack.seq, "duplicate": bool(ack.duplicate)}
+    finally:
+        await client.close()
+```
+
+```typescript TypeScript (nats.js JetStream)
+import { connect, StringCodec } from "nats";
+
+const sc = StringCodec();
+
+export async function publishJetStreamEvent(
+  natsUrl: string,
+  payload: Record<string, unknown>,
+): Promise<{ stream: string; seq: number; duplicate: boolean }> {
+  const nc = await connect({ servers: natsUrl, timeout: 10_000 });
+  try {
+    const jsm = await nc.jetstreamManager();
+    try {
+      await jsm.streams.info("XQUIK_EVENTS");
+    } catch {
+      await jsm.streams.add({
+        name: "XQUIK_EVENTS",
+        subjects: ["xquik.>"],
+        duplicate_window: 7_200 * 1_000_000_000,
+      });
+    }
+    const mon = typeof payload.monitorType === "string" ? payload.monitorType : "account";
+    const ev = typeof payload.eventType === "string" ? payload.eventType : "unknown";
+    const msgID =
+      (typeof payload.streamEventId === "string" && payload.streamEventId) ||
+      (typeof payload.deliveryId === "string" && payload.deliveryId) ||
+      "";
+    const js = nc.jetstream();
+    const ack = await js.publish(
+      `xquik.${mon}.${ev}`,
+      sc.encode(JSON.stringify(payload)),
+      msgID ? { msgID } : undefined,
+    );
+    return { stream: ack.stream, seq: ack.seq, duplicate: ack.duplicate };
+  } finally {
+    await nc.close();
+  }
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Step 4. Audit deliveries, resume retries, and replay missed windows
+
+If your RabbitMQ or NATS cluster goes offline, return HTTP `503` so Xquik retries for up to 30 days.
+After recovery, audit `GET /api/v1/webhooks/{id}/deliveries`, call `POST /api/v1/webhooks/{id}/resume`, or call `POST /api/v1/webhooks/{id}/replay`.
+
+```python Python (bounded delivery audit and replay)
+import email.utils, os, time
+from datetime import datetime, timezone
+from typing import Any
+import requests
+
+API_BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+TIMEOUT_S, MAX_RETRIES, MAX_SLEEP_S, MAX_PAGES = 30, 5, 120.0, 50
+
+
+def retry_delay(header: str | None, attempt: int) -> float:
+    if header:
+        raw = header.strip()
+        try:
+            if float(raw) > 0:
+                return min(float(raw), MAX_SLEEP_S)
+        except ValueError:
+            try:
+                dt = email.utils.parsedate_to_datetime(raw)
+                dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                delta = (dt - datetime.now(timezone.utc)).total_seconds()
+                if delta > 0:
+                    return min(delta, MAX_SLEEP_S)
+            except (TypeError, ValueError):
+                pass
+    return min(float(2**attempt), MAX_SLEEP_S)
+
+
+def call_api(
+    session: requests.Session, method: str, path: str, api_key: str,
+    params: dict[str, Any] | None = None, payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    headers = {"x-api-key": api_key, "Content-Type": "application/json"}
+    for attempt in range(MAX_RETRIES):
+        try:
+            res = session.request(method, f"{API_BASE}{path}", headers=headers, params=params, json=payload, timeout=TIMEOUT_S)
+        except requests.exceptions.RequestException as exc:
+            if attempt + 1 >= MAX_RETRIES:
+                raise RuntimeError(f"Network error on {path}") from exc
+            time.sleep(retry_delay(None, attempt))
+            continue
+        if res.status_code == 401:
+            raise PermissionError("API key rejected (HTTP 401).")
+        if res.status_code == 402:
+            raise RuntimeError("Insufficient credits (HTTP 402).")
+        if res.status_code == 403:
+            raise PermissionError("Key paused or missing monitors scope (HTTP 403).")
+        if res.status_code in (429, 502, 503) or res.status_code >= 500:
+            if attempt + 1 >= MAX_RETRIES:
+                raise RuntimeError(f"HTTP {res.status_code} on {path}")
+            time.sleep(retry_delay(res.headers.get("Retry-After"), attempt))
+            continue
+        if not res.ok:
+            raise RuntimeError(f"Unexpected HTTP {res.status_code} on {path}")
+        try:
+            body = res.json()
+        except ValueError as exc:
+            raise RuntimeError(f"Non-JSON response from {path}") from exc
+        return body if isinstance(body, dict) else {}
+    raise RuntimeError(f"Exhausted retries on {path}")
+
+
+def recover_webhook(webhook_id: str, api_key: str, replay_from: str = "", replay_to: str = "") -> dict[str, int]:
+    seen: set[str] = set()
+    cursor, pending, exhausted = "", 0, 0
+    with requests.Session() as session:
+        for _ in range(MAX_PAGES):
+            params: dict[str, Any] = {"limit": 100, **({"cursor": cursor} if cursor else {})}
+            page = call_api(session, "GET", f"/webhooks/{webhook_id}/deliveries", api_key, params=params)
+            for item in page.get("deliveries") or []:
+                if isinstance(item, dict) and item.get("status") in ("pending", "failed"):
+                    pending += 1
+                elif isinstance(item, dict) and item.get("status") == "exhausted":
+                    exhausted += 1
+            nxt = str(page.get("nextCursor") or "")
+            if not page.get("hasMore") or not nxt or nxt in seen:
+                break
+            seen.add(nxt)
+            cursor = nxt
+        resumed = 1 if pending and call_api(session, "POST", f"/webhooks/{webhook_id}/resume", api_key).get("success") else 0
+        replayed = (
+            int(call_api(session, "POST", f"/webhooks/{webhook_id}/replay", api_key, payload={"from": replay_from, "to": replay_to, "status": "exhausted"}).get("queued") or 0)
+            if exhausted and replay_from and replay_to
+            else 0
+        )
+    return {"pending_or_failed": pending, "exhausted": exhausted, "resumed": resumed, "replayed": replayed}
+```
+
+</section>
+
+<section>
+
+## Error handling and consumer deduplication rules
+
+| Failure or signal               | Cause                                                | Action                                                                     |
+| ------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------- |
+| Ingress HTTP `401`              | Wrong secret, re-serialized JSON, or clock drift     | Hash unparsed request bytes and sync server UTC clock with NTP             |
+| Ingress HTTP `503`              | RabbitMQ confirm or NATS JetStream publish timed out | Let Xquik retry for up to 30 days, then call `/webhooks/{id}/resume`       |
+| Duplicate `streamEventId`       | Retried delivery or two webhooks watching one source | Dedupe on `streamEventId` in your consumer store and ack the message       |
+| Out-of-order broker messages    | Retry arrived after a newer monitor event            | Order downstream state updates by `occurredAt`, then by `streamEventId`    |
+| REST `402 insufficient_credits` | Balance below 30 credits when creating a monitor     | Top up credits before retrying `POST /api/v1/monitors`                     |
+| REST `403 insufficient_scope`   | Key lacks `monitors` or `billing` scope              | Update scopes in [Xquik API keys](https://dashboard.xquik.com/en/api-keys) |
+
+{"\n"}
+
+If deliveries keep failing after fixing your broker, open a free ticket via [Create Support Ticket](/api-reference/support/create).
+Include `webhookId`, `deliveryId`, and `lastStatusCode` from `GET /api/v1/webhooks/{id}/deliveries`, never the signing secret.
+
+</section>
+
+<section>
+
+## FAQ
+
+### Does RabbitMQ or NATS JetStream require a connected X account?
+
+No.
+Account, keyword, and post monitors run on Xquik's own infrastructure using only an API key with the `monitors` or `full` scope.
+Connected X accounts serve only posting and write actions.
+
+### Should I set `Nats-Msg-Id` to `deliveryId` or `streamEventId`?
+
+Use `streamEventId` when one consumer pipeline should process each monitor event once across webhook rotations and replays.
+Use `deliveryId` when you want broker deduplication per webhook delivery attempt alongside a 30-day database index on `streamEventId`.
+
+### How fast do events arrive from monitors into RabbitMQ or NATS?
+
+Active account monitors (posted within 2 hours) check every 1 to 3 seconds, and quieter accounts check every about 10 seconds.
+Post monitors read counts every 2 to 4 seconds and reply or quote feeds every 5 to 15 seconds.
+Keyword monitors check author-only queries every 30 seconds, while general or mixed keyword queries can take an hour or more.
+
+</section>
+
+<section>
+
+## Next steps
+
+- [Webhooks overview](/webhooks/overview)
+- [Signature verification](/webhooks/verification)
+- [Verify signatures in Python](/webhooks/verification-python)
+- [Webhook idempotency](/webhooks/idempotency)
+- [Test webhooks locally](/guides/twitter-webhook-testing)
+- [Pricing and billing](/guides/billing)
+
+</section>
