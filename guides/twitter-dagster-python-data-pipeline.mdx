@@ -1,0 +1,848 @@
+---
+title: "Dagster Python pipeline for X (Twitter) data API"
+sidebarTitle: "Dagster Python pipeline"
+description: "Build a Dagster Python pipeline for X (Twitter) tweet search, timeline pagination, credit budgeting, Retry-After backoff, sentiment scoring, and CSV export."
+keywords:
+  [
+    "Dagster Twitter API",
+    "Dagster Python X pipeline",
+    "X tweet search Python pipeline",
+    "Twitter data pipeline Dagster",
+    "Twitter sentiment pipeline Python",
+    "paginated tweet search CSV JSONL",
+    "Xquik Dagster asset",
+    "Dagster sensor Twitter events",
+    "Twitter API credit budget Python",
+    "Retry-After backoff Python",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Build a production Dagster Python asset pipeline that pulls X (Twitter) posts, backfills timelines, scores sentiment, and exports atomic CSV and JSON Lines files.
+Public reads and AI sentiment scoring need only an API key.
+Connected X accounts serve only posting and write actions.
+
+Xquik is the cheapest X (Twitter) data API regardless of rival list prices.
+You pay per unique, delivered, filter-matching result, with no free tier on xquik.com or marketplaces.
+Pay-as-you-go top-ups start at USD 10 for 66,666 never-expiring credits at USD 0.00015 per credit.
+Starter costs USD 20 a month for 140,000 credits (USD 0.000143 per credit).
+Pro costs USD 99 for 770,000 credits (USD 0.000129 per credit), and Business costs USD 199 for 1,670,000 credits (USD 0.00012 per credit).
+Unused subscription credits carry over between billing periods.
+Standard tweet search and timeline reads cost 1 credit per returned post (USD 0.00015 PAYG).
+AI sentiment scoring on `POST /api/v1/x/analysis/sentiment` costs 2 credits per analyzed post (USD 0.00030 PAYG).
+Empty searches, invalid inputs, failed calls, credit checks, and stored event reads cost 0 credits.
+Create a scoped key at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) or compare speed on [Xquik benchmarks](https://xquik.com/en/benchmarks).
+
+<section>
+
+## Pipeline architecture and API key scopes
+
+Model each ingestion step as a partitioned Dagster software-defined asset with an explicit credit ceiling.
+A `paid_reads` API key handles tweet search, timeline pagination, and sentiment analysis.
+Add the `billing` scope for `GET /api/v1/credits` preflight checks and the `monitors` scope if you enable the event sensor on `GET /api/v1/events`.
+
+| Dagster component        | Xquik endpoint                      | Required scope         | Credit cost                  | Output artifact           |
+| ------------------------ | ----------------------------------- | ---------------------- | ---------------------------- | ------------------------- |
+| Credit preflight check   | `GET /api/v1/credits`               | `billing` or `full`    | 0 credits                    | Run metadata balance      |
+| `daily_search_tweets`    | `GET /api/v1/x/tweets/search`       | `paid_reads` or `full` | 1 credit per returned post   | Partitioned JSONL and CSV |
+| `author_timeline_tweets` | `GET /api/v1/x/users/{id}/tweets`   | `paid_reads` or `full` | 1 credit per returned post   | Partitioned JSONL and CSV |
+| `daily_sentiment_scores` | `POST /api/v1/x/analysis/sentiment` | `paid_reads` or `full` | 2 credits per analyzed post  | Enriched sentiment CSV    |
+| `monitor_events_sensor`  | `GET /api/v1/events`                | `monitors` or `full`   | 0 credits (30-day retention) | Deduplicated `RunRequest` |
+
+{"\n"}
+
+Prepaid [guest wallets](/guides/guest-wallets) can run the search, timeline, and sentiment assets with a `paid_reads` key.
+Compare Dagster with [Prefect flows](/guides/prefect) or [Airflow and dbt pipelines](/guides/twitter-airflow-dbt-warehouse-pipeline).
+
+</section>
+
+<section>
+
+## Step 1. Verify credentials and bounded search with cURL
+
+Confirm your API key, inspect your credit balance, and run one bounded search with a 90-second timeout before launching Dagster.
+
+```bash cURL preflight
+set -euo pipefail
+
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+
+curl -fsS --max-time 30 "$API_BASE/credits" \
+  -H "x-api-key: $API_KEY" | jq '{balance, lifetime_used}'
+
+curl -fsS --max-time 90 -G "$API_BASE/x/tweets/search" \
+  --data-urlencode "q=Dagster OR Airflow lang:en -is:retweet" \
+  --data-urlencode "queryType=Latest" \
+  --data-urlencode "limit=5" \
+  -H "x-api-key: $API_KEY" \
+  | jq '{count: (.tweets | length), has_next_page, has_cursor: ((.next_cursor // "") != "")}'
+```
+
+</section>
+
+<section>
+
+## Step 2. Build a resilient Xquik Dagster resource
+
+Centralize timeouts, status-code handling, and `Retry-After` parsing inside a `ConfigurableResource`.
+Use a 90-second timeout on every Xquik read route and catch `requests.exceptions.RequestException`.
+Handle `401`, `402`, `403`, `410`, `429`, and `5xx` responses as separate failure modes.
+Parse both numeric seconds and HTTP-date values in `Retry-After`, honoring server waits while capping fallback exponential backoff.
+
+```python xquik_dagster/resources.py
+import email.utils
+import math
+import os
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import requests
+from dagster import ConfigurableResource
+
+READ_TIMEOUT_S = 90
+MANAGEMENT_TIMEOUT_S = 30
+MAX_RETRIES = 5
+MAX_BACKOFF_S = 120.0
+
+
+class XquikAuthError(RuntimeError):
+    pass
+
+
+class XquikCreditsError(RuntimeError):
+    pass
+
+
+class XquikScopeError(RuntimeError):
+    pass
+
+
+class XquikCursorGoneError(RuntimeError):
+    pass
+
+
+def parse_retry_after_seconds(header_value: str | None, attempt: int) -> float:
+    if header_value:
+        raw = header_value.strip()
+        try:
+            seconds = float(raw)
+            if math.isfinite(seconds) and seconds > 0:
+                return seconds
+        except ValueError:
+            try:
+                parsed = email.utils.parsedate_to_datetime(raw)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                delta = (parsed - datetime.now(timezone.utc)).total_seconds()
+                if delta > 0:
+                    return delta
+            except (TypeError, ValueError):
+                pass
+    return min(float(2**attempt), MAX_BACKOFF_S)
+
+
+def write_secret_file_exclusive(secret_path: Path, secret_value: str) -> None:
+    cleaned = secret_value.strip()
+    if not cleaned:
+        raise ValueError("Secret value must not be blank.")
+    fd = os.open(
+        str(secret_path),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        0o600,
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with handle:
+        handle.write(cleaned + "\n")
+
+
+class XquikResource(ConfigurableResource):
+    api_key: str
+    api_base: str = "https://xquik.com/api/v1"
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
+        timeout_s: int = READ_TIMEOUT_S,
+    ) -> tuple[dict[str, Any], int]:
+        key = self.api_key.strip()
+        if not key:
+            raise XquikAuthError("XQUIK_API_KEY must not be blank.")
+
+        url = f"{self.api_base.rstrip('/')}{path}"
+        headers = {"x-api-key": key}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+
+        with requests.Session() as session:
+            for attempt in range(MAX_RETRIES):
+                try:
+                    response = session.request(
+                        method,
+                        url,
+                        headers=headers,
+                        params=params,
+                        json=payload,
+                        timeout=timeout_s,
+                    )
+                except requests.exceptions.RequestException as exc:
+                    if attempt + 1 >= MAX_RETRIES:
+                        raise RuntimeError(f"Network error calling {path}") from exc
+                    time.sleep(parse_retry_after_seconds(None, attempt))
+                    continue
+
+                status = response.status_code
+                if status == 401:
+                    raise XquikAuthError("Authentication failed with HTTP 401.")
+                if status == 402:
+                    raise XquikCreditsError("Insufficient credits (HTTP 402).")
+                if status == 403:
+                    raise XquikScopeError("Forbidden or paused API key (HTTP 403).")
+                if status == 410:
+                    raise XquikCursorGoneError("Pagination cursor expired (HTTP 410).")
+                if status in (409, 429, 502, 503) or status >= 500:
+                    if attempt + 1 >= MAX_RETRIES:
+                        raise RuntimeError(f"Retryable HTTP {status} calling {path}")
+                    delay = parse_retry_after_seconds(
+                        response.headers.get("Retry-After"),
+                        attempt,
+                    )
+                    time.sleep(delay)
+                    continue
+                if not response.ok:
+                    raise RuntimeError(f"HTTP {status} calling {path}")
+
+                charged_header = response.headers.get("X-Xquik-Credits-Charged", "0")
+                try:
+                    charged = int(charged_header)
+                except ValueError:
+                    charged = 0
+
+                try:
+                    body = response.json()
+                except ValueError as exc:
+                    raise RuntimeError(f"Non-JSON response from {path}") from exc
+                if not isinstance(body, dict):
+                    raise RuntimeError(f"Non-object JSON payload from {path}")
+                return body, charged
+
+        raise RuntimeError(f"Exhausted retries calling {path}")
+
+    def get_credit_balance(self) -> int:
+        data, _ = self.request_json("GET", "/credits", timeout_s=MANAGEMENT_TIMEOUT_S)
+        return int(str(data.get("balance") or "0"))
+```
+
+</section>
+
+<section>
+
+## Step 3. Paginate search and timelines with strict credit caps
+
+Create two partitioned Dagster assets that write atomic JSON Lines and CSV exports.
+On `GET /api/v1/x/tweets/search`, clamp `limit` (`1` to `10,000`) to your remaining credit budget on every page.
+On `GET /api/v1/x/users/{id}/tweets`, clamp `pageSize` (`1` to `10,000`) to your remaining credit budget on every page.
+If HTTP `402` arrives mid-run, preserve every post collected so far and record `partial_reason` in Dagster asset metadata.
+
+```python xquik_dagster/assets.py
+import csv
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from dagster import (
+    AssetExecutionContext,
+    Config,
+    DailyPartitionsDefinition,
+    MaterializeResult,
+    MetadataValue,
+    asset,
+)
+
+from .resources import (
+    XquikCreditsError,
+    XquikCursorGoneError,
+    XquikResource,
+)
+
+DAILY_PARTITIONS = DailyPartitionsDefinition(start_date="2026-12-01", end_offset=1)
+OUTPUT_DIR = Path(os.environ.get("XQUIK_OUTPUT_DIR", "./data/xquik"))
+CSV_FIELDS = (
+    "tweet_id",
+    "created_at",
+    "author_id",
+    "author_username",
+    "author_verified",
+    "author_followers",
+    "lang",
+    "like_count",
+    "retweet_count",
+    "reply_count",
+    "quote_count",
+    "view_count",
+    "bookmark_count",
+    "is_reply",
+    "is_retweet",
+    "text",
+)
+
+
+class SearchAssetConfig(Config):
+    query: str = "Dagster OR dbt lang:en -is:retweet"
+    max_credits: int = 200
+    page_limit: int = 100
+    max_pages: int = 20
+    check_balance: bool = True
+
+
+class TimelineAssetConfig(Config):
+    user_id: str = "NASA"
+    max_credits: int = 100
+    requested_page_size: int = 50
+    max_pages: int = 10
+    include_replies: bool = False
+
+
+def safe_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def normalize_tweet_row(tweet: dict[str, Any]) -> dict[str, Any]:
+    author = tweet.get("author") if isinstance(tweet.get("author"), dict) else {}
+    return {
+        "tweet_id": str(tweet.get("id") or ""),
+        "created_at": str(tweet.get("createdAt") or ""),
+        "author_id": str(author.get("id") or ""),
+        "author_username": str(author.get("username") or ""),
+        "author_verified": bool(author.get("verified") or False),
+        "author_followers": safe_int(author.get("followers")),
+        "lang": str(tweet.get("lang") or ""),
+        "like_count": safe_int(tweet.get("likeCount")),
+        "retweet_count": safe_int(tweet.get("retweetCount")),
+        "reply_count": safe_int(tweet.get("replyCount")),
+        "quote_count": safe_int(tweet.get("quoteCount")),
+        "view_count": safe_int(tweet.get("viewCount")),
+        "bookmark_count": safe_int(tweet.get("bookmarkCount")),
+        "is_reply": bool(tweet.get("isReply") or False),
+        "is_retweet": bool(tweet.get("isRetweet") or False),
+        "text": str(tweet.get("text") or ""),
+    }
+
+
+def write_atomic_exports(
+    rows: list[dict[str, Any]],
+    jsonl_path: Path,
+    csv_path: Path,
+) -> None:
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_jsonl = jsonl_path.with_suffix(".jsonl.tmp")
+    with tmp_jsonl.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    os.replace(tmp_jsonl, jsonl_path)
+
+    tmp_csv = csv_path.with_suffix(".csv.tmp")
+    with tmp_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+    os.replace(tmp_csv, csv_path)
+
+
+@asset(partitions_def=DAILY_PARTITIONS)
+def daily_search_tweets(
+    context: AssetExecutionContext,
+    config: SearchAssetConfig,
+    xquik: XquikResource,
+) -> MaterializeResult:
+    day = datetime.strptime(context.partition_key, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    since_iso = day.strftime("%Y-%m-%dT00:00:00Z")
+    until_iso = (day + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z")
+
+    remaining_budget = max(0, config.max_credits)
+    partial_reason = ""
+    if config.check_balance and remaining_budget > 0:
+        live_balance = xquik.get_credit_balance()
+        if live_balance < 1:
+            partial_reason = "insufficient_credits"
+        remaining_budget = min(remaining_budget, live_balance)
+    elif remaining_budget < 1:
+        partial_reason = "credit_cap"
+
+    rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_cursors: set[str] = set()
+    cursor = ""
+    credits_charged = 0
+    max_pages = max(1, config.max_pages)
+
+    for page_idx in range(max_pages):
+        if remaining_budget < 1:
+            partial_reason = partial_reason or "credit_cap"
+            break
+        request_limit = max(1, min(config.page_limit, remaining_budget, 10_000))
+        params: dict[str, Any] = {
+            "q": config.query,
+            "queryType": "Latest",
+            "sinceTime": since_iso,
+            "untilTime": until_iso,
+            "limit": request_limit,
+        }
+        if cursor:
+            params["cursor"] = cursor
+
+        try:
+            page, charged = xquik.request_json("GET", "/x/tweets/search", params=params)
+        except XquikCreditsError:
+            partial_reason = "insufficient_credits"
+            break
+        except XquikCursorGoneError:
+            partial_reason = "cursor_expired"
+            break
+
+        tweets = page.get("tweets")
+        page_rows = tweets if isinstance(tweets, list) else []
+        for tweet in page_rows:
+            if not isinstance(tweet, dict):
+                continue
+            tweet_id = str(tweet.get("id") or "")
+            if not tweet_id or tweet_id in seen_ids:
+                continue
+            seen_ids.add(tweet_id)
+            rows.append(normalize_tweet_row(tweet))
+
+        page_cost = charged if charged > 0 else len(page_rows)
+        credits_charged += page_cost
+        remaining_budget = max(0, remaining_budget - page_cost)
+
+        next_cursor = str(page.get("next_cursor") or "")
+        if not page.get("has_next_page") or not next_cursor:
+            break
+        if next_cursor in seen_cursors:
+            partial_reason = "repeated_cursor"
+            break
+        if remaining_budget < 1:
+            partial_reason = "credit_cap"
+            break
+        if page_idx + 1 >= max_pages:
+            partial_reason = "page_cap"
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    jsonl_path = OUTPUT_DIR / f"search_{context.partition_key}.jsonl"
+    csv_path = OUTPUT_DIR / f"search_{context.partition_key}.csv"
+    write_atomic_exports(rows, jsonl_path, csv_path)
+
+    return MaterializeResult(
+        metadata={
+            "row_count": len(rows),
+            "credits_charged": credits_charged,
+            "partial_reason": partial_reason or "none",
+            "jsonl_path": MetadataValue.path(str(jsonl_path)),
+            "csv_path": MetadataValue.path(str(csv_path)),
+        }
+    )
+
+
+@asset(partitions_def=DAILY_PARTITIONS)
+def author_timeline_tweets(
+    context: AssetExecutionContext,
+    config: TimelineAssetConfig,
+    xquik: XquikResource,
+) -> MaterializeResult:
+    day = datetime.strptime(context.partition_key, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    since_iso = day.strftime("%Y-%m-%dT00:00:00Z")
+    until_iso = (day + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z")
+
+    remaining_budget = max(0, config.max_credits)
+    rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_cursors: set[str] = set()
+    cursor = ""
+    credits_charged = 0
+    partial_reason = "credit_cap" if remaining_budget < 1 else ""
+    max_pages = max(1, config.max_pages)
+
+    for page_idx in range(max_pages):
+        if remaining_budget < 1:
+            partial_reason = partial_reason or "credit_cap"
+            break
+        clamped_page_size = max(1, min(config.requested_page_size, remaining_budget, 10_000))
+        params: dict[str, Any] = {
+            "pageSize": clamped_page_size,
+            "sinceTime": since_iso,
+            "untilTime": until_iso,
+            "includeReplies": str(config.include_replies).lower(),
+        }
+        if cursor:
+            params["cursor"] = cursor
+
+        try:
+            page, charged = xquik.request_json(
+                "GET",
+                f"/x/users/{config.user_id}/tweets",
+                params=params,
+            )
+        except XquikCreditsError:
+            partial_reason = "insufficient_credits"
+            break
+        except XquikCursorGoneError:
+            partial_reason = "cursor_expired"
+            break
+
+        tweets = page.get("tweets")
+        page_rows = tweets if isinstance(tweets, list) else []
+        for tweet in page_rows:
+            if not isinstance(tweet, dict):
+                continue
+            tweet_id = str(tweet.get("id") or "")
+            if not tweet_id or tweet_id in seen_ids:
+                continue
+            seen_ids.add(tweet_id)
+            rows.append(normalize_tweet_row(tweet))
+
+        page_cost = charged if charged > 0 else len(page_rows)
+        credits_charged += page_cost
+        remaining_budget = max(0, remaining_budget - page_cost)
+
+        next_cursor = str(page.get("next_cursor") or "")
+        if not page.get("has_next_page") or not next_cursor:
+            break
+        if next_cursor in seen_cursors:
+            partial_reason = "repeated_cursor"
+            break
+        if remaining_budget < 1:
+            partial_reason = "credit_cap"
+            break
+        if page_idx + 1 >= max_pages:
+            partial_reason = "page_cap"
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    jsonl_path = OUTPUT_DIR / f"timeline_{config.user_id}_{context.partition_key}.jsonl"
+    csv_path = OUTPUT_DIR / f"timeline_{config.user_id}_{context.partition_key}.csv"
+    write_atomic_exports(rows, jsonl_path, csv_path)
+
+    return MaterializeResult(
+        metadata={
+            "row_count": len(rows),
+            "credits_charged": credits_charged,
+            "partial_reason": partial_reason or "none",
+            "jsonl_path": MetadataValue.path(str(jsonl_path)),
+            "csv_path": MetadataValue.path(str(csv_path)),
+        }
+    )
+```
+
+</section>
+
+<section>
+
+## Step 4. Score sentiment in bounded batches and poll monitor events
+
+Chain a downstream asset onto `daily_search_tweets` that calls `POST /api/v1/x/analysis/sentiment` at 2 credits per analyzed post.
+Add a 0-credit Dagster sensor on `GET /api/v1/events` when active monitors also watch accounts or keywords.
+Active account monitors (posted within 2 hours) check every 1 to 3 seconds, and quieter accounts check about every 10 seconds.
+Post monitors read counts every 2 to 4 seconds and reply or quote feeds every 5 to 15 seconds.
+Keyword monitors check author-only queries every 30 seconds, while general or mixed keyword queries can take an hour or more.
+Follower events detect additions in about 1 minute and removals in 15 minutes to 2 hours, naming removals up to 100,000 followers.
+
+```python xquik_dagster/sentiment_and_sensor.py
+import csv
+import json
+import os
+from datetime import datetime
+from typing import Any
+
+from dagster import (
+    AssetExecutionContext,
+    Config,
+    Definitions,
+    EnvVar,
+    MaterializeResult,
+    MetadataValue,
+    RunRequest,
+    SensorEvaluationContext,
+    SkipReason,
+    asset,
+    define_asset_job,
+    sensor,
+)
+
+from .assets import DAILY_PARTITIONS, OUTPUT_DIR, author_timeline_tweets, daily_search_tweets
+from .resources import MANAGEMENT_TIMEOUT_S, XquikCreditsError, XquikResource
+
+SENTIMENT_BATCH_SIZE = 25
+MAX_SENSOR_PAGES = 5
+
+
+class SentimentAssetConfig(Config):
+    max_credits: int = 100
+
+
+def extract_answer(answers: list[Any], question_id: str) -> dict[str, Any]:
+    for item in answers:
+        if isinstance(item, dict) and item.get("questionId") == question_id:
+            return item
+    return {}
+
+
+@asset(partitions_def=DAILY_PARTITIONS, deps=[daily_search_tweets])
+def daily_sentiment_scores(
+    context: AssetExecutionContext,
+    config: SentimentAssetConfig,
+    xquik: XquikResource,
+) -> MaterializeResult:
+    source_path = OUTPUT_DIR / f"search_{context.partition_key}.jsonl"
+    tweet_ids: list[str] = []
+    if source_path.exists():
+        with source_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                cleaned = line.strip()
+                if not cleaned:
+                    continue
+                record = json.loads(cleaned)
+                if not isinstance(record, dict):
+                    continue
+                tweet_id = str(record.get("tweet_id") or "")
+                if tweet_id:
+                    tweet_ids.append(tweet_id)
+
+    max_posts = max(0, config.max_credits // 2)
+    selected_ids = tweet_ids[:max_posts]
+    scored_rows: list[dict[str, Any]] = []
+    unprocessed_count = 0
+    partial_reason = "credit_cap" if len(tweet_ids) > len(selected_ids) else ""
+
+    for start in range(0, len(selected_ids), SENTIMENT_BATCH_SIZE):
+        batch = selected_ids[start : start + SENTIMENT_BATCH_SIZE]
+        try:
+            body, _ = xquik.request_json(
+                "POST",
+                "/x/analysis/sentiment",
+                payload={"tweetIds": batch},
+            )
+        except XquikCreditsError:
+            partial_reason = "insufficient_credits"
+            break
+
+        unprocessed = body.get("unprocessed_ids")
+        if isinstance(unprocessed, list):
+            unprocessed_count += len(unprocessed)
+        results = body.get("results")
+        if not isinstance(results, list):
+            continue
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            tweet = item.get("tweet") if isinstance(item.get("tweet"), dict) else {}
+            analysis = item.get("analysis") if isinstance(item.get("analysis"), dict) else {}
+            answers = analysis.get("answers") if isinstance(analysis.get("answers"), list) else []
+            sentiment = extract_answer(answers, "sentiment")
+            intensity = extract_answer(answers, "intensity")
+            sarcasm = extract_answer(answers, "sarcasm")
+            scored_rows.append(
+                {
+                    "tweet_id": str(tweet.get("id") or ""),
+                    "sentiment": str(sentiment.get("value") or "unknown"),
+                    "sentiment_confidence": sentiment.get("confidence"),
+                    "intensity": intensity.get("value"),
+                    "sarcasm_probability": sarcasm.get("probability"),
+                    "text": str(tweet.get("text") or ""),
+                }
+            )
+
+    out_csv = OUTPUT_DIR / f"sentiment_{context.partition_key}.csv"
+    tmp_csv = out_csv.with_suffix(".csv.tmp")
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = (
+        "tweet_id",
+        "sentiment",
+        "sentiment_confidence",
+        "intensity",
+        "sarcasm_probability",
+        "text",
+    )
+    with tmp_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in scored_rows:
+            writer.writerow(row)
+    os.replace(tmp_csv, out_csv)
+
+    return MaterializeResult(
+        metadata={
+            "scored_count": len(scored_rows),
+            "unprocessed_count": unprocessed_count,
+            "partial_reason": partial_reason or "none",
+            "csv_path": MetadataValue.path(str(out_csv)),
+        }
+    )
+
+
+sentiment_job = define_asset_job(
+    name="xquik_daily_sentiment_job",
+    selection=[daily_search_tweets, daily_sentiment_scores],
+)
+
+
+@sensor(job=sentiment_job, minimum_interval_seconds=60)
+def monitor_events_sensor(
+    context: SensorEvaluationContext,
+    xquik: XquikResource,
+):
+    last_seen_id = context.cursor or ""
+    newest_id = ""
+    cursor = ""
+    seen_cursors: set[str] = set()
+    new_dates: set[str] = set()
+
+    for _ in range(MAX_SENSOR_PAGES):
+        params: dict[str, Any] = {"limit": 50}
+        if cursor:
+            params["cursor"] = cursor
+        page, _ = xquik.request_json(
+            "GET",
+            "/events",
+            params=params,
+            timeout_s=MANAGEMENT_TIMEOUT_S,
+        )
+        events = page.get("events")
+        if not isinstance(events, list) or not events:
+            break
+
+        reached_last_seen = False
+        for item in events:
+            if not isinstance(item, dict):
+                continue
+            event_id = str(item.get("id") or "")
+            if not newest_id and event_id:
+                newest_id = event_id
+            if event_id == last_seen_id:
+                reached_last_seen = True
+                break
+            occurred_at = str(item.get("occurredAt") or "")
+            day = occurred_at[:10]
+            try:
+                datetime.strptime(day, "%Y-%m-%d")
+            except ValueError:
+                continue
+            if DAILY_PARTITIONS.has_partition_key(day):
+                new_dates.add(day)
+
+        if reached_last_seen:
+            break
+        next_cursor = str(page.get("nextCursor") or "")
+        if not page.get("hasMore") or not next_cursor or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    if newest_id:
+        context.update_cursor(newest_id)
+    if not new_dates:
+        return SkipReason("No new Xquik monitor events within the configured partition window.")
+
+    return [
+        RunRequest(
+            run_key=f"xquik-events-{day}-{newest_id}",
+            partition_key=day,
+        )
+        for day in sorted(new_dates)
+    ]
+
+
+defs = Definitions(
+    assets=[daily_search_tweets, author_timeline_tweets, daily_sentiment_scores],
+    jobs=[sentiment_job],
+    sensors=[monitor_events_sensor],
+    resources={"xquik": XquikResource(api_key=EnvVar("XQUIK_API_KEY"))},
+)
+```
+
+</section>
+
+<section>
+
+## Status codes and budget safeguards
+
+Handle every Xquik error explicitly so Dagster retries only transient failures and never wastes credits.
+
+| HTTP status  | Meaning                                      | Dagster pipeline action                                            |
+| ------------ | -------------------------------------------- | ------------------------------------------------------------------ |
+| `401`        | Missing, malformed, or revoked API key       | Fail immediately without retries and inspect `XQUIK_API_KEY`       |
+| `402`        | Account credit balance cannot cover the page | Stop pagination, write collected rows, and record `partial_reason` |
+| `403`        | Paused key, missing scope, or protected user | Fail immediately without retries and verify key scopes or target   |
+| `409`        | Cursor temporarily busy                      | Wait `Retry-After` seconds and retry the same cursor up to 5 times |
+| `410`        | Cursor expired or finished                   | Preserve collected rows and stop or start a fresh cursorless run   |
+| `429`        | Account rate limit hit (500 reads/second)    | Honor numeric or HTTP-date `Retry-After` before retrying           |
+| `502`, `503` | Transient upstream or busy error (0 credits) | Retry with `Retry-After` or exponential backoff up to 5 attempts   |
+
+{"\n"}
+
+Read [rate limits](/guides/rate-limits) and [error handling](/guides/error-handling) for every canonical error code.
+
+</section>
+
+<section>
+
+## FAQ
+
+### Does this Dagster pipeline require an X developer app or connected X account?
+
+No.
+Public tweet search, user timeline reads, AI sentiment analysis, and monitor event reads run on Xquik's own infrastructure with an API key.
+Connected X accounts serve only posting and write actions.
+
+### Why clamp `limit` and `pageSize` on every request?
+
+Xquik bills 1 credit per returned post on search and timeline routes.
+Clamping `limit` on `GET /api/v1/x/tweets/search` and `pageSize` (`1` to `10,000`) on `GET /api/v1/x/users/{id}/tweets` prevents a partition backfill from exceeding `max_credits`.
+
+### What happens if credits run out halfway through a Dagster partition?
+
+Xquik returns HTTP `402` at 0 credits for that page.
+The asset catches `XquikCreditsError`, flushes every post collected from earlier pages to atomic JSONL and CSV files, and logs `partial_reason` in run metadata.
+
+### Does the Dagster event sensor cost credits?
+
+Reading `GET /api/v1/events` costs 0 credits and covers 30 days of stored monitor events.
+Active monitors themselves cost 30 credits per active monitor-hour (720 credits per day, USD 0.108 daily PAYG).
+
+</section>
+
+<section>
+
+## Next steps
+
+- [Search tweets API reference](/api-reference/x/search-tweets)
+- [User tweets API reference](/api-reference/x/user-tweets)
+- [Sentiment analysis API reference](/api-reference/x/sentiment-analysis)
+- [Python SDK](/sdks/python)
+- [Bulk extractions](/api-reference/extractions/create)
+- [Pricing and billing](/guides/billing)
+
+</section>
