@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 
+import { DEFAULT_THRESHOLDS } from "afdocs";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { navigationNode, type NavigationItem } from "./scripts/lib/docs-config-schema.ts";
@@ -60,5 +61,13 @@ describe("llms.txt coverage", (): void => {
     expect(sectionContent.every((line): boolean => /^- \[[^\]]+\]\([^)]+\)$/u.test(line))).toBe(
       true,
     );
+  });
+
+  it("stays within the agent llms.txt character limit", (): void => {
+    expect.assertions(1);
+
+    const llms = readFileSync("llms.txt", "utf8");
+
+    expect(llms.length).toBeLessThanOrEqual(DEFAULT_THRESHOLDS.pass);
   });
 });
