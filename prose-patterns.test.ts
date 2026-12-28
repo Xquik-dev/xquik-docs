@@ -267,6 +267,7 @@ const HEADING_NAMES: readonly string[] = [
   String.raw`t\.co`,
   "Typefully",
   "Viral Score",
+  "Vista Social",
   "VS Code",
   "Whotwi",
   "Windsurf",
