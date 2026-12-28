@@ -181,99 +181,52 @@ Check `GET /api/v1/credits` (`billing` scope) first so a thread never halts half
 
 ```bash cURL
 set -euo pipefail
-: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
-: "${XQUIK_X_ACCOUNT:?Set XQUIK_X_ACCOUNT to your connected X handle or ID}"
-BASE_URL="${XQUIK_BASE_URL:-https://xquik.com}"
-ROOT_KEY_FILE="${XQUIK_ROOT_KEY_FILE:-coschedule-thread-root.idempotency-key}"
-ROOT_ID_FILE="${XQUIK_ROOT_ID_FILE:-coschedule-thread-root.tweet-id}"
-REPLY_KEY_FILE="${XQUIK_REPLY_KEY_FILE:-coschedule-thread-reply.idempotency-key}"
-REPLY_ID_FILE="${XQUIK_REPLY_ID_FILE:-coschedule-thread-reply.tweet-id}"
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY}" "${XQUIK_X_ACCOUNT:?Set XQUIK_X_ACCOUNT}"
+BASE="${XQUIK_BASE_URL:-https://xquik.com}"
+ROOT_KEY="coschedule-root.key" ROOT_ID_F="coschedule-root.id"
+REPLY_KEY="coschedule-reply.key" REPLY_ID_F="coschedule-reply.id"
 
 load_key() {
-  local file="$1"
-  local key=""
-  if [ -s "$file" ]; then
-    key=$(tr -d '[:space:]' < "$file")
+  local k=""
+  [ -s "$1" ] && k=$(tr -d '[:space:]' < "$1")
+  if [ -z "$k" ]; then
+    k=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    (umask 077 && printf '%s\n' "$k" > "$1") && chmod 600 "$1"
   fi
-  if [ -z "$key" ]; then
-    key=$(python3 -c 'import uuid; print(uuid.uuid4())')
-    (umask 077 && printf '%s\n' "$key" > "$file")
-    chmod 600 "$file"
-  fi
-  printf '%s' "$key"
+  printf '%s' "$k"
 }
 
-BALANCE=$(curl -sS --fail-with-body "${BASE_URL}/api/v1/credits" \
-  -H "x-api-key: ${XQUIK_API_KEY}" | jq -r '.balance // "0"')
-python3 - "$BALANCE" <<'PY'
-import sys
-if int(sys.argv[1]) < 90:
-    raise SystemExit(f"Balance below 90 credits required for this workflow, found {sys.argv[1]}")
-PY
-
-if [ -s "$ROOT_ID_FILE" ]; then
-  ROOT_ID=$(tr -d '[:space:]' < "$ROOT_ID_FILE")
-else
-  IDEM_1=$(load_key "$ROOT_KEY_FILE")
-  RAW_1=$(curl -sS -w '\n%{http_code}' -X POST "${BASE_URL}/api/v1/x/tweets" \
-    -H "x-api-key: ${XQUIK_API_KEY}" \
-    -H "Content-Type: application/json" \
-    -H "Idempotency-Key: ${IDEM_1}" \
-    -d "{\"account\":\"${XQUIK_X_ACCOUNT}\",\"text\":\"Release 2.4 is live. Here are the three latency fixes.\"}")
-  HTTP_1=$(printf '%s' "$RAW_1" | tail -n 1)
-  POST_1=$(printf '%s' "$RAW_1" | sed '$d')
-  ROOT_ID=$(printf '%s' "$POST_1" | jq -r '.tweetId // .result.id // empty' 2>/dev/null || true)
-  ROOT_STATUS=$(printf '%s' "$POST_1" | jq -r '.status // empty' 2>/dev/null || true)
-  ROOT_TERMINAL=$(printf '%s' "$POST_1" | jq -r '.terminal // false' 2>/dev/null || echo false)
-  ROOT_SAFE=$(printf '%s' "$POST_1" | jq -r '.safeToRetry // false' 2>/dev/null || echo false)
-  if [ "$HTTP_1" = "200" ] && [ "$ROOT_TERMINAL" = "true" ] && [ "$ROOT_STATUS" = "success" ] && [ -n "$ROOT_ID" ]; then
-    (umask 077 && printf '%s\n' "$ROOT_ID" > "${ROOT_ID_FILE}.tmp")
-    chmod 600 "${ROOT_ID_FILE}.tmp"
-    mv "${ROOT_ID_FILE}.tmp" "$ROOT_ID_FILE"
-  else
-    if [ "$HTTP_1" = "402" ] || { [ "$ROOT_TERMINAL" = "true" ] && [ "$ROOT_SAFE" = "true" ]; }; then
-      rm -f "$ROOT_KEY_FILE"
-    fi
-    printf 'Root post did not reach terminal success (HTTP %s). Keep %s unless cleared.\n' "$HTTP_1" "$ROOT_KEY_FILE" >&2
-    exit 1
+post_slot() {
+  local kf="$1" idf="$2" body="$3"
+  if [ -s "$idf" ]; then tr -d '[:space:]' < "$idf"; return; fi
+  local raw code res tid st term safe
+  raw=$(curl -sS -w '\n%{http_code}' -X POST "$BASE/api/v1/x/tweets" \
+    -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+    -H "Idempotency-Key: $(load_key "$kf")" -d "$body")
+  code=$(printf '%s' "$raw" | tail -n 1); res=$(printf '%s' "$raw" | sed '$d')
+  tid=$(printf '%s' "$res" | jq -r '.tweetId // .result.id // empty' 2>/dev/null || true)
+  st=$(printf '%s' "$res" | jq -r '.status // empty' 2>/dev/null || true)
+  term=$(printf '%s' "$res" | jq -r '.terminal // false' 2>/dev/null || echo false)
+  safe=$(printf '%s' "$res" | jq -r '.safeToRetry // false' 2>/dev/null || echo false)
+  if [ "$code" = "200" ] && [ "$term" = "true" ] && [ "$st" = "success" ] && [ -n "$tid" ]; then
+    (umask 077 && printf '%s\n' "$tid" > "${idf}.tmp") && chmod 600 "${idf}.tmp" && mv "${idf}.tmp" "$idf"
+    printf '%s' "$tid"; return
   fi
-fi
+  if [ "$code" = "402" ] || { [ "$term" = "true" ] && [ "$safe" = "true" ]; }; then rm -f "$kf"; fi
+  printf 'Slot failed (HTTP %s, status=%s); rerun to resume.\n' "$code" "$st" >&2; exit 1
+}
 
-if [ -s "$REPLY_ID_FILE" ]; then
-  REPLY_ID=$(tr -d '[:space:]' < "$REPLY_ID_FILE")
-else
-  IDEM_2=$(load_key "$REPLY_KEY_FILE")
-  RAW_2=$(curl -sS -w '\n%{http_code}' -X POST "${BASE_URL}/api/v1/x/tweets" \
-    -H "x-api-key: ${XQUIK_API_KEY}" \
-    -H "Content-Type: application/json" \
-    -H "Idempotency-Key: ${IDEM_2}" \
-    -d "{\"account\":\"${XQUIK_X_ACCOUNT}\",\"text\":\"1. Cursor pagination now stays under 200 ms across 10k rows.\",\"reply_to_tweet_id\":\"${ROOT_ID}\"}")
-  HTTP_2=$(printf '%s' "$RAW_2" | tail -n 1)
-  POST_2=$(printf '%s' "$RAW_2" | sed '$d')
-  REPLY_ID=$(printf '%s' "$POST_2" | jq -r '.tweetId // .result.id // empty' 2>/dev/null || true)
-  REPLY_STATUS=$(printf '%s' "$POST_2" | jq -r '.status // empty' 2>/dev/null || true)
-  REPLY_TERMINAL=$(printf '%s' "$POST_2" | jq -r '.terminal // false' 2>/dev/null || echo false)
-  REPLY_SAFE=$(printf '%s' "$POST_2" | jq -r '.safeToRetry // false' 2>/dev/null || echo false)
-  if [ "$HTTP_2" = "200" ] && [ "$REPLY_TERMINAL" = "true" ] && [ "$REPLY_STATUS" = "success" ] && [ -n "$REPLY_ID" ]; then
-    (umask 077 && printf '%s\n' "$REPLY_ID" > "${REPLY_ID_FILE}.tmp")
-    chmod 600 "${REPLY_ID_FILE}.tmp"
-    mv "${REPLY_ID_FILE}.tmp" "$REPLY_ID_FILE"
-    rm -f "$ROOT_KEY_FILE" "$REPLY_KEY_FILE"
-  else
-    if [ "$HTTP_2" = "402" ] || { [ "$REPLY_TERMINAL" = "true" ] && [ "$REPLY_SAFE" = "true" ]; }; then
-      rm -f "$REPLY_KEY_FILE"
-    fi
-    printf 'Reply post did not reach terminal success (HTTP %s). Rerun to resume at part 2.\n' "$HTTP_2" >&2
-    exit 1
-  fi
-fi
+BAL=$(curl -sS --fail-with-body "$BASE/api/v1/credits" -H "x-api-key: $XQUIK_API_KEY" | jq -r '.balance // "0"')
+python3 -c 'import sys; sys.exit(0 if int(sys.argv[1]) >= 90 else "Need >= 90 credits")' "$BAL"
 
-curl -sS --fail-with-body -X POST "${BASE_URL}/api/v1/monitors/posts" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d "{\"post\":\"${ROOT_ID}\",\"eventTypes\":[\"post.reply.new\",\"post.quote.new\"]}" |
-  jq -c --arg root "$ROOT_ID" --arg reply "$REPLY_ID" \
-    '{rootTweetId: $root, replyTweetId: $reply, monitorId: .id, isActive}'
+ROOT_ID=$(post_slot "$ROOT_KEY" "$ROOT_ID_F" "{\"account\":\"$XQUIK_X_ACCOUNT\",\"text\":\"Release 2.4 is live. Here are the three latency fixes.\"}")
+REPLY_ID=$(post_slot "$REPLY_KEY" "$REPLY_ID_F" "{\"account\":\"$XQUIK_X_ACCOUNT\",\"text\":\"1. Cursor pagination stays under 200 ms across 10k rows.\",\"reply_to_tweet_id\":\"$ROOT_ID\"}")
+rm -f "$ROOT_KEY" "$REPLY_KEY"
+
+curl -sS --fail-with-body -X POST "$BASE/api/v1/monitors/posts" \
+  -H "x-api-key: $XQUIK_API_KEY" -H "Content-Type: application/json" \
+  -d "{\"post\":\"$ROOT_ID\",\"eventTypes\":[\"post.reply.new\",\"post.quote.new\"]}" |
+  jq -c --arg r "$ROOT_ID" --arg p "$REPLY_ID" '{rootTweetId:$r,replyTweetId:$p,monitorId:.id,isActive}'
 ```
 
 ```ts TypeScript
@@ -284,22 +237,19 @@ import path from "node:path";
 
 const apiKey = process.env.XQUIK_API_KEY?.trim() ?? "";
 const xAccount = process.env.XQUIK_X_ACCOUNT?.trim() ?? "";
-if (!apiKey || !xAccount) {
-  throw new Error("Set XQUIK_API_KEY and XQUIK_X_ACCOUNT before running.");
-}
+if (!apiKey || !xAccount) throw new Error("Set XQUIK_API_KEY and XQUIK_X_ACCOUNT.");
 const baseUrl = process.env.XQUIK_BASE_URL ?? "https://xquik.com";
-const STATE_PATH = path.join(os.tmpdir(), "coschedule-thread-state.json");
-const MAX_POLLS = 10;
+const STATE = path.join(os.tmpdir(), "coschedule-thread-state.json");
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-interface ThreadSlot {
+interface Slot {
   text: string;
   idempotencyKey?: string;
   statusUrl?: string;
   tweetId?: string;
 }
 
-interface WriteActionResponse {
-  writeActionId?: string;
+interface Action {
   status?: string;
   terminal?: boolean;
   safeToRetry?: boolean;
@@ -310,92 +260,74 @@ interface WriteActionResponse {
   error?: string;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function retryWaitMs(response: Response, fallbackMs: number): number {
-  const header = response.headers.get("Retry-After")?.trim() ?? "";
-  if (header !== "") {
-    const seconds = Number(header);
-    if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1_000;
-    const parsedDate = Date.parse(header);
-    if (Number.isFinite(parsedDate)) return Math.max(0, parsedDate - Date.now());
+function retryWaitMs(res: Response, fallbackMs: number): number {
+  const raw = res.headers.get("Retry-After")?.trim() ?? "";
+  if (raw !== "") {
+    const sec = Number(raw);
+    if (Number.isFinite(sec) && sec >= 0) return sec * 1_000;
+    const at = Date.parse(raw);
+    if (Number.isFinite(at)) return Math.max(0, at - Date.now());
   }
   return fallbackMs;
 }
 
-function saveThreadState(slots: ThreadSlot[]): void {
-  const tmpPath = `${STATE_PATH}.${String(process.pid)}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(slots, null, 2)}\n`, { mode: 0o600 });
-  fs.chmodSync(tmpPath, 0o600);
-  fs.renameSync(tmpPath, STATE_PATH);
+function saveState(slots: Slot[]): void {
+  const tmp = `${STATE}.${String(process.pid)}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(slots, null, 2)}\n`, { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, STATE);
 }
 
-function loadThreadState(initialSlots: ThreadSlot[]): ThreadSlot[] {
-  if (!fs.existsSync(STATE_PATH)) {
-    return initialSlots.map((slot) => ({ ...slot }));
-  }
-  fs.chmodSync(STATE_PATH, 0o600);
-  const parsed: unknown = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
-  if (!Array.isArray(parsed)) {
-    throw new Error(`Invalid thread state format in ${STATE_PATH}.`);
-  }
-  return parsed as ThreadSlot[];
+function loadState(initial: Slot[]): Slot[] {
+  if (!fs.existsSync(STATE)) return initial.map((s) => ({ ...s }));
+  fs.chmodSync(STATE, 0o600);
+  const parsed: unknown = JSON.parse(fs.readFileSync(STATE, "utf8"));
+  if (!Array.isArray(parsed)) throw new Error(`Invalid state in ${STATE}.`);
+  return parsed as Slot[];
 }
 
-async function pollUntilTerminal(
-  initialStatusUrl: string,
-  initialResponse?: Response,
-  initialPollAfterMs = 2_000,
-): Promise<WriteActionResponse> {
-  let lastRes = initialResponse;
-  let nextWaitMs = initialPollAfterMs;
-  let statusUrl = initialStatusUrl;
-
-  for (let poll = 0; poll < MAX_POLLS; poll += 1) {
-    if (lastRes) {
-      await sleep(retryWaitMs(lastRes, nextWaitMs));
-    }
-    const fullUrl = statusUrl.startsWith("http") ? statusUrl : `${baseUrl}${statusUrl}`;
-    const pollRes = await fetch(fullUrl, {
+async function pollTerminal(url: string, lastRes?: Response, waitMs = 2_000): Promise<Action> {
+  let curUrl = url;
+  let prev = lastRes;
+  let nextWait = waitMs;
+  for (let i = 0; i < 10; i += 1) {
+    if (prev) await sleep(retryWaitMs(prev, nextWait));
+    const full = curUrl.startsWith("http") ? curUrl : `${baseUrl}${curUrl}`;
+    const res = await fetch(full, {
       headers: { "x-api-key": apiKey },
       signal: AbortSignal.timeout(30_000),
     });
-    lastRes = pollRes;
-    if (pollRes.status === 429 || pollRes.status === 503) {
-      nextWaitMs = 2_000;
+    prev = res;
+    if (res.status === 429 || res.status === 503) {
+      nextWait = 2_000;
       continue;
     }
-    if (!pollRes.ok && pollRes.status !== 202) {
-      throw new Error(`Status poll failed with HTTP ${pollRes.status}`);
-    }
-    const action = (await pollRes.json()) as WriteActionResponse;
+    if (!res.ok && res.status !== 202) throw new Error(`Poll HTTP ${res.status}`);
+    const action = (await res.json()) as Action;
     if (action.terminal) return action;
-    if (action.statusUrl) statusUrl = action.statusUrl;
-    nextWaitMs = action.pollAfterMs ?? 2_000;
+    if (action.statusUrl) curUrl = action.statusUrl;
+    nextWait = action.pollAfterMs ?? 2_000;
   }
-  throw new Error("Write confirmation timed out; keep state file and rerun.");
+  throw new Error("Poll timed out; keep state file and rerun.");
 }
 
-async function publishThread(initialSlots: ThreadSlot[]): Promise<string[]> {
-  const slots = loadThreadState(initialSlots);
-  let parentTweetId: string | undefined;
+async function publishThread(initial: Slot[]): Promise<string[]> {
+  const slots = loadState(initial);
+  let parentId: string | undefined;
 
   for (const slot of slots) {
     if (slot.tweetId) {
-      parentTweetId = String(slot.tweetId);
+      parentId = String(slot.tweetId);
       continue;
     }
-
     if (!slot.idempotencyKey) {
       slot.idempotencyKey = randomUUID();
-      saveThreadState(slots);
+      saveState(slots);
     }
 
-    let action: WriteActionResponse;
+    let action: Action;
     if (slot.statusUrl) {
-      action = await pollUntilTerminal(slot.statusUrl);
+      action = await pollTerminal(slot.statusUrl);
     } else {
       const res = await fetch(`${baseUrl}/api/v1/x/tweets`, {
         method: "POST",
@@ -407,26 +339,24 @@ async function publishThread(initialSlots: ThreadSlot[]): Promise<string[]> {
         body: JSON.stringify({
           account: xAccount,
           text: slot.text,
-          ...(parentTweetId ? { reply_to_tweet_id: parentTweetId } : {}),
+          ...(parentId ? { reply_to_tweet_id: parentId } : {}),
         }),
         signal: AbortSignal.timeout(30_000),
       });
-      action = (await res.json().catch(() => ({}))) as WriteActionResponse;
+      action = (await res.json().catch(() => ({}))) as Action;
       if (!res.ok && res.status !== 202) {
         if (res.status === 402 || action.safeToRetry === true) {
           delete slot.idempotencyKey;
           delete slot.statusUrl;
-          saveThreadState(slots);
+          saveState(slots);
         }
-        throw new Error(`Write failed with HTTP ${res.status} ${action.error ?? ""}`);
+        throw new Error(`Write HTTP ${res.status} ${action.error ?? ""}`);
       }
       if (!action.terminal) {
-        if (!action.statusUrl) {
-          throw new Error("Pending write omitted statusUrl.");
-        }
+        if (!action.statusUrl) throw new Error("Pending write omitted statusUrl.");
         slot.statusUrl = action.statusUrl;
-        saveThreadState(slots);
-        action = await pollUntilTerminal(action.statusUrl, res, action.pollAfterMs ?? 2_000);
+        saveState(slots);
+        action = await pollTerminal(action.statusUrl, res, action.pollAfterMs ?? 2_000);
       }
     }
 
@@ -435,59 +365,49 @@ async function publishThread(initialSlots: ThreadSlot[]): Promise<string[]> {
       if (action.terminal === true && action.safeToRetry === true) {
         delete slot.idempotencyKey;
         delete slot.statusUrl;
-        saveThreadState(slots);
+        saveState(slots);
       }
-      const safe = String(action.safeToRetry ?? false);
-      throw new Error(
-        `Write ended without tweet ID (${action.status ?? "unknown"}, safeToRetry=${safe}).`,
-      );
+      throw new Error(`Write failed: ${action.status ?? "unknown"}`);
     }
-
     slot.tweetId = String(confirmedId);
     delete slot.statusUrl;
-    parentTweetId = slot.tweetId;
-    saveThreadState(slots);
+    parentId = slot.tweetId;
+    saveState(slots);
   }
 
-  for (const slot of slots) {
-    delete slot.idempotencyKey;
-  }
-  saveThreadState(slots);
-  return slots.map((slot) => String(slot.tweetId ?? ""));
+  for (const slot of slots) delete slot.idempotencyKey;
+  saveState(slots);
+  return slots.map((s) => String(s.tweetId ?? ""));
 }
 
-const creditsRes = await fetch(`${baseUrl}/api/v1/credits`, {
+const credRes = await fetch(`${baseUrl}/api/v1/credits`, {
   headers: { "x-api-key": apiKey },
   signal: AbortSignal.timeout(30_000),
 });
-if (!creditsRes.ok) throw new Error(`Credits check failed with HTTP ${creditsRes.status}`);
-const credits = (await creditsRes.json()) as { balance?: string };
-if (BigInt(credits.balance ?? "0") < 90n) {
-  throw new Error("Balance below 90 credits required for this workflow.");
-}
+if (!credRes.ok) throw new Error(`Credits HTTP ${credRes.status}`);
+const creds = (await credRes.json()) as { balance?: string };
+if (BigInt(creds.balance ?? "0") < 90n) throw new Error("Need at least 90 credits.");
 
 const [rootId, replyId] = await publishThread([
   { text: "Release 2.4 is live. Here are the three latency fixes." },
-  { text: "1. Cursor pagination now stays under 200 ms across 10k rows." },
+  { text: "1. Cursor pagination stays under 200 ms across 10k rows." },
 ]);
 
-const monitorRes = await fetch(`${baseUrl}/api/v1/monitors/posts`, {
+const monRes = await fetch(`${baseUrl}/api/v1/monitors/posts`, {
   method: "POST",
   headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
   body: JSON.stringify({ post: rootId, eventTypes: ["post.reply.new", "post.quote.new"] }),
   signal: AbortSignal.timeout(30_000),
 });
-if (!monitorRes.ok) throw new Error(`Post monitor failed with HTTP ${monitorRes.status}`);
-const monitor = (await monitorRes.json()) as { id: string; isActive: boolean };
-
-process.stdout.write(
-  `${JSON.stringify({
-    rootTweetId: rootId,
-    replyTweetId: replyId,
-    monitorId: monitor.id,
-    isActive: monitor.isActive,
-  })}\n`,
-);
+if (!monRes.ok) throw new Error(`Post monitor HTTP ${monRes.status}`);
+const mon = (await monRes.json()) as { id: string; isActive: boolean };
+const out = {
+  rootTweetId: rootId,
+  replyTweetId: replyId,
+  monitorId: mon.id,
+  isActive: mon.isActive,
+};
+process.stdout.write(`${JSON.stringify(out)}\n`);
 ```
 
 ```python Python
@@ -505,98 +425,82 @@ import requests
 api_key = os.environ.get("XQUIK_API_KEY", "").strip()
 x_account = os.environ.get("XQUIK_X_ACCOUNT", "").strip()
 if not api_key or not x_account:
-    raise SystemExit("Set XQUIK_API_KEY and XQUIK_X_ACCOUNT before running.")
+    raise SystemExit("Set XQUIK_API_KEY and XQUIK_X_ACCOUNT.")
 base_url = os.environ.get("XQUIK_BASE_URL", "https://xquik.com")
 headers = {"x-api-key": api_key}
-STATE_PATH = pathlib.Path(tempfile.gettempdir()) / "coschedule-thread-state.json"
-MAX_POLLS = 10
+STATE = pathlib.Path(tempfile.gettempdir()) / "coschedule-thread-state.json"
 
 
-def retry_wait_seconds(res: requests.Response, fallback: float) -> float:
-    header = res.headers.get("Retry-After", "").strip()
-    if header:
+def retry_wait(res: requests.Response, fallback: float) -> float:
+    raw = res.headers.get("Retry-After", "").strip()
+    if raw:
         try:
-            seconds = float(header)
-            if math.isfinite(seconds) and seconds >= 0.0:
-                return seconds
+            sec = float(raw)
+            if math.isfinite(sec) and sec >= 0.0:
+                return sec
         except ValueError:
             try:
-                parsed = parsedate_to_datetime(header)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                return max(parsed.timestamp() - time.time(), 0.0)
+                dt = parsedate_to_datetime(raw)
+                dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+                return max(dt.timestamp() - time.time(), 0.0)
             except (TypeError, ValueError):
                 pass
     return fallback
 
 
-def save_thread_state(slots: list[dict[str, str]]) -> None:
-    tmp_path = STATE_PATH.with_suffix(".json.tmp")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(f"{json.dumps(slots, indent=2)}\n")
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, STATE_PATH)
+def save_state(slots: list[dict[str, str]]) -> None:
+    tmp = STATE.with_suffix(".json.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(f"{json.dumps(slots, indent=2)}\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, STATE)
 
 
-def load_thread_state(initial_slots: list[dict[str, str]]) -> list[dict[str, str]]:
-    if not STATE_PATH.exists():
-        return [dict(slot) for slot in initial_slots]
-    os.chmod(STATE_PATH, 0o600)
-    parsed = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    if not isinstance(parsed, list):
-        raise ValueError(f"Invalid thread state format in {STATE_PATH}.")
-    return parsed
+def load_state(initial: list[dict[str, str]]) -> list[dict[str, str]]:
+    if not STATE.exists():
+        return [dict(s) for s in initial]
+    os.chmod(STATE, 0o600)
+    return json.loads(STATE.read_text(encoding="utf-8"))
 
 
-def poll_until_terminal(
-    status_url: str,
-    initial_res: requests.Response | None = None,
-    initial_wait: float = 2.0,
-) -> dict:
-    last_res = initial_res
-    next_wait = initial_wait
-    current_url = status_url
-
-    for _ in range(MAX_POLLS):
+def poll_terminal(url: str, prev: requests.Response | None = None, wait_s: float = 2.0) -> dict:
+    cur, last_res, next_wait = url, prev, wait_s
+    for _ in range(10):
         if last_res is not None:
-            time.sleep(retry_wait_seconds(last_res, next_wait))
-        full_url = current_url if current_url.startswith("http") else f"{base_url}{current_url}"
-        poll_res = requests.get(full_url, headers=headers, timeout=30)
-        last_res = poll_res
-        if poll_res.status_code in (429, 503):
+            time.sleep(retry_wait(last_res, next_wait))
+        full = cur if cur.startswith("http") else f"{base_url}{cur}"
+        res = requests.get(full, headers=headers, timeout=30)
+        last_res = res
+        if res.status_code in (429, 503):
             next_wait = 2.0
             continue
-        poll_res.raise_for_status()
-        action = poll_res.json()
+        res.raise_for_status()
+        action = res.json()
         if action.get("terminal"):
             return action
-        current_url = action.get("statusUrl") or current_url
+        cur = action.get("statusUrl") or cur
         next_wait = float(action.get("pollAfterMs", 2000)) / 1000.0
+    raise RuntimeError("Poll timed out; keep state file and rerun.")
 
-    raise RuntimeError("Write confirmation timed out; keep state file and rerun.")
 
-
-def publish_thread(initial_slots: list[dict[str, str]]) -> list[str]:
-    slots = load_thread_state(initial_slots)
+def publish_thread(initial: list[dict[str, str]]) -> list[str]:
+    slots = load_state(initial)
     parent_id: str | None = None
-
     for slot in slots:
         if slot.get("tweet_id"):
             parent_id = slot["tweet_id"]
             continue
-
         if not slot.get("idempotency_key"):
             slot["idempotency_key"] = str(uuid.uuid4())
-            save_thread_state(slots)
+            save_state(slots)
 
         if slot.get("status_url"):
-            action = poll_until_terminal(slot["status_url"])
+            action = poll_terminal(slot["status_url"])
         else:
-            payload: dict[str, str] = {"account": x_account, "text": slot["text"]}
+            payload = {"account": x_account, "text": slot["text"]}
             if parent_id:
                 payload["reply_to_tweet_id"] = parent_id
-
             res = requests.post(
                 f"{base_url}/api/v1/x/tweets",
                 headers={**headers, "Idempotency-Key": slot["idempotency_key"]},
@@ -611,73 +515,55 @@ def publish_thread(initial_slots: list[dict[str, str]]) -> list[str]:
                 if res.status_code == 402 or action.get("safeToRetry") is True:
                     slot.pop("idempotency_key", None)
                     slot.pop("status_url", None)
-                    save_thread_state(slots)
-                raise RuntimeError(
-                    f"Write failed with HTTP {res.status_code} {action.get('error', '')}"
-                )
+                    save_state(slots)
+                raise RuntimeError(f"Write HTTP {res.status_code} {action.get('error', '')}")
             if not action.get("terminal"):
-                status_url = action.get("statusUrl")
-                if not status_url:
+                if not action.get("statusUrl"):
                     raise RuntimeError("Pending write omitted statusUrl.")
-                slot["status_url"] = status_url
-                save_thread_state(slots)
-                action = poll_until_terminal(
-                    status_url,
-                    res,
-                    float(action.get("pollAfterMs", 2000)) / 1000.0,
+                slot["status_url"] = action["statusUrl"]
+                save_state(slots)
+                action = poll_terminal(
+                    action["statusUrl"], res, float(action.get("pollAfterMs", 2000)) / 1000.0
                 )
 
-        confirmed_id = action.get("tweetId") or (action.get("result") or {}).get("id")
-        if action.get("status") != "success" or not confirmed_id:
+        tid = action.get("tweetId") or (action.get("result") or {}).get("id")
+        if action.get("status") != "success" or not tid:
             if action.get("terminal") is True and action.get("safeToRetry") is True:
                 slot.pop("idempotency_key", None)
                 slot.pop("status_url", None)
-                save_thread_state(slots)
-            raise RuntimeError(
-                f"Write ended without tweet ID ({action.get('status')}, safeToRetry={action.get('safeToRetry')})."
-            )
-
-        slot["tweet_id"] = str(confirmed_id)
+                save_state(slots)
+            raise RuntimeError(f"Write failed: {action.get('status')}")
+        slot["tweet_id"] = str(tid)
         slot.pop("status_url", None)
         parent_id = slot["tweet_id"]
-        save_thread_state(slots)
+        save_state(slots)
 
     for slot in slots:
         slot.pop("idempotency_key", None)
-    save_thread_state(slots)
+    save_state(slots)
     return [slot["tweet_id"] for slot in slots]
 
 
-credits_res = requests.get(f"{base_url}/api/v1/credits", headers=headers, timeout=30)
-credits_res.raise_for_status()
-if int(credits_res.json().get("balance", "0")) < 90:
-    raise SystemExit("Balance below 90 credits required for this workflow.")
+cred = requests.get(f"{base_url}/api/v1/credits", headers=headers, timeout=30)
+cred.raise_for_status()
+if int(cred.json().get("balance", "0")) < 90:
+    raise SystemExit("Need at least 90 credits.")
 
 root_id, reply_id = publish_thread(
     [
         {"text": "Release 2.4 is live. Here are the three latency fixes."},
-        {"text": "1. Cursor pagination now stays under 200 ms across 10k rows."},
+        {"text": "1. Cursor pagination stays under 200 ms across 10k rows."},
     ]
 )
-
-monitor_res = requests.post(
+mon = requests.post(
     f"{base_url}/api/v1/monitors/posts",
     headers=headers,
     json={"post": root_id, "eventTypes": ["post.reply.new", "post.quote.new"]},
     timeout=30,
 )
-monitor_res.raise_for_status()
-monitor = monitor_res.json()
-print(
-    json.dumps(
-        {
-            "rootTweetId": root_id,
-            "replyTweetId": reply_id,
-            "monitorId": monitor["id"],
-            "isActive": monitor["isActive"],
-        }
-    )
-)
+mon.raise_for_status()
+m = mon.json()
+print(json.dumps({"rootTweetId": root_id, "replyTweetId": reply_id, "monitorId": m["id"], "isActive": m["isActive"]}))
 ```
 
 </CodeGroup>
