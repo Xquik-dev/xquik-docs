@@ -25,7 +25,7 @@ import LlmsDirective from "/snippets/llms-directive.mdx";
 <LlmsDirective />
 
 Build a distributed Redis or Valkey response cache and BullMQ webhook worker for the X (Twitter) API.
-Pair Xquik monitors that check every second with atomic Redis Lua deduplication so bursts never trigger duplicate jobs or rate-limit errors.
+Pair continuous Xquik monitors with atomic Redis Lua deduplication so bursts never trigger duplicate jobs or rate-limit errors.
 Cache tweet and user lookups in Redis to serve hot reads fast and prevent rate-limit spikes.
 
 Xquik is the cheapest X (Twitter) API per unique, delivered, filter-matching result.
@@ -33,7 +33,7 @@ Pay-as-you-go credits start at USD 10 for 66,666 credits, or USD 0.00015 per sta
 Starter bills USD 20 a month for 140,000 credits, and Pro bills USD 99 for 770,000 credits.
 Business bills USD 199 a month for 1,670,000 credits, or USD 0.00012 per result.
 Unused subscription credits carry over across billing periods.
-Active monitors check every second and cost 30 credits per active monitor-hour, or 720 credits a day.
+Active monitors run continuously and cost 30 credits per active monitor-hour, or 720 credits a day.
 Webhook setup, test pings, 30-day webhook deliveries, extraction estimates, stored extraction reads, and failed requests cost 0 credits.
 Xquik offers no free tier on xquik.com, Apify, RapidAPI, or other marketplaces.
 Public reads need only an API key.
@@ -56,7 +56,7 @@ Route live monitor events into a fast HTTP receiver that checks HMAC signatures 
 Serve repeated tweet and profile reads from Redis so downstream dashboards stay fast and under rate limits.
 
 ```text
-Xquik monitor checking every second (POST /api/v1/monitors or /monitors/keywords)
+Continuous Xquik monitor (POST /api/v1/monitors or /monitors/keywords)
   -> HTTPS POST webhook with X-Xquik-Signature, X-Xquik-Timestamp, X-Xquik-Nonce
   -> Receiver verifies HMAC over raw bytes -> Redis Lua atomic nonce + inbox check
   -> BullMQ Queue.add with deterministic jobId = evt-<streamEventId> -> Return HTTP 202
@@ -71,7 +71,7 @@ Map each pipeline stage to its exact Xquik REST endpoint, Redis key layout, and 
 | Pipeline stage                       | Xquik REST endpoint                 | Redis key or structure              | Credit cost                 |
 | ------------------------------------ | ----------------------------------- | ----------------------------------- | --------------------------- |
 | Register webhook endpoint            | `POST /api/v1/webhooks`             | Config store with secret in env     | 0 credits                   |
-| Start keyword monitor (every second) | `POST /api/v1/monitors/keywords`    | Monitor ID registry hash            | 30 credits per monitor-hour |
+| Create continuous keyword alert rule | `POST /api/v1/monitors/keywords`    | Monitor ID registry hash            | 30 credits per monitor-hour |
 | Guard webhook replay                 | Incoming signed `POST`              | `xq:nonce:{webhookId}:{nonce}` TTL  | 0 credits                   |
 | Dedupe event delivery                | Incoming signed `POST`              | `xq:seen:{webhookId}:{deliveryId}`  | 0 credits                   |
 | Cache single tweet lookup            | `GET /api/v1/x/tweets/{id}`         | `xq:tweet:{id}` string TTL 300 s    | 1 credit on cache miss      |
@@ -90,7 +90,7 @@ Official X API pay-per-usage bills USD 0.005 per post read and USD 0.01 per user
 | -------------------------------------------- | ---------------------------- | ----------------- | --------------------- |
 | 500,000 tweet views, 100,000 misses          | USD 500.00                   | USD 15.00         | USD 12.00             |
 | 500,000 profile views, 100,000 misses        | USD 1,000.00                 | USD 15.00         | USD 12.00             |
-| 2 active monitors (every second) for 30 days | Custom polling required      | USD 6.48          | USD 5.18              |
+| 2 active continuous X monitors, 30-day total | Custom polling required      | USD 6.48          | USD 5.18              |
 
 </section>
 
@@ -123,7 +123,7 @@ return "ACCEPTED"
 
 ```ts TypeScript
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
 const HEX_NONCE = /^[0-9a-f]{32}$/u;
@@ -133,15 +133,9 @@ export interface WebhookPayload {
   readonly eventType: string;
   readonly deliveryId?: string;
   readonly streamEventId?: string;
-  readonly occurredAt?: string;
-  readonly monitorId?: string;
   readonly data?: {
     readonly id?: string;
-    readonly text?: string;
-    readonly author?: {
-      readonly id?: string;
-      readonly username?: string;
-    };
+    readonly author?: { readonly id?: string };
   };
 }
 
@@ -201,10 +195,6 @@ export class MemoryDedupeStore implements DedupeStore {
   }
 }
 
-function singleHeader(value: string | string[] | undefined): string {
-  return typeof value === "string" ? value : "";
-}
-
 export function verifyXquikSignature(
   rawBody: Buffer,
   timestamp: string,
@@ -231,9 +221,7 @@ export function verifyXquikSignature(
 
 async function readRawBody(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
+  for await (const chunk of req) chunks.push(chunk);
   return Buffer.concat(chunks);
 }
 
@@ -243,40 +231,37 @@ export function createWebhookServer(
   store: DedupeStore,
   queue: QueueAdapter,
 ) {
-  return createServer(async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  return createServer(async (req, res) => {
     if (req.method !== "POST") {
       res.writeHead(405).end("Method not allowed");
       return;
     }
     try {
       const rawBody = await readRawBody(req);
-      const timestamp = singleHeader(req.headers["x-xquik-timestamp"]);
-      const nonce = singleHeader(req.headers["x-xquik-nonce"]);
-      const signature = singleHeader(req.headers["x-xquik-signature"]);
+      const timestamp = String(req.headers["x-xquik-timestamp"] ?? "");
+      const nonce = String(req.headers["x-xquik-nonce"] ?? "");
+      const signature = String(req.headers["x-xquik-signature"] ?? "");
 
       if (!verifyXquikSignature(rawBody, timestamp, nonce, signature, secret)) {
         res.writeHead(401).end("Invalid signature");
         return;
       }
 
-      const payload = JSON.parse(rawBody.toString("utf8")) as WebhookPayload;
-      if (payload.eventType === "webhook.test") {
+      const { data, deliveryId, eventType, streamEventId } = JSON.parse(
+        rawBody.toString("utf8"),
+      ) as WebhookPayload;
+      if (eventType === "webhook.test") {
         const ok = await store.claimNonceOnly(webhookId, nonce);
         res.writeHead(ok ? 200 : 401).end(ok ? "Test verified" : "Replayed nonce");
         return;
       }
 
-      if (!payload.deliveryId || !payload.streamEventId) {
+      if (!deliveryId || !streamEventId) {
         res.writeHead(400).end("Missing deliveryId or streamEventId");
         return;
       }
 
-      const decision = await store.check(
-        webhookId,
-        nonce,
-        payload.deliveryId,
-        payload.streamEventId,
-      );
+      const decision = await store.check(webhookId, nonce, deliveryId, streamEventId);
       if (decision === "REPLAYED_NONCE") {
         res.writeHead(401).end("Replayed nonce");
         return;
@@ -289,15 +274,15 @@ export function createWebhookServer(
       await queue.add(
         "enrich-event",
         {
-          deliveryId: payload.deliveryId,
-          streamEventId: payload.streamEventId,
-          eventType: payload.eventType,
-          tweetId: typeof payload.data?.id === "string" ? payload.data.id : null,
-          authorId: typeof payload.data?.author?.id === "string" ? payload.data.author.id : null,
+          deliveryId,
+          streamEventId,
+          eventType,
+          tweetId: typeof data?.id === "string" ? data.id : null,
+          authorId: typeof data?.author?.id === "string" ? data.author.id : null,
         },
-        { jobId: `evt-${payload.streamEventId}` },
+        { jobId: `evt-${streamEventId}` },
       );
-      await store.markQueued(webhookId, payload.deliveryId, payload.streamEventId);
+      await store.markQueued(webhookId, deliveryId, streamEventId);
       res.writeHead(202).end("Queued");
     } catch {
       res.writeHead(503).end("Retry later");
@@ -313,7 +298,7 @@ export function createWebhookServer(
 Keep every 64-bit X identifier as a string inside Redis keys and BullMQ job payloads.
 In production, the Lua script checks for duplicates without marking them.
 After `queue.add` succeeds, `markQueued` sets the `deliveryId` and event keys for more than 30 days.
-Setting `jobId` to `evt-${payload.streamEventId}` adds a BullMQ lock because BullMQ rejects numeric-only job IDs.
+Setting `jobId` to `evt-${streamEventId}` adds a BullMQ lock because BullMQ rejects numeric-only job IDs.
 
 </section>
 
@@ -702,9 +687,7 @@ const API_KEY = process.env.XQUIK_API_KEY ?? "";
 
 interface ExtractionPage {
   readonly job: {
-    readonly id: string;
     readonly status: "pending" | "running" | "canceled" | "completed" | "failed";
-    readonly totalResults: number;
   };
   readonly results: readonly Record<string, unknown>[];
   readonly hasMore: boolean;
