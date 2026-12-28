@@ -185,13 +185,23 @@ if (!apiKey) {
   throw new Error("Set XQUIK_API_KEY before running.");
 }
 
-async function sleepSeconds(seconds: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function retryAfterSeconds(response: Response, body: ApiErrorBody): number {
-  const wait = Number(response.headers.get("Retry-After") ?? body.retryAfter ?? 2);
-  return Number.isFinite(wait) && wait > 0 ? wait : 2;
+function retryAfterMs(response: Response, body: ApiErrorBody): number {
+  const raw = response.headers.get("Retry-After")?.trim() ?? "";
+  if (raw !== "") {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+    const parsedDate = Date.parse(raw);
+    if (Number.isFinite(parsedDate)) return Math.max(0, parsedDate - Date.now());
+  }
+  return typeof body.retryAfter === "number" &&
+    Number.isFinite(body.retryAfter) &&
+    body.retryAfter >= 0
+    ? body.retryAfter * 1000
+    : 2000;
 }
 
 async function readJsonSafe<T>(response: Response): Promise<T> {
@@ -220,7 +230,7 @@ async function fetchSearchPage(query: string, cursor?: string): Promise<SearchPa
       });
     } catch (error) {
       if (attempt < 3) {
-        await sleepSeconds(2);
+        await sleepMs(2000);
         continue;
       }
       const detail = error instanceof Error ? error.message : String(error);
@@ -231,8 +241,14 @@ async function fetchSearchPage(query: string, cursor?: string): Promise<SearchPa
     if (response.ok) {
       return body;
     }
-    if (response.status === 409 || response.status === 429 || response.status === 503) {
-      await sleepSeconds(retryAfterSeconds(response, body));
+    const shouldRetry = response.headers.get("x-should-retry")?.toLowerCase() !== "false";
+    const isBusyCursor = response.status === 409 && body.error === "coverage_cursor_unavailable";
+    if (
+      (isBusyCursor || response.status === 429 || response.status >= 500) &&
+      shouldRetry &&
+      attempt < 3
+    ) {
+      await sleepMs(retryAfterMs(response, body));
       continue;
     }
     if (response.status === 402) {
@@ -246,59 +262,47 @@ async function fetchSearchPage(query: string, cursor?: string): Promise<SearchPa
     const reason = body.message ?? body.error ?? "unknown error";
     throw new Error(`Search failed (${response.status}): ${reason}`);
   }
-  throw new Error("Search retry limit reached after 409, 429, or 503 responses.");
+  throw new Error("Search retry limit reached after 409, 429, or 5xx responses.");
 }
 
 async function ensureKeywordMonitor(query: string, name: string): Promise<void> {
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    let response: Response;
-    try {
-      response = await fetch("https://xquik.com/api/v1/monitors/keywords", {
-        method: "POST",
-        headers: {
-          "x-api-key": apiKey,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          query,
-          name,
-          eventTypes: ["tweet.new", "tweet.reply", "tweet.quote"],
-        }),
-        signal: AbortSignal.timeout(90_000),
-      });
-    } catch (error) {
-      if (attempt < 3) {
-        await sleepSeconds(2);
-        continue;
-      }
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new Error(`Monitor create timed out or failed: ${detail}`);
-    }
-    const body = await readJsonSafe<{ id?: string } & ApiErrorBody>(response);
-    if (response.status === 409) {
-      process.stdout.write("Keyword monitor already exists; keeping existing slot.\n");
-      return;
-    }
-    if (response.status === 429 || response.status === 503) {
-      await sleepSeconds(retryAfterSeconds(response, body));
-      continue;
-    }
-    if (response.status === 402) {
-      const reason = body.message ?? body.error ?? "top up required";
-      throw new Error(`Insufficient credits (402): ${reason}`);
-    }
-    if (response.status === 400) {
-      const reason = body.message ?? body.error ?? "check fields";
-      throw new Error(`Invalid monitor request (400): ${reason}`);
-    }
-    if (!response.ok) {
-      const reason = body.message ?? body.error ?? "unknown error";
-      throw new Error(`Monitor create failed (${response.status}): ${reason}`);
-    }
-    process.stdout.write(`Created keyword monitor ${body.id ?? "unknown"}\n`);
+  const response = await fetch("https://xquik.com/api/v1/monitors/keywords", {
+    method: "POST",
+    headers: {
+      "x-api-key": apiKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      query,
+      name,
+      eventTypes: ["tweet.new", "tweet.reply", "tweet.quote"],
+    }),
+    signal: AbortSignal.timeout(90_000),
+  });
+  const body = await readJsonSafe<{ id?: string } & ApiErrorBody>(response);
+  if (response.status === 409) {
+    process.stdout.write("Keyword monitor already exists; keeping existing slot.\n");
     return;
   }
-  throw new Error("Monitor create retry limit reached after 429 or 503 responses.");
+  if (response.status === 429 || response.status >= 500) {
+    const waitSec = Math.ceil(retryAfterMs(response, body) / 1000);
+    throw new Error(
+      `Monitor create deferred (${response.status}). Wait ${waitSec}s and check GET /api/v1/monitors/keywords before retrying.`,
+    );
+  }
+  if (response.status === 402) {
+    const reason = body.message ?? body.error ?? "top up required";
+    throw new Error(`Insufficient credits (402): ${reason}`);
+  }
+  if (response.status === 400) {
+    const reason = body.message ?? body.error ?? "check fields";
+    throw new Error(`Invalid monitor request (400): ${reason}`);
+  }
+  if (!response.ok) {
+    const reason = body.message ?? body.error ?? "unknown error";
+    throw new Error(`Monitor create failed (${response.status}): ${reason}`);
+  }
+  process.stdout.write(`Created keyword monitor ${body.id ?? "unknown"}\n`);
 }
 
 const query = '"Acme Cloud" OR @acmecloud -filter:nativeretweets lang:en';
@@ -317,7 +321,10 @@ process.stdout.write(`${JSON.stringify({ collected: collected.length })}\n`);
 ```
 
 ```python Python
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import json
+import math
 import os
 import time
 import requests
@@ -326,60 +333,111 @@ API_KEY = os.environ["XQUIK_API_KEY"]
 HEADERS = {"x-api-key": API_KEY, "Content-Type": "application/json"}
 
 
-def retry_after_seconds(response: requests.Response, body: dict) -> int:
-    raw = response.headers.get("Retry-After") or body.get("retryAfter") or 2
-    try:
-        return max(int(float(raw)), 1)
-    except (TypeError, ValueError):
-        return 2
+def retry_after_seconds(response: requests.Response, body: dict) -> float:
+    raw = (response.headers.get("Retry-After") or "").strip()
+    if raw:
+        try:
+            seconds = float(raw)
+            if math.isfinite(seconds) and seconds >= 0.0:
+                return seconds
+        except ValueError:
+            try:
+                parsed = parsedate_to_datetime(raw)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return max(parsed.timestamp() - time.time(), 0.0)
+            except (TypeError, ValueError):
+                pass
+    fallback = body.get("retryAfter")
+    if isinstance(fallback, (int, float)) and math.isfinite(fallback) and fallback >= 0:
+        return float(fallback)
+    return 2.0
 
 
-def score_brand_mentions(query: str) -> dict:
+def fetch_search_page(query: str) -> dict:
     for attempt in range(4):
         try:
-            response = requests.post(
-                "https://xquik.com/api/v1/x/analysis/brand",
-                headers=HEADERS,
-                json={
-                    "query": query,
-                    "limit": 25,
-                    "analysis": {
-                        "targets": [{"name": "Acme Cloud", "aliases": ["@acmecloud"]}],
-                        "context": "Cloud infrastructure mentions and customer support.",
-                    },
-                },
+            response = requests.get(
+                "https://xquik.com/api/v1/x/tweets/search",
+                headers={"x-api-key": API_KEY},
+                params={"q": query, "queryType": "Latest", "pageSize": "100"},
                 timeout=90,
             )
         except requests.RequestException as exc:
             if attempt < 3:
                 time.sleep(2)
                 continue
-            raise RuntimeError(f"Brand analysis request timed out or failed: {exc}") from exc
-
+            raise RuntimeError(f"Search request timed out or failed: {exc}") from exc
         try:
             body = response.json()
         except ValueError:
             body = {}
         if response.ok:
             return body
-        if response.status_code in (409, 429, 503):
+        should_retry = response.headers.get("x-should-retry", "").lower() != "false"
+        is_busy_cursor = (
+            response.status_code == 409 and body.get("error") == "coverage_cursor_unavailable"
+        )
+        if (
+            (is_busy_cursor or response.status_code == 429 or response.status_code >= 500)
+            and should_retry
+            and attempt < 3
+        ):
             time.sleep(retry_after_seconds(response, body))
             continue
-        if response.status_code == 402:
-            raise RuntimeError(f"Insufficient credits (402): {body.get('message')}")
-        if response.status_code == 400:
-            raise RuntimeError(f"Invalid request (400): {body.get('message')}")
-        raise RuntimeError(f"Brand analysis failed ({response.status_code}): {body.get('message')}")
-    raise RuntimeError("Brand analysis retry limit reached after 409, 429, or 503 responses.")
+        raise RuntimeError(f"Search failed ({response.status_code}): {body.get('message')}")
+    raise RuntimeError("Search retry limit reached after 409, 429, or 5xx responses.")
 
 
-data = score_brand_mentions('"Acme Cloud" lang:en -filter:nativeretweets')
+def score_brand_mentions(query: str) -> dict:
+    response = requests.post(
+        "https://xquik.com/api/v1/x/analysis/brand",
+        headers=HEADERS,
+        json={
+            "query": query,
+            "limit": 25,
+            "analysis": {
+                "targets": [{"name": "Acme Cloud", "aliases": ["@acmecloud"]}],
+                "context": "Cloud infrastructure mentions and customer support.",
+            },
+        },
+        timeout=90,
+    )
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if response.ok:
+        return body
+    if response.status_code == 429 or response.status_code >= 500:
+        wait_s = retry_after_seconds(response, body)
+        raise RuntimeError(
+            f"Brand analysis deferred ({response.status_code}); retry after {wait_s:.1f}s."
+        )
+    if response.status_code == 402:
+        raise RuntimeError(f"Insufficient credits (402): {body.get('message')}")
+    if response.status_code == 400:
+        raise RuntimeError(f"Invalid request (400): {body.get('message')}")
+    raise RuntimeError(f"Brand analysis failed ({response.status_code}): {body.get('message')}")
+
+
+query = '"Acme Cloud" lang:en -filter:nativeretweets'
+search_page = fetch_search_page(query)
+data = score_brand_mentions(query)
 escalations = [
     {"tweet_id": row["tweet"]["id"], "experience": row["answers"]["experience"]}
     for row in data["results"]
     if row["answers"]["relevance"] >= 0.5 and row["answers"]["sentiment"] == "negative"
 ]
-print(json.dumps({"analyzed": len(data["results"]), "escalations": escalations}))
+print(
+    json.dumps(
+        {
+            "matched": len(search_page.get("tweets", [])),
+            "analyzed": len(data["results"]),
+            "escalations": escalations,
+        }
+    )
+)
 ```
 
 </CodeGroup>
