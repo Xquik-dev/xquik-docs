@@ -262,10 +262,7 @@ jq '{count: (.results | length), summary: .analysisSummary.targets[0].choices.se
 
 ```typescript TypeScript
 interface BrandResultItem {
-  readonly tweet: {
-    readonly id: string;
-    readonly text: string;
-  };
+  readonly tweet: { readonly id: string; readonly text: string };
   readonly answers: {
     readonly relevance: number;
     readonly sentiment: string;
@@ -282,41 +279,26 @@ interface BrandAnalysisResponse {
 interface BrandScanSummary {
   readonly status: "complete" | "invalid_input" | "insufficient_credits";
   readonly creditsCharged: number;
-  readonly negativeCustomers: ReadonlyArray<{ readonly id: string; readonly text: string }>;
+  readonly negativeCustomers: ReadonlyArray<BrandResultItem["tweet"]>;
 }
 
 function parseOrigin(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      throw new Error("Base URL must use http or https.");
-    }
-    return parsed.origin;
-  } catch {
+  if (!URL.canParse(rawUrl) || !/^https?:$/u.test(new URL(rawUrl).protocol)) {
     throw new Error("Invalid XQUIK_BASE_URL value.");
   }
+  return new URL(rawUrl).origin;
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function parseRetryAfterMs(headerValue: string | null, defaultSeconds = 2): number {
-  if (!headerValue) {
-    return defaultSeconds * 1000;
-  }
-  const trimmed = headerValue.trim();
-  if (trimmed !== "") {
-    const seconds = Number(trimmed);
-    if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.max(1, seconds) * 1000;
-    }
-  }
-  const retryAtMs = Date.parse(trimmed);
-  if (Number.isFinite(retryAtMs)) {
-    return Math.max(1000, retryAtMs - Date.now());
-  }
-  return defaultSeconds * 1000;
+function parseRetryAfterMs(header: string | null): number {
+  if (!header) return 2000;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.max(1, seconds) * 1000;
+  const retryAtMs = Date.parse(header);
+  return Number.isFinite(retryAtMs) ? Math.max(1000, retryAtMs - Date.now()) : 2000;
 }
 
 async function scanBrandMentions(
@@ -333,7 +315,7 @@ async function scanBrandMentions(
     throw new Error("maxPages must be a positive integer.");
   }
   const baseUrl = parseOrigin(rawBaseUrl);
-  const negativeCustomers: Array<{ readonly id: string; readonly text: string }> = [];
+  const negativeCustomers: Array<BrandResultItem["tweet"]> = [];
   const seenIds = new Set<string>();
   const seenCursors = new Set<string>();
   let cursor = "";
@@ -440,6 +422,21 @@ def _retry_after(raw: str | None, default: float = 2.0) -> float:
         return default
 
 
+def _send(label: str, method: str, url: str, **kwargs) -> requests.Response:
+    for attempt in range(3):
+        try:
+            res = requests.request(method, url, **kwargs)
+        except requests.RequestException as exc:
+            if attempt == 2:
+                raise RuntimeError(f"{label} failed: {exc}") from exc
+            time.sleep(2.0)
+            continue
+        if res.status_code not in (429, 503) or attempt == 2:
+            return res
+        time.sleep(_retry_after(res.headers.get("Retry-After")))
+    raise RuntimeError(f"{label} failed.")
+
+
 def _load_or_create_key(key_file: pathlib.Path) -> str:
     try:
         if key_file.exists():
@@ -475,41 +472,25 @@ def export_mentions_csv(
     headers = {"x-api-key": api_key, "Idempotency-Key": _load_or_create_key(key_file)}
     body = {"toolType": "tweet_search_extractor", "searchQuery": search_query, "resultsLimit": 500}
 
-    job_id = ""
-    for attempt in range(3):
-        try:
-            res = requests.post(f"{base_url}/api/v1/extractions", headers=headers, json=body, timeout=30)
-        except requests.RequestException as exc:
-            if attempt < 2:
-                time.sleep(2.0)
-                continue
-            raise RuntimeError(f"Extraction start failed: {exc}") from exc
+    start_url = f"{base_url}/api/v1/extractions"
+    res = _send("Extraction start", "POST", start_url, headers=headers, json=body, timeout=30)
+    if res.status_code == 400:
+        return {"status": "invalid_input"}
+    if res.status_code == 402:
+        return {"status": "insufficient_credits"}
+    if res.status_code == 409:
+        return {"status": "idempotency_conflict", "message": "Use a new key file for a different query."}
+    if not res.ok:
+        raise RuntimeError(f"Extraction start failed with HTTP {res.status_code}.")
+    try:
+        created = res.json()
+    except ValueError as exc:
+        raise RuntimeError("Extraction start returned invalid JSON.") from exc
+    if not isinstance(created, dict) or not created.get("id"):
+        raise RuntimeError("Extraction start response lacked id.")
+    job_id = str(created["id"])
 
-        if res.status_code == 400:
-            return {"status": "invalid_input"}
-        if res.status_code == 402:
-            return {"status": "insufficient_credits"}
-        if res.status_code == 409:
-            return {"status": "idempotency_conflict", "message": "Use a new key file for a different query."}
-        if res.status_code in (429, 503) and attempt < 2:
-            time.sleep(_retry_after(res.headers.get("Retry-After")))
-            continue
-        if not res.ok:
-            raise RuntimeError(f"Extraction start failed with HTTP {res.status_code}.")
-
-        try:
-            created = res.json()
-        except ValueError as exc:
-            raise RuntimeError("Extraction start returned invalid JSON.") from exc
-        if not isinstance(created, dict) or not created.get("id"):
-            raise RuntimeError("Extraction start response lacked id.")
-        job_id = str(created["id"])
-        break
-
-    if not job_id:
-        return {"status": "failed"}
-
-    encoded_id = urllib.parse.quote(job_id, safe="")
+    job_url = f"{start_url}/{urllib.parse.quote(job_id, safe='')}"
     deadline = time.monotonic() + timeout_seconds
     completed = False
     for _ in range(max_polls):
@@ -517,7 +498,7 @@ def export_mentions_csv(
             break
         try:
             poll = requests.get(
-                f"{base_url}/api/v1/extractions/{encoded_id}",
+                job_url,
                 headers={"x-api-key": api_key},
                 params={"limit": 1000, "wait": 5},
                 timeout=30,
@@ -557,36 +538,21 @@ def export_mentions_csv(
     if not completed:
         return {"status": "timed_out", "job_id": job_id}
 
-    export_bytes: bytes | None = None
-    for attempt in range(3):
-        try:
-            res = requests.get(
-                f"{base_url}/api/v1/extractions/{encoded_id}/export",
-                headers={"x-api-key": api_key},
-                params={"format": "csv"},
-                timeout=60,
-            )
-        except requests.RequestException as exc:
-            if attempt < 2:
-                time.sleep(2.0)
-                continue
-            raise RuntimeError(f"CSV export failed: {exc}") from exc
-
-        if res.status_code in (429, 503) and attempt < 2:
-            time.sleep(_retry_after(res.headers.get("Retry-After")))
-            continue
-        if not res.ok:
-            raise RuntimeError(f"CSV export failed with HTTP {res.status_code}.")
-        export_bytes = res.content
-        break
-
-    if export_bytes is None:
-        return {"status": "export_failed", "job_id": job_id}
+    res = _send(
+        "CSV export",
+        "GET",
+        f"{job_url}/export",
+        headers={"x-api-key": api_key},
+        params={"format": "csv"},
+        timeout=60,
+    )
+    if not res.ok:
+        raise RuntimeError(f"CSV export failed with HTTP {res.status_code}.")
 
     out = pathlib.Path(output_csv)
     tmp = out.with_suffix(f"{out.suffix}.tmp")
     try:
-        tmp.write_bytes(export_bytes)
+        tmp.write_bytes(res.content)
         tmp.replace(out)
         key_file.unlink(missing_ok=True)
     except OSError as exc:
