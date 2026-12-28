@@ -67,6 +67,7 @@ const SEARCH_AUTOCOMPLETE_PAGE = "api-reference/x/search-autocomplete.mdx";
 const ACCOUNT_GET_PAGE = "api-reference/account/get.mdx";
 const ACCOUNT_UPDATE_PAGE = "api-reference/account/update.mdx";
 const ACCOUNT_X_IDENTITY_PAGE = "api-reference/account/x-identity.mdx";
+const ACCOUNT_CLEAR_X_IDENTITY_PAGE = "api-reference/account/clear-x-identity.mdx";
 const SUBSCRIBE_PAGE = "api-reference/account/subscription-checkout.mdx";
 const CREDITS_PAGE = "api-reference/credits/get.mdx";
 const CREDITS_TOPUP_PAGE = "api-reference/credits/topup.mdx";
@@ -360,6 +361,9 @@ function pageContracts(spec: OpenApiDocument): readonly PageContract[] {
   ]);
   const accountUpdate = propertyNames(responseSchema(spec, "/account", "patch"));
   const accountXIdentity = propertyNames(responseSchema(spec, "/account/x-identity", "put"));
+  const accountClearXIdentity = propertyNames(
+    responseSchema(spec, "/account/x-identity", "delete"),
+  );
   const subscribe = propertyNames(responseSchema(spec, "/subscribe", "post"));
   const credits = propertyNames(responseSchema(spec, "/credits", "get"));
   const creditsTopup = propertyNames(responseSchema(spec, "/credits/topup", "post"));
@@ -514,6 +518,7 @@ function pageContracts(spec: OpenApiDocument): readonly PageContract[] {
         [ACCOUNT_GET_PAGE, accountGet],
         [ACCOUNT_UPDATE_PAGE, accountUpdate],
         [ACCOUNT_X_IDENTITY_PAGE, accountXIdentity],
+        [ACCOUNT_CLEAR_X_IDENTITY_PAGE, accountClearXIdentity],
         [SUBSCRIBE_PAGE, subscribe],
         [CREDITS_PAGE, credits],
         [CREDITS_TOPUP_PAGE, creditsTopup],
