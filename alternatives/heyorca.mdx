@@ -173,23 +173,19 @@ Save keys and secrets at mode `0600` without overwriting existing files, and nev
 set -euo pipefail
 umask 077
 
-: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
-BASE_URL="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
 KEY_FILE="${XQUIK_POST_KEY_FILE:-./heyorca-post.idempotency-key}"
 SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./heyorca-replies-webhook.secret}"
+AUTH=(-H "x-api-key: ${XQUIK_API_KEY}")
+JSON=("${AUTH[@]}" -H "Content-Type: application/json")
+OPTS=(--connect-timeout 15 --max-time 90)
 
-BALANCE=$(curl -fsS --connect-timeout 15 --max-time 90 "${BASE_URL}/credits" \
-  -H "x-api-key: ${XQUIK_API_KEY}" | jq -r '.balance // "0"')
-python3 - "$BALANCE" <<'PY'
-import sys
-if int(sys.argv[1]) < 60:
-    raise SystemExit(f"Need at least 60 credits, found {sys.argv[1]}")
-PY
+BALANCE=$(curl -fsS "${OPTS[@]}" "${BASE}/credits" "${AUTH[@]}" | jq -r '.balance // "0"')
+python3 -c 'import sys; sys.exit(0 if int(sys.argv[1]) >= 60 else "Need >= 60 credits")' "$BALANCE"
 
-curl -fsS --connect-timeout 15 --max-time 90 -X POST "${BASE_URL}/drafts" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"text": "Q4 product launch notes are live.", "topic": "launch", "goal": "engagement"}' \
+curl -fsS "${OPTS[@]}" -X POST "${BASE}/drafts" "${JSON[@]}" \
+  -d '{"text":"Q4 product launch notes are live.","topic":"launch","goal":"engagement"}' \
   | jq -c '{draftId: .id, createdAt}'
 
 if [ ! -s "${KEY_FILE}" ]; then
@@ -197,71 +193,53 @@ if [ ! -s "${KEY_FILE}" ]; then
   (set -C && printf '%s\n' "${NEW_KEY:?missing uuid}" > "${KEY_FILE}")
   chmod 600 "${KEY_FILE}"
 fi
-IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "${KEY_FILE}")
+KEY=$(tr -d '[:space:]' < "${KEY_FILE}")
 
-WRITE_RAW=$(curl -sS --connect-timeout 15 --max-time 90 -w '\n%{http_code}' -X POST "${BASE_URL}/x/tweets" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Idempotency-Key: ${IDEMPOTENCY_KEY:?missing key}" \
-  -H "Content-Type: application/json" \
-  -d '{"account": "your_connected_handle", "text": "Q4 product launch notes are live."}')
-WRITE_STATUS="${WRITE_RAW##*$'\n'}"
-WRITE_BODY="${WRITE_RAW%$'\n'*}"
-if [ "$(printf '%s' "${WRITE_BODY}" | jq -r '.status == "success" or .safeToRetry == true' 2>/dev/null || true)" = "true" ]; then
+W_RAW=$(curl -sS "${OPTS[@]}" -w '\n%{http_code}' -X POST "${BASE}/x/tweets" "${JSON[@]}" \
+  -H "Idempotency-Key: ${KEY:?missing key}" \
+  -d '{"account":"your_connected_handle","text":"Q4 product launch notes are live."}')
+W_CODE="${W_RAW##*$'\n'}"; W_BODY="${W_RAW%$'\n'*}"
+if [ "$(printf '%s' "$W_BODY" | jq -r '.status == "success" or .safeToRetry == true' 2>/dev/null || true)" = "true" ]; then
   rm -f "${KEY_FILE}"
 fi
-if [ "${WRITE_STATUS}" != "200" ] && [ "${WRITE_STATUS}" != "202" ]; then
-  printf 'Publish failed with HTTP %s\n' "${WRITE_STATUS}" >&2
-  exit 1
-fi
-printf '%s\n' "${WRITE_BODY}" | jq -c '{writeActionId: (.writeActionId // .id), status, terminal, statusUrl}'
+[ "$W_CODE" = "200" ] || [ "$W_CODE" = "202" ] || { printf 'Publish HTTP %s\n' "$W_CODE" >&2; exit 1; }
+printf '%s\n' "$W_BODY" | jq -c '{writeActionId: (.writeActionId // .id), status, terminal, statusUrl}'
 
-MONITOR_RAW=$(curl -sS --connect-timeout 15 --max-time 90 -w '\n%{http_code}' -X POST "${BASE_URL}/monitors/keywords" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"query": "@your_connected_handle -from:your_connected_handle", "name": "Brand replies", "eventTypes": ["tweet.reply", "tweet.quote"]}')
-MONITOR_STATUS="${MONITOR_RAW##*$'\n'}"
-MONITOR_BODY="${MONITOR_RAW%$'\n'*}"
-if [ "${MONITOR_STATUS}" = "201" ]; then
-  printf '%s\n' "${MONITOR_BODY}" | jq -c '{monitorId: .id, query, isActive}'
-elif [ "${MONITOR_STATUS}" = "409" ] && [ "$(printf '%s' "${MONITOR_BODY}" | jq -r '.error // empty' 2>/dev/null || true)" = "monitor_already_exists" ]; then
+M_RAW=$(curl -sS "${OPTS[@]}" -w '\n%{http_code}' -X POST "${BASE}/monitors/keywords" "${JSON[@]}" \
+  -d '{"query":"@your_connected_handle -from:your_connected_handle","name":"Brand replies","eventTypes":["tweet.reply","tweet.quote"]}')
+M_CODE="${M_RAW##*$'\n'}"; M_BODY="${M_RAW%$'\n'*}"
+if [ "$M_CODE" = "201" ]; then
+  printf '%s\n' "$M_BODY" | jq -c '{monitorId: .id, query, isActive}'
+elif [ "$M_CODE" = "409" ] && [ "$(printf '%s' "$M_BODY" | jq -r '.error // empty' 2>/dev/null || true)" = "monitor_already_exists" ]; then
   printf '{"monitorStatus":"already_exists"}\n'
 else
-  printf 'Keyword monitor create failed with HTTP %s\n' "${MONITOR_STATUS}" >&2
-  exit 1
+  printf 'Monitor HTTP %s\n' "$M_CODE" >&2; exit 1
 fi
 
-if [ -e "${SECRET_FILE}" ]; then
-  printf 'Refusing to overwrite existing secret file %s\n' "${SECRET_FILE}" >&2
-  exit 1
-fi
-WEBHOOK=$(curl -fsS --connect-timeout 15 --max-time 90 -X POST "${BASE_URL}/webhooks" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"url": "https://your-server.com/xquik/replies", "eventTypes": ["tweet.reply", "tweet.quote"]}')
-SECRET=$(printf '%s' "${WEBHOOK}" | jq -r '.secret // empty')
-if [ -z "$(printf '%s' "${SECRET}" | tr -d '[:space:]')" ]; then
-  printf 'Webhook creation returned a blank secret\n' >&2
-  exit 1
-fi
-(set -C && printf '%s\n' "${SECRET}" > "${SECRET_FILE}")
+[ ! -e "${SECRET_FILE}" ] || { printf 'Secret exists: %s\n' "${SECRET_FILE}" >&2; exit 1; }
+WH=$(curl -fsS "${OPTS[@]}" -X POST "${BASE}/webhooks" "${JSON[@]}" \
+  -d '{"url":"https://your-server.com/xquik/replies","eventTypes":["tweet.reply","tweet.quote"]}')
+SECRET=$(printf '%s' "$WH" | jq -r '.secret // empty')
+[ -n "$(printf '%s' "$SECRET" | tr -d '[:space:]')" ] || { printf 'Blank secret\n' >&2; exit 1; }
+(set -C && printf '%s\n' "$SECRET" > "${SECRET_FILE}")
 chmod 600 "${SECRET_FILE}"
-printf '%s\n' "${WEBHOOK}" | jq -c '{webhookId: .id, url, eventTypes}'
+printf '%s\n' "$WH" | jq -c '{webhookId: .id, url, eventTypes}'
 ```
 
 ```typescript TypeScript
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
-const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
-const apiOrigin = new URL(baseUrl).origin;
+const base = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const origin = new URL(base).origin;
 const apiKey = (process.env.XQUIK_API_KEY ?? "").trim();
 if (apiKey === "") throw new Error("XQUIK_API_KEY is required");
 
 const keyFile = process.env.XQUIK_POST_KEY_FILE ?? "./heyorca-post.idempotency-key";
 const secretFile = process.env.XQUIK_WEBHOOK_SECRET_FILE ?? "./heyorca-replies-webhook.secret";
-const maxRetries = 3;
-const maxPolls = 30;
-const maxMonitorPages = 50;
+const auth = { "x-api-key": apiKey };
+const jsonHeaders = { ...auth, "Content-Type": "application/json" };
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 function retryMs(header: string | null, attempt: number): number {
   if (header !== null) {
@@ -279,20 +257,18 @@ async function callJson(
   init: RequestInit,
   retryable: boolean,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+  for (let i = 0; i <= 3; i += 1) {
     let res: Response;
     try {
       res = await fetch(url, { ...init, signal: AbortSignal.timeout(90_000) });
     } catch (err) {
-      if (!retryable || attempt === maxRetries) {
-        throw new Error(`Network or timeout error on ${url}: ${String(err)}`);
-      }
-      await new Promise((r) => setTimeout(r, retryMs(null, attempt)));
+      if (!retryable || i === 3) throw new Error(`Network error on ${url}: ${String(err)}`);
+      await sleep(retryMs(null, i));
       continue;
     }
     const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if ((res.status === 429 || res.status >= 500) && retryable && attempt < maxRetries) {
-      await new Promise((r) => setTimeout(r, retryMs(res.headers.get("retry-after"), attempt)));
+    if ((res.status === 429 || res.status >= 500) && retryable && i < 3) {
+      await sleep(retryMs(res.headers.get("retry-after"), i));
       continue;
     }
     return { status: res.status, body };
@@ -301,19 +277,17 @@ async function callJson(
 }
 
 function checkFatal(status: number, body: Record<string, unknown>, step: string): void {
-  if (status === 401) throw new Error(`${step}: HTTP 401 invalid or revoked XQUIK_API_KEY`);
+  if (status === 401) throw new Error(`${step}: HTTP 401 invalid API key`);
   if (status === 402) throw new Error(`${step}: HTTP 402 insufficient credits`);
-  if (status === 424) {
-    throw new Error(`${step}: HTTP 424 upstream X failure (${String(body.error ?? "unknown")})`);
-  }
+  if (status === 424) throw new Error(`${step}: HTTP 424 (${String(body.error ?? "unknown")})`);
   if (status === 429 || status >= 500) throw new Error(`${step}: transient HTTP ${status}`);
 }
 
 function loadOrCreateKey(filePath: string): string {
   if (existsSync(filePath)) {
-    const existing = readFileSync(filePath, "utf8").trim();
-    if (existing !== "") return existing;
-    throw new Error(`Existing key file ${filePath} is empty; remove it first`);
+    const saved = readFileSync(filePath, "utf8").trim();
+    if (saved !== "") return saved;
+    throw new Error(`Empty key file ${filePath}`);
   }
   const key = randomUUID();
   writeFileSync(filePath, `${key}\n`, { flag: "wx", mode: 0o600 });
@@ -321,17 +295,14 @@ function loadOrCreateKey(filePath: string): string {
   return key;
 }
 
-const auth = { "x-api-key": apiKey };
-const jsonHeaders = { ...auth, "Content-Type": "application/json" };
-
-const credits = await callJson(`${baseUrl}/credits`, { headers: auth }, true);
+const credits = await callJson(`${base}/credits`, { headers: auth }, true);
 checkFatal(credits.status, credits.body, "Credits");
 if (credits.status !== 200 || BigInt(String(credits.body.balance ?? "0")) < 60n) {
-  throw new Error("Need at least 60 credits for combined workflow");
+  throw new Error("Need at least 60 credits");
 }
 
 const draft = await callJson(
-  `${baseUrl}/drafts`,
+  `${base}/drafts`,
   {
     method: "POST",
     headers: jsonHeaders,
@@ -344,14 +315,14 @@ const draft = await callJson(
   false,
 );
 checkFatal(draft.status, draft.body, "Draft");
-if (draft.status !== 201) throw new Error(`Draft create failed with HTTP ${draft.status}`);
+if (draft.status !== 201) throw new Error(`Draft HTTP ${draft.status}`);
 
-const idempotencyKey = loadOrCreateKey(keyFile);
+const key = loadOrCreateKey(keyFile);
 const posted = await callJson(
-  `${baseUrl}/x/tweets`,
+  `${base}/x/tweets`,
   {
     method: "POST",
-    headers: { ...jsonHeaders, "Idempotency-Key": idempotencyKey },
+    headers: { ...jsonHeaders, "Idempotency-Key": key },
     body: JSON.stringify({
       account: "your_connected_handle",
       text: String(draft.body.text ?? "Q4 product launch notes are live."),
@@ -360,38 +331,33 @@ const posted = await callJson(
   false,
 );
 if (posted.status !== 200 && posted.status !== 202) {
-  if (posted.body.safeToRetry === true) {
-    rmSync(keyFile, { force: true });
-  }
+  if (posted.body.safeToRetry === true) rmSync(keyFile, { force: true });
   checkFatal(posted.status, posted.body, "Publish");
-  throw new Error(`Publish failed with HTTP ${posted.status}`);
+  throw new Error(`Publish HTTP ${posted.status}`);
 }
 
 let action = posted.body;
-for (let poll = 0; poll < maxPolls; poll += 1) {
+for (let poll = 0; poll < 30; poll += 1) {
   if (action.terminal === true || typeof action.statusUrl !== "string") break;
-  const ms = typeof action.pollAfterMs === "number" ? Math.min(action.pollAfterMs, 15_000) : 2000;
-  await new Promise((r) => setTimeout(r, ms));
+  await sleep(typeof action.pollAfterMs === "number" ? Math.min(action.pollAfterMs, 15_000) : 2000);
   const pollUrl = action.statusUrl.startsWith("http")
     ? action.statusUrl
-    : `${apiOrigin}${action.statusUrl}`;
+    : `${origin}${action.statusUrl}`;
   const polled = await callJson(pollUrl, { headers: auth }, true);
   checkFatal(polled.status, polled.body, "Status poll");
-  if (polled.status !== 200 && polled.status !== 202) {
-    throw new Error(`Status poll failed with HTTP ${polled.status}`);
-  }
+  if (polled.status !== 200 && polled.status !== 202) throw new Error(`Poll HTTP ${polled.status}`);
   action = polled.body;
 }
 if (action.terminal !== true || action.status !== "success") {
   if (action.safeToRetry === true) rmSync(keyFile, { force: true });
-  throw new Error(`Publish ended with status ${String(action.status ?? "unknown")}`);
+  throw new Error(`Publish ended ${String(action.status ?? "unknown")}`);
 }
 rmSync(keyFile, { force: true });
 
 const replyQuery = "@your_connected_handle -from:your_connected_handle";
 let monitorId = "";
-const monitorRes = await callJson(
-  `${baseUrl}/monitors/keywords`,
+const mRes = await callJson(
+  `${base}/monitors/keywords`,
   {
     method: "POST",
     headers: jsonHeaders,
@@ -403,22 +369,20 @@ const monitorRes = await callJson(
   },
   false,
 );
-if (monitorRes.status === 201) {
-  monitorId = String(monitorRes.body.id ?? "");
-} else if (monitorRes.status === 409 && monitorRes.body.error === "monitor_already_exists") {
-  const normalizedQuery = replyQuery.trim().replace(/\s+/g, " ").toLowerCase();
+if (mRes.status === 201) {
+  monitorId = String(mRes.body.id ?? "");
+} else if (mRes.status === 409 && mRes.body.error === "monitor_already_exists") {
+  const norm = replyQuery.trim().replace(/\s+/g, " ").toLowerCase();
   const seen = new Set<string>();
   let cursor = "";
-  for (let page = 0; page < maxMonitorPages; page += 1) {
-    const url = new URL(`${baseUrl}/monitors/keywords`);
+  for (let p = 0; p < 50; p += 1) {
+    const url = new URL(`${base}/monitors/keywords`);
     url.searchParams.set("limit", "200");
     if (cursor !== "") url.searchParams.set("cursor", cursor);
     const listed = await callJson(url.toString(), { headers: auth }, true);
-    checkFatal(listed.status, listed.body, "Keyword monitor list");
+    checkFatal(listed.status, listed.body, "Monitor list");
     const items = (listed.body.monitors ?? []) as Array<{ id: string; query: string }>;
-    const found = items.find(
-      (m) => m.query.trim().replace(/\s+/g, " ").toLowerCase() === normalizedQuery,
-    );
+    const found = items.find((m) => m.query.trim().replace(/\s+/g, " ").toLowerCase() === norm);
     if (found) {
       monitorId = found.id;
       break;
@@ -430,15 +394,13 @@ if (monitorRes.status === 201) {
   }
   if (monitorId === "") throw new Error("Existing keyword monitor not found");
 } else {
-  checkFatal(monitorRes.status, monitorRes.body, "Keyword monitor create");
-  throw new Error(`Keyword monitor create failed with HTTP ${monitorRes.status}`);
+  checkFatal(mRes.status, mRes.body, "Monitor create");
+  throw new Error(`Monitor HTTP ${mRes.status}`);
 }
 
-if (existsSync(secretFile)) {
-  throw new Error(`Refusing to overwrite existing secret file ${secretFile}`);
-}
-const webhook = await callJson(
-  `${baseUrl}/webhooks`,
+if (existsSync(secretFile)) throw new Error(`Secret file exists: ${secretFile}`);
+const wh = await callJson(
+  `${base}/webhooks`,
   {
     method: "POST",
     headers: jsonHeaders,
@@ -449,21 +411,20 @@ const webhook = await callJson(
   },
   false,
 );
-checkFatal(webhook.status, webhook.body, "Webhook create");
-if (webhook.status !== 201) throw new Error(`Webhook create failed with HTTP ${webhook.status}`);
-const secret = String(webhook.body.secret ?? "").trim();
-if (secret === "") throw new Error("Webhook returned a blank signing secret");
+checkFatal(wh.status, wh.body, "Webhook");
+if (wh.status !== 201) throw new Error(`Webhook HTTP ${wh.status}`);
+const secret = String(wh.body.secret ?? "").trim();
+if (secret === "") throw new Error("Blank webhook secret");
 writeFileSync(secretFile, `${secret}\n`, { flag: "wx", mode: 0o600 });
 chmodSync(secretFile, 0o600);
 
-process.stdout.write(
-  `${JSON.stringify({
-    draftId: draft.body.id,
-    writeActionId: action.writeActionId ?? action.id,
-    monitorId,
-    webhookId: webhook.body.id,
-  })}\n`,
-);
+const summary = {
+  draftId: draft.body.id,
+  writeActionId: action.writeActionId ?? action.id,
+  monitorId,
+  webhookId: wh.body.id,
+};
+process.stdout.write(`${JSON.stringify(summary)}\n`);
 ```
 
 </CodeGroup>
@@ -483,55 +444,33 @@ Verify every incoming webhook with [HMAC-SHA256 verification](/webhooks/verifica
 <CodeGroup>
 
 ```python Python (UTF-8 byte HMAC and budgeted timeline pagination)
-import email.utils
-import hashlib
-import hmac
-import json
-import math
-import os
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
+import email.utils, hashlib, hmac, json, math, os, time
+import urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
-BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
-FIVE_MINUTES_MS = 300_000
-MAX_PAGES = 5
-MAX_RETRIES = 3
-_seen_nonces: dict[str, int] = {}
+BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+FIVE_MIN_MS, _nonces = 300_000, {}
 
 
-def verify_xquik_webhook(
-    raw_body: bytes,
-    timestamp: str,
-    nonce: str,
-    signature: str,
-    secret: str,
-) -> bool:
-    cleaned = secret.strip()
-    if not cleaned or not (timestamp and nonce and signature):
-        return False
-    if not (timestamp.isascii() and timestamp.isdigit()):
+def verify_xquik_webhook(raw: bytes, ts: str, nonce: str, sig: str, secret: str) -> bool:
+    key = secret.strip()
+    if not (key and ts and nonce and sig and ts.isascii() and ts.isdigit()):
         return False
     now_ms = int(time.time() * 1000)
-    if abs(now_ms - int(timestamp)) > FIVE_MINUTES_MS:
+    if abs(now_ms - int(ts)) > FIVE_MIN_MS:
         return False
-
-    signing_input = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
-    expected = "sha256=" + hmac.new(cleaned.encode("utf-8"), signing_input, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(signature.encode("utf-8", "replace"), expected.encode("utf-8")):
+    expected = "sha256=" + hmac.new(key.encode("utf-8"), f"{ts}.{nonce}.".encode("utf-8") + raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig.encode("utf-8", "replace"), expected.encode("utf-8")):
         return False
-
-    for old in [k for k, exp in _seen_nonces.items() if exp <= now_ms]:
-        _seen_nonces.pop(old, None)
-    if nonce in _seen_nonces:
+    for k in [k for k, exp in _nonces.items() if exp <= now_ms]:
+        _nonces.pop(k, None)
+    if nonce in _nonces:
         return False
-    _seen_nonces[nonce] = now_ms + FIVE_MINUTES_MS
+    _nonces[nonce] = now_ms + FIVE_MIN_MS
     return True
 
 
-def retry_delay_s(header: str | None, attempt: int) -> float:
+def retry_s(header: str | None, attempt: int) -> float:
     if header:
         raw = header.strip()
         try:
@@ -540,10 +479,9 @@ def retry_delay_s(header: str | None, attempt: int) -> float:
                 return secs
         except ValueError:
             try:
-                parsed = email.utils.parsedate_to_datetime(raw)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                delta = (parsed - datetime.now(timezone.utc)).total_seconds()
+                dt = email.utils.parsedate_to_datetime(raw)
+                dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                delta = (dt - datetime.now(timezone.utc)).total_seconds()
                 if delta > 0:
                     return delta
             except (TypeError, ValueError):
@@ -552,66 +490,54 @@ def retry_delay_s(header: str | None, attempt: int) -> float:
 
 
 def get_json(url: str, headers: dict[str, str]) -> tuple[dict | None, int, str]:
-    for attempt in range(MAX_RETRIES + 1):
-        req = urllib.request.Request(url, headers=headers)
+    for i in range(4):
         try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                charged = int(resp.headers.get("x-xquik-credits-charged", "0") or "0")
-                return json.loads(resp.read().decode("utf-8")), charged, "none"
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                return None, 0, "unauthorized_401"
-            if exc.code == 402:
-                return None, 0, "insufficient_credits_402"
-            if exc.code == 424:
-                return None, 0, "upstream_dependency_424"
-            if exc.code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:
-                time.sleep(retry_delay_s(exc.headers.get("Retry-After"), attempt))
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=90) as r:
+                return json.loads(r.read().decode("utf-8")), int(r.headers.get("x-xquik-credits-charged", "0") or "0"), "none"
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 402, 424):
+                return None, 0, {401: "unauthorized_401", 402: "insufficient_credits_402", 424: "upstream_dependency_424"}[e.code]
+            if e.code in (429, 500, 502, 503, 504) and i < 3:
+                time.sleep(retry_s(e.headers.get("Retry-After"), i))
                 continue
-            return None, 0, f"http_{exc.code}"
+            return None, 0, f"http_{e.code}"
         except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt == MAX_RETRIES:
+            if i == 3:
                 return None, 0, "network_or_timeout"
-            time.sleep(retry_delay_s(None, attempt))
+            time.sleep(retry_s(None, i))
     return None, 0, "retry_exhausted"
 
 
 def paginate_timeline(api_key: str, username: str, cap: int = 500) -> dict:
-    credits, _, err = get_json(f"{BASE_URL}/credits", {"x-api-key": api_key})
+    credits, _, err = get_json(f"{BASE}/credits", {"x-api-key": api_key})
     if credits is None:
         return {"count": 0, "complete": False, "stopReason": err}
-    budget = min(int(credits.get("balance", "0")), cap)
-    read_headers = {"x-api-key": api_key, "xquik-api-contract": "2026-04-29"}
-    tweets, seen, cursor, complete, stop_reason = [], set(), "", False, "none"
-
-    for page in range(MAX_PAGES):
+    budget, hdrs = min(int(credits.get("balance", "0")), cap), {"x-api-key": api_key, "xquik-api-contract": "2026-04-29"}
+    tweets, seen, cursor, complete, stop = [], set(), "", False, "none"
+    for page in range(5):
         if budget <= 0:
-            stop_reason = "credit_budget_exhausted"
+            stop = "credit_budget_exhausted"
             break
-        params = {"mode": "standard", "pageSize": str(max(1, min(100, budget)))}
-        if cursor:
-            params["cursor"] = cursor
-        url = f"{BASE_URL}/x/users/{urllib.parse.quote(username)}/tweets?{urllib.parse.urlencode(params)}"
-        data, charged, read_err = get_json(url, read_headers)
+        q = {"mode": "standard", "pageSize": str(max(1, min(100, budget))), **({"cursor": cursor} if cursor else {})}
+        data, charged, read_err = get_json(f"{BASE}/x/users/{urllib.parse.quote(username)}/tweets?{urllib.parse.urlencode(q)}", hdrs)
         if data is None:
-            stop_reason = read_err
+            stop = read_err
             break
         budget = max(0, budget - charged)
         tweets.extend(data.get("tweets", []))
         has_more = bool(data.get("has_more") if "has_more" in data else data.get("has_next_page"))
-        next_cursor = str(data.get("next_cursor") or "")
-        if not has_more or not next_cursor:
+        nxt = str(data.get("next_cursor") or "")
+        if not has_more or not nxt:
             complete = True
             break
-        if next_cursor in seen:
-            stop_reason = "repeated_cursor"
+        if nxt in seen:
+            stop = "repeated_cursor"
             break
-        seen.add(next_cursor)
-        cursor = next_cursor
-        if page == MAX_PAGES - 1:
-            stop_reason = "page_cap_reached"
-
-    return {"count": len(tweets), "complete": complete, "stopReason": stop_reason, "budget": budget}
+        seen.add(nxt)
+        cursor = nxt
+        if page == 4:
+            stop = "page_cap_reached"
+    return {"count": len(tweets), "complete": complete, "stopReason": stop, "budget": budget}
 ```
 
 </CodeGroup>

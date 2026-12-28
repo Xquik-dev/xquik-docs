@@ -198,173 +198,132 @@ curl -fsS --connect-timeout 15 --max-time 90 -X POST "${BASE_URL}/x/analysis/sen
 ```
 
 ```typescript TypeScript
-const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const base = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = (process.env.XQUIK_API_KEY ?? "").trim();
 if (apiKey === "") throw new Error("XQUIK_API_KEY is required");
 
-const readHeaders = {
-  "x-api-key": apiKey,
-  "xquik-api-contract": "2026-04-29",
-};
-const maxPages = 5;
-const maxRetries = 3;
-const requestedLimit = 50;
+const readHeaders = { "x-api-key": apiKey, "xquik-api-contract": "2026-04-29" };
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-function parseRetryAfterMs(header: string | null, attempt: number): number {
+function retryMs(header: string | null, attempt: number): number {
   if (header !== null) {
-    const trimmed = header.trim();
-    const seconds = Number(trimmed);
-    if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds * 1000);
-    const parsedDate = Date.parse(trimmed);
-    if (Number.isFinite(parsedDate)) {
-      const deltaMs = parsedDate - Date.now();
-      if (deltaMs > 0) return deltaMs;
-    }
+    const raw = header.trim();
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
+    const ts = Date.parse(raw);
+    if (Number.isFinite(ts) && ts > Date.now()) return ts - Date.now();
   }
   return Math.min(1000 * 2 ** attempt, 10_000);
 }
 
-async function fetchWithRetry(
+async function fetchRetry(
   url: string,
   headers: Record<string, string>,
-): Promise<{ res: Response | null; stopReason: string }> {
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+): Promise<{ res: Response | null; stop: string }> {
+  for (let i = 0; i <= 3; i += 1) {
     let res: Response;
     try {
       res = await fetch(url, { headers, signal: AbortSignal.timeout(90_000) });
     } catch {
-      if (attempt === maxRetries) return { res: null, stopReason: "network_or_timeout" };
-      await new Promise((resolve) => setTimeout(resolve, parseRetryAfterMs(null, attempt)));
+      if (i === 3) return { res: null, stop: "network_or_timeout" };
+      await sleep(retryMs(null, i));
       continue;
     }
-
-    if (res.ok) return { res, stopReason: "none" };
-    if (res.status === 401) return { res: null, stopReason: "unauthorized_401" };
-    if (res.status === 402) return { res: null, stopReason: "insufficient_credits_402" };
-    if (res.status === 424) return { res: null, stopReason: "upstream_dependency_424" };
+    if (res.ok) return { res, stop: "none" };
+    if (res.status === 401) return { res: null, stop: "unauthorized_401" };
+    if (res.status === 402) return { res: null, stop: "insufficient_credits_402" };
+    if (res.status === 424) return { res: null, stop: "upstream_dependency_424" };
     if (res.status === 429 || res.status >= 500) {
-      if (attempt === maxRetries) return { res: null, stopReason: `retry_exhausted_${res.status}` };
-      await new Promise((resolve) =>
-        setTimeout(resolve, parseRetryAfterMs(res.headers.get("retry-after"), attempt)),
-      );
+      if (i === 3) return { res: null, stop: `retry_exhausted_${res.status}` };
+      await sleep(retryMs(res.headers.get("retry-after"), i));
       continue;
     }
-    return { res: null, stopReason: `http_${res.status}` };
+    return { res: null, stop: `http_${res.status}` };
   }
-  return { res: null, stopReason: "retry_exhausted" };
+  return { res: null, stop: "retry_exhausted" };
 }
 
-const creditsOutcome = await fetchWithRetry(`${baseUrl}/credits`, { "x-api-key": apiKey });
-if (creditsOutcome.res === null) {
-  throw new Error(`Credits lookup stopped (${creditsOutcome.stopReason})`);
-}
-const creditsBody = (await creditsOutcome.res.json()) as { balance?: string };
-let remainingBudget = BigInt(creditsBody.balance ?? "0");
-if (remainingBudget > 250n) remainingBudget = 250n;
+const credits = await fetchRetry(`${base}/credits`, { "x-api-key": apiKey });
+if (credits.res === null) throw new Error(`Credits stopped (${credits.stop})`);
+let budget = BigInt(((await credits.res.json()) as { balance?: string }).balance ?? "0");
+if (budget > 250n) budget = 250n;
 
 const tweets: unknown[] = [];
-const seenCursors = new Set<string>();
+const seen = new Set<string>();
 let cursor = "";
 let complete = false;
 let stopReason = "none";
 
-for (let page = 0; page < maxPages; page += 1) {
-  if (remainingBudget <= 0n) {
+for (let p = 0; p < 5; p += 1) {
+  if (budget <= 0n) {
     stopReason = "credit_budget_exhausted";
     break;
   }
-  const affordable = Number(remainingBudget < 100n ? remainingBudget : 100n);
-  const clampedLimit = Math.max(1, Math.min(100, requestedLimit, affordable));
-  const params = new URLSearchParams({
+  const lim = Math.max(1, Math.min(50, Number(budget < 100n ? budget : 100n)));
+  const qs = new URLSearchParams({
     q: '"social listening" -is:retweet lang:en',
     queryType: "Latest",
     mode: "standard",
-    limit: String(clampedLimit),
+    limit: String(lim),
   });
-  if (cursor !== "") params.set("cursor", cursor);
-
-  const outcome = await fetchWithRetry(
-    `${baseUrl}/x/tweets/search?${params.toString()}`,
-    readHeaders,
-  );
-  if (outcome.res === null) {
-    stopReason = outcome.stopReason;
+  if (cursor !== "") qs.set("cursor", cursor);
+  const out = await fetchRetry(`${base}/x/tweets/search?${qs.toString()}`, readHeaders);
+  if (out.res === null) {
+    stopReason = out.stop;
     break;
   }
-  const charged = BigInt(outcome.res.headers.get("x-xquik-credits-charged") ?? "0");
-  remainingBudget = remainingBudget > charged ? remainingBudget - charged : 0n;
-
-  const data = (await outcome.res.json()) as {
+  const charged = BigInt(out.res.headers.get("x-xquik-credits-charged") ?? "0");
+  budget = budget > charged ? budget - charged : 0n;
+  const data = (await out.res.json()) as {
     tweets?: unknown[];
     has_more?: boolean;
     has_next_page?: boolean;
     next_cursor?: string;
   };
   tweets.push(...(data.tweets ?? []));
-
   const hasMore = data.has_more ?? data.has_next_page ?? false;
-  const nextCursor = data.next_cursor ?? "";
-  if (!hasMore || nextCursor === "") {
+  const next = data.next_cursor ?? "";
+  if (!hasMore || next === "") {
     complete = true;
     break;
   }
-  if (seenCursors.has(nextCursor)) {
+  if (seen.has(next)) {
     stopReason = "repeated_cursor";
     break;
   }
-  seenCursors.add(nextCursor);
-  cursor = nextCursor;
-  if (page === maxPages - 1) stopReason = "page_cap_reached";
+  seen.add(next);
+  cursor = next;
+  if (p === 4) stopReason = "page_cap_reached";
 }
 
-process.stdout.write(
-  `${JSON.stringify({
-    count: tweets.length,
-    complete,
-    stopReason,
-    remainingBudget: String(remainingBudget),
-  })}\n`,
-);
+const out = { count: tweets.length, complete, stopReason, remainingBudget: String(budget) };
+process.stdout.write(`${JSON.stringify(out)}\n`);
 ```
 
 ```python Python
-import email.utils
-import json
-import math
-import os
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
+import email.utils, json, math, os, time
+import urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
-BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 API_KEY = os.environ.get("XQUIK_API_KEY", "").strip()
 if not API_KEY:
     raise RuntimeError("XQUIK_API_KEY is required")
-
-READ_HEADERS = {
-    "x-api-key": API_KEY,
-    "xquik-api-contract": "2026-04-29",
-}
-MAX_PAGES = 5
-MAX_RETRIES = 3
-REQUESTED_LIMIT = 50
+HDRS = {"x-api-key": API_KEY, "xquik-api-contract": "2026-04-29"}
 
 
-def retry_delay_s(header: str | None, attempt: int) -> float:
+def retry_s(header: str | None, attempt: int) -> float:
     if header:
         raw = header.strip()
         try:
-            seconds = float(raw)
-            if math.isfinite(seconds) and seconds > 0:
-                return seconds
+            secs = float(raw)
+            if math.isfinite(secs) and secs > 0:
+                return secs
         except ValueError:
             try:
-                parsed = email.utils.parsedate_to_datetime(raw)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                delta = (parsed - datetime.now(timezone.utc)).total_seconds()
+                dt = email.utils.parsedate_to_datetime(raw)
+                dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                delta = (dt - datetime.now(timezone.utc)).total_seconds()
                 if delta > 0:
                     return delta
             except (TypeError, ValueError):
@@ -372,82 +331,55 @@ def retry_delay_s(header: str | None, attempt: int) -> float:
     return min(float(2**attempt), 10.0)
 
 
-def get_json_with_retry(url: str, headers: dict[str, str]) -> tuple[dict | None, int, str]:
-    for attempt in range(MAX_RETRIES + 1):
-        req = urllib.request.Request(url, headers=headers)
+def get_json(url: str, headers: dict[str, str]) -> tuple[dict | None, int, str]:
+    for i in range(4):
         try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                charged = int(resp.headers.get("x-xquik-credits-charged", "0") or "0")
-                return json.loads(resp.read().decode("utf-8")), charged, "none"
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                return None, 0, "unauthorized_401"
-            if exc.code == 402:
-                return None, 0, "insufficient_credits_402"
-            if exc.code == 424:
-                return None, 0, "upstream_dependency_424"
-            if exc.code in (429, 500, 502, 503, 504):
-                if attempt == MAX_RETRIES:
-                    return None, 0, f"retry_exhausted_{exc.code}"
-                time.sleep(retry_delay_s(exc.headers.get("Retry-After"), attempt))
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=90) as r:
+                return json.loads(r.read().decode("utf-8")), int(r.headers.get("x-xquik-credits-charged", "0") or "0"), "none"
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 402, 424):
+                return None, 0, {401: "unauthorized_401", 402: "insufficient_credits_402", 424: "upstream_dependency_424"}[e.code]
+            if e.code in (429, 500, 502, 503, 504) and i < 3:
+                time.sleep(retry_s(e.headers.get("Retry-After"), i))
                 continue
-            return None, 0, f"http_{exc.code}"
+            return None, 0, f"http_{e.code}"
         except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt == MAX_RETRIES:
+            if i == 3:
                 return None, 0, "network_or_timeout"
-            time.sleep(retry_delay_s(None, attempt))
+            time.sleep(retry_s(None, i))
     return None, 0, "retry_exhausted"
 
 
-credits_data, _, credits_err = get_json_with_retry(f"{BASE_URL}/credits", {"x-api-key": API_KEY})
-if credits_data is None:
-    raise RuntimeError(f"Credits lookup stopped ({credits_err})")
-remaining_budget = min(int(credits_data.get("balance", "0")), 250)
+credits, _, cerr = get_json(f"{BASE}/credits", {"x-api-key": API_KEY})
+if credits is None:
+    raise RuntimeError(f"Credits stopped ({cerr})")
+budget, tweets, seen, cursor, complete, stop = min(int(credits.get("balance", "0")), 250), [], set(), "", False, "none"
 
-tweets: list[dict] = []
-seen_cursors: set[str] = set()
-cursor = ""
-complete = False
-stop_reason = "none"
-
-for page in range(MAX_PAGES):
-    if remaining_budget <= 0:
-        stop_reason = "credit_budget_exhausted"
+for p in range(5):
+    if budget <= 0:
+        stop = "credit_budget_exhausted"
         break
-    clamped_limit = max(1, min(100, REQUESTED_LIMIT, remaining_budget))
-    params = {
-        "q": '"social listening" -is:retweet lang:en',
-        "queryType": "Latest",
-        "mode": "standard",
-        "limit": str(clamped_limit),
-    }
-    if cursor:
-        params["cursor"] = cursor
-
-    data, charged, err = get_json_with_retry(
-        f"{BASE_URL}/x/tweets/search?{urllib.parse.urlencode(params)}",
-        READ_HEADERS,
-    )
+    q = {"q": '"social listening" -is:retweet lang:en', "queryType": "Latest", "mode": "standard", "limit": str(max(1, min(50, budget))), **({"cursor": cursor} if cursor else {})}
+    data, charged, err = get_json(f"{BASE}/x/tweets/search?{urllib.parse.urlencode(q)}", HDRS)
     if data is None:
-        stop_reason = err
+        stop = err
         break
-    remaining_budget = max(0, remaining_budget - charged)
+    budget = max(0, budget - charged)
     tweets.extend(data.get("tweets", []))
-
     has_more = bool(data.get("has_more") if "has_more" in data else data.get("has_next_page"))
-    next_cursor = str(data.get("next_cursor") or "")
-    if not has_more or not next_cursor:
+    nxt = str(data.get("next_cursor") or "")
+    if not has_more or not nxt:
         complete = True
         break
-    if next_cursor in seen_cursors:
-        stop_reason = "repeated_cursor"
+    if nxt in seen:
+        stop = "repeated_cursor"
         break
-    seen_cursors.add(next_cursor)
-    cursor = next_cursor
-    if page == MAX_PAGES - 1:
-        stop_reason = "page_cap_reached"
+    seen.add(nxt)
+    cursor = nxt
+    if p == 4:
+        stop = "page_cap_reached"
 
-print(json.dumps({"count": len(tweets), "complete": complete, "stopReason": stop_reason, "remainingBudget": remaining_budget}))
+print(json.dumps({"count": len(tweets), "complete": complete, "stopReason": stop, "remainingBudget": budget}))
 ```
 
 </CodeGroup>
@@ -467,51 +399,43 @@ Verify every incoming request with [Python webhook verification](/webhooks/verif
 ```typescript TypeScript (keyword monitor and webhook setup)
 import { chmodSync, existsSync, writeFileSync } from "node:fs";
 
-const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const base = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = (process.env.XQUIK_API_KEY ?? "").trim();
 if (apiKey === "") throw new Error("XQUIK_API_KEY is required");
 
 const secretFile = process.env.XQUIK_WEBHOOK_SECRET_FILE ?? "./sked-keyword-webhook.secret";
 const query = 'from:NASA "launch" -is:retweet';
 const headers = { "x-api-key": apiKey, "Content-Type": "application/json" };
-const maxRetries = 3;
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-function parseRetryAfterMs(header: string | null, attempt: number): number {
+function retryMs(header: string | null, attempt: number): number {
   if (header !== null) {
-    const trimmed = header.trim();
-    const seconds = Number(trimmed);
-    if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds * 1000);
-    const parsedDate = Date.parse(trimmed);
-    if (Number.isFinite(parsedDate)) {
-      const deltaMs = parsedDate - Date.now();
-      if (deltaMs > 0) return deltaMs;
-    }
+    const raw = header.trim();
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
+    const ts = Date.parse(raw);
+    if (Number.isFinite(ts) && ts > Date.now()) return ts - Date.now();
   }
   return Math.min(1000 * 2 ** attempt, 10_000);
 }
 
-async function requestJson(
+async function reqJson(
   url: string,
   init: RequestInit,
   retryable: boolean,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+  for (let i = 0; i <= 3; i += 1) {
     let res: Response;
     try {
       res = await fetch(url, { ...init, signal: AbortSignal.timeout(90_000) });
     } catch (err) {
-      if (!retryable || attempt === maxRetries) {
-        throw new Error(`Network or timeout error on ${url}: ${String(err)}`);
-      }
-      await new Promise((resolve) => setTimeout(resolve, parseRetryAfterMs(null, attempt)));
+      if (!retryable || i === 3) throw new Error(`Network error on ${url}: ${String(err)}`);
+      await sleep(retryMs(null, i));
       continue;
     }
-
     const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if ((res.status === 429 || res.status >= 500) && retryable && attempt < maxRetries) {
-      await new Promise((resolve) =>
-        setTimeout(resolve, parseRetryAfterMs(res.headers.get("retry-after"), attempt)),
-      );
+    if ((res.status === 429 || res.status >= 500) && retryable && i < 3) {
+      await sleep(retryMs(res.headers.get("retry-after"), i));
       continue;
     }
     return { status: res.status, body };
@@ -519,66 +443,52 @@ async function requestJson(
   throw new Error(`Retries exhausted for ${url}`);
 }
 
-function assertStatus(status: number, body: Record<string, unknown>, label: string): void {
-  if (status === 401) throw new Error(`${label}: HTTP 401 invalid or revoked XQUIK_API_KEY`);
+function assertOk(status: number, body: Record<string, unknown>, label: string): void {
+  if (status === 401) throw new Error(`${label}: HTTP 401 invalid API key`);
   if (status === 402) throw new Error(`${label}: HTTP 402 insufficient credits`);
-  if (status === 424) {
-    throw new Error(`${label}: HTTP 424 upstream X failure (${String(body.error ?? "unknown")})`);
-  }
-  if (status === 429 || status >= 500) {
-    throw new Error(`${label}: transient HTTP ${status} after retries`);
-  }
+  if (status === 424) throw new Error(`${label}: HTTP 424 (${String(body.error ?? "unknown")})`);
+  if (status === 429 || status >= 500) throw new Error(`${label}: transient HTTP ${status}`);
 }
 
-async function ensureKeywordMonitor(targetQuery: string): Promise<string> {
-  const created = await requestJson(
-    `${baseUrl}/monitors/keywords`,
+async function ensureMonitor(target: string): Promise<string> {
+  const created = await reqJson(
+    `${base}/monitors/keywords`,
     {
       method: "POST",
       headers,
-      body: JSON.stringify({ query: targetQuery, eventTypes: ["tweet.new", "tweet.quote"] }),
+      body: JSON.stringify({ query: target, eventTypes: ["tweet.new", "tweet.quote"] }),
     },
     false,
   );
   if (created.status === 201 && typeof created.body.id === "string") return created.body.id;
   if (created.status !== 409 || created.body.error !== "monitor_already_exists") {
-    assertStatus(created.status, created.body, "Keyword monitor create");
-    throw new Error(`Keyword monitor create failed with HTTP ${created.status}`);
+    assertOk(created.status, created.body, "Monitor create");
+    throw new Error(`Monitor HTTP ${created.status}`);
   }
-
-  const normalized = targetQuery.trim().replace(/\s+/g, " ");
-  const seenCursors = new Set<string>();
+  const norm = target.trim().replace(/\s+/g, " ").toLowerCase();
+  const seen = new Set<string>();
   let cursor = "";
-  for (let page = 0; page < 50; page += 1) {
-    const listUrl = new URL(`${baseUrl}/monitors/keywords`);
-    listUrl.searchParams.set("limit", "200");
-    if (cursor !== "") listUrl.searchParams.set("cursor", cursor);
-    const listed = await requestJson(
-      listUrl.toString(),
-      { headers: { "x-api-key": apiKey } },
-      true,
-    );
-    assertStatus(listed.status, listed.body, "Keyword monitor list");
-    if (listed.status !== 200) {
-      throw new Error(`Keyword monitor list failed with HTTP ${listed.status}`);
-    }
-    const monitors = (listed.body.monitors ?? []) as Array<{ id: string; query: string }>;
-    const match = monitors.find((item) => item.query.trim().replace(/\s+/g, " ") === normalized);
+  for (let p = 0; p < 50; p += 1) {
+    const url = new URL(`${base}/monitors/keywords`);
+    url.searchParams.set("limit", "200");
+    if (cursor !== "") url.searchParams.set("cursor", cursor);
+    const listed = await reqJson(url.toString(), { headers: { "x-api-key": apiKey } }, true);
+    assertOk(listed.status, listed.body, "Monitor list");
+    const items = (listed.body.monitors ?? []) as Array<{ id: string; query: string }>;
+    const match = items.find((m) => m.query.trim().replace(/\s+/g, " ").toLowerCase() === norm);
     if (match) return match.id;
-    const nextCursor = typeof listed.body.nextCursor === "string" ? listed.body.nextCursor : "";
-    if (listed.body.hasMore !== true || nextCursor === "" || seenCursors.has(nextCursor)) break;
-    seenCursors.add(nextCursor);
-    cursor = nextCursor;
+    const next = typeof listed.body.nextCursor === "string" ? listed.body.nextCursor : "";
+    if (listed.body.hasMore !== true || next === "" || seen.has(next)) break;
+    seen.add(next);
+    cursor = next;
   }
   throw new Error("Existing keyword monitor not found");
 }
 
-const monitorId = await ensureKeywordMonitor(query);
-if (existsSync(secretFile)) {
-  throw new Error(`Refusing to overwrite existing secret file ${secretFile}`);
-}
-const webhook = await requestJson(
-  `${baseUrl}/webhooks`,
+const monitorId = await ensureMonitor(query);
+if (existsSync(secretFile)) throw new Error(`Secret file exists: ${secretFile}`);
+const wh = await reqJson(
+  `${base}/webhooks`,
   {
     method: "POST",
     headers,
@@ -589,14 +499,13 @@ const webhook = await requestJson(
   },
   false,
 );
-assertStatus(webhook.status, webhook.body, "Webhook create");
-if (webhook.status !== 201) throw new Error(`Webhook create failed with HTTP ${webhook.status}`);
-const secret = String(webhook.body.secret ?? "").trim();
-if (secret === "") throw new Error("Webhook returned a blank signing secret");
+assertOk(wh.status, wh.body, "Webhook");
+if (wh.status !== 201) throw new Error(`Webhook HTTP ${wh.status}`);
+const secret = String(wh.body.secret ?? "").trim();
+if (secret === "") throw new Error("Blank webhook secret");
 writeFileSync(secretFile, `${secret}\n`, { flag: "wx", mode: 0o600 });
 chmodSync(secretFile, 0o600);
-
-process.stdout.write(`${JSON.stringify({ monitorId, webhookId: webhook.body.id })}\n`);
+process.stdout.write(`${JSON.stringify({ monitorId, webhookId: wh.body.id })}\n`);
 ```
 
 ```python Python (UTF-8 byte HMAC verification)
