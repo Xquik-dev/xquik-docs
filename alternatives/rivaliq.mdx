@@ -204,239 +204,184 @@ curl -fsS -X POST "${BASE_URL}/x/analysis/sentiment" \
 ```
 
 ```typescript TypeScript
-const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const base = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = (process.env.XQUIK_API_KEY ?? "").trim();
 if (apiKey === "") throw new Error("XQUIK_API_KEY is required");
-
 const headers = { "x-api-key": apiKey };
-const maxRetries = 3;
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-function retryDelayMs(res: Response, attempt: number): number {
+function retryMs(res: Response, attempt: number): number {
   const raw = res.headers.get("retry-after")?.trim() ?? "";
   if (raw !== "") {
-    const seconds = Number(raw);
-    if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds * 1000);
-    const parsedMs = Date.parse(raw);
-    if (Number.isFinite(parsedMs) && parsedMs > Date.now()) return parsedMs - Date.now();
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
+    const ts = Date.parse(raw);
+    if (Number.isFinite(ts) && ts > Date.now()) return ts - Date.now();
   }
   return Math.min(1000 * 2 ** attempt, 10000);
 }
 
-async function fetchWithRetry(url: string, init: RequestInit): Promise<Response | null> {
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+async function fetchRetry(url: string): Promise<Response | null> {
+  for (let i = 0; i <= 3; i += 1) {
     let res: Response;
     try {
-      res = await fetch(url, { ...init, signal: AbortSignal.timeout(30000) });
+      res = await fetch(url, { headers, signal: AbortSignal.timeout(30000) });
     } catch {
-      if (attempt === maxRetries) return null;
-      await new Promise((resolve) => setTimeout(resolve, Math.min(1000 * 2 ** attempt, 10000)));
+      if (i === 3) return null;
+      await sleep(Math.min(1000 * 2 ** i, 10000));
       continue;
     }
     if (res.ok) return res;
-    if (![429, 502, 503].includes(res.status)) {
-      throw new Error(`Request failed with HTTP ${res.status}`);
-    }
-    if (attempt === maxRetries) return null;
-    await new Promise((resolve) => setTimeout(resolve, retryDelayMs(res, attempt)));
+    if (![429, 502, 503].includes(res.status)) throw new Error(`HTTP ${res.status}`);
+    if (i === 3) return null;
+    await sleep(retryMs(res, i));
   }
   return null;
 }
 
-const creditsRes = await fetch(`${baseUrl}/credits`, { headers });
-if (!creditsRes.ok) throw new Error(`Credits check failed with HTTP ${creditsRes.status}`);
-const credits = (await creditsRes.json()) as { balance?: string };
-let remainingBudget = BigInt(credits.balance ?? "0");
+const countIssues = (d: {
+  failed_ids?: string[];
+  unprocessed_ids?: string[];
+  skipped?: unknown[];
+}): number =>
+  (d.failed_ids?.length ?? 0) + (d.unprocessed_ids?.length ?? 0) + (d.skipped?.length ?? 0);
 
-const postNativeIds = ["1890000000000000001", "1890000000000000002"];
-const competitorUsernames = ["NASA", "ESA", "SpaceX"];
-const allowedIds = postNativeIds.slice(0, Number(remainingBudget > 100n ? 100n : remainingBudget));
+const cRes = await fetch(`${base}/credits`, { headers });
+if (!cRes.ok) throw new Error(`Credits HTTP ${cRes.status}`);
+let budget = BigInt(((await cRes.json()) as { balance?: string }).balance ?? "0");
+
+const ids = ["1890000000000000001", "1890000000000000002"];
+const rivals = ["NASA", "ESA", "SpaceX"];
+const allowedIds = ids.slice(0, Number(budget > 100n ? 100n : budget));
+let hydrated = 0;
+let competitors = 0;
+let tweetIssues = 0;
+let userIssues = 0;
 let complete = false;
 let stopReason = "none";
 
 if (allowedIds.length === 0) {
   stopReason = "credit_budget_exhausted";
-  console.log({ hydrated: 0, competitors: 0, complete, stopReason });
 } else {
-  const params = new URLSearchParams({ ids: allowedIds.join(",") });
-  const tweetsRes = await fetchWithRetry(`${baseUrl}/x/tweets?${params.toString()}`, { headers });
-  if (tweetsRes === null) {
+  const tRes = await fetchRetry(
+    `${base}/x/tweets?${new URLSearchParams({ ids: allowedIds.join(",") })}`,
+  );
+  if (tRes === null) {
     stopReason = "retry_exhausted";
-    console.log({ hydrated: 0, competitors: 0, complete, stopReason });
   } else {
-    const charged = BigInt(tweetsRes.headers.get("x-xquik-credits-charged") ?? "0");
-    remainingBudget = remainingBudget > charged ? remainingBudget - charged : 0n;
-    const tweetData = (await tweetsRes.json()) as {
+    const tCharged = BigInt(tRes.headers.get("x-xquik-credits-charged") ?? "0");
+    budget = budget > tCharged ? budget - tCharged : 0n;
+    const tData = (await tRes.json()) as {
       tweets?: unknown[];
       failed_ids?: string[];
       unprocessed_ids?: string[];
       skipped?: unknown[];
     };
-    const tweetIssues =
-      (tweetData.failed_ids?.length ?? 0) +
-      (tweetData.unprocessed_ids?.length ?? 0) +
-      (tweetData.skipped?.length ?? 0);
-
-    const allowedUsers = competitorUsernames.slice(
-      0,
-      Number(remainingBudget > 100n ? 100n : remainingBudget),
-    );
+    hydrated = (tData.tweets ?? []).length;
+    tweetIssues = countIssues(tData);
+    const allowedUsers = rivals.slice(0, Number(budget > 100n ? 100n : budget));
     if (allowedUsers.length === 0) {
       stopReason = "credit_budget_exhausted";
-      console.log({
-        hydrated: (tweetData.tweets ?? []).length,
-        competitors: 0,
-        complete,
-        stopReason,
-      });
     } else {
-      const usersParams = new URLSearchParams({ usernames: allowedUsers.join(",") });
-      const usersRes = await fetchWithRetry(`${baseUrl}/x/users/batch?${usersParams.toString()}`, {
-        headers,
-      });
-      if (usersRes === null) {
+      const uRes = await fetchRetry(
+        `${base}/x/users/batch?${new URLSearchParams({ usernames: allowedUsers.join(",") })}`,
+      );
+      if (uRes === null) {
         stopReason = "retry_exhausted";
-        console.log({
-          hydrated: (tweetData.tweets ?? []).length,
-          competitors: 0,
-          complete,
-          stopReason,
-        });
       } else {
-        const usersCharged = BigInt(usersRes.headers.get("x-xquik-credits-charged") ?? "0");
-        remainingBudget = remainingBudget > usersCharged ? remainingBudget - usersCharged : 0n;
-        const userData = (await usersRes.json()) as {
+        const uData = (await uRes.json()) as {
           returned_count?: number;
           failed_ids?: string[];
           unprocessed_ids?: string[];
           skipped?: unknown[];
         };
-        const userIssues =
-          (userData.failed_ids?.length ?? 0) +
-          (userData.unprocessed_ids?.length ?? 0) +
-          (userData.skipped?.length ?? 0);
-
-        if (
-          allowedIds.length < postNativeIds.length ||
-          allowedUsers.length < competitorUsernames.length
-        ) {
+        competitors = uData.returned_count ?? 0;
+        userIssues = countIssues(uData);
+        if (allowedIds.length < ids.length || allowedUsers.length < rivals.length) {
           stopReason = "credit_budget_clamped";
         } else if (tweetIssues > 0 || userIssues > 0) {
           stopReason = "partial_hydration_failure";
         } else {
           complete = true;
         }
-        console.log({
-          hydrated: (tweetData.tweets ?? []).length,
-          competitors: userData.returned_count ?? 0,
-          tweetIssues,
-          userIssues,
-          complete,
-          stopReason,
-        });
       }
     }
   }
 }
+console.log({ hydrated, competitors, tweetIssues, userIssues, complete, stopReason });
 ```
 
 ```python Python
-import email.utils
-import json
-import math
-import os
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
+import email.utils, json, math, os, time
+import urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
-base_url = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+base = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 api_key = os.environ.get("XQUIK_API_KEY", "").strip()
 if not api_key:
     raise RuntimeError("XQUIK_API_KEY is required")
+hdrs = {"x-api-key": api_key}
 
-headers = {"x-api-key": api_key}
-max_retries = 3
 
-def retry_delay_s(retry_after: str | None, attempt: int) -> float:
-    if retry_after:
-        raw = retry_after.strip()
+def retry_s(header: str | None, attempt: int) -> float:
+    if header:
+        raw = header.strip()
         try:
-            seconds = float(raw)
-            if math.isfinite(seconds) and seconds > 0:
-                return seconds
+            secs = float(raw)
+            if math.isfinite(secs) and secs > 0:
+                return secs
         except ValueError:
             try:
-                parsed = email.utils.parsedate_to_datetime(raw)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                delta = (parsed - datetime.now(timezone.utc)).total_seconds()
+                dt = email.utils.parsedate_to_datetime(raw)
+                dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                delta = (dt - datetime.now(timezone.utc)).total_seconds()
                 if delta > 0:
                     return delta
             except (TypeError, ValueError):
                 pass
     return min(float(2**attempt), 10.0)
 
-def get_json_with_retry(url: str) -> tuple[dict | None, int]:
-    for attempt in range(max_retries + 1):
-        req = urllib.request.Request(url, headers=headers)
+
+def get_json(url: str) -> tuple[dict | None, int]:
+    for i in range(4):
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                charged = int(resp.headers.get("X-Xquik-Credits-Charged", "0"))
-                return json.loads(resp.read().decode("utf-8")), charged
-        except urllib.error.HTTPError as err:
-            if err.code not in (429, 502, 503):
-                raise RuntimeError(f"Request failed with HTTP {err.code}") from err
-            if attempt == max_retries:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=30) as r:
+                return json.loads(r.read().decode("utf-8")), int(r.headers.get("X-Xquik-Credits-Charged", "0"))
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 502, 503):
+                raise RuntimeError(f"HTTP {e.code}") from e
+            if i == 3:
                 return None, 0
-            time.sleep(retry_delay_s(err.headers.get("Retry-After"), attempt))
+            time.sleep(retry_s(e.headers.get("Retry-After"), i))
         except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt == max_retries:
+            if i == 3:
                 return None, 0
-            time.sleep(min(float(2**attempt), 10.0))
+            time.sleep(min(float(2**i), 10.0))
     return None, 0
 
-credits_req = urllib.request.Request(f"{base_url}/credits", headers=headers)
-with urllib.request.urlopen(credits_req, timeout=30) as resp:
-    remaining_budget = int(json.loads(resp.read().decode("utf-8")).get("balance", "0"))
 
-post_native_ids = ["1890000000000000001", "1890000000000000002"]
-allowed_ids = post_native_ids[: min(len(post_native_ids), max(0, remaining_budget))]
-complete = False
-stop_reason = "none"
+with urllib.request.urlopen(urllib.request.Request(f"{base}/credits", headers=hdrs), timeout=30) as r:
+    budget = int(json.loads(r.read().decode("utf-8")).get("balance", "0"))
 
-if not allowed_ids:
-    stop_reason = "credit_budget_exhausted"
-    print(json.dumps({"hydrated": 0, "complete": complete, "stopReason": stop_reason}))
+ids = ["1890000000000000001", "1890000000000000002"]
+allowed = ids[: min(len(ids), max(0, budget))]
+hydrated, issues, complete, stop = 0, 0, False, "none"
+if not allowed:
+    stop = "credit_budget_exhausted"
 else:
-    params = urllib.parse.urlencode({"ids": ",".join(allowed_ids)})
-    payload, charged = get_json_with_retry(f"{base_url}/x/tweets?{params}")
+    payload, _ = get_json(f"{base}/x/tweets?{urllib.parse.urlencode({'ids': ','.join(allowed)})}")
     if payload is None:
-        stop_reason = "retry_exhausted"
-        print(json.dumps({"hydrated": 0, "complete": complete, "stopReason": stop_reason}))
+        stop = "retry_exhausted"
     else:
-        remaining_budget = max(0, remaining_budget - charged)
-        tweet_issues = (
-            len(payload.get("failed_ids", []))
-            + len(payload.get("unprocessed_ids", []))
-            + len(payload.get("skipped", []))
-        )
-        if len(allowed_ids) < len(post_native_ids):
-            stop_reason = "credit_budget_clamped"
-        elif tweet_issues > 0:
-            stop_reason = "partial_hydration_failure"
+        hydrated = len(payload.get("tweets", []))
+        issues = sum(len(payload.get(k, [])) for k in ("failed_ids", "unprocessed_ids", "skipped"))
+        if len(allowed) < len(ids):
+            stop = "credit_budget_clamped"
+        elif issues > 0:
+            stop = "partial_hydration_failure"
         else:
             complete = True
-        print(
-            json.dumps(
-                {
-                    "hydrated": len(payload.get("tweets", [])),
-                    "tweetIssues": tweet_issues,
-                    "complete": complete,
-                    "stopReason": stop_reason,
-                }
-            )
-        )
+print(json.dumps({"hydrated": hydrated, "tweetIssues": issues, "complete": complete, "stopReason": stop}))
 ```
 
 </CodeGroup>
