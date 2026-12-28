@@ -170,7 +170,7 @@ On `GET /api/v1/x/users/{id}/followers`, `pageSize` accepts `1` to `10,000` in a
 ## Pull replies, score sentiment, and stream alerts in code
 
 Read your credit balance with `GET /api/v1/credits` using the `billing` scope.
-Clamp `pageSize` to remaining credits and honor `Retry-After` on `429` or `503` responses.
+Clamp `pageSize` to remaining credits and honor `Retry-After` on `409`, `429`, or `503` responses.
 Report `complete` only when the API reaches the true end of pages, never after hitting a page cap or exhausting retries.
 
 <CodeGroup>
@@ -242,18 +242,22 @@ function sleep(ms: number): Promise<void> {
 }
 
 function retryDelayMs(response: Response | null, attempt: number): number {
-  const seconds = Number.parseInt(response?.headers.get("Retry-After") ?? "", 10);
-  if (Number.isFinite(seconds) && seconds > 0) return seconds * 1_000;
+  const raw = response?.headers.get("Retry-After")?.trim() ?? "";
+  if (raw !== "") {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1_000;
+    const parsedDate = Date.parse(raw);
+    if (Number.isFinite(parsedDate)) return Math.max(0, parsedDate - Date.now());
+  }
   return Math.min(1_000 * 2 ** (attempt - 1), 30_000);
 }
 
-async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function getJson<T>(url: string): Promise<T | null> {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
     let res: Response;
     try {
       res = await fetch(url, {
-        ...init,
-        headers: { "x-api-key": apiKey, ...init?.headers },
+        headers: { "x-api-key": apiKey },
         signal: AbortSignal.timeout(30_000),
       });
     } catch (error) {
@@ -264,16 +268,22 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
       throw error;
     }
     if (res.ok) return (await res.json()) as T;
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    const shouldRetry = res.headers.get("x-should-retry")?.toLowerCase() !== "false";
+    const isBusyCursor = res.status === 409 && body.error === "coverage_cursor_unavailable";
     if (
-      (res.status === 429 || res.status === 502 || res.status === 503) &&
-      attempt < MAX_ATTEMPTS
+      (isBusyCursor || res.status === 429 || res.status === 502 || res.status === 503) &&
+      shouldRetry
     ) {
-      await sleep(retryDelayMs(res, attempt));
-      continue;
+      if (attempt < MAX_ATTEMPTS) {
+        await sleep(retryDelayMs(res, attempt));
+        continue;
+      }
+      return null;
     }
     throw new Error(`HTTP ${res.status} on ${new URL(url).pathname}`);
   }
-  throw new Error("Exhausted retry attempts.");
+  return null;
 }
 
 interface ReplyPage {
@@ -282,7 +292,8 @@ interface ReplyPage {
   next_cursor?: string;
 }
 
-const credits = await fetchJson<{ balance?: string }>(`${baseUrl}/api/v1/credits`);
+const credits = await getJson<{ balance?: string }>(`${baseUrl}/api/v1/credits`);
+if (credits === null) throw new Error("Credits preflight exhausted retries.");
 const balance = BigInt(credits.balance ?? "0");
 if (balance < 1n) throw new Error("Insufficient credits to read replies.");
 
@@ -290,6 +301,7 @@ let remainingBudget = balance > 300n ? 300 : Number(balance);
 let cursor: string | undefined;
 let pagesRead = 0;
 let reachedEnd = false;
+let retriesExhausted = false;
 const replies: Array<{ id: string; text: string }> = [];
 
 while (remainingBudget > 0 && pagesRead < MAX_PAGES) {
@@ -297,9 +309,13 @@ while (remainingBudget > 0 && pagesRead < MAX_PAGES) {
   const params = new URLSearchParams({ pageSize: String(pageSize) });
   if (cursor) params.set("cursor", cursor);
 
-  const page = await fetchJson<ReplyPage>(
+  const page = await getJson<ReplyPage>(
     `${baseUrl}/api/v1/x/tweets/${encodeURIComponent(tweetId)}/replies?${params}`,
   );
+  if (page === null) {
+    retriesExhausted = true;
+    break;
+  }
   const rows = page.tweets ?? [];
   replies.push(...rows);
   remainingBudget = Math.max(0, remainingBudget - rows.length);
@@ -314,9 +330,11 @@ while (remainingBudget > 0 && pagesRead < MAX_PAGES) {
 
 const status = reachedEnd
   ? "complete"
-  : remainingBudget === 0
-    ? "budget_cap_reached"
-    : "page_cap_reached";
+  : retriesExhausted
+    ? "retry_exhausted"
+    : remainingBudget === 0
+      ? "budget_cap_reached"
+      : "page_cap_reached";
 
 process.stdout.write(
   `${JSON.stringify({
@@ -329,7 +347,10 @@ process.stdout.write(
 ```
 
 ```python Python
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import json
+import math
 import os
 import time
 from urllib.parse import quote
@@ -347,12 +368,23 @@ MAX_PAGES = 5
 
 def retry_delay_seconds(res: requests.Response | None, attempt: int) -> float:
     header = (res.headers.get("Retry-After", "") if res is not None else "").strip()
-    if header.isdigit() and int(header) > 0:
-        return float(int(header))
+    if header:
+        try:
+            seconds = float(header)
+            if math.isfinite(seconds) and seconds >= 0.0:
+                return seconds
+        except ValueError:
+            try:
+                parsed = parsedate_to_datetime(header)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return max(parsed.timestamp() - time.time(), 0.0)
+            except (TypeError, ValueError):
+                pass
     return float(min(2 ** (attempt - 1), 30))
 
 
-def get_json(url: str, params: dict[str, str | int] | None = None) -> dict:
+def get_json(url: str, params: dict[str, str | int] | None = None) -> dict | None:
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             res = requests.get(url, headers=headers, params=params, timeout=30)
@@ -363,14 +395,27 @@ def get_json(url: str, params: dict[str, str | int] | None = None) -> dict:
             raise
         if res.ok:
             return res.json()
-        if res.status_code in (429, 502, 503) and attempt < MAX_ATTEMPTS:
-            time.sleep(retry_delay_seconds(res, attempt))
-            continue
+        try:
+            err_body = res.json()
+        except ValueError:
+            err_body = {}
+        should_retry = res.headers.get("x-should-retry", "").lower() != "false"
+        is_busy_cursor = (
+            res.status_code == 409 and err_body.get("error") == "coverage_cursor_unavailable"
+        )
+        if (is_busy_cursor or res.status_code in (429, 502, 503)) and should_retry:
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(retry_delay_seconds(res, attempt))
+                continue
+            return None
         raise RuntimeError(f"HTTP {res.status_code} on {url}")
-    raise RuntimeError("Exhausted retry attempts.")
+    return None
 
 
-balance = int(get_json(f"{base_url}/api/v1/credits").get("balance", "0"))
+credits_body = get_json(f"{base_url}/api/v1/credits")
+if credits_body is None:
+    raise RuntimeError("Credits preflight exhausted retries.")
+balance = int(credits_body.get("balance", "0"))
 if balance < 1:
     raise SystemExit("Insufficient credits to read replies.")
 
@@ -378,6 +423,7 @@ remaining_budget = min(balance, 300)
 cursor: str | None = None
 pages_read = 0
 reached_end = False
+retries_exhausted = False
 replies: list[dict] = []
 
 while remaining_budget > 0 and pages_read < MAX_PAGES:
@@ -390,6 +436,9 @@ while remaining_budget > 0 and pages_read < MAX_PAGES:
         f"{base_url}/api/v1/x/tweets/{quote(tweet_id, safe='')}/replies",
         params=params,
     )
+    if page is None:
+        retries_exhausted = True
+        break
     rows = page.get("tweets", [])
     replies.extend(rows)
     remaining_budget = max(0, remaining_budget - len(rows))
@@ -402,6 +451,8 @@ while remaining_budget > 0 and pages_read < MAX_PAGES:
 
 if reached_end:
     status = "complete"
+elif retries_exhausted:
+    status = "retry_exhausted"
 elif remaining_budget == 0:
     status = "budget_cap_reached"
 else:
@@ -430,14 +481,15 @@ See [Twitter customer support helpdesk API](/guides/twitter-customer-support-hel
 
 ## Error handling for reply triage and monitors
 
-| HTTP status | Error code             | Credit cost | Meaning                                                 | Recovery action                                                             |
-| ----------- | ---------------------- | ----------- | ------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `400`       | `invalid_input`        | 0 credits   | Malformed tweet ID, non-HTTPS webhook, or bad filter    | Fix request input before retrying                                           |
-| `401`       | `unauthenticated`      | 0 credits   | Missing, revoked, or malformed `x-api-key`              | Supply a valid key from [API keys](https://dashboard.xquik.com/en/api-keys) |
-| `402`       | `insufficient_credits` | 0 credits   | Balance cannot cover reply pages or monitor creation    | Top up credits in [billing](https://dashboard.xquik.com/en/billing)         |
-| `403`       | `insufficient_scope`   | 0 credits   | Key lacks `billing`, `monitors`, `write`, or `full`     | Add the needed scope on the API keys page                                   |
-| `429`       | `rate_limit_exceeded`  | 0 credits   | Exceeded 500 reads/s, 6,000 changes/min, or write limit | Wait the full `Retry-After` seconds before retrying                         |
-| `502`/`503` | `x_api_unavailable`    | 0 credits   | Upstream read service is temporarily unavailable        | Honor `Retry-After` and retry bounded idempotent GET calls                  |
+| HTTP status | Error code                    | Credit cost | Meaning                                                 | Recovery action                                                              |
+| ----------- | ----------------------------- | ----------- | ------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `400`       | `invalid_input`               | 0 credits   | Malformed tweet ID, non-HTTPS webhook, or bad filter    | Fix request input before retrying                                            |
+| `401`       | `unauthenticated`             | 0 credits   | Missing, revoked, or malformed `x-api-key`              | Supply a valid key from [API keys](https://dashboard.xquik.com/en/api-keys)  |
+| `402`       | `insufficient_credits`        | 0 credits   | Balance cannot cover reply pages or monitor creation    | Top up credits in [billing](https://dashboard.xquik.com/en/billing)          |
+| `403`       | `insufficient_scope`          | 0 credits   | Key lacks `billing`, `monitors`, `write`, or `full`     | Add the needed scope on the API keys page                                    |
+| `409`       | `coverage_cursor_unavailable` | 0 credits   | Cursor page is still loading for the current query      | Wait `Retry-After` and retry the same cursor without dropping collected rows |
+| `429`       | `rate_limit_exceeded`         | 0 credits   | Exceeded 500 reads/s, 6,000 changes/min, or write limit | Wait the full `Retry-After` delay before retrying                            |
+| `502`/`503` | `x_api_unavailable`           | 0 credits   | Upstream read service is temporarily unavailable        | Honor `Retry-After` and retry bounded idempotent GET calls                   |
 
 </section>
 
