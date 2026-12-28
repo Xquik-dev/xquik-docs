@@ -136,7 +136,8 @@ For tweet events on the same monitor, active account checks run every 1 to 3 sec
 Post monitors read post counts every 2 to 4 seconds and check reply and quote feeds every 5 to 15 seconds.
 Keyword searches can take an hour or more between checks, or 30 seconds for author-filtered keyword monitors.
 For bulk follower exports, persist a mode-`0600` UUID v4 `Idempotency-Key` before calling `POST /api/v1/extractions`.
-Collect the full follower list without a `resultsLimit` cap on both runs so `compare={prevId}&change=removed` diffs real unfollowers.
+Set `resultsLimit` above the account's follower count on both runs, because omitting it defaults to 10,000 rows.
+Require `completionReason` to equal `source_exhausted` before calling `compare={prevId}&change=removed`, so truncated snapshots never report false unfollowers.
 Delete the saved key file only after export finishes or after a terminal `failed` or `canceled` status arrives.
 Replace `your_brand_handle` with a public handle under 100,000 followers.
 Follower reads and audits work with `read` or a `paid_reads` guest wallet key.
@@ -237,6 +238,7 @@ if (followers.truncated || following.truncated) {
 const nonFollowers = [...following.ids].filter((id) => !followers.ids.has(id));
 const fans = [...followers.ids].filter((id) => !following.ids.has(id));
 
+const resultsLimit = Math.max(followers.ids.size + 1000, 1000);
 if (!existsSync(keyFile)) {
   writeFileSync(keyFile, randomUUID(), { mode: 0o600, flag: "wx" });
 }
@@ -250,25 +252,36 @@ const extRes = await fetch(`${base}/extractions`, {
   body: JSON.stringify({
     toolType: "follower_explorer",
     targetUsername: handle,
+    resultsLimit,
   }),
 });
 const job = (await extRes.json()) as { id?: string; status?: string; error?: string };
 if (!extRes.ok || !job.id) throw new Error(`Extraction failed (${extRes.status})`);
 
 let status = job.status ?? "pending";
+let completionReason: string | undefined;
+let polled = false;
 const deadline = Date.now() + 300_000;
-while (status === "pending" || status === "running") {
+while (status === "pending" || status === "running" || (status === "completed" && !polled)) {
   if (Date.now() >= deadline) throw new Error(`Extraction timed out (${job.id})`);
   const pollRes = await fetch(`${base}/extractions/${job.id}?wait=10&limit=1`, { headers });
   if (!pollRes.ok) throw new Error(`Poll failed (${pollRes.status})`);
-  const poll = (await pollRes.json()) as { job: { status: string }; pollAfterMs?: number };
+  const poll = (await pollRes.json()) as {
+    job: { status: string; completionReason?: string };
+    pollAfterMs?: number;
+  };
+  polled = true;
   status = poll.job.status;
+  completionReason = poll.job.completionReason;
   if (status === "pending" || status === "running") {
     await new Promise((r) => setTimeout(r, Math.max(poll.pollAfterMs ?? 1000, 1000)));
   }
 }
 if (status === "failed" || status === "canceled") rmSync(keyFile, { force: true });
 if (status !== "completed") throw new Error(`Extraction ended with status ${status}`);
+if (completionReason !== "source_exhausted") {
+  throw new Error(`Incomplete snapshot (${completionReason ?? "unknown"}); raise resultsLimit.`);
+}
 
 const prevId = process.env.XQUIK_PREV_EXTRACTION_ID ?? "";
 const exportQs = new URLSearchParams({
