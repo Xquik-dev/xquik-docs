@@ -237,19 +237,27 @@ const headers = { "x-api-key": apiKey };
 const handle = (process.env.TARGET_HANDLE ?? "example_brand").trim().replace(/^@/u, "");
 if (handle === "") throw new Error("TARGET_HANDLE is required");
 
+function parseRetryAfterMs(headerValue: string | null, fallbackMs: number): number {
+  if (headerValue === null) return fallbackMs;
+  const trimmed = headerValue.trim();
+  if (trimmed === "") return fallbackMs;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const retryAtMs = Date.parse(trimmed);
+  if (Number.isFinite(retryAtMs)) return Math.max(0, retryAtMs - Date.now());
+  return fallbackMs;
+}
+
 async function getWithRetry(url: string, maxAttempts = 4): Promise<Response | null> {
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
     if (res.ok) return res;
-    const retryable = res.status === 429 || res.status === 409 || res.status >= 500;
+    const retryable = res.status === 429 || (res.status >= 500 && res.status < 600);
     if (!retryable || attempt === maxAttempts) {
       if (!retryable) throw new Error(`HTTP ${res.status} on ${url}`);
       return null;
     }
-    const rawRetry = res.headers.get("retry-after");
-    const retrySec = rawRetry === null ? Number.NaN : Number(rawRetry);
-    const delayMs =
-      Number.isFinite(retrySec) && retrySec >= 0 ? Math.min(retrySec, 60) * 1000 : attempt * 1000;
+    const delayMs = parseRetryAfterMs(res.headers.get("retry-after"), attempt * 1000);
     await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
   return null;
@@ -317,7 +325,10 @@ console.log(JSON.stringify({ handle, count: tweets.length, complete, stopReason,
 ```
 
 ```python Python (bulk follower extraction with saved Idempotency-Key and export)
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -335,12 +346,37 @@ headers = {
     "Content-Type": "application/json",
 }
 
+
+def parse_retry_after_seconds(header_value: str | None, fallback_seconds: float) -> float:
+    if not header_value:
+        return fallback_seconds
+    raw = header_value.strip()
+    if not raw:
+        return fallback_seconds
+    try:
+        seconds = float(raw)
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+    except ValueError:
+        pass
+    try:
+        retry_at = parsedate_to_datetime(raw)
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError):
+        return fallback_seconds
+
+
 key_file = Path(os.environ.get("XQUIK_JOB_KEY_FILE", "./example-brand-followers.idempotency-key"))
-if key_file.exists() and key_file.read_text(encoding="utf-8").strip():
+try:
+    fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+except FileExistsError:
     idempotency_key = key_file.read_text(encoding="utf-8").strip()
+    if not idempotency_key:
+        raise RuntimeError(f"{key_file} exists but is empty")
 else:
     idempotency_key = str(uuid.uuid4())
-    fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(idempotency_key + "\n")
 os.chmod(str(key_file), 0o600)
@@ -366,14 +402,14 @@ for attempt in range(1, 4):
     except urllib.error.HTTPError as err:
         err_body = err.read().decode("utf-8")
         err_code = json.loads(err_body).get("error") if err_body.strip() else ""
-        retryable = err.code == 429 or err.code >= 500 or (
+        retryable = err.code == 429 or 500 <= err.code < 600 or (
             err.code == 409 and err_code == "idempotency_in_progress"
         )
         if not retryable or attempt == 3:
             raise
         raw_retry = err.headers.get("Retry-After") if err.headers else None
-        delay = float(raw_retry) if raw_retry and raw_retry.isdigit() else attempt * 1.0
-        time.sleep(min(delay, 60.0))
+        delay = parse_retry_after_seconds(raw_retry, attempt * 1.0)
+        time.sleep(delay)
 
 if job is None:
     raise RuntimeError("Extraction job creation exhausted retries")
@@ -395,10 +431,10 @@ for attempt in range(max_attempts):
         with urllib.request.urlopen(poll_req, timeout=30) as resp:
             state = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
-        if (err.code != 429 and err.code < 500) or attempt == max_attempts - 1:
+        if (err.code != 429 and not (500 <= err.code < 600)) or attempt == max_attempts - 1:
             raise
         raw_retry = err.headers.get("Retry-After") if err.headers else None
-        poll_after_ms = min(int(raw_retry) * 1000, 60000) if raw_retry and raw_retry.isdigit() else 2000
+        poll_after_ms = int(math.ceil(parse_retry_after_seconds(raw_retry, 2.0) * 1000))
         continue
     status = state["job"]["status"]
     poll_after_ms = state.get("pollAfterMs") or 2000
