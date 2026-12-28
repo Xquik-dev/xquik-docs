@@ -81,16 +81,16 @@ Service-busy HTTP `503` responses stay `503` and carry `x-should-retry`.
 
 Plan alert latency targets around each monitor type's real production cadence.
 
-| Monitor signal                         | Production cadence    | Delivery notes                                                |
-| -------------------------------------- | --------------------- | ------------------------------------------------------------- |
-| Active account (posted within 2 hours) | 1 to 3 seconds        | Covers new posts, replies, quotes, and profile edits.         |
-| Quieter account monitor                | About 10 seconds      | Applies when the account has not posted in 2 hours.           |
-| Post monitor count reads               | 2 to 4 seconds        | Metric change events emit at most once per minute per metric. |
-| Post monitor reply and quote feeds     | 5 to 15 seconds       | Emits `post.reply.new` and `post.quote.new` per new match.    |
-| Keyword monitor (author-only query)    | 30 seconds            | Supports the 10 `tweet.*` event types.                        |
-| Keyword monitor (general or mixed)     | An hour or more       | Use account monitors for fast rival launch capture.           |
-| Follower additions (`follower.added`)  | About 1 minute        | Skip `followKind === "return"` to drop X visibility noise.    |
-| Follower removals (`follower.removed`) | 15 minutes to 2 hours | Named up to 100,000 followers, or newest 5,000 above 100,000. |
+| Monitor signal                         | Production cadence                 | Delivery notes                                                        |
+| -------------------------------------- | ---------------------------------- | --------------------------------------------------------------------- |
+| Active account (posted within 2 hours) | 1 to 3 seconds                     | Covers new posts, replies, quotes, and profile edits.                 |
+| Quieter account monitor                | About 10 seconds                   | Applies when the account has not posted in 2 hours.                   |
+| Post monitor count reads               | 2 to 4 seconds                     | Metric change events emit at most once per minute per metric.         |
+| Post monitor reply and quote feeds     | 5 to 15 s active, 2 to 5 min quiet | Faster when counts rise. Emits `post.reply.new` and `post.quote.new`. |
+| Keyword monitor (author-only query)    | 30 seconds                         | Supports the 10 `tweet.*` event types.                                |
+| Keyword monitor (general or mixed)     | An hour or more                    | Use account monitors for fast rival launch capture.                   |
+| Follower additions (`follower.added`)  | About 1 minute                     | Skip `followKind === "return"` to drop X visibility noise.            |
+| Follower removals (`follower.removed`) | 15 minutes to 2 hours              | Named up to 100,000 followers, or newest 5,000 above 100,000.         |
 
 {"\n"}
 
@@ -143,86 +143,51 @@ Keep `competitor_webhook_deliveries` for 30 days to match Xquik's webhook retry 
 
 <section>
 
-## Step 2. Provision monitors and save the webhook secret
+## Step 2. Register the webhook and save its secret
 
-Check credits, register the HTTPS webhook, and save the one-time secret at mode `0600` without overwriting or logging it.
-In Node or Python scripts, use `open(path, "wx", 0o600)` or `os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)`.
-Confirm `POST /api/v1/webhooks/{id}/test` returns `success: true` with a `2xx` `statusCode` before starting monitors.
-Use `PUT /api/v1/monitors/username/{username}` for idempotent account monitors, and handle `409 monitor_already_exists` on `POST /api/v1/monitors/posts`.
+Check that the secret file does not already exist before calling `POST /api/v1/webhooks` so reruns never orphan a webhook.
+Store temp responses and the one-time secret at mode `0600` under `$HOME/.config/xquik`, outside `/tmp`.
+Never auto-retry `POST /api/v1/webhooks` on timeouts or `5xx`, because the route does not deduplicate.
+In Node or Python, verify the secret file does not exist before calling `POST /api/v1/webhooks`.
+Then write the secret with `"wx"` or `O_CREAT | O_EXCL` at mode `0600`.
+Start the Step 3 receiver with the returned webhook ID and secret before sending the Step 4 test ping.
 
-```bash provision_monitors.sh
+```bash register_webhook.sh
 set -euo pipefail
+umask 077
 BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
 BASE="${BASE%/}"
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
 : "${COMPETITOR_WEBHOOK_URL:?Set COMPETITOR_WEBHOOK_URL}"
-SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./competitor-webhook.secret}"
-RIVAL="${RIVAL_HANDLE:-rival_brand_handle}"
-POST_ID="${LAUNCH_POST_ID:-}"
+STATE_DIR="${XQUIK_STATE_DIR:-$HOME/.config/xquik}"
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-$STATE_DIR/competitor-webhook.secret}"
+mkdir -p "$STATE_DIR"
 [ ! -e "$SECRET_FILE" ] || { printf 'Refusing to overwrite %s\n' "$SECRET_FILE" >&2; exit 1; }
-HDR=$(mktemp)
-BODY=$(mktemp)
-trap 'rm -f "$HDR" "$BODY"' EXIT
-
-retry_secs() {
-  local raw parsed diff fb="${1:-2}"
-  raw=$(awk 'tolower($1)=="retry-after:"{sub(/^[^:]*:[ \t]*/,""); gsub(/\r/,""); v=$0} END{print v}' "$HDR")
-  if [[ "$raw" =~ ^[0-9]+$ ]]; then diff="$raw"
-  elif [ -n "$raw" ] && parsed=$(date -u -d "$raw" +%s 2>/dev/null); then diff=$((parsed - $(date -u +%s)))
-  else diff="$fb"; fi
-  [ "$diff" -lt 1 ] && diff=1
-  [ "$diff" -gt 60 ] && diff=60
-  printf '%s' "$diff"
-}
-
-call_api() {
-  local m="$1" p="$2" d="${3:-}" allow="${4:-}" i st sr
-  for i in 1 2 3 4; do
-    st=$(curl -sS --max-time 90 -D "$HDR" -o "$BODY" -w '%{http_code}' -X "$m" "${BASE}${p}" \
-      -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" ${d:+-d "$d"}) || st=0
-    if [ -n "$allow" ] && [ "$st" = "$allow" ]; then LAST_STATUS="$st"; return 0; fi
-    sr=$(awk 'tolower($1)=="x-should-retry:"{gsub(/\r/,"",$2); v=tolower($2)} END{print v}' "$HDR")
-    case "$st" in
-      2??) LAST_STATUS="$st"; return 0 ;;
-      503) [ "$sr" = "false" ] && return 1; [ "$i" -eq 4 ] && return 1; sleep "$(retry_secs $((i * 2)))" ;;
-      424|429|5??|0) [ "$i" -eq 4 ] && return 1; sleep "$(retry_secs $((i * 2)))" ;;
-      *) printf 'HTTP %s on %s\n' "$st" "$p" >&2; return 1 ;;
-    esac
-  done
-}
-
-call_api GET "/credits"
-[ "$(jq -r '.balance // "0"' "$BODY")" -ge 60 ]
+BODY=$(mktemp "$STATE_DIR/.webhook-body.XXXXXX")
+trap 'rm -f "$BODY"' EXIT
 
 WH=$(jq -n --arg u "$COMPETITOR_WEBHOOK_URL" \
   '{url:$u,eventTypes:["tweet.new","tweet.quote","tweet.deleted","profile.bio.changed","profile.pinned_tweet.changed","profile.followers.changed","follower.added","follower.removed","post.views.changed","post.likes.changed","post.reply.new","post.quote.new"]}')
-call_api POST "/webhooks" "$WH"
+ST=$(curl -sS --max-time 90 -o "$BODY" -w '%{http_code}' -X POST "${BASE}/webhooks" \
+  -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" -d "$WH") || ST=0
+case "$ST" in
+  2??) ;;
+  *) printf 'POST /webhooks returned HTTP %s. Inspect GET /api/v1/webhooks before retrying.\n' "$ST" >&2; exit 1 ;;
+esac
+
 WID=$(jq -er '.id' "$BODY")
 SECRET=$(jq -er '.secret | select(type=="string" and test("\\S"))' "$BODY")
-(umask 077 && set -C && printf '%s\n' "$SECRET" > "$SECRET_FILE")
-
-call_api POST "/webhooks/${WID}/test"
-jq -e '.success==true and .statusCode>=200 and .statusCode<300' "$BODY" >/dev/null
-
-ENC_RIVAL=$(jq -rn --arg r "${RIVAL#@}" '$r|@uri')
-MON=$(jq -n --arg n "rival-${RIVAL#@}" \
-  '{name:$n,eventTypes:["tweet.new","tweet.quote","tweet.deleted","profile.bio.changed","profile.pinned_tweet.changed","profile.followers.changed","follower.added","follower.removed"]}')
-call_api PUT "/monitors/username/${ENC_RIVAL}" "$MON"
-
-if [ -n "$POST_ID" ]; then
-  POST_REQ=$(jq -n --arg p "$POST_ID" \
-    '{post:$p,name:"rival-launch",eventTypes:["post.views.changed","post.likes.changed","post.reply.new","post.quote.new"]}')
-  call_api POST "/monitors/posts" "$POST_REQ" 409
-  [ "$LAST_STATUS" != "409" ] || jq -e '.error == "monitor_already_exists"' "$BODY" >/dev/null
-fi
+(set -C && printf '%s\n' "$SECRET" > "$SECRET_FILE")
+printf 'XQUIK_WEBHOOK_ID=%s\nSaved secret (0600) to %s\n' "$WID" "$SECRET_FILE"
 ```
 
 </section>
 
 <section>
 
-## Step 3. Verify HMAC-SHA256 webhooks and store events
+## Step 3. Start the HMAC-SHA256 webhook receiver
 
+Start the receiver with `XQUIK_WEBHOOK_ID` and `XQUIK_WEBHOOK_SECRET` loaded from `$SECRET_FILE` before running Step 4.
 Read the exact raw request body bytes before parsing JSON.
 Reject empty secrets, timestamps outside 5 minutes, and mismatched signatures before claiming the nonce in PostgreSQL.
 In Python, encode both signatures to UTF-8 bytes before calling `hmac.compare_digest`.
@@ -467,7 +432,7 @@ app.add_api_route("/ingest/xquik-competitors", ingest, methods=["POST"])
 ```bash cURL
 set -euo pipefail
 RECEIVER="${COMPETITOR_LOCAL_URL:-http://127.0.0.1:8080/ingest/xquik-competitors}"
-SECRET="$(tr -d '\r\n' < "${XQUIK_WEBHOOK_SECRET_FILE:-./competitor-webhook.secret}")"
+SECRET="$(tr -d '\r\n' < "${XQUIK_WEBHOOK_SECRET_FILE:-$HOME/.config/xquik/competitor-webhook.secret}")"
 [ -n "$SECRET" ]
 TS="$(date +%s)000"
 NONCE="$(openssl rand -hex 16)"
@@ -483,7 +448,76 @@ curl -fsS --max-time 15 -i -X POST "$RECEIVER" -H "Content-Type: application/jso
 
 <section>
 
-## Step 4. Query spikes, audit deliveries, and replay gaps
+## Step 4. Verify delivery and create monitors
+
+Once the Step 3 receiver is running with the saved secret, verify live delivery before creating monitors.
+This script checks credits, sends `POST /api/v1/webhooks/{id}/test`, and provisions idempotent monitors while honoring full `Retry-After` headers.
+
+```bash activate_monitors.sh
+set -euo pipefail
+umask 077
+BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+BASE="${BASE%/}"
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+: "${XQUIK_WEBHOOK_ID:?Set XQUIK_WEBHOOK_ID from Step 2}"
+STATE_DIR="${XQUIK_STATE_DIR:-$HOME/.config/xquik}"
+RIVAL="${RIVAL_HANDLE:-rival_brand_handle}"
+POST_ID="${LAUNCH_POST_ID:-}"
+mkdir -p "$STATE_DIR"
+HDR=$(mktemp "$STATE_DIR/.hdr.XXXXXX")
+BODY=$(mktemp "$STATE_DIR/.body.XXXXXX")
+trap 'rm -f "$HDR" "$BODY"' EXIT
+
+retry_secs() {
+  local raw parsed diff fb="${1:-2}"
+  raw=$(awk 'tolower($1)=="retry-after:"{sub(/^[^:]*:[ \t]*/,""); gsub(/\r/,""); v=$0} END{print v}' "$HDR")
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then diff="$raw"
+  elif [ -n "$raw" ] && parsed=$(date -u -d "$raw" +%s 2>/dev/null); then diff=$((parsed - $(date -u +%s)))
+  else diff="$fb"; fi
+  [ "$diff" -lt 0 ] && diff=0
+  printf '%s' "$diff"
+}
+
+call_api() {
+  local m="$1" p="$2" d="${3:-}" allow="${4:-}" i st sr
+  for i in 1 2 3 4; do
+    st=$(curl -sS --max-time 90 -D "$HDR" -o "$BODY" -w '%{http_code}' -X "$m" "${BASE}${p}" \
+      -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" ${d:+-d "$d"}) || st=0
+    if [ -n "$allow" ] && [ "$st" = "$allow" ]; then LAST_STATUS="$st"; return 0; fi
+    sr=$(awk 'tolower($1)=="x-should-retry:"{gsub(/\r/,"",$2); v=tolower($2)} END{print v}' "$HDR")
+    case "$st" in
+      2??) LAST_STATUS="$st"; return 0 ;;
+      503) [ "$sr" = "false" ] && return 1; [ "$i" -eq 4 ] && return 1; sleep "$(retry_secs $((i * 2)))" ;;
+      424|429|5??|0) [ "$i" -eq 4 ] && return 1; sleep "$(retry_secs $((i * 2)))" ;;
+      *) printf 'HTTP %s on %s\n' "$st" "$p" >&2; return 1 ;;
+    esac
+  done
+}
+
+call_api GET "/credits"
+[ "$(jq -r '.balance // "0"' "$BODY")" -ge 60 ]
+
+call_api POST "/webhooks/${XQUIK_WEBHOOK_ID}/test"
+jq -e '.success==true and .statusCode>=200 and .statusCode<300' "$BODY" >/dev/null
+
+ENC_RIVAL=$(jq -rn --arg r "${RIVAL#@}" '$r|@uri')
+MON=$(jq -n --arg n "rival-${RIVAL#@}" \
+  '{name:$n,eventTypes:["tweet.new","tweet.quote","tweet.deleted","profile.bio.changed","profile.pinned_tweet.changed","profile.followers.changed","follower.added","follower.removed"]}')
+call_api PUT "/monitors/username/${ENC_RIVAL}" "$MON"
+
+if [ -n "$POST_ID" ]; then
+  POST_REQ=$(jq -n --arg p "$POST_ID" \
+    '{post:$p,name:"rival-launch",eventTypes:["post.views.changed","post.likes.changed","post.reply.new","post.quote.new"]}')
+  call_api POST "/monitors/posts" "$POST_REQ" 409
+  [ "$LAST_STATUS" != "409" ] || jq -e '.error == "monitor_already_exists"' "$BODY" >/dev/null
+fi
+```
+
+</section>
+
+<section>
+
+## Step 5. Query spikes, audit deliveries, and replay gaps
 
 Query PostgreSQL for recent bio edits and launch spikes at 0 extra credits.
 
@@ -551,7 +585,8 @@ Guest `paid_reads` keys return `403 insufficient_scope` on monitor, webhook, and
 
 Active account monitors that posted within 2 hours check every 1 to 3 seconds.
 Quieter account monitors check about every 10 seconds.
-Post monitors check counts every 2 to 4 seconds and replies or quotes every 5 to 15 seconds.
+Post monitors check counts every 2 to 4 seconds.
+Reply and quote feeds check every 5 to 15 seconds when counts rise, or every 2 to 5 minutes otherwise.
 Follower additions arrive in about 1 minute, and removals arrive in 15 minutes to 2 hours.
 
 ### How long does Xquik retry failed webhook deliveries?
