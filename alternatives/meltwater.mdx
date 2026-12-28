@@ -193,84 +193,62 @@ WEBHOOK_URL="${XQUIK_WEBHOOK_URL:-https://your-service.example.com/webhooks/xqui
 SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-xquik-webhook.secret}"
 BRAND_OUT="${XQUIK_BRAND_OUT:-brand-scan.json}"
 
-if [ -L "${SECRET_FILE}" ]; then
-  echo "${SECRET_FILE} must not be a symlink." >&2
-  exit 1
-elif [ -e "${SECRET_FILE}" ] && { [ ! -f "${SECRET_FILE}" ] || [ ! -s "${SECRET_FILE}" ]; }; then
-  echo "${SECRET_FILE} exists and is not a non-empty regular file." >&2
-  exit 1
-fi
-
 tmp_body="$(mktemp)"
 tmp_brand=""
 trap 'rm -f "${tmp_body}" ${tmp_brand:+"${tmp_brand}"}' EXIT
 
-monitor_status="$(curl -sS --connect-timeout 10 --max-time 30 -o "${tmp_body}" -w '%{http_code}' \
-  -X POST "${BASE_URL}/api/v1/monitors/keywords" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "query": "\"AcmeCloud\" OR @AcmeCloud -filter:nativeretweets",
-    "name": "AcmeCloud mentions",
-    "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]
-  }')"
+post_json() {
+  curl -sS --connect-timeout 10 --max-time "$1" -o "${tmp_body}" -w '%{http_code}' \
+    -X POST "${BASE_URL}$2" -H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json" -d "$3"
+}
+
+monitor_status="$(post_json 30 /api/v1/monitors/keywords '{
+  "query": "\"AcmeCloud\" OR @AcmeCloud -filter:nativeretweets",
+  "name": "AcmeCloud mentions",
+  "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]
+}')"
 if [ "${monitor_status}" = "200" ] || [ "${monitor_status}" = "201" ]; then
   jq '{id, query, isActive, nextBillingAt}' "${tmp_body}"
 elif [ "${monitor_status}" = "409" ] && [ "$(jq -r '.error // empty' "${tmp_body}" 2>/dev/null || true)" = "monitor_already_exists" ]; then
   echo "Keyword monitor already exists; continuing." >&2
 else
-  echo "Monitor creation failed with HTTP ${monitor_status}." >&2
+  echo "Monitor failed (HTTP ${monitor_status})." >&2
   cat "${tmp_body}" >&2
   exit 1
 fi
 
 if [ -f "${SECRET_FILE}" ] && [ -s "${SECRET_FILE}" ] && [ ! -L "${SECRET_FILE}" ]; then
-  echo "Using existing ${SECRET_FILE}; skipping webhook creation." >&2
+  echo "Using existing ${SECRET_FILE}; skipping webhook." >&2
 elif [ -e "${SECRET_FILE}" ] || [ -L "${SECRET_FILE}" ]; then
-  echo "${SECRET_FILE} already exists and is not usable; refusing to create a webhook." >&2
+  echo "${SECRET_FILE} exists and is unusable." >&2
   exit 1
 else
-  webhook_status="$(curl -sS --connect-timeout 10 --max-time 30 -o "${tmp_body}" -w '%{http_code}' \
-    -X POST "${BASE_URL}/api/v1/webhooks" \
-    -H "x-api-key: ${XQUIK_API_KEY}" \
-    -H "Content-Type: application/json" \
-    -d "$(jq -nc --arg url "${WEBHOOK_URL}" '{url: $url, eventTypes: ["tweet.new", "tweet.reply", "tweet.quote"]}')")"
+  webhook_payload="$(jq -nc --arg url "${WEBHOOK_URL}" '{url: $url, eventTypes: ["tweet.new", "tweet.reply", "tweet.quote"]}')"
+  webhook_status="$(post_json 30 /api/v1/webhooks "${webhook_payload}")"
   if [ "${webhook_status}" != "200" ] && [ "${webhook_status}" != "201" ]; then
-    echo "Webhook creation failed with HTTP ${webhook_status}." >&2
+    echo "Webhook failed (HTTP ${webhook_status})." >&2
     cat "${tmp_body}" >&2
     exit 1
   fi
-
   secret="$(jq -r '(.secret // "") | gsub("^\\s+|\\s+$"; "")' "${tmp_body}")"
-  if [ -z "${secret}" ]; then
-    echo "Webhook creation returned no signing secret." >&2
-    exit 1
-  fi
-  (
-    umask 077
-    set -C
-    printf '%s\n' "${secret}" > "${SECRET_FILE}"
-  )
+  [ -n "${secret}" ] || { echo "Webhook returned no secret." >&2; exit 1; }
+  (umask 077; set -C; printf '%s\n' "${secret}" > "${SECRET_FILE}")
   jq '{id, url, eventTypes, createdAt}' "${tmp_body}"
 fi
 
 if [ -s "${BRAND_OUT}" ]; then
-  echo "Using existing ${BRAND_OUT} to avoid re-billing brand analysis." >&2
+  echo "Using existing ${BRAND_OUT} to avoid re-billing." >&2
 else
-  brand_status="$(curl -sS --connect-timeout 10 --max-time 120 -o "${tmp_body}" -w '%{http_code}' \
-    -X POST "${BASE_URL}/api/v1/x/analysis/brand" \
-    -H "x-api-key: ${XQUIK_API_KEY}" \
-    -H "Content-Type: application/json" \
-    -d '{
-      "query": "(AcmeCloud OR @AcmeCloud) lang:en -filter:nativeretweets",
-      "limit": 25,
-      "analysis": {
-        "targets": [{ "name": "AcmeCloud", "aliases": ["@AcmeCloud"] }],
-        "context": "Cloud infrastructure brand monitoring and outage detection."
-      }
-    }')"
+  brand_status="$(post_json 120 /api/v1/x/analysis/brand '{
+    "query": "(AcmeCloud OR @AcmeCloud) lang:en -filter:nativeretweets",
+    "limit": 25,
+    "analysis": {
+      "targets": [{ "name": "AcmeCloud", "aliases": ["@AcmeCloud"] }],
+      "context": "Cloud infrastructure brand monitoring and outage detection."
+    }
+  }')"
   if [ "${brand_status}" != "200" ]; then
-    echo "Brand analysis failed with HTTP ${brand_status}." >&2
+    echo "Brand scan failed (HTTP ${brand_status})." >&2
     cat "${tmp_body}" >&2
     exit 1
   fi
@@ -444,25 +422,22 @@ import uuid
 import requests
 
 
-def _retry_after_seconds(raw_header: str | None, default_seconds: float = 2.0) -> float:
-    if not raw_header:
-        return default_seconds
-    raw = raw_header.strip()
-    if not raw:
-        return default_seconds
+def _retry_after(raw: str | None, default: float = 2.0) -> float:
+    text = (raw or "").strip()
+    if not text:
+        return default
     try:
-        seconds = float(raw)
-        if math.isfinite(seconds) and seconds >= 0:
-            return max(1.0, seconds)
+        secs = float(text)
+        if math.isfinite(secs) and secs >= 0:
+            return max(1.0, secs)
     except ValueError:
         pass
     try:
-        retry_at = parsedate_to_datetime(raw)
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=timezone.utc)
-        return max(1.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        at = parsedate_to_datetime(text)
+        at = at.replace(tzinfo=timezone.utc) if at.tzinfo is None else at
+        return max(1.0, (at - datetime.now(timezone.utc)).total_seconds())
     except (TypeError, ValueError):
-        return default_seconds
+        return default
 
 
 def _load_or_create_key(key_file: pathlib.Path) -> str:
@@ -475,7 +450,7 @@ def _load_or_create_key(key_file: pathlib.Path) -> str:
         key_file.write_text(f"{new_key}\n", encoding="utf-8")
         return new_key
     except OSError as exc:
-        raise RuntimeError(f"Could not read or write idempotency key file {key_file}: {exc}") from exc
+        raise RuntimeError(f"Idempotency key I/O failed for {key_file}: {exc}") from exc
 
 
 def export_mentions_csv(
@@ -497,53 +472,37 @@ def export_mentions_csv(
         raise RuntimeError("Invalid XQUIK_BASE_URL value.")
 
     key_file = pathlib.Path(key_path)
-    idempotency_key = _load_or_create_key(key_file)
-    headers = {
-        "x-api-key": api_key,
-        "Idempotency-Key": idempotency_key,
-    }
-    body = {
-        "toolType": "tweet_search_extractor",
-        "searchQuery": search_query,
-        "resultsLimit": 500,
-    }
+    headers = {"x-api-key": api_key, "Idempotency-Key": _load_or_create_key(key_file)}
+    body = {"toolType": "tweet_search_extractor", "searchQuery": search_query, "resultsLimit": 500}
 
     job_id = ""
     for attempt in range(3):
         try:
-            response = requests.post(
-                f"{base_url}/api/v1/extractions",
-                headers=headers,
-                json=body,
-                timeout=30,
-            )
+            res = requests.post(f"{base_url}/api/v1/extractions", headers=headers, json=body, timeout=30)
         except requests.RequestException as exc:
             if attempt < 2:
                 time.sleep(2.0)
                 continue
-            raise RuntimeError(f"Extraction start request failed: {exc}") from exc
+            raise RuntimeError(f"Extraction start failed: {exc}") from exc
 
-        if response.status_code == 400:
+        if res.status_code == 400:
             return {"status": "invalid_input"}
-        if response.status_code == 402:
+        if res.status_code == 402:
             return {"status": "insufficient_credits"}
-        if response.status_code == 409:
-            return {
-                "status": "idempotency_conflict",
-                "message": "Use a new key file for a different query.",
-            }
-        if response.status_code in (429, 503) and attempt < 2:
-            time.sleep(_retry_after_seconds(response.headers.get("Retry-After")))
+        if res.status_code == 409:
+            return {"status": "idempotency_conflict", "message": "Use a new key file for a different query."}
+        if res.status_code in (429, 503) and attempt < 2:
+            time.sleep(_retry_after(res.headers.get("Retry-After")))
             continue
-        if not response.ok:
-            raise RuntimeError(f"Extraction start failed with HTTP {response.status_code}.")
+        if not res.ok:
+            raise RuntimeError(f"Extraction start failed with HTTP {res.status_code}.")
 
         try:
-            created = response.json()
+            created = res.json()
         except ValueError as exc:
             raise RuntimeError("Extraction start returned invalid JSON.") from exc
         if not isinstance(created, dict) or not created.get("id"):
-            raise RuntimeError("Extraction start response did not include an extraction id.")
+            raise RuntimeError("Extraction start response lacked id.")
         job_id = str(created["id"])
         break
 
@@ -564,10 +523,10 @@ def export_mentions_csv(
                 timeout=30,
             )
         except requests.RequestException as exc:
-            raise RuntimeError(f"Extraction poll request failed: {exc}") from exc
+            raise RuntimeError(f"Extraction poll failed: {exc}") from exc
 
         if poll.status_code in (429, 503):
-            time.sleep(_retry_after_seconds(poll.headers.get("Retry-After")))
+            time.sleep(_retry_after(poll.headers.get("Retry-After")))
             continue
         if not poll.ok:
             raise RuntimeError(f"Extraction poll failed with HTTP {poll.status_code}.")
@@ -590,10 +549,10 @@ def export_mentions_csv(
 
         raw_delay = state.get("pollAfterMs", 2000) if isinstance(state, dict) else 2000
         try:
-            delay_seconds = max(1.0, min(float(raw_delay) / 1000.0, 10.0))
+            delay = max(1.0, min(float(raw_delay) / 1000.0, 10.0))
         except (TypeError, ValueError):
-            delay_seconds = 2.0
-        time.sleep(delay_seconds)
+            delay = 2.0
+        time.sleep(delay)
 
     if not completed:
         return {"status": "timed_out", "job_id": job_id}
@@ -601,7 +560,7 @@ def export_mentions_csv(
     export_bytes: bytes | None = None
     for attempt in range(3):
         try:
-            export_response = requests.get(
+            res = requests.get(
                 f"{base_url}/api/v1/extractions/{encoded_id}/export",
                 headers={"x-api-key": api_key},
                 params={"format": "csv"},
@@ -611,27 +570,27 @@ def export_mentions_csv(
             if attempt < 2:
                 time.sleep(2.0)
                 continue
-            raise RuntimeError(f"CSV export request failed: {exc}") from exc
+            raise RuntimeError(f"CSV export failed: {exc}") from exc
 
-        if export_response.status_code in (429, 503) and attempt < 2:
-            time.sleep(_retry_after_seconds(export_response.headers.get("Retry-After")))
+        if res.status_code in (429, 503) and attempt < 2:
+            time.sleep(_retry_after(res.headers.get("Retry-After")))
             continue
-        if not export_response.ok:
-            raise RuntimeError(f"CSV export failed with HTTP {export_response.status_code}.")
-        export_bytes = export_response.content
+        if not res.ok:
+            raise RuntimeError(f"CSV export failed with HTTP {res.status_code}.")
+        export_bytes = res.content
         break
 
     if export_bytes is None:
         return {"status": "export_failed", "job_id": job_id}
 
-    output_path = pathlib.Path(output_csv)
-    tmp_path = output_path.with_suffix(f"{output_path.suffix}.tmp")
+    out = pathlib.Path(output_csv)
+    tmp = out.with_suffix(f"{out.suffix}.tmp")
     try:
-        tmp_path.write_bytes(export_bytes)
-        tmp_path.replace(output_path)
+        tmp.write_bytes(export_bytes)
+        tmp.replace(out)
         key_file.unlink(missing_ok=True)
     except OSError as exc:
-        raise RuntimeError(f"Could not save CSV export to {output_path}: {exc}") from exc
+        raise RuntimeError(f"Could not save CSV export to {out}: {exc}") from exc
     return {"status": "completed", "job_id": job_id, "output_csv": output_csv}
 
 
