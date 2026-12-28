@@ -165,8 +165,7 @@ printf '%s\n' "$RES" | jq '{ id, status, terminal, safeToRetry, tweetId: (.resul
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
-interface WriteActionResponse {
-  id?: string;
+interface WriteAction {
   status?: string;
   terminal?: boolean;
   safeToRetry?: boolean;
@@ -186,125 +185,94 @@ interface ThreadSlot {
   tweetId?: string;
 }
 
-const apiKey = process.env.XQUIK_API_KEY;
-if (!apiKey) {
-  throw new Error("Set XQUIK_API_KEY before running.");
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY before running.");
+const STATE = "contentstudio-thread-state.json";
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function retryMs(res: Response, body: WriteAction): number {
+  const raw = res.headers.get("Retry-After")?.trim() ?? "";
+  if (raw !== "") {
+    const sec = Number(raw);
+    if (Number.isFinite(sec) && sec >= 0) return sec * 1000;
+    const at = Date.parse(raw);
+    if (Number.isFinite(at)) return Math.max(0, at - Date.now());
+  }
+  return typeof body.retryAfter === "number" && body.retryAfter > 0 ? body.retryAfter * 1000 : 2000;
 }
 
-const STATE_PATH = "contentstudio-thread-state.json";
-
-async function sleepMs(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
+async function readJson(res: Response): Promise<WriteAction> {
+  return (await res.json().catch(() => ({}))) as WriteAction;
 }
 
-function retryAfterMs(response: Response, body: WriteActionResponse): number {
-  const header = response.headers.get("Retry-After")?.trim() ?? "";
-  if (header !== "") {
-    const seconds = Number(header);
-    if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
-    const parsedDate = Date.parse(header);
-    if (Number.isFinite(parsedDate)) return Math.max(0, parsedDate - Date.now());
-  }
-  if (
-    typeof body.retryAfter === "number" &&
-    Number.isFinite(body.retryAfter) &&
-    body.retryAfter > 0
-  ) {
-    return body.retryAfter * 1000;
-  }
-  return 2000;
+function saveState(slots: ThreadSlot[]): void {
+  const tmp = `${STATE}.${String(process.pid)}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(slots, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, STATE);
 }
 
-async function readJsonSafe<T>(response: Response): Promise<T> {
-  try {
-    return (await response.json()) as T;
-  } catch {
-    return {} as T;
-  }
-}
-
-function saveThreadState(slots: ThreadSlot[]): void {
-  const tmpPath = `${STATE_PATH}.${String(process.pid)}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(slots, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  chmodSync(tmpPath, 0o600);
-  renameSync(tmpPath, STATE_PATH);
-}
-
-function loadThreadState(initialSlots: ThreadSlot[]): ThreadSlot[] {
-  if (!existsSync(STATE_PATH)) {
-    return initialSlots.map((slot) => ({ ...slot }));
-  }
-  chmodSync(STATE_PATH, 0o600);
-  const parsed: unknown = JSON.parse(readFileSync(STATE_PATH, "utf8"));
-  if (!Array.isArray(parsed)) {
-    throw new Error(`Invalid thread state format in ${STATE_PATH}.`);
-  }
+function loadState(initial: ThreadSlot[]): ThreadSlot[] {
+  if (!existsSync(STATE)) return initial.map((s) => ({ ...s }));
+  chmodSync(STATE, 0o600);
+  const parsed: unknown = JSON.parse(readFileSync(STATE, "utf8"));
+  if (!Array.isArray(parsed)) throw new Error(`Invalid state in ${STATE}.`);
   return parsed as ThreadSlot[];
 }
 
-async function pollWriteAction(statusUrl: string): Promise<WriteActionResponse> {
+async function pollAction(statusUrl: string): Promise<WriteAction> {
   const url = statusUrl.startsWith("http") ? statusUrl : `https://xquik.com${statusUrl}`;
-
-  for (let attempt = 0; attempt < 15; attempt += 1) {
-    let response: Response;
+  for (let i = 0; i < 15; i += 1) {
+    let res: Response;
     try {
-      response = await fetch(url, {
+      res = await fetch(url, {
         headers: { "x-api-key": apiKey },
         signal: AbortSignal.timeout(90_000),
       });
-    } catch (error) {
-      if (attempt < 14) {
-        await sleepMs(2000);
+    } catch (err) {
+      if (i < 14) {
+        await sleep(2000);
         continue;
       }
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new Error(`Status poll timed out or failed: ${detail}`);
+      throw new Error(`Poll failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-    const body = await readJsonSafe<WriteActionResponse>(response);
-    if (response.status === 409 || response.status === 429 || response.status === 503) {
-      await sleepMs(retryAfterMs(response, body));
+    const body = await readJson(res);
+    if (res.status === 409 || res.status === 429 || res.status === 503) {
+      await sleep(retryMs(res, body));
       continue;
     }
-    if (!response.ok) {
-      const reason = body.message ?? body.error ?? "unknown";
-      throw new Error(`Status poll failed (${response.status}): ${reason}`);
-    }
-    if (body.terminal) {
-      return body;
-    }
-    await sleepMs(body.pollAfterMs ?? 2000);
+    if (!res.ok) throw new Error(`Poll ${res.status}: ${body.message ?? body.error ?? "error"}`);
+    if (body.terminal) return body;
+    await sleep(body.pollAfterMs ?? 2000);
   }
-  throw new Error("Write action did not reach a terminal state before polling stopped.");
+  throw new Error("Write action did not reach a terminal state.");
 }
 
-async function publishThread(account: string, initialSlots: ThreadSlot[]): Promise<string[]> {
-  const slots = loadThreadState(initialSlots);
-  let parentTweetId: string | undefined;
+async function publishThread(account: string, initial: ThreadSlot[]): Promise<string[]> {
+  const slots = loadState(initial);
+  let parentId: string | undefined;
 
   for (const slot of slots) {
     if (slot.tweetId) {
-      parentTweetId = String(slot.tweetId);
+      parentId = String(slot.tweetId);
       continue;
     }
-
     if (!slot.idempotencyKey) {
       slot.idempotencyKey = randomUUID();
-      saveThreadState(slots);
+      saveState(slots);
     }
 
-    let settled: WriteActionResponse | undefined;
+    let settled: WriteAction | undefined;
     if (slot.statusUrl) {
-      settled = await pollWriteAction(slot.statusUrl);
+      settled = await pollAction(slot.statusUrl);
     } else {
-      const payload: Record<string, string> = { account, text: slot.text };
-      if (parentTweetId) {
-        payload.reply_to_tweet_id = parentTweetId;
-      }
-
-      for (let attempt = 0; attempt < 4; attempt += 1) {
-        let response: Response;
+      const payload = parentId
+        ? { account, text: slot.text, reply_to_tweet_id: parentId }
+        : { account, text: slot.text };
+      for (let i = 0; i < 4; i += 1) {
+        let res: Response;
         try {
-          response = await fetch("https://xquik.com/api/v1/x/tweets", {
+          res = await fetch("https://xquik.com/api/v1/x/tweets", {
             method: "POST",
             headers: {
               "x-api-key": apiKey,
@@ -314,50 +282,40 @@ async function publishThread(account: string, initialSlots: ThreadSlot[]): Promi
             body: JSON.stringify(payload),
             signal: AbortSignal.timeout(90_000),
           });
-        } catch (error) {
-          if (attempt < 3) {
-            await sleepMs(2000);
+        } catch (err) {
+          if (i < 3) {
+            await sleep(2000);
             continue;
           }
-          const detail = error instanceof Error ? error.message : String(error);
-          throw new Error(`Publish request timed out or failed (reusing ${STATE_PATH}): ${detail}`);
+          throw new Error(`Publish error: ${err instanceof Error ? err.message : String(err)}`);
         }
-        const body = await readJsonSafe<WriteActionResponse>(response);
-
-        if (response.status === 200 || response.status === 202) {
+        const body = await readJson(res);
+        if (res.status === 200 || res.status === 202) {
           if (body.terminal) {
             settled = body;
           } else {
-            if (!body.statusUrl) {
-              throw new Error("Pending write response omitted statusUrl.");
-            }
+            if (!body.statusUrl) throw new Error("Pending write omitted statusUrl.");
             slot.statusUrl = body.statusUrl;
-            saveThreadState(slots);
-            settled = await pollWriteAction(body.statusUrl);
+            saveState(slots);
+            settled = await pollAction(body.statusUrl);
           }
           break;
         }
-        if (response.status === 429 || response.status === 503) {
-          await sleepMs(retryAfterMs(response, body));
+        if (res.status === 429 || res.status === 503) {
+          await sleep(retryMs(res, body));
           continue;
         }
-        if (response.status === 409) {
-          const ref = body.statusUrl ? ` Inspect ${body.statusUrl} first.` : "";
-          throw new Error(
-            `Idempotency conflict (409) for ${STATE_PATH}; key matched another payload.${ref}`,
-          );
+        if (res.status === 409) {
+          throw new Error(`409 key conflict in ${STATE}. ${body.statusUrl ?? ""}`.trim());
         }
-        if (response.status === 402 || body.safeToRetry === true) {
+        if (res.status === 402 || body.safeToRetry === true) {
           delete slot.idempotencyKey;
           delete slot.statusUrl;
-          saveThreadState(slots);
+          saveState(slots);
         }
-        const reason = body.message ?? body.error ?? "unknown";
-        throw new Error(`Publish failed (${response.status}): ${reason}`);
+        throw new Error(`Publish ${res.status}: ${body.message ?? body.error ?? "error"}`);
       }
-      if (!settled) {
-        throw new Error("Publish retry limit reached after 429 or 503 responses.");
-      }
+      if (!settled) throw new Error("Publish retries exhausted.");
     }
 
     const tweetId = settled.result?.id ?? settled.tweetId;
@@ -365,32 +323,26 @@ async function publishThread(account: string, initialSlots: ThreadSlot[]): Promi
       if (settled.terminal === true && settled.safeToRetry === true) {
         delete slot.idempotencyKey;
         delete slot.statusUrl;
-        saveThreadState(slots);
+        saveState(slots);
       }
-      const safe = String(settled.safeToRetry ?? false);
-      throw new Error(
-        `Write ended with status ${settled.status ?? "unknown"} (safeToRetry=${safe}).`,
-      );
+      const retry = String(settled.safeToRetry ?? false);
+      throw new Error(`Write failed: ${settled.status ?? "unknown"} (safeToRetry=${retry})`);
     }
-
     slot.tweetId = String(tweetId);
     delete slot.statusUrl;
-    parentTweetId = slot.tweetId;
-    saveThreadState(slots);
+    parentId = slot.tweetId;
+    saveState(slots);
   }
 
-  for (const slot of slots) {
-    delete slot.idempotencyKey;
-  }
-  saveThreadState(slots);
-  return slots.map((slot) => String(slot.tweetId ?? ""));
+  for (const slot of slots) delete slot.idempotencyKey;
+  saveState(slots);
+  return slots.map((s) => String(s.tweetId ?? ""));
 }
 
 const [firstTweetId, secondTweetId] = await publishThread("acmecloud", [
   { text: "1/2 Shipping our Q4 release today with zero downtime." },
   { text: "2/2 Full release notes and benchmarks are live now." },
 ]);
-
 process.stdout.write(`${JSON.stringify({ firstTweetId, secondTweetId })}\n`);
 ```
 
@@ -407,128 +359,93 @@ import requests
 
 API_KEY = os.environ["XQUIK_API_KEY"]
 BASE = "https://xquik.com"
-STATE_FILE = Path("contentstudio-thread-state.json")
+STATE = Path("contentstudio-thread-state.json")
 
 
-def retry_after_seconds(response: requests.Response, body: dict) -> float:
-    header = (response.headers.get("Retry-After") or "").strip()
-    if header:
+def retry_s(res: requests.Response, body: dict) -> float:
+    raw = (res.headers.get("Retry-After") or "").strip()
+    if raw:
         try:
-            seconds = float(header)
-            if math.isfinite(seconds) and seconds >= 0.0:
-                return seconds
+            sec = float(raw)
+            if math.isfinite(sec) and sec >= 0.0:
+                return sec
         except ValueError:
             try:
-                parsed = parsedate_to_datetime(header)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                return max(parsed.timestamp() - time.time(), 0.0)
+                dt = parsedate_to_datetime(raw)
+                dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+                return max(dt.timestamp() - time.time(), 0.0)
             except (TypeError, ValueError):
                 pass
-    body_wait = body.get("retryAfter")
-    if isinstance(body_wait, (int, float)) and math.isfinite(body_wait) and body_wait > 0:
-        return float(body_wait)
-    return 2.0
+    val = body.get("retryAfter")
+    return float(val) if isinstance(val, (int, float)) and val > 0 else 2.0
 
 
-def read_json_safe(response: requests.Response) -> dict:
+def json_safe(res: requests.Response) -> dict:
     try:
-        return response.json()
+        return res.json()
     except ValueError:
         return {}
 
 
-def save_thread_state(slots: list[dict[str, str]]) -> None:
-    tmp_path = STATE_FILE.with_suffix(".json.tmp")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def save_state(slots: list[dict[str, str]]) -> None:
+    tmp = STATE.with_suffix(".json.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(f"{json.dumps(slots, indent=2)}\n")
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, STATE_FILE)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, STATE)
 
 
-def load_thread_state(initial_slots: list[dict[str, str]]) -> list[dict[str, str]]:
-    if not STATE_FILE.exists():
-        return [dict(slot) for slot in initial_slots]
-    os.chmod(STATE_FILE, 0o600)
-    parsed = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    if not isinstance(parsed, list):
-        raise ValueError(f"Invalid thread state format in {STATE_FILE}.")
-    return parsed
+def load_state(initial: list[dict[str, str]]) -> list[dict[str, str]]:
+    if not STATE.exists():
+        return [dict(s) for s in initial]
+    os.chmod(STATE, 0o600)
+    return json.loads(STATE.read_text(encoding="utf-8"))
 
 
-def save_draft(text: str, topic: str) -> dict:
-    for attempt in range(4):
+def poll_action(status_url: str) -> dict:
+    url = status_url if status_url.startswith("http") else f"{BASE}{status_url}"
+    for i in range(15):
         try:
-            response = requests.post(
-                f"{BASE}/api/v1/drafts",
-                headers={"x-api-key": API_KEY, "Content-Type": "application/json"},
-                json={"text": text, "topic": topic, "goal": "engagement"},
-                timeout=90,
-            )
-        except requests.RequestException as exc:
-            if attempt < 3:
+            res = requests.get(url, headers={"x-api-key": API_KEY}, timeout=90)
+        except requests.RequestException:
+            if i < 14:
                 time.sleep(2)
                 continue
-            raise RuntimeError(f"Draft save timed out or failed: {exc}") from exc
-
-        body = read_json_safe(response)
-        if response.ok:
-            return body
-        if response.status_code in (429, 503):
-            time.sleep(retry_after_seconds(response, body))
+            raise
+        body = json_safe(res)
+        if res.status_code in (409, 429, 503):
+            time.sleep(retry_s(res, body))
             continue
-        raise RuntimeError(f"Draft save failed ({response.status_code}): {body.get('message')}")
-    raise RuntimeError("Draft save retry limit reached after 429 or 503 responses.")
-
-
-def poll_write_action(status_url: str) -> dict:
-    full_url = status_url if status_url.startswith("http") else f"{BASE}{status_url}"
-    for attempt in range(15):
-        try:
-            poll = requests.get(full_url, headers={"x-api-key": API_KEY}, timeout=90)
-        except requests.RequestException as exc:
-            if attempt < 14:
-                time.sleep(2)
-                continue
-            raise RuntimeError(f"Status poll timed out or failed: {exc}") from exc
-
-        body = read_json_safe(poll)
-        if poll.status_code in (409, 429, 503):
-            time.sleep(retry_after_seconds(poll, body))
-            continue
-        if not poll.ok:
-            raise RuntimeError(f"Poll failed ({poll.status_code}): {body.get('message')}")
+        if not res.ok:
+            raise RuntimeError(f"Poll {res.status_code}: {body.get('message')}")
         if body.get("terminal"):
             return body
         time.sleep(max((body.get("pollAfterMs") or 2000) / 1000, 1))
-    raise RuntimeError("Write action did not settle before polling stopped.")
+    raise RuntimeError("Write action did not reach a terminal state.")
 
 
-def publish_thread(account: str, initial_slots: list[dict[str, str]]) -> list[str]:
-    slots = load_thread_state(initial_slots)
+def publish_thread(account: str, initial: list[dict[str, str]]) -> list[str]:
+    slots = load_state(initial)
     parent_id: str | None = None
-
     for slot in slots:
         if slot.get("tweet_id"):
             parent_id = slot["tweet_id"]
             continue
-
         if not slot.get("idempotency_key"):
             slot["idempotency_key"] = str(uuid.uuid4())
-            save_thread_state(slots)
+            save_state(slots)
 
         settled: dict | None = None
         if slot.get("status_url"):
-            settled = poll_write_action(slot["status_url"])
+            settled = poll_action(slot["status_url"])
         else:
             payload = {"account": account, "text": slot["text"]}
             if parent_id:
                 payload["reply_to_tweet_id"] = parent_id
-
-            for attempt in range(4):
+            for i in range(4):
                 try:
-                    response = requests.post(
+                    res = requests.post(
                         f"{BASE}/api/v1/x/tweets",
                         headers={
                             "x-api-key": API_KEY,
@@ -538,71 +455,57 @@ def publish_thread(account: str, initial_slots: list[dict[str, str]]) -> list[st
                         json=payload,
                         timeout=90,
                     )
-                except requests.RequestException as exc:
-                    if attempt < 3:
+                except requests.RequestException:
+                    if i < 3:
                         time.sleep(2)
                         continue
-                    raise RuntimeError(
-                        f"Publish timed out or failed (reusing {STATE_FILE}): {exc}"
-                    ) from exc
-
-                body = read_json_safe(response)
-                if response.status_code in (200, 202):
+                    raise
+                body = json_safe(res)
+                if res.status_code in (200, 202):
                     if body.get("terminal"):
                         settled = body
                     else:
-                        status_url = body.get("statusUrl")
-                        if not status_url:
-                            raise RuntimeError("Pending write response omitted statusUrl.")
-                        slot["status_url"] = status_url
-                        save_thread_state(slots)
-                        settled = poll_write_action(status_url)
+                        if not body.get("statusUrl"):
+                            raise RuntimeError("Pending write omitted statusUrl.")
+                        slot["status_url"] = body["statusUrl"]
+                        save_state(slots)
+                        settled = poll_action(body["statusUrl"])
                     break
-                if response.status_code in (429, 503):
-                    time.sleep(retry_after_seconds(response, body))
+                if res.status_code in (429, 503):
+                    time.sleep(retry_s(res, body))
                     continue
-                if response.status_code == 409:
-                    status_url = body.get("statusUrl")
-                    hint = f" Inspect {status_url} first." if status_url else ""
-                    raise RuntimeError(
-                        f"Idempotency conflict (409): saved key in {STATE_FILE} matched another payload.{hint}"
-                    )
-                if response.status_code == 402 or body.get("safeToRetry") is True:
+                if res.status_code == 409:
+                    raise RuntimeError(f"409 conflict in {STATE}: {body.get('statusUrl', '')}")
+                if res.status_code == 402 or body.get("safeToRetry") is True:
                     slot.pop("idempotency_key", None)
                     slot.pop("status_url", None)
-                    save_thread_state(slots)
-                raise RuntimeError(
-                    f"Publish failed ({response.status_code}): {body.get('message')}"
-                )
+                    save_state(slots)
+                raise RuntimeError(f"Publish {res.status_code}: {body.get('message')}")
             if settled is None:
-                raise RuntimeError("Publish retry limit reached after 429 or 503 responses.")
+                raise RuntimeError("Publish retries exhausted.")
 
         tweet_id = (settled.get("result") or {}).get("id") or settled.get("tweetId")
         if settled.get("status") != "success" or not tweet_id:
             if settled.get("terminal") is True and settled.get("safeToRetry") is True:
                 slot.pop("idempotency_key", None)
                 slot.pop("status_url", None)
-                save_thread_state(slots)
-            raise RuntimeError(
-                f"Write ended without tweetId: status={settled.get('status')} safeToRetry={settled.get('safeToRetry')}"
-            )
-
+                save_state(slots)
+            raise RuntimeError(f"Write failed: {settled.get('status')}")
         slot["tweet_id"] = str(tweet_id)
         slot.pop("status_url", None)
         parent_id = slot["tweet_id"]
-        save_thread_state(slots)
+        save_state(slots)
 
     for slot in slots:
         slot.pop("idempotency_key", None)
-    save_thread_state(slots)
+    save_state(slots)
     return [slot["tweet_id"] for slot in slots]
 
 
-draft = save_draft("1/2 Shipping our Q4 release today with zero downtime.", "Q4 release")
 first_id, second_id = publish_thread(
     "acmecloud",
     [
-        {"text": draft["text"]},
+        {"text": "1/2 Shipping our Q4 release today with zero downtime."},
         {"text": "2/2 Full benchmarks are live now."},
     ],
 )
