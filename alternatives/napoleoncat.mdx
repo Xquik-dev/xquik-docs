@@ -106,7 +106,8 @@ A write that needs a fresh X sign-in adds 10 credits.
 Active monitors bill 30 credits per active monitor-hour (720 credits per day), including stored events and signed webhooks.
 Active account monitors check every 1 to 3 seconds for accounts that posted within 2 hours, and about every 10 seconds for quieter accounts.
 Post monitors read engagement counts every 2 to 4 seconds and check reply and quote feeds every 5 to 15 seconds.
-Keyword monitors can take an hour or more between checks, or 30 seconds for author-filtered keyword monitors.
+Author-only keyword monitors such as `from:NASA` check every 30 seconds.
+General or mixed queries such as `from:NASA "launch"` can take an hour or more.
 Xquik retries failed webhook deliveries for up to 30 days and keeps stored monitor events for 30 days.
 
 </section>
@@ -169,22 +170,32 @@ Connected X accounts serve only posting and write actions, such as publishing ap
 Preflight [Get Credits](/api-reference/credits/get) with a `billing` or `full` key before enabling an active monitor.
 Save a zero-credit draft on [Create Draft](/api-reference/drafts/create) using a `full` key.
 Publish via [Create Tweet](/api-reference/x-write/create-tweet) with a persisted UUID v4 `Idempotency-Key`.
-Clear the tweet key file once `terminal` is `true` so new post text never hits HTTP `409`.
+Delete the tweet key file only when `status` is `"success"` or `safeToRetry` is `true`.
+Keep the key file when `safeToRetry` is `false` so retries cannot duplicate posts.
 Track brand mentions and customer replies on [Create Keyword Monitor](/api-reference/monitors/create-keyword) using `@northwind -from:northwind`.
 Watch replies and quotes on one post with [Create Post Monitor](/api-reference/monitors/create-post) using `post.reply.new` and `post.quote.new`.
 Register a matching signed receiver on [Create Webhook](/api-reference/webhooks/create).
-Validate that the webhook `secret` is non-blank, write it to a mode `0600` file, and never print `secret` to stdout.
+Store key and secret files under `$HOME/.config/xquik` at mode `0600` without overwriting existing files, and never print `secret` to stdout.
 
 <CodeGroup>
 
 ```bash cURL
 set -euo pipefail
+umask 077
+
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
 BASE_URL="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
-KEY_FILE="x-launch-post.idempotency-key"
-SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-x-replies-webhook.secret}"
+STATE_DIR="${XQUIK_STATE_DIR:-${HOME}/.config/xquik}"
+mkdir -p -m 700 "${STATE_DIR}"
+KEY_FILE="${XQUIK_POST_KEY_FILE:-${STATE_DIR}/x-launch-post.idempotency-key}"
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-${STATE_DIR}/x-replies-webhook.secret}"
 
-BALANCE=$(curl -fsS "${BASE_URL}/credits" \
+if [ -e "${SECRET_FILE}" ]; then
+  printf 'Refusing to overwrite existing secret file %s\n' "${SECRET_FILE}" >&2
+  exit 1
+fi
+
+BALANCE=$(curl -fsS --max-time 30 "${BASE_URL}/credits" \
   -H "x-api-key: ${XQUIK_API_KEY}" | jq -r '.balance // "0"')
 python3 - "$BALANCE" <<'PY'
 import sys
@@ -192,41 +203,69 @@ if int(sys.argv[1]) < 60:
     raise SystemExit(f"Need at least 60 credits for this combined workflow, found {sys.argv[1]}")
 PY
 
-curl -fsS -X POST "${BASE_URL}/drafts" \
+MONITOR_RAW=$(curl -sS --max-time 30 -w '\n%{http_code}' -X POST "${BASE_URL}/monitors/keywords" \
+  -H "x-api-key: ${XQUIK_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "@northwind -from:northwind", "name": "Brand mentions", "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]}')
+MONITOR_STATUS="${MONITOR_RAW##*$'\n'}"
+MONITOR_BODY="${MONITOR_RAW%$'\n'*}"
+if [ "${MONITOR_STATUS}" = "201" ]; then
+  printf '%s\n' "${MONITOR_BODY}" | jq -c '{monitorId: .id, query, isActive}'
+elif [ "${MONITOR_STATUS}" = "409" ] && [ "$(printf '%s' "${MONITOR_BODY}" | jq -r '.error // empty' 2>/dev/null || true)" = "monitor_already_exists" ]; then
+  printf '{"monitorStatus":"already_exists"}\n'
+else
+  printf 'Monitor create failed with HTTP %s\n' "${MONITOR_STATUS}" >&2
+  exit 1
+fi
+
+curl -fsS --max-time 30 -X POST "${BASE_URL}/drafts" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{"text": "Release notes for our December update are live.", "topic": "launch"}' \
   | jq -c '{draftId: .id, createdAt}'
 
-[ -s "${KEY_FILE}" ] || (uuidgen || cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())') 2>/dev/null | tr '[:upper:]' '[:lower:]' > "${KEY_FILE}"
-IDEMPOTENCY_KEY=$(cat "${KEY_FILE}")
+if [ ! -e "${KEY_FILE}" ]; then
+  NEW_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())') 2>/dev/null | tr '[:upper:]' '[:lower:]')
+  (set -C && printf '%s\n' "${NEW_KEY:?missing uuid}" > "${KEY_FILE}")
+  chmod 600 "${KEY_FILE}"
+fi
+IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "${KEY_FILE}")
+if [ -z "${IDEMPOTENCY_KEY}" ]; then
+  printf 'Existing key file %s is empty\n' "${KEY_FILE}" >&2
+  exit 1
+fi
 
-WRITE_JSON=$(curl -fsS -X POST "${BASE_URL}/x/tweets" \
+WRITE_RAW=$(curl -sS --max-time 30 -w '\n%{http_code}' -X POST "${BASE_URL}/x/tweets" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Idempotency-Key: ${IDEMPOTENCY_KEY:?missing key}" \
   -H "Content-Type: application/json" \
   -d '{"account": "northwind", "text": "Release notes for our December update are live."}')
-printf '%s\n' "${WRITE_JSON}" | jq -c '{writeActionId: .id, status, terminal, tweetId}'
-if [ "$(printf '%s' "${WRITE_JSON}" | jq -r '.terminal')" = "true" ]; then
+WRITE_STATUS="${WRITE_RAW##*$'\n'}"
+WRITE_BODY="${WRITE_RAW%$'\n'*}"
+if [ "$(printf '%s' "${WRITE_BODY}" | jq -r '.status == "success" or .safeToRetry == true' 2>/dev/null || true)" = "true" ]; then
   rm -f "${KEY_FILE}"
 fi
+if [ "${WRITE_STATUS}" != "200" ] && [ "${WRITE_STATUS}" != "202" ]; then
+  printf 'Tweet write failed with HTTP %s\n' "${WRITE_STATUS}" >&2
+  exit 1
+fi
+printf '%s\n' "${WRITE_BODY}" | jq -c '{writeActionId: .id, status, terminal, tweetId}'
 
-curl -fsS -X POST "${BASE_URL}/monitors/keywords" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"query": "@northwind -from:northwind", "name": "Brand mentions", "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]}' \
-  | jq -c '{monitorId: .id, query, isActive}'
-
-WEBHOOK=$(curl -fsS -X POST "${BASE_URL}/webhooks" \
+if [ -e "${SECRET_FILE}" ]; then
+  printf 'Refusing to overwrite existing secret file %s\n' "${SECRET_FILE}" >&2
+  exit 1
+fi
+WEBHOOK=$(curl -fsS --max-time 30 -X POST "${BASE_URL}/webhooks" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{"url": "https://your-server.com/xquik/mentions", "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]}')
 SECRET=$(printf '%s' "${WEBHOOK}" | jq -r '.secret // empty')
-if [ -z "${SECRET}" ]; then
+if [ -z "$(printf '%s' "${SECRET}" | tr -d '[:space:]')" ]; then
   printf 'Webhook creation returned blank signing secret\n' >&2
   exit 1
 fi
-(umask 077 && printf '%s\n' "${SECRET}" > "${SECRET_FILE}")
+(set -C && printf '%s\n' "${SECRET}" > "${SECRET_FILE}")
+chmod 600 "${SECRET_FILE}"
 printf '%s\n' "${WEBHOOK}" | jq -c '{webhookId: .id, url, eventTypes}'
 ```
 
@@ -240,6 +279,17 @@ const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = (process.env.XQUIK_API_KEY ?? "").trim();
 if (apiKey === "") throw new Error("XQUIK_API_KEY is required");
 
+const stateDir = process.env.XQUIK_STATE_DIR ?? path.join(os.homedir(), ".config", "xquik");
+fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+fs.chmodSync(stateDir, 0o700);
+const keyPath = process.env.XQUIK_POST_KEY_FILE ?? path.join(stateDir, "x-launch-post.idempotency-key");
+const secretPath =
+  process.env.XQUIK_WEBHOOK_SECRET_FILE ?? path.join(stateDir, "x-replies-webhook.secret");
+
+if (fs.existsSync(secretPath)) {
+  throw new Error(`Refusing to overwrite existing secret file ${secretPath}`);
+}
+
 const headers = {
   "x-api-key": apiKey,
   "Content-Type": "application/json",
@@ -250,6 +300,52 @@ if (!creditsRes.ok) throw new Error(`Credits check failed with HTTP ${creditsRes
 const credits = (await creditsRes.json()) as { balance?: string };
 if (BigInt(credits.balance ?? "0") < 60n) {
   throw new Error(`Need at least 60 credits, found ${credits.balance ?? "0"}`);
+}
+
+const monitorQuery = "@northwind -from:northwind";
+let monitorId = "";
+const monitorRes = await fetch(`${baseUrl}/monitors/keywords`, {
+  method: "POST",
+  headers,
+  body: JSON.stringify({
+    query: monitorQuery,
+    name: "Brand mentions",
+    eventTypes: ["tweet.new", "tweet.reply", "tweet.quote"],
+  }),
+});
+const monitorBody = (await monitorRes.json().catch(() => ({}))) as { id?: string; error?: string };
+if (monitorRes.status === 201 && typeof monitorBody.id === "string") {
+  monitorId = monitorBody.id;
+} else if (monitorRes.status === 409 && monitorBody.error === "monitor_already_exists") {
+  const normalized = monitorQuery.trim().replace(/\s+/g, " ").toLowerCase();
+  const seen = new Set<string>();
+  let cursor = "";
+  for (let page = 0; page < 50; page += 1) {
+    const url = new URL(`${baseUrl}/monitors/keywords`);
+    url.searchParams.set("limit", "200");
+    if (cursor !== "") url.searchParams.set("cursor", cursor);
+    const listRes = await fetch(url, { headers: { "x-api-key": apiKey } });
+    if (!listRes.ok) throw new Error(`Monitor list failed with HTTP ${listRes.status}`);
+    const listBody = (await listRes.json()) as {
+      monitors?: Array<{ id: string; query: string }>;
+      hasMore?: boolean;
+      nextCursor?: string;
+    };
+    const found = (listBody.monitors ?? []).find(
+      (m) => m.query.trim().replace(/\s+/g, " ").toLowerCase() === normalized,
+    );
+    if (found) {
+      monitorId = found.id;
+      break;
+    }
+    const next = typeof listBody.nextCursor === "string" ? listBody.nextCursor : "";
+    if (listBody.hasMore !== true || next === "" || seen.has(next)) break;
+    seen.add(next);
+    cursor = next;
+  }
+  if (monitorId === "") throw new Error("Existing keyword monitor not found");
+} else {
+  throw new Error(`Monitor create failed with HTTP ${monitorRes.status}`);
 }
 
 const draftRes = await fetch(`${baseUrl}/drafts`, {
@@ -263,12 +359,12 @@ const draftRes = await fetch(`${baseUrl}/drafts`, {
 if (!draftRes.ok) throw new Error(`Draft create failed with HTTP ${draftRes.status}`);
 const draft = (await draftRes.json()) as { id: string };
 
-const keyPath = path.join(os.tmpdir(), "x-launch-post.idempotency-key");
-const idempotencyKey =
-  fs.existsSync(keyPath) && fs.readFileSync(keyPath, "utf8").trim() !== ""
-    ? fs.readFileSync(keyPath, "utf8").trim()
-    : crypto.randomUUID();
-fs.writeFileSync(keyPath, `${idempotencyKey}\n`, { mode: 0o600 });
+if (!fs.existsSync(keyPath)) {
+  fs.writeFileSync(keyPath, `${crypto.randomUUID()}\n`, { flag: "wx", mode: 0o600 });
+  fs.chmodSync(keyPath, 0o600);
+}
+const idempotencyKey = fs.readFileSync(keyPath, "utf8").trim();
+if (idempotencyKey === "") throw new Error(`Existing key file ${keyPath} is empty`);
 
 const writeRes = await fetch(`${baseUrl}/x/tweets`, {
   method: "POST",
@@ -278,31 +374,24 @@ const writeRes = await fetch(`${baseUrl}/x/tweets`, {
     text: "Release notes for our December update are live.",
   }),
 });
-if (writeRes.status !== 200 && writeRes.status !== 202) {
-  throw new Error(`Tweet write failed with HTTP ${writeRes.status}`);
-}
-const writeAction = (await writeRes.json()) as {
-  id: string;
-  terminal: boolean;
+const writeAction = (await writeRes.json().catch(() => ({}))) as {
+  id?: string;
+  status?: string;
+  terminal?: boolean;
+  safeToRetry?: boolean;
   statusUrl?: string;
   tweetId?: string;
 };
-if (writeAction.terminal) {
-  fs.unlinkSync(keyPath);
+if (writeAction.status === "success" || writeAction.safeToRetry === true) {
+  fs.rmSync(keyPath, { force: true });
+}
+if (writeRes.status !== 200 && writeRes.status !== 202) {
+  throw new Error(`Tweet write failed with HTTP ${writeRes.status}`);
 }
 
-const monitorRes = await fetch(`${baseUrl}/monitors/keywords`, {
-  method: "POST",
-  headers,
-  body: JSON.stringify({
-    query: "@northwind -from:northwind",
-    name: "Brand mentions",
-    eventTypes: ["tweet.new", "tweet.reply", "tweet.quote"],
-  }),
-});
-if (!monitorRes.ok) throw new Error(`Monitor create failed with HTTP ${monitorRes.status}`);
-const monitor = (await monitorRes.json()) as { id: string };
-
+if (fs.existsSync(secretPath)) {
+  throw new Error(`Refusing to overwrite existing secret file ${secretPath}`);
+}
 const webhookRes = await fetch(`${baseUrl}/webhooks`, {
   method: "POST",
   headers,
@@ -315,15 +404,15 @@ if (!webhookRes.ok) throw new Error(`Webhook create failed with HTTP ${webhookRe
 const webhook = (await webhookRes.json()) as { id: string; secret?: string };
 const secret = typeof webhook.secret === "string" ? webhook.secret.trim() : "";
 if (secret === "") throw new Error("Webhook response omitted signing secret");
-fs.writeFileSync(path.join(os.tmpdir(), "x-replies-webhook.secret"), `${secret}\n`, {
-  mode: 0o600,
-});
+fs.writeFileSync(secretPath, `${secret}\n`, { flag: "wx", mode: 0o600 });
+fs.chmodSync(secretPath, 0o600);
 
 console.log({
   draftId: draft.id,
   writeActionId: writeAction.id,
+  status: writeAction.status,
   terminal: writeAction.terminal,
-  monitorId: monitor.id,
+  monitorId,
   webhookId: webhook.id,
 });
 ```
@@ -332,7 +421,8 @@ console.log({
 import json
 import os
 from pathlib import Path
-import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -341,7 +431,19 @@ api_key = os.environ.get("XQUIK_API_KEY", "").strip()
 if not api_key:
     raise RuntimeError("XQUIK_API_KEY is required")
 
-def request_json(method: str, endpoint: str, body: dict | None = None, extra_headers: dict | None = None) -> dict:
+state_dir = Path(os.environ.get("XQUIK_STATE_DIR", str(Path.home() / ".config" / "xquik")))
+state_dir.mkdir(parents=True, exist_ok=True)
+os.chmod(state_dir, 0o700)
+key_path = Path(os.environ.get("XQUIK_POST_KEY_FILE", str(state_dir / "x-launch-post.idempotency-key")))
+secret_path = Path(os.environ.get("XQUIK_WEBHOOK_SECRET_FILE", str(state_dir / "x-replies-webhook.secret")))
+
+if secret_path.exists():
+    raise RuntimeError(f"Refusing to overwrite existing secret file {secret_path}")
+
+
+def request_json(
+    method: str, endpoint: str, body: dict | None = None, extra_headers: dict | None = None
+) -> tuple[int, dict]:
     hdrs = {"x-api-key": api_key}
     data = None
     if body is not None:
@@ -350,48 +452,102 @@ def request_json(method: str, endpoint: str, body: dict | None = None, extra_hea
     if extra_headers:
         hdrs.update(extra_headers)
     req = urllib.request.Request(f"{base_url}{endpoint}", data=data, headers=hdrs, method=method)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", "replace")
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = {}
+        return err.code, parsed if isinstance(parsed, dict) else {}
 
-credits = request_json("GET", "/credits")
-if int(credits.get("balance", "0")) < 60:
+
+def write_private_exclusive(target: Path, value: str) -> None:
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with handle:
+        handle.write(f"{value}\n")
+
+
+credits_status, credits = request_json("GET", "/credits")
+if credits_status != 200 or int(credits.get("balance", "0")) < 60:
     raise RuntimeError("Need at least 60 credits for this combined workflow")
 
-draft = request_json(
+monitor_query = "@northwind -from:northwind"
+monitor_status, monitor_body = request_json(
+    "POST",
+    "/monitors/keywords",
+    {
+        "query": monitor_query,
+        "name": "Brand mentions",
+        "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"],
+    },
+)
+monitor_id = ""
+if monitor_status == 201 and isinstance(monitor_body.get("id"), str):
+    monitor_id = monitor_body["id"]
+elif monitor_status == 409 and monitor_body.get("error") == "monitor_already_exists":
+    normalized = " ".join(monitor_query.split()).lower()
+    seen_cursors: set[str] = set()
+    cursor = ""
+    for _ in range(50):
+        params = {"limit": "200", **({"cursor": cursor} if cursor else {})}
+        list_status, list_body = request_json(
+            "GET", f"/monitors/keywords?{urllib.parse.urlencode(params)}"
+        )
+        if list_status != 200:
+            raise RuntimeError(f"Monitor list failed with HTTP {list_status}")
+        for item in list_body.get("monitors") or []:
+            if " ".join(str(item.get("query") or "").split()).lower() == normalized:
+                monitor_id = str(item.get("id") or "")
+                break
+        if monitor_id:
+            break
+        nxt = str(list_body.get("nextCursor") or "")
+        if not list_body.get("hasMore") or not nxt or nxt in seen_cursors:
+            break
+        seen_cursors.add(nxt)
+        cursor = nxt
+    if not monitor_id:
+        raise RuntimeError("Existing keyword monitor not found")
+else:
+    raise RuntimeError(f"Monitor create failed with HTTP {monitor_status}")
+
+draft_status, draft = request_json(
     "POST",
     "/drafts",
     {"text": "Release notes for our December update are live.", "topic": "launch"},
 )
+if draft_status != 201:
+    raise RuntimeError(f"Draft create failed with HTTP {draft_status}")
 
-key_path = Path(tempfile.gettempdir()) / "x-launch-post.idempotency-key"
-if key_path.exists() and key_path.read_text(encoding="utf-8").strip():
-    idempotency_key = key_path.read_text(encoding="utf-8").strip()
-else:
-    idempotency_key = str(uuid.uuid4())
-    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(f"{idempotency_key}\n")
+if not key_path.exists():
+    write_private_exclusive(key_path, str(uuid.uuid4()))
+idempotency_key = key_path.read_text(encoding="utf-8").strip()
+if not idempotency_key:
+    raise RuntimeError(f"Existing key file {key_path} is empty")
 
-write_action = request_json(
+write_status, write_action = request_json(
     "POST",
     "/x/tweets",
     {"account": "northwind", "text": "Release notes for our December update are live."},
     {"Idempotency-Key": idempotency_key},
 )
-if write_action.get("terminal"):
+if write_action.get("status") == "success" or write_action.get("safeToRetry") is True:
     key_path.unlink(missing_ok=True)
+if write_status not in (200, 202):
+    raise RuntimeError(f"Tweet write failed with HTTP {write_status}")
 
-monitor = request_json(
-    "POST",
-    "/monitors/keywords",
-    {
-        "query": "@northwind -from:northwind",
-        "name": "Brand mentions",
-        "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"],
-    },
-)
-
-webhook = request_json(
+if secret_path.exists():
+    raise RuntimeError(f"Refusing to overwrite existing secret file {secret_path}")
+webhook_status, webhook = request_json(
     "POST",
     "/webhooks",
     {
@@ -399,20 +555,19 @@ webhook = request_json(
         "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"],
     },
 )
-secret = (webhook.get("secret") or "").strip()
+if webhook_status != 201:
+    raise RuntimeError(f"Webhook create failed with HTTP {webhook_status}")
+secret = str(webhook.get("secret") or "").strip()
 if not secret:
     raise RuntimeError("Webhook response omitted signing secret")
-secret_path = Path(tempfile.gettempdir()) / "x-replies-webhook.secret"
-fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as handle:
-    handle.write(f"{secret}\n")
+write_private_exclusive(secret_path, secret)
 
 print(
     json.dumps(
         {
             "draftId": draft["id"],
-            "writeActionId": write_action["id"],
-            "monitorId": monitor["id"],
+            "writeActionId": write_action.get("id"),
+            "monitorId": monitor_id,
             "webhookId": webhook["id"],
         }
     )
@@ -423,7 +578,7 @@ print(
 
 Verify incoming deliveries with [HMAC-SHA256 verification](/webhooks/verification) using `X-Xquik-Signature`, `X-Xquik-Timestamp`, and `X-Xquik-Nonce`.
 If `POST /api/v1/x/tweets` returns HTTP `202`, keep the key file and poll [Get Write Action Status](/api-reference/x-write/get-write-action-status).
-Delete the key file once `terminal` is `true` so later posts generate a fresh key.
+Delete the key file only when `status` is `"success"` or `safeToRetry` is `true`, never on `terminal` alone.
 
 </section>
 
@@ -449,9 +604,13 @@ const maxRetries = 3;
 const requestedPageSize = 100;
 
 function retryDelayMs(res: Response, attempt: number): number {
-  const raw = res.headers.get("retry-after");
-  const seconds = raw !== null ? Number(raw) : Number.NaN;
-  if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, 30000);
+  const raw = res.headers.get("retry-after")?.trim() ?? "";
+  if (raw !== "") {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds * 1000);
+    const parsedMs = Date.parse(raw);
+    if (Number.isFinite(parsedMs) && parsedMs > Date.now()) return parsedMs - Date.now();
+  }
   return Math.min(1000 * 2 ** attempt, 10000);
 }
 
@@ -534,12 +693,15 @@ console.log({
 ```
 
 ```python Python
+import email.utils
 import json
+import math
 import os
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 base_url = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 api_key = os.environ.get("XQUIK_API_KEY", "").strip()
@@ -553,12 +715,21 @@ requested_page_size = 100
 
 def retry_delay_s(retry_after: str | None, attempt: int) -> float:
     if retry_after:
+        raw = retry_after.strip()
         try:
-            seconds = float(retry_after)
-            if seconds > 0:
-                return min(seconds, 30.0)
+            seconds = float(raw)
+            if math.isfinite(seconds) and seconds > 0:
+                return seconds
         except ValueError:
-            pass
+            try:
+                parsed = email.utils.parsedate_to_datetime(raw)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                delta = (parsed - datetime.now(timezone.utc)).total_seconds()
+                if delta > 0:
+                    return delta
+            except (TypeError, ValueError):
+                pass
     return min(float(2**attempt), 10.0)
 
 def get_json_with_retry(url: str) -> tuple[dict | None, int]:
@@ -655,7 +826,8 @@ Connected X accounts serve only posting and write actions.
 
 Active account monitors check every 1 to 3 seconds for accounts that posted within 2 hours, and about every 10 seconds for quieter accounts.
 Post monitors read engagement counts every 2 to 4 seconds and check reply and quote feeds every 5 to 15 seconds.
-Keyword monitors can take an hour or more between checks, or 30 seconds for author-filtered keyword monitors.
+Author-only keyword monitors such as `from:NASA` check every 30 seconds.
+General or mixed queries such as `from:NASA "launch"` can take an hour or more.
 
 </section>
 

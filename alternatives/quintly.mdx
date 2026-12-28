@@ -105,7 +105,8 @@ A write that needs a fresh X sign-in adds 10 credits.
 Active monitors bill 30 credits per active monitor-hour (720 credits per day), including stored events and signed webhooks.
 Active account monitors check every 1 to 3 seconds for accounts that posted within 2 hours, and about every 10 seconds for quieter accounts.
 Post monitors read engagement counts every 2 to 4 seconds and check reply and quote feeds every 5 to 15 seconds.
-Keyword monitors can take an hour or more between checks, or 30 seconds for author-filtered keyword monitors.
+Author-only keyword monitors such as `from:NASA` check every 30 seconds.
+General or mixed queries such as `from:NASA "launch"` can take an hour or more.
 Xquik retries failed webhook deliveries for up to 30 days and keeps stored monitor events for 30 days.
 
 </section>
@@ -182,9 +183,13 @@ const maxRetries = 3;
 const requestedPageSize = 100;
 
 function retryDelayMs(res: Response, attempt: number): number {
-  const raw = res.headers.get("retry-after");
-  const seconds = raw !== null ? Number(raw) : Number.NaN;
-  if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, 30000);
+  const raw = res.headers.get("retry-after")?.trim() ?? "";
+  if (raw !== "") {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds * 1000);
+    const parsedMs = Date.parse(raw);
+    if (Number.isFinite(parsedMs) && parsedMs > Date.now()) return parsedMs - Date.now();
+  }
   return Math.min(1000 * 2 ** attempt, 10000);
 }
 
@@ -279,12 +284,15 @@ console.log({
 ```
 
 ```python Python
+import email.utils
 import json
+import math
 import os
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 base_url = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 api_key = os.environ.get("XQUIK_API_KEY", "").strip()
@@ -298,12 +306,21 @@ requested_page_size = 100
 
 def retry_delay_s(retry_after: str | None, attempt: int) -> float:
     if retry_after:
+        raw = retry_after.strip()
         try:
-            seconds = float(retry_after)
-            if seconds > 0:
-                return min(seconds, 30.0)
+            seconds = float(raw)
+            if math.isfinite(seconds) and seconds > 0:
+                return seconds
         except ValueError:
-            pass
+            try:
+                parsed = email.utils.parsedate_to_datetime(raw)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                delta = (parsed - datetime.now(timezone.utc)).total_seconds()
+                if delta > 0:
+                    return delta
+            except (TypeError, ValueError):
+                pass
     return min(float(2**attempt), 10.0)
 
 def get_json_with_retry(url: str) -> tuple[dict | None, int]:
@@ -397,20 +414,37 @@ Write its non-blank `secret` to a mode `0600` file and never print `secret`.
 
 ```bash cURL
 set -euo pipefail
+umask 077
+
 : "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
 BASE_URL="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
 ORIGIN="${BASE_URL%/api/v1}"
-KEY_FILE="warehouse-x-export.idempotency-key"
-SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-warehouse-x-webhook.secret}"
+STATE_DIR="${XQUIK_STATE_DIR:-${HOME}/.config/xquik}"
+mkdir -p -m 700 "${STATE_DIR}"
+KEY_FILE="${XQUIK_EXTRACT_KEY_FILE:-${STATE_DIR}/warehouse-x-export.idempotency-key}"
+SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-${STATE_DIR}/warehouse-x-webhook.secret}"
 
-curl -fsS -X POST "${BASE_URL}/extractions/estimate" \
+if [ -e "${SECRET_FILE}" ]; then
+  printf 'Refusing to overwrite existing secret file %s\n' "${SECRET_FILE}" >&2
+  exit 1
+fi
+
+curl -fsS --max-time 30 -X POST "${BASE_URL}/extractions/estimate" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{"toolType": "tweet_search_extractor", "searchQuery": "from:NASA", "resultsLimit": 250}' \
   | jq -c '{allowed, creditsRequired, estimatedResults}'
 
-[ -s "${KEY_FILE}" ] || (uuidgen || cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())') 2>/dev/null | tr '[:upper:]' '[:lower:]' > "${KEY_FILE}"
-IDEMPOTENCY_KEY=$(cat "${KEY_FILE}")
+if [ ! -e "${KEY_FILE}" ]; then
+  NEW_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())') 2>/dev/null | tr '[:upper:]' '[:lower:]')
+  (set -C && printf '%s\n' "${NEW_KEY:?missing uuid}" > "${KEY_FILE}")
+  chmod 600 "${KEY_FILE}"
+fi
+IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "${KEY_FILE}")
+if [ -z "${IDEMPOTENCY_KEY}" ]; then
+  printf 'Existing key file %s is empty\n' "${KEY_FILE}" >&2
+  exit 1
+fi
 
 JOB_JSON=$(curl -fsS -X POST "${BASE_URL}/extractions" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
@@ -447,16 +481,21 @@ curl -fsS "${BASE_URL}/extractions/${JOB_ID}/export?format=json" \
   -o warehouse-x-export.json
 rm -f "${KEY_FILE}"
 
-WEBHOOK=$(curl -fsS -X POST "${BASE_URL}/webhooks" \
+if [ -e "${SECRET_FILE}" ]; then
+  printf 'Refusing to overwrite existing secret file %s\n' "${SECRET_FILE}" >&2
+  exit 1
+fi
+WEBHOOK=$(curl -fsS --max-time 30 -X POST "${BASE_URL}/webhooks" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{"url": "https://your-server.com/xquik/warehouse-ingest", "eventTypes": ["tweet.new", "tweet.reply"]}')
 SECRET=$(printf '%s' "${WEBHOOK}" | jq -r '.secret // empty')
-if [ -z "${SECRET}" ]; then
+if [ -z "$(printf '%s' "${SECRET}" | tr -d '[:space:]')" ]; then
   printf 'Webhook creation returned blank signing secret\n' >&2
   exit 1
 fi
-(umask 077 && printf '%s\n' "${SECRET}" > "${SECRET_FILE}")
+(set -C && printf '%s\n' "${SECRET}" > "${SECRET_FILE}")
+chmod 600 "${SECRET_FILE}"
 printf '%s\n' "${WEBHOOK}" | jq -c '{webhookId: .id, url, eventTypes}'
 ```
 
@@ -476,12 +515,24 @@ const headers = {
   "Content-Type": "application/json",
 };
 
-const keyPath = path.join(os.tmpdir(), "warehouse-x-export.idempotency-key");
-const idempotencyKey =
-  fs.existsSync(keyPath) && fs.readFileSync(keyPath, "utf8").trim() !== ""
-    ? fs.readFileSync(keyPath, "utf8").trim()
-    : crypto.randomUUID();
-fs.writeFileSync(keyPath, `${idempotencyKey}\n`, { mode: 0o600 });
+const stateDir = process.env.XQUIK_STATE_DIR ?? path.join(os.homedir(), ".config", "xquik");
+fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+fs.chmodSync(stateDir, 0o700);
+const keyPath =
+  process.env.XQUIK_EXTRACT_KEY_FILE ?? path.join(stateDir, "warehouse-x-export.idempotency-key");
+const secretPath =
+  process.env.XQUIK_WEBHOOK_SECRET_FILE ?? path.join(stateDir, "warehouse-x-webhook.secret");
+
+if (fs.existsSync(secretPath)) {
+  throw new Error(`Refusing to overwrite existing secret file ${secretPath}`);
+}
+
+if (!fs.existsSync(keyPath)) {
+  fs.writeFileSync(keyPath, `${crypto.randomUUID()}\n`, { flag: "wx", mode: 0o600 });
+  fs.chmodSync(keyPath, 0o600);
+}
+const idempotencyKey = fs.readFileSync(keyPath, "utf8").trim();
+if (idempotencyKey === "") throw new Error(`Existing key file ${keyPath} is empty`);
 
 const createRes = await fetch(`${baseUrl}/extractions`, {
   method: "POST",
@@ -532,6 +583,9 @@ if (!exportRes.ok) throw new Error(`Export failed with HTTP ${exportRes.status}`
 const payload = await exportRes.text();
 fs.unlinkSync(keyPath);
 
+if (fs.existsSync(secretPath)) {
+  throw new Error(`Refusing to overwrite existing secret file ${secretPath}`);
+}
 const webhookRes = await fetch(`${baseUrl}/webhooks`, {
   method: "POST",
   headers,
@@ -544,9 +598,8 @@ if (!webhookRes.ok) throw new Error(`Webhook create failed with HTTP ${webhookRe
 const webhook = (await webhookRes.json()) as { id: string; secret?: string };
 const secret = typeof webhook.secret === "string" ? webhook.secret.trim() : "";
 if (secret === "") throw new Error("Webhook response omitted signing secret");
-fs.writeFileSync(path.join(os.tmpdir(), "warehouse-x-webhook.secret"), `${secret}\n`, {
-  mode: 0o600,
-});
+fs.writeFileSync(secretPath, `${secret}\n`, { flag: "wx", mode: 0o600 });
+fs.chmodSync(secretPath, 0o600);
 
 console.log({ jobId: created.id, jsonBytes: payload.length, webhookId: webhook.id });
 ```
@@ -590,7 +643,8 @@ Connected X accounts serve only posting and write actions.
 
 Active account monitors check every 1 to 3 seconds for accounts that posted within 2 hours, and about every 10 seconds for quieter accounts.
 Post monitors read engagement counts every 2 to 4 seconds and check reply and quote feeds every 5 to 15 seconds.
-Keyword monitors can take an hour or more between checks, or 30 seconds for author-filtered keyword monitors.
+Author-only keyword monitors such as `from:NASA` check every 30 seconds.
+General or mixed queries such as `from:NASA "launch"` can take an hour or more.
 
 </section>
 
