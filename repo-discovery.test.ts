@@ -10914,7 +10914,7 @@ const REQUIRED_MASTRA_GUIDE_SNIPPETS = [
   "| `400` | The search query is missing or invalid |",
   "| `401` | Guest authentication cannot complete this request |",
   "| `402` | The account lacks credits |",
-  "| `424` | The upstream X dependency failed |",
+  "| `424` | The X dependency failed or a required X account is missing |",
   "| `429` | The X (Twitter) API rate limit applies |",
   "| `502` | The X dependency returned an invalid response |",
   "| `@mastra/core` | 1.55.0 | Node.js 22.13 or later |",
