@@ -91,10 +91,11 @@ curl -fsS --max-time 90 -G "$API_BASE/x/tweets/search" \
 Centralize timeouts, status-code handling, and `Retry-After` parsing inside a `ConfigurableResource`.
 Use a 90-second timeout on every Xquik read route and catch `requests.exceptions.RequestException`.
 Handle `401`, `402`, `403`, `410`, `429`, and `5xx` responses as separate failure modes.
-Parse both numeric seconds and HTTP-date values in `Retry-After`, and clamp waits to 120 seconds.
+Parse both numeric seconds and HTTP-date values in `Retry-After`, honoring server waits while capping fallback exponential backoff.
 
 ```python xquik_dagster/resources.py
 import email.utils
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -107,7 +108,7 @@ from dagster import ConfigurableResource
 READ_TIMEOUT_S = 90
 MANAGEMENT_TIMEOUT_S = 30
 MAX_RETRIES = 5
-MAX_RETRY_SLEEP_S = 120.0
+MAX_BACKOFF_S = 120.0
 
 
 class XquikAuthError(RuntimeError):
@@ -131,8 +132,8 @@ def parse_retry_after_seconds(header_value: str | None, attempt: int) -> float:
         raw = header_value.strip()
         try:
             seconds = float(raw)
-            if seconds > 0:
-                return min(seconds, MAX_RETRY_SLEEP_S)
+            if math.isfinite(seconds) and seconds > 0:
+                return seconds
         except ValueError:
             try:
                 parsed = email.utils.parsedate_to_datetime(raw)
@@ -140,10 +141,10 @@ def parse_retry_after_seconds(header_value: str | None, attempt: int) -> float:
                     parsed = parsed.replace(tzinfo=timezone.utc)
                 delta = (parsed - datetime.now(timezone.utc)).total_seconds()
                 if delta > 0:
-                    return min(delta, MAX_RETRY_SLEEP_S)
+                    return delta
             except (TypeError, ValueError):
                 pass
-    return min(float(2**attempt), MAX_RETRY_SLEEP_S)
+    return min(float(2**attempt), MAX_BACKOFF_S)
 
 
 def write_secret_file_exclusive(secret_path: Path, secret_value: str) -> None:
@@ -279,7 +280,7 @@ from .resources import (
     XquikResource,
 )
 
-DAILY_PARTITIONS = DailyPartitionsDefinition(start_date="2026-12-01")
+DAILY_PARTITIONS = DailyPartitionsDefinition(start_date="2026-12-01", end_offset=1)
 OUTPUT_DIR = Path(os.environ.get("XQUIK_OUTPUT_DIR", "./data/xquik"))
 CSV_FIELDS = (
     "tweet_id",
@@ -386,15 +387,19 @@ def daily_search_tweets(
         if live_balance < 1:
             partial_reason = "insufficient_credits"
         remaining_budget = min(remaining_budget, live_balance)
+    elif remaining_budget < 1:
+        partial_reason = "credit_cap"
 
     rows: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     seen_cursors: set[str] = set()
     cursor = ""
     credits_charged = 0
+    max_pages = max(1, config.max_pages)
 
-    for _ in range(max(1, config.max_pages)):
+    for page_idx in range(max_pages):
         if remaining_budget < 1:
+            partial_reason = partial_reason or "credit_cap"
             break
         request_limit = max(1, min(config.page_limit, remaining_budget, 10_000))
         params: dict[str, Any] = {
@@ -432,7 +437,16 @@ def daily_search_tweets(
         remaining_budget = max(0, remaining_budget - page_cost)
 
         next_cursor = str(page.get("next_cursor") or "")
-        if not page.get("has_next_page") or not next_cursor or next_cursor in seen_cursors:
+        if not page.get("has_next_page") or not next_cursor:
+            break
+        if next_cursor in seen_cursors:
+            partial_reason = "repeated_cursor"
+            break
+        if remaining_budget < 1:
+            partial_reason = "credit_cap"
+            break
+        if page_idx + 1 >= max_pages:
+            partial_reason = "page_cap"
             break
         seen_cursors.add(next_cursor)
         cursor = next_cursor
@@ -468,10 +482,12 @@ def author_timeline_tweets(
     seen_cursors: set[str] = set()
     cursor = ""
     credits_charged = 0
-    partial_reason = ""
+    partial_reason = "credit_cap" if remaining_budget < 1 else ""
+    max_pages = max(1, config.max_pages)
 
-    for _ in range(max(1, config.max_pages)):
+    for page_idx in range(max_pages):
         if remaining_budget < 1:
+            partial_reason = partial_reason or "credit_cap"
             break
         clamped_page_size = max(1, min(config.requested_page_size, remaining_budget, 10_000))
         params: dict[str, Any] = {
@@ -512,7 +528,16 @@ def author_timeline_tweets(
         remaining_budget = max(0, remaining_budget - page_cost)
 
         next_cursor = str(page.get("next_cursor") or "")
-        if not page.get("has_next_page") or not next_cursor or next_cursor in seen_cursors:
+        if not page.get("has_next_page") or not next_cursor:
+            break
+        if next_cursor in seen_cursors:
+            partial_reason = "repeated_cursor"
+            break
+        if remaining_budget < 1:
+            partial_reason = "credit_cap"
+            break
+        if page_idx + 1 >= max_pages:
+            partial_reason = "page_cap"
             break
         seen_cursors.add(next_cursor)
         cursor = next_cursor
@@ -540,7 +565,7 @@ def author_timeline_tweets(
 
 Chain a downstream asset onto `daily_search_tweets` that calls `POST /api/v1/x/analysis/sentiment` at 2 credits per analyzed post.
 Add a 0-credit Dagster sensor on `GET /api/v1/events` when active monitors also watch accounts or keywords.
-Active account monitors (posted within 2 hours) check every 1 to 3 seconds, and quieter accounts check every about 10 seconds.
+Active account monitors (posted within 2 hours) check every 1 to 3 seconds, and quieter accounts check about every 10 seconds.
 Post monitors read counts every 2 to 4 seconds and reply or quote feeds every 5 to 15 seconds.
 Keyword monitors check author-only queries every 30 seconds, while general or mixed keyword queries can take an hour or more.
 Follower events detect additions in about 1 minute and removals in 15 minutes to 2 hours, naming removals up to 100,000 followers.
@@ -549,6 +574,7 @@ Follower events detect additions in about 1 minute and removals in 15 minutes to
 import csv
 import json
 import os
+from datetime import datetime
 from typing import Any
 
 from dagster import (
@@ -609,7 +635,7 @@ def daily_sentiment_scores(
     selected_ids = tweet_ids[:max_posts]
     scored_rows: list[dict[str, Any]] = []
     unprocessed_count = 0
-    partial_reason = ""
+    partial_reason = "credit_cap" if len(tweet_ids) > len(selected_ids) else ""
 
     for start in range(0, len(selected_ids), SENTIMENT_BATCH_SIZE):
         batch = selected_ids[start : start + SENTIMENT_BATCH_SIZE]
@@ -719,8 +745,13 @@ def monitor_events_sensor(
                 reached_last_seen = True
                 break
             occurred_at = str(item.get("occurredAt") or "")
-            if len(occurred_at) >= 10:
-                new_dates.add(occurred_at[:10])
+            day = occurred_at[:10]
+            try:
+                datetime.strptime(day, "%Y-%m-%d")
+            except ValueError:
+                continue
+            if DAILY_PARTITIONS.has_partition_key(day):
+                new_dates.add(day)
 
         if reached_last_seen:
             break
@@ -733,7 +764,7 @@ def monitor_events_sensor(
     if newest_id:
         context.update_cursor(newest_id)
     if not new_dates:
-        return SkipReason("No new Xquik monitor events found.")
+        return SkipReason("No new Xquik monitor events within the configured partition window.")
 
     return [
         RunRequest(
@@ -767,7 +798,7 @@ Handle every Xquik error explicitly so Dagster retries only transient failures a
 | `403`        | Paused key, missing scope, or protected user | Fail immediately without retries and verify key scopes or target   |
 | `409`        | Cursor temporarily busy                      | Wait `Retry-After` seconds and retry the same cursor up to 5 times |
 | `410`        | Cursor expired or finished                   | Preserve collected rows and stop or start a fresh cursorless run   |
-| `429`        | Account rate limit hit (500 reads/second)    | Honor numeric or HTTP-date `Retry-After`, clamped to 120 seconds   |
+| `429`        | Account rate limit hit (500 reads/second)    | Honor numeric or HTTP-date `Retry-After` before retrying           |
 | `502`, `503` | Transient upstream or busy error (0 credits) | Retry with `Retry-After` or exponential backoff up to 5 attempts   |
 
 {"\n"}

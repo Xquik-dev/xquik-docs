@@ -81,13 +81,12 @@ Review all 16 delivery fields in [webhooks overview](/webhooks/overview).
 
 <section>
 
-## Step 1. Provision monitors and store the signing secret safely
+## Step 1. Register the webhook and save its signing secret
 
-Check your credit balance before creating monitors.
 Register the webhook first and store its one-time `secret` in a mode `0600` file without overwriting existing files.
-Run a signed test ping before starting paid monitors.
+Start your Step 2 receiver with that secret and a durable bound queue before running the test ping and monitor setup.
 
-```bash cURL setup
+```bash cURL webhook registration
 set -euo pipefail
 umask 077
 
@@ -97,8 +96,6 @@ WEBHOOK_URL="${XQUIK_WEBHOOK_URL:?Set XQUIK_WEBHOOK_URL}"
 SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-./xquik-broker-webhook.secret}"
 
 [ ! -e "$SECRET_FILE" ] || { printf 'Secret file exists: %s\n' "$SECRET_FILE" >&2; exit 1; }
-BALANCE=$(curl -fsS --max-time 30 "$API_BASE/credits" -H "x-api-key: $API_KEY" | jq -er '.balance')
-[ "$BALANCE" -ge 90 ] || { printf 'Need 90 credits for 3 monitors; balance=%s\n' "$BALANCE" >&2; exit 1; }
 
 BODY=$(jq -n --arg url "$WEBHOOK_URL" \
   '{url: $url, eventTypes: ["tweet.new","tweet.quote","profile.bio.changed","post.reply.new"]}')
@@ -108,16 +105,7 @@ WEBHOOK_ID=$(printf '%s' "$CREATED" | jq -er '.id | select(type == "string" and 
 SECRET=$(printf '%s' "$CREATED" | jq -er '.secret | select(type == "string" and test("\\S"))')
 (set -C && printf '%s\n' "$SECRET" > "$SECRET_FILE")
 chmod 600 "$SECRET_FILE"
-
-curl -fsS --max-time 30 -X POST "$API_BASE/webhooks/$WEBHOOK_ID/test" -H "x-api-key: $API_KEY" \
-  | jq -e '.success == true and .statusCode >= 200 and .statusCode < 300' >/dev/null
-
-curl -fsS --max-time 30 -X POST "$API_BASE/monitors" -H "x-api-key: $API_KEY" -H "Content-Type: application/json" \
-  -d '{"username":"NASA","name":"nasa-feed","eventTypes":["tweet.new","tweet.quote","profile.bio.changed"]}' | jq '{id, username, xUserId}'
-curl -fsS --max-time 30 -X POST "$API_BASE/monitors/keywords" -H "x-api-key: $API_KEY" -H "Content-Type: application/json" \
-  -d '{"query":"from:NASA launch OR Artemis","name":"nasa-kw","eventTypes":["tweet.new"]}' | jq '{id, query}'
-curl -fsS --max-time 30 -X POST "$API_BASE/monitors/posts" -H "x-api-key: $API_KEY" -H "Content-Type: application/json" \
-  -d '{"post":"2102882545427714266","name":"launch-post","eventTypes":["post.reply.new"]}' | jq '{id, postId}'
+printf '{"webhookId":"%s"}\n' "$WEBHOOK_ID"
 ```
 
 </section>
@@ -127,6 +115,7 @@ curl -fsS --max-time 30 -X POST "$API_BASE/monitors/posts" -H "x-api-key: $API_K
 ## Step 2. Verify raw HMAC-SHA256 bytes and publish to RabbitMQ
 
 RabbitMQ topic exchanges route each Xquik event type to consumer queues using keys such as `x.account.tweet.new`.
+Declare and bind a durable queue to the exchange on startup so RabbitMQ retains routed messages.
 Always verify `X-Xquik-Signature` over raw request bytes before JSON parsing.
 In Python, encode both sides to UTF-8 bytes before calling `hmac.compare_digest`.
 
@@ -143,6 +132,7 @@ FIVE_MIN_MS, MAX_BYTES, MAX_NONCES = 300_000, 1_048_576, 50_000
 SECRET = os.environ.get("XQUIK_WEBHOOK_SECRET", "").strip()
 AMQP_URL = os.environ.get("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
 EXCHANGE = os.environ.get("RABBITMQ_EXCHANGE", "xquik.events")
+QUEUE = os.environ.get("RABBITMQ_QUEUE", "xquik.events.ingest")
 seen_nonces: dict[str, int] = {}
 state: dict[str, Any] = {}
 
@@ -173,7 +163,10 @@ def verify_signature(raw: bytes, ts: str, nonce: str, sig: str, secret: str) -> 
 async def lifespan(_app: FastAPI):
     conn = await aio_pika.connect_robust(AMQP_URL, timeout=10)
     ch = await conn.channel(publisher_confirms=True)
-    state["ex"] = await ch.declare_exchange(EXCHANGE, aio_pika.ExchangeType.TOPIC, durable=True)
+    exchange = await ch.declare_exchange(EXCHANGE, aio_pika.ExchangeType.TOPIC, durable=True)
+    queue = await ch.declare_queue(QUEUE, durable=True)
+    await queue.bind(exchange, routing_key="x.#")
+    state["ex"] = exchange
     try:
         yield
     finally:
@@ -238,6 +231,7 @@ const MAX_NONCES = 50_000;
 const SECRET = (process.env.XQUIK_WEBHOOK_SECRET ?? "").trim();
 const AMQP_URL = process.env.RABBITMQ_URL ?? "amqp://guest:guest@localhost:5672/";
 const EXCHANGE = process.env.RABBITMQ_EXCHANGE ?? "xquik.events";
+const QUEUE = process.env.RABBITMQ_QUEUE ?? "xquik.events.ingest";
 const seenNonces = new Map<string, number>();
 
 export async function saveSecretExclusive(filePath: string, secret: string): Promise<void> {
@@ -281,6 +275,8 @@ async function start(): Promise<void> {
   const conn = await amqp.connect(AMQP_URL);
   const ch: ConfirmChannel = await conn.createConfirmChannel();
   await ch.assertExchange(EXCHANGE, "topic", { durable: true });
+  await ch.assertQueue(QUEUE, { durable: true });
+  await ch.bindQueue(QUEUE, EXCHANGE, "x.#");
 
   createServer(async (req, res) => {
     if (req.method !== "POST" || req.url !== "/webhooks/xquik") return reply(res, 404, {});
@@ -341,6 +337,50 @@ void start();
 ```
 
 </CodeGroup>
+
+Start the receiver with `XQUIK_WEBHOOK_SECRET` loaded from your Step 1 secret file.
+Once the receiver responds on `WEBHOOK_URL`, run the signed test ping and create your monitors.
+This script handles HTTP `409 monitor_already_exists` so reruns stay idempotent.
+
+```bash cURL test ping and monitor setup
+set -euo pipefail
+
+API_BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+API_KEY="${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+WEBHOOK_ID="${XQUIK_WEBHOOK_ID:?Set XQUIK_WEBHOOK_ID from Step 1}"
+
+BALANCE=$(curl -fsS --max-time 30 "$API_BASE/credits" -H "x-api-key: $API_KEY" | jq -er '.balance')
+[ "$BALANCE" -ge 90 ] || { printf 'Need 90 credits for 3 monitors; balance=%s\n' "$BALANCE" >&2; exit 1; }
+
+curl -fsS --max-time 30 -X POST "$API_BASE/webhooks/$WEBHOOK_ID/test" -H "x-api-key: $API_KEY" \
+  | jq -e '.success == true and .statusCode >= 200 and .statusCode < 300' >/dev/null
+
+create_monitor() {
+  local endpoint="$1" payload="$2" filter="$3" raw status body
+  raw=$(curl -sS --max-time 30 -w '\n%{http_code}' -X POST "$API_BASE$endpoint" \
+    -H "x-api-key: $API_KEY" -H "Content-Type: application/json" -d "$payload")
+  status="${raw##*$'\n'}"
+  body="${raw%$'\n'*}"
+  if [ "$status" = "201" ]; then
+    printf '%s\n' "$body" | jq -c "$filter"
+  elif [ "$status" = "409" ] && [ "$(printf '%s' "$body" | jq -r '.error // empty' 2>/dev/null || true)" = "monitor_already_exists" ]; then
+    printf '{"endpoint":"%s","status":"already_exists"}\n' "$endpoint"
+  else
+    printf 'Monitor create on %s failed with HTTP %s\n' "$endpoint" "$status" >&2
+    exit 1
+  fi
+}
+
+create_monitor "/monitors" \
+  '{"username":"NASA","name":"nasa-feed","eventTypes":["tweet.new","tweet.quote","profile.bio.changed"]}' \
+  '{id, username, xUserId}'
+create_monitor "/monitors/keywords" \
+  '{"query":"from:NASA launch OR Artemis","name":"nasa-kw","eventTypes":["tweet.new"]}' \
+  '{id, query}'
+create_monitor "/monitors/posts" \
+  '{"post":"2102882545427714266","name":"launch-post","eventTypes":["post.reply.new"]}' \
+  '{id, postId}'
+```
 
 </section>
 
@@ -440,31 +480,32 @@ If your RabbitMQ or NATS cluster goes offline, return HTTP `503` so Xquik retrie
 After recovery, audit `GET /api/v1/webhooks/{id}/deliveries`, call `POST /api/v1/webhooks/{id}/resume`, or call `POST /api/v1/webhooks/{id}/replay`.
 
 ```python Python (bounded delivery audit and replay)
-import email.utils, os, time
+import email.utils, math, os, time
 from datetime import datetime, timezone
 from typing import Any
 import requests
 
 API_BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
-TIMEOUT_S, MAX_RETRIES, MAX_SLEEP_S, MAX_PAGES = 30, 5, 120.0, 50
+TIMEOUT_S, MAX_RETRIES, MAX_BACKOFF_S, MAX_PAGES = 30, 5, 120.0, 50
 
 
 def retry_delay(header: str | None, attempt: int) -> float:
     if header:
         raw = header.strip()
         try:
-            if float(raw) > 0:
-                return min(float(raw), MAX_SLEEP_S)
+            seconds = float(raw)
+            if math.isfinite(seconds) and seconds > 0:
+                return seconds
         except ValueError:
             try:
                 dt = email.utils.parsedate_to_datetime(raw)
                 dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
                 delta = (dt - datetime.now(timezone.utc)).total_seconds()
                 if delta > 0:
-                    return min(delta, MAX_SLEEP_S)
+                    return delta
             except (TypeError, ValueError):
                 pass
-    return min(float(2**attempt), MAX_SLEEP_S)
+    return min(float(2**attempt), MAX_BACKOFF_S)
 
 
 def call_api(
@@ -562,11 +603,12 @@ Connected X accounts serve only posting and write actions.
 ### Should I set `Nats-Msg-Id` to `deliveryId` or `streamEventId`?
 
 Use `streamEventId` when one consumer pipeline should process each monitor event once across webhook rotations and replays.
-Use `deliveryId` when you want broker deduplication per webhook delivery attempt alongside a 30-day database index on `streamEventId`.
+Use `deliveryId` to deduplicate retries of one webhook delivery.
+The `deliveryId` value stays stable across retry attempts, while a 30-day database index on `streamEventId` prevents duplicates across replays.
 
 ### How fast do events arrive from monitors into RabbitMQ or NATS?
 
-Active account monitors (posted within 2 hours) check every 1 to 3 seconds, and quieter accounts check every about 10 seconds.
+Active account monitors (posted within 2 hours) check every 1 to 3 seconds, and quieter accounts check about every 10 seconds.
 Post monitors read counts every 2 to 4 seconds and reply or quote feeds every 5 to 15 seconds.
 Keyword monitors check author-only queries every 30 seconds, while general or mixed keyword queries can take an hour or more.
 
