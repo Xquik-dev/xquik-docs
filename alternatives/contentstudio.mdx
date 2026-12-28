@@ -373,10 +373,11 @@ import requests
 
 API_KEY = os.environ["XQUIK_API_KEY"]
 BASE = "https://xquik.com"
+HDR = {"x-api-key": API_KEY}
 STATE = Path(os.environ.get("XQUIK_THREAD_STATE") or "contentstudio-thread-state.json")
 
 
-def retry_s(res: requests.Response, body: dict) -> float:
+def retry_s(res, body):
     raw = (res.headers.get("Retry-After") or "").strip()
     if raw:
         try:
@@ -394,34 +395,34 @@ def retry_s(res: requests.Response, body: dict) -> float:
     return float(val) if isinstance(val, (int, float)) and val > 0 else 2.0
 
 
-def json_safe(res: requests.Response) -> dict:
+def json_safe(res):
     try:
         return res.json()
     except ValueError:
         return {}
 
 
-def save_state(slots: list[dict[str, str]]) -> None:
+def save_state(slots):
     tmp = STATE.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(f"{json.dumps(slots, indent=2)}\n")
+        fh.write(f"{json.dumps(slots)}\n")
     os.chmod(tmp, 0o600)
     os.replace(tmp, STATE)
 
 
-def load_state(initial: list[dict[str, str]]) -> list[dict[str, str]]:
+def load_state(initial):
     if not STATE.exists():
         return [dict(s) for s in initial]
     os.chmod(STATE, 0o600)
     return json.loads(STATE.read_text(encoding="utf-8"))
 
 
-def poll_action(status_url: str) -> dict:
+def poll_action(status_url):
     url = status_url if status_url.startswith("http") else f"{BASE}{status_url}"
     for i in range(15):
         try:
-            res = requests.get(url, headers={"x-api-key": API_KEY}, timeout=90)
+            res = requests.get(url, headers=HDR, timeout=90)
         except requests.RequestException:
             if i < 14:
                 time.sleep(2)
@@ -439,15 +440,15 @@ def poll_action(status_url: str) -> dict:
     raise RuntimeError("Write action did not reach a terminal state.")
 
 
-def reset_slot(slots: list[dict[str, str]], slot: dict[str, str]) -> None:
+def reset_slot(slots, slot):
     slot.pop("idempotency_key", None)
     slot.pop("status_url", None)
     save_state(slots)
 
 
-def publish_thread(account: str, initial: list[dict[str, str]]) -> list[str]:
+def publish_thread(account, initial):
     slots = load_state(initial)
-    parent_id: str | None = None
+    parent_id = None
     for slot in slots:
         if slot.get("tweet_id"):
             parent_id = slot["tweet_id"]
@@ -456,7 +457,7 @@ def publish_thread(account: str, initial: list[dict[str, str]]) -> list[str]:
             slot["idempotency_key"] = str(uuid.uuid4())
             save_state(slots)
 
-        settled: dict | None = None
+        settled = None
         if slot.get("status_url"):
             settled = poll_action(slot["status_url"])
         else:
@@ -464,24 +465,17 @@ def publish_thread(account: str, initial: list[dict[str, str]]) -> list[str]:
             if parent_id:
                 payload["reply_to_tweet_id"] = parent_id
             for i in range(4):
+                hdr = {**HDR, "Idempotency-Key": slot["idempotency_key"], "Content-Type": "application/json"}
                 try:
-                    res = requests.post(
-                        f"{BASE}/api/v1/x/tweets",
-                        headers={
-                            "x-api-key": API_KEY,
-                            "Idempotency-Key": slot["idempotency_key"],
-                            "Content-Type": "application/json",
-                        },
-                        json=payload,
-                        timeout=90,
-                    )
+                    res = requests.post(f"{BASE}/api/v1/x/tweets", headers=hdr, json=payload, timeout=90)
                 except requests.RequestException:
                     if i < 3:
                         time.sleep(2)
                         continue
                     raise
-                body = json_safe(res)
-                if res.status_code in (200, 202):
+                code, body = res.status_code, json_safe(res)
+                msg = body.get("message")
+                if code in (200, 202):
                     if body.get("terminal"):
                         settled = body
                     else:
@@ -491,27 +485,28 @@ def publish_thread(account: str, initial: list[dict[str, str]]) -> list[str]:
                         save_state(slots)
                         settled = poll_action(body["statusUrl"])
                     break
-                if res.status_code in (429, 503):
-                    should_retry = res.headers.get("x-should-retry", "").lower() != "false"
+                if code in (429, 503):
+                    retry = res.headers.get("x-should-retry", "").lower() != "false"
+                    safe = body.get("safeToRetry") is True
                     if body.get("terminal") is True:
-                        if body.get("safeToRetry") is True and should_retry and i < 3:
+                        if safe and retry and i < 3:
                             time.sleep(retry_s(res, body))
                             slot["idempotency_key"] = str(uuid.uuid4())
                             slot.pop("status_url", None)
                             save_state(slots)
                             continue
-                        if body.get("safeToRetry") is True:
+                        if safe:
                             reset_slot(slots, slot)
-                        raise RuntimeError(f"Publish {res.status_code}: {body.get('message')}")
-                    if not should_retry or i == 3:
-                        raise RuntimeError(f"Publish {res.status_code}: {body.get('message')}")
+                        raise RuntimeError(f"Publish {code}: {msg}")
+                    if not retry or i == 3:
+                        raise RuntimeError(f"Publish {code}: {msg}")
                     time.sleep(retry_s(res, body))
                     continue
-                if res.status_code == 409:
+                if code == 409:
                     raise RuntimeError(f"409 conflict in {STATE}: {body.get('statusUrl', '')}")
-                if res.status_code == 402 or body.get("safeToRetry") is True:
+                if code == 402 or body.get("safeToRetry") is True:
                     reset_slot(slots, slot)
-                raise RuntimeError(f"Publish {res.status_code}: {body.get('message')}")
+                raise RuntimeError(f"Publish {code}: {msg}")
             if settled is None:
                 raise RuntimeError("Publish retries exhausted.")
 
@@ -531,14 +526,11 @@ def publish_thread(account: str, initial: list[dict[str, str]]) -> list[str]:
     return [slot["tweet_id"] for slot in slots]
 
 
-first_id, second_id = publish_thread(
-    "acmecloud",
-    [
-        {"text": "1/2 Shipping our Q4 release today with zero downtime."},
-        {"text": "2/2 Full benchmarks are live now."},
-    ],
-)
-print(json.dumps({"first_id": first_id, "second_id": second_id}))
+ids = publish_thread("acmecloud", [
+    {"text": "1/2 Shipping our Q4 release today with zero downtime."},
+    {"text": "2/2 Full benchmarks are live now."},
+])
+print(json.dumps({"first_id": ids[0], "second_id": ids[1]}))
 ```
 
 </CodeGroup>
