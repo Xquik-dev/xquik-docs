@@ -165,11 +165,26 @@ if [ ! -s "${key_file}" ]; then
 fi
 idempotency_key=$(cat "${key_file}")
 
-write_res=$(curl -fsS --max-time 90 -X POST "${BASE_URL}/x/tweets" \
+write_body=$(mktemp)
+trap 'rm -f "${write_body}"' EXIT
+write_http=$(curl -sS --max-time 90 -o "${write_body}" -w '%{http_code}' \
+  -X POST "${BASE_URL}/x/tweets" \
   -H "x-api-key: ${WRITE_KEY}" \
   -H "Idempotency-Key: ${idempotency_key:?missing key}" \
   -H "Content-Type: application/json" \
   -d "$(jq -n --arg account "${X_ACCOUNT}" --arg text "${POST_TEXT}" '{account: $account, text: $text}')")
+write_res=$(cat "${write_body}")
+
+if [ "${write_http}" != "200" ] && [ "${write_http}" != "202" ]; then
+  safe_to_retry=$(printf '%s' "${write_res}" | jq -r '.safeToRetry // false' 2>/dev/null || printf 'false')
+  if [ "${safe_to_retry:-false}" = "true" ]; then
+    rm -f "${key_file}"
+    printf 'Write failed with HTTP %s (safeToRetry=true); key cleared for a fresh retry\n' "${write_http}" >&2
+  else
+    printf 'Write failed with HTTP %s (safeToRetry=%s); keep %s and verify on X before retrying\n' "${write_http}" "${safe_to_retry:-false}" "${key_file}" >&2
+  fi
+  exit 1
+fi
 
 action_id=$(printf '%s' "${write_res}" | jq -er '.writeActionId')
 terminal=$(printf '%s' "${write_res}" | jq -r '.terminal')
@@ -194,7 +209,7 @@ fi
 status=$(printf '%s' "${write_res}" | jq -r '.status')
 safe_to_retry=$(printf '%s' "${write_res}" | jq -r '.safeToRetry')
 
-if [ "${status}" = "succeeded" ]; then
+if [ "${status}" = "success" ]; then
   rm -f "${key_file}"
   printf '%s' "${write_res}" | jq '{writeActionId, status, safeToRetry, tweetId: .result.id}'
 elif [ "${safe_to_retry}" = "true" ]; then
@@ -254,6 +269,17 @@ function retryDelayMs(header: string | null, attempt: number): number {
   return Math.min(1000 * 2 ** attempt, 30_000);
 }
 
+class HttpApiError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+
+  constructor(status: number, url: string, detail: string, body: unknown) {
+    super(`HTTP ${status} from ${url}: ${detail.slice(0, 200)}`);
+    this.status = status;
+    this.body = body;
+  }
+}
+
 async function callApi<T>(
   url: string,
   apiKey: string,
@@ -287,7 +313,13 @@ async function callApi<T>(
       continue;
     }
     const detail = await response.text().catch(() => "");
-    throw new Error(`HTTP ${response.status} from ${url}: ${detail.slice(0, 200)}`);
+    let body: unknown = null;
+    try {
+      body = JSON.parse(detail);
+    } catch {
+      body = null;
+    }
+    throw new HttpApiError(response.status, url, detail, body);
   }
   throw new Error(`Exhausted retries for ${url}`);
 }
@@ -314,19 +346,34 @@ type WriteAction = {
 };
 
 const idempotencyKey = loadOrCreateIdempotencyKey(keyFile);
-let action = await callApi<WriteAction>(
-  `${baseUrl}/x/tweets`,
-  writeKey,
-  {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Idempotency-Key": idempotencyKey,
+let action: WriteAction;
+try {
+  action = await callApi<WriteAction>(
+    `${baseUrl}/x/tweets`,
+    writeKey,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify({ account, text }),
     },
-    body: JSON.stringify({ account, text }),
-  },
-  90_000,
-);
+    90_000,
+  );
+} catch (error) {
+  if (
+    error instanceof HttpApiError &&
+    typeof error.body === "object" &&
+    error.body !== null &&
+    "safeToRetry" in error.body &&
+    (error.body as { safeToRetry?: unknown }).safeToRetry === true
+  ) {
+    rmSync(keyFile, { force: true });
+    throw new Error(`${error.message} (safeToRetry=true); key cleared`, { cause: error });
+  }
+  throw error;
+}
 
 const maxPolls = 15;
 for (let poll = 0; !action.terminal && poll < maxPolls; poll += 1) {
@@ -344,7 +391,7 @@ if (!action.terminal) {
   throw new Error(`Pending after ${maxPolls} polls (${action.writeActionId}); keep ${keyFile}`);
 }
 
-if (action.status === "succeeded") {
+if (action.status === "success") {
   rmSync(keyFile, { force: true });
 } else if (action.safeToRetry) {
   rmSync(keyFile, { force: true });
@@ -373,7 +420,7 @@ console.log({
 Replace manual dashboard listening with continuous X monitors on [Create Keyword Monitor](/api-reference/monitors/create-keyword) and [Create Webhook](/api-reference/webhooks/create) (`monitors` or `full` scope).
 
 - **Active account monitors.** Accounts that posted within 2 hours check every 1 to 3 seconds, and quieter accounts check about every 10 seconds.
-- **Post monitors.** Engagement counts read every 2 to 4 seconds, while reply and quote feeds refresh every 5 to 15 seconds.
+- **Post monitors.** Engagement counts read every 2 to 4 seconds. Reply and quote feeds refresh every 5 to 15 seconds while counts rise, and every 2 to 5 minutes otherwise.
 - **Keyword monitors.** Author-only keyword monitors check every 30 seconds, while general or mixed keywords can take an hour or more.
 - **Follower events.** Follower additions arrive in about 1 minute, and removals take 15 minutes to 2 hours. Named events cover up to 100,000 followers, and larger accounts report losses among the newest 5,000 followers.
 
@@ -517,7 +564,8 @@ Connected X accounts serve only posting and write actions.
 ### How fast do Xquik monitors report new X posts and replies?
 
 Active account monitors check every 1 to 3 seconds for accounts that posted within 2 hours, and about every 10 seconds for quieter accounts.
-Post monitors read counts every 2 to 4 seconds and refresh replies or quotes every 5 to 15 seconds.
+Post monitors read counts every 2 to 4 seconds.
+Reply and quote feeds refresh every 5 to 15 seconds while counts rise, and every 2 to 5 minutes otherwise.
 Author-only keyword monitors check every 30 seconds, while general or mixed keywords can take an hour or more.
 Follower additions arrive in about 1 minute, and removals take 15 minutes to 2 hours.
 
