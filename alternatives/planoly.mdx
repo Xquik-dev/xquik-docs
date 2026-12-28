@@ -215,10 +215,6 @@ curl --fail-with-body -sS --max-time 90 "${BASE_URL}/api/v1/x/users/acmecloud/in
 ```
 
 ```typescript TypeScript
-interface CreditsBalance {
-  readonly balance: string;
-}
-
 interface WriteActionResponse {
   readonly id: string;
   readonly status: string;
@@ -246,38 +242,36 @@ interface PublishResult {
   readonly safeToRetry: boolean;
 }
 
+const makeResult = (
+  outcome: PublishOutcome,
+  writeActionId: string | null = null,
+  tweetId: string | null = null,
+  safeToRetry = false,
+): PublishResult => ({ outcome, writeActionId, tweetId, safeToRetry });
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 function parseBaseOrigin(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      throw new Error("Base URL must use http or https.");
-    }
-    return parsed.origin;
-  } catch {
+  if (!URL.canParse(rawUrl) || !/^https?:$/u.test(new URL(rawUrl).protocol)) {
     throw new Error("Invalid XQUIK_BASE_URL value.");
   }
+  return new URL(rawUrl).origin;
 }
 
 function parseExactCredits(raw: string): bigint {
-  if (!/^[0-9]+$/u.test(raw)) {
-    throw new Error(`Invalid decimal credit string: ${raw}`);
-  }
+  if (!/^[0-9]+$/u.test(raw)) throw new Error(`Invalid decimal credit string: ${raw}`);
   return BigInt(raw);
 }
 
 function parseRetryAfterSeconds(headerValue: string | null): number | null {
-  if (headerValue === null || headerValue.trim() === "") {
-    return null;
-  }
-  const numeric = Number(headerValue.trim());
-  if (Number.isFinite(numeric) && numeric >= 0) {
-    return numeric;
-  }
-  const parsedDate = Date.parse(headerValue);
-  if (Number.isFinite(parsedDate)) {
-    return Math.max(0, Math.ceil((parsedDate - Date.now()) / 1_000));
-  }
-  return null;
+  const trimmed = headerValue?.trim() ?? "";
+  if (trimmed === "") return null;
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric) && numeric >= 0) return numeric;
+  const parsedDate = Date.parse(trimmed);
+  return Number.isFinite(parsedDate)
+    ? Math.max(0, Math.ceil((parsedDate - Date.now()) / 1_000))
+    : null;
 }
 
 async function publishTweetWithPreflight(
@@ -293,132 +287,79 @@ async function publishTweetWithPreflight(
     throw new Error("Provide both XQUIK_API_KEY and a persisted idempotencyKey.");
   }
   const baseUrl = parseBaseOrigin(rawBaseUrl);
+  const auth = { "x-api-key": apiKey };
 
   let balanceRes: Response;
   try {
     balanceRes = await fetch(`${baseUrl}/api/v1/credits`, {
-      headers: { "x-api-key": apiKey },
+      headers: auth,
       signal: AbortSignal.timeout(90_000),
     });
   } catch {
-    return { outcome: "network_error", writeActionId: null, tweetId: null, safeToRetry: true };
+    return makeResult("network_error", null, null, true);
   }
-  if (balanceRes.status === 401) {
-    return { outcome: "unauthenticated", writeActionId: null, tweetId: null, safeToRetry: false };
-  }
-  if (!balanceRes.ok) {
+  if (balanceRes.status === 401) return makeResult("unauthenticated");
+  if (!balanceRes.ok)
     throw new Error(`Credits preflight failed with HTTP ${String(balanceRes.status)}.`);
-  }
-  const credits = (await balanceRes.json()) as CreditsBalance;
-  if (parseExactCredits(credits.balance) < 30n) {
-    return {
-      outcome: "insufficient_credits",
-      writeActionId: null,
-      tweetId: null,
-      safeToRetry: false,
-    };
-  }
+  const credits = (await balanceRes.json()) as { readonly balance: string };
+  if (parseExactCredits(credits.balance) < 30n) return makeResult("insufficient_credits");
 
   let createRes: Response;
   try {
     createRes = await fetch(`${baseUrl}/api/v1/x/tweets`, {
       method: "POST",
-      headers: {
-        "x-api-key": apiKey,
-        "Idempotency-Key": idempotencyKey,
-        "Content-Type": "application/json",
-      },
+      headers: { ...auth, "Idempotency-Key": idempotencyKey, "Content-Type": "application/json" },
       body: JSON.stringify({ account, text }),
       signal: AbortSignal.timeout(90_000),
     });
   } catch {
-    return { outcome: "network_error", writeActionId: null, tweetId: null, safeToRetry: false };
+    return makeResult("network_error");
   }
-  if (createRes.status === 401) {
-    return { outcome: "unauthenticated", writeActionId: null, tweetId: null, safeToRetry: false };
-  }
-  if (createRes.status === 402) {
-    return {
-      outcome: "insufficient_credits",
-      writeActionId: null,
-      tweetId: null,
-      safeToRetry: false,
-    };
-  }
-  if (!createRes.ok) {
-    throw new Error(`Tweet publish failed with HTTP ${String(createRes.status)}.`);
-  }
+  if (createRes.status === 401) return makeResult("unauthenticated");
+  if (createRes.status === 402) return makeResult("insufficient_credits");
+  if (!createRes.ok) throw new Error(`Tweet publish failed with HTTP ${String(createRes.status)}.`);
 
   let action = (await createRes.json()) as WriteActionResponse;
   const statusUrl = action.statusUrl ?? `/api/v1/x/write-actions/${encodeURIComponent(action.id)}`;
-  if (!statusUrl.startsWith("/")) {
+  if (!statusUrl.startsWith("/"))
     throw new Error("Unexpected relative statusUrl returned by Xquik.");
-  }
 
   for (let poll = 0; poll < maxPolls; poll += 1) {
     if (action.terminal) {
       const tweetId = action.result?.id ?? action.tweetId ?? null;
-      return {
-        outcome: action.status === "success" && tweetId !== null ? "published" : "failed",
-        writeActionId: action.id,
+      return makeResult(
+        action.status === "success" && tweetId !== null ? "published" : "failed",
+        action.id,
         tweetId,
-        safeToRetry: action.safeToRetry ?? false,
-      };
+        action.safeToRetry ?? false,
+      );
     }
     const waitMs = Math.max(1_000, action.pollAfterMs ?? 2_000);
-    if (waitMs > maxRetryWaitSeconds * 1_000) {
-      return {
-        outcome: "retry_wait_exceeded",
-        writeActionId: action.id,
-        tweetId: null,
-        safeToRetry: false,
-      };
-    }
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    if (waitMs > maxRetryWaitSeconds * 1_000) return makeResult("retry_wait_exceeded", action.id);
+    await sleep(waitMs);
 
     let pollRes: Response;
     try {
       pollRes = await fetch(`${baseUrl}${statusUrl}`, {
-        headers: { "x-api-key": apiKey },
+        headers: auth,
         signal: AbortSignal.timeout(90_000),
       });
     } catch {
       continue;
     }
-    if (pollRes.status === 401) {
-      return {
-        outcome: "unauthenticated",
-        writeActionId: action.id,
-        tweetId: null,
-        safeToRetry: false,
-      };
-    }
+    if (pollRes.status === 401) return makeResult("unauthenticated", action.id);
     if (pollRes.status === 429 || (pollRes.status >= 500 && pollRes.status < 600)) {
-      const retryAfter = parseRetryAfterSeconds(pollRes.headers.get("Retry-After"));
-      const waitSeconds = retryAfter ?? 2;
-      if (waitSeconds > maxRetryWaitSeconds) {
-        return {
-          outcome: "retry_wait_exceeded",
-          writeActionId: action.id,
-          tweetId: null,
-          safeToRetry: false,
-        };
-      }
-      await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1_000));
+      const waitSeconds = parseRetryAfterSeconds(pollRes.headers.get("Retry-After")) ?? 2;
+      if (waitSeconds > maxRetryWaitSeconds) return makeResult("retry_wait_exceeded", action.id);
+      await sleep(waitSeconds * 1_000);
       continue;
     }
-    if (!pollRes.ok) {
+    if (!pollRes.ok)
       throw new Error(`Write status poll failed with HTTP ${String(pollRes.status)}.`);
-    }
     action = (await pollRes.json()) as WriteActionResponse;
   }
 
-  return {
-    outcome: "poll_cap_reached",
-    writeActionId: action.id,
-    tweetId: null,
-    safeToRetry: false,
-  };
+  return makeResult("poll_cap_reached", action.id);
 }
 ```
 
@@ -439,15 +380,14 @@ def parse_base_origin(raw_url: str) -> str:
 
 
 def parse_retry_after_seconds(value: str | None) -> float | None:
-    if not value or not value.strip():
+    stripped = (value or "").strip()
+    if not stripped:
         return None
-    stripped = value.strip()
     try:
         return max(0.0, float(stripped))
     except ValueError:
         try:
-            dt = parsedate_to_datetime(stripped)
-            return max(0.0, dt.timestamp() - time.time())
+            return max(0.0, parsedate_to_datetime(stripped).timestamp() - time.time())
         except (TypeError, ValueError):
             return None
 
@@ -470,17 +410,19 @@ def fetch_recent_posts_for_audit(
     cursor = ""
     credits_used = 0
 
+    def done(status: str, next_cursor: str | None = None) -> dict[str, object]:
+        return {
+            "status": status,
+            "fetched": len(seen_ids),
+            "credits_used": credits_used,
+            "next_cursor": cursor if next_cursor is None else next_cursor,
+        }
+
     for _ in range(max_pages):
         remaining_budget = max_credits - credits_used
         if remaining_budget <= 0:
-            return {
-                "status": "budget_exhausted",
-                "fetched": len(seen_ids),
-                "credits_used": credits_used,
-                "next_cursor": cursor,
-            }
-        page_size = min(100, remaining_budget)
-        params: dict[str, str | int] = {"mode": "standard", "pageSize": page_size}
+            return done("budget_exhausted")
+        params: dict[str, str | int] = {"mode": "standard", "pageSize": min(100, remaining_budget)}
         if cursor:
             params["cursor"] = cursor
 
@@ -495,54 +437,27 @@ def fetch_recent_posts_for_audit(
                 )
             except requests.RequestException:
                 if attempt == 3:
-                    return {
-                        "status": "network_error",
-                        "fetched": len(seen_ids),
-                        "credits_used": credits_used,
-                        "next_cursor": cursor,
-                    }
+                    return done("network_error")
                 time.sleep(min(2**attempt, 30))
                 continue
 
             if candidate.status_code == 401:
-                return {
-                    "status": "unauthenticated",
-                    "fetched": len(seen_ids),
-                    "credits_used": credits_used,
-                    "next_cursor": cursor,
-                }
+                return done("unauthenticated")
             if candidate.status_code == 402:
-                return {
-                    "status": "insufficient_credits",
-                    "fetched": len(seen_ids),
-                    "credits_used": credits_used,
-                    "next_cursor": cursor,
-                }
-            is_retryable = candidate.status_code == 429 or 500 <= candidate.status_code < 600
-            if not is_retryable:
+                return done("insufficient_credits")
+            if candidate.status_code != 429 and not (500 <= candidate.status_code < 600):
                 response = candidate
                 break
             retry_after = parse_retry_after_seconds(candidate.headers.get("Retry-After"))
             wait_seconds = retry_after if retry_after is not None else min(2**attempt, 30)
             if wait_seconds > max_retry_wait_seconds:
-                return {
-                    "status": "retry_wait_exceeded",
-                    "fetched": len(seen_ids),
-                    "credits_used": credits_used,
-                    "next_cursor": cursor,
-                }
+                return done("retry_wait_exceeded")
             if attempt == 3:
-                return {
-                    "status": "retry_exhausted",
-                    "fetched": len(seen_ids),
-                    "credits_used": credits_used,
-                    "next_cursor": cursor,
-                }
+                return done("retry_exhausted")
             time.sleep(wait_seconds)
 
         if response is None or not response.ok:
-            code = response.status_code if response is not None else 0
-            raise RuntimeError(f"Xquik timeline request failed with HTTP {code}.")
+            raise RuntimeError(f"Xquik timeline request failed with HTTP {response.status_code if response else 0}.")
         payload = response.json()
         rows = payload.get("tweets") or []
         for row in rows:
@@ -557,21 +472,11 @@ def fetch_recent_posts_for_audit(
 
         next_cursor = str(payload.get("next_cursor") or "")
         if not payload.get("has_next_page") or not next_cursor or next_cursor in seen_cursors:
-            return {
-                "status": "complete",
-                "fetched": len(seen_ids),
-                "credits_used": credits_used,
-                "next_cursor": "",
-            }
+            return done("complete", "")
         seen_cursors.add(next_cursor)
         cursor = next_cursor
 
-    return {
-        "status": "page_cap_reached",
-        "fetched": len(seen_ids),
-        "credits_used": credits_used,
-        "next_cursor": cursor,
-    }
+    return done("page_cap_reached")
 
 
 if __name__ == "__main__":

@@ -234,15 +234,16 @@ const apiKey = (process.env.XQUIK_API_KEY ?? "").trim();
 if (apiKey === "") throw new Error("XQUIK_API_KEY is required");
 
 const secretFile = process.env.XQUIK_WEBHOOK_SECRET_FILE ?? "./pallyy-post-monitor.secret";
-const readHeaders = { "x-api-key": apiKey, "xquik-api-contract": "2026-04-29" };
-const jsonHeaders = { "x-api-key": apiKey, "Content-Type": "application/json" };
+const auth = { "x-api-key": apiKey };
+const readHeaders = { ...auth, "xquik-api-contract": "2026-04-29" };
+const jsonHeaders = { ...auth, "Content-Type": "application/json" };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const maxPages = 5;
 const maxRetries = 3;
-const requestedPageSize = 100;
 
 function retryMs(header: string | null, attempt: number): number {
-  if (header !== null) {
-    const raw = header.trim();
+  const raw = header?.trim() ?? "";
+  if (raw !== "") {
     const secs = Number(raw);
     if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
     const ts = Date.parse(raw);
@@ -261,10 +262,9 @@ async function fetchWithRetry(
     try {
       res = await fetch(url, { ...init, signal: AbortSignal.timeout(90_000) });
     } catch {
-      if (!retryable || attempt === maxRetries) {
+      if (!retryable || attempt === maxRetries)
         return { res: null, stopReason: "network_or_timeout" };
-      }
-      await new Promise((r) => setTimeout(r, retryMs(null, attempt)));
+      await sleep(retryMs(null, attempt));
       continue;
     }
     if (res.ok) return { res, stopReason: "none" };
@@ -272,10 +272,9 @@ async function fetchWithRetry(
     if (res.status === 402) return { res: null, stopReason: "insufficient_credits_402" };
     if (res.status === 424) return { res: null, stopReason: "upstream_dependency_424" };
     if (res.status === 429 || res.status >= 500) {
-      if (!retryable || attempt === maxRetries) {
+      if (!retryable || attempt === maxRetries)
         return { res: null, stopReason: `retry_exhausted_${res.status}` };
-      }
-      await new Promise((r) => setTimeout(r, retryMs(res.headers.get("retry-after"), attempt)));
+      await sleep(retryMs(res.headers.get("retry-after"), attempt));
       continue;
     }
     return { res: null, stopReason: `http_${res.status}` };
@@ -283,13 +282,11 @@ async function fetchWithRetry(
   return { res: null, stopReason: "retry_exhausted" };
 }
 
-const auth = { "x-api-key": apiKey };
 const creditsRes = await fetchWithRetry(`${baseUrl}/credits`, { headers: auth }, true);
 if (creditsRes.res === null) throw new Error(`Credits lookup stopped (${creditsRes.stopReason})`);
 const balance = BigInt(((await creditsRes.res.json()) as { balance?: string }).balance ?? "0");
 if (balance < 80n) throw new Error("Need at least 80 credits for combined workflow");
-let readBudget = balance - 30n;
-if (readBudget > 300n) readBudget = 300n;
+let readBudget = balance - 30n > 300n ? 300n : balance - 30n;
 
 const followers: unknown[] = [];
 const seen = new Set<string>();
@@ -302,13 +299,12 @@ for (let page = 0; page < maxPages; page += 1) {
     stopReason = "credit_budget_exhausted";
     break;
   }
-  const affordable = Number(readBudget < 100n ? readBudget : 100n);
-  const pageSize = Math.max(1, Math.min(100, requestedPageSize, affordable));
+  const pageSize = Math.max(1, Math.min(100, Number(readBudget < 100n ? readBudget : 100n)));
   const params = new URLSearchParams({ mode: "standard", pageSize: String(pageSize) });
   if (cursor !== "") params.set("cursor", cursor);
 
   const pageRes = await fetchWithRetry(
-    `${baseUrl}/x/users/NASA/followers?${params.toString()}`,
+    `${baseUrl}/x/users/NASA/followers?${params}`,
     { headers: readHeaders },
     true,
   );
@@ -327,9 +323,8 @@ for (let page = 0; page < maxPages; page += 1) {
   };
   followers.push(...(data.users ?? []));
 
-  const hasMore = data.has_more ?? data.has_next_page ?? false;
   const next = data.next_cursor ?? "";
-  if (!hasMore || next === "") {
+  if (!(data.has_more ?? data.has_next_page ?? false) || next === "") {
     complete = true;
     break;
   }
@@ -343,13 +338,14 @@ for (let page = 0; page < maxPages; page += 1) {
 }
 
 const targetPostId = "1845876543210987654";
+const eventTypes = ["post.reply.new", "post.quote.new", "post.likes.changed"];
 const rawMonitorRes = await fetch(`${baseUrl}/monitors/posts`, {
   method: "POST",
   headers: jsonHeaders,
   body: JSON.stringify({
     post: `https://x.com/NASA/status/${targetPostId}`,
     name: "Launch post engagement",
-    eventTypes: ["post.reply.new", "post.quote.new", "post.likes.changed"],
+    eventTypes,
   }),
   signal: AbortSignal.timeout(90_000),
 });
@@ -361,16 +357,20 @@ let monitorId = "";
 if (rawMonitorRes.status === 201 && typeof monitorBody.id === "string") {
   monitorId = monitorBody.id;
 } else if (rawMonitorRes.status === 409 && monitorBody.error === "monitor_already_exists") {
-  const seenMonitorCursors = new Set<string>();
+  const seenCursors = new Set<string>();
   let monitorCursor = "";
   for (let page = 0; page < 50; page += 1) {
-    const listUrl = new URL(`${baseUrl}/monitors/posts`);
-    listUrl.searchParams.set("limit", "200");
-    if (monitorCursor !== "") listUrl.searchParams.set("cursor", monitorCursor);
-    const listedRes = await fetchWithRetry(listUrl.toString(), { headers: auth }, true);
-    if (listedRes.res === null) {
+    const q = new URLSearchParams({
+      limit: "200",
+      ...(monitorCursor ? { cursor: monitorCursor } : {}),
+    });
+    const listedRes = await fetchWithRetry(
+      `${baseUrl}/monitors/posts?${q}`,
+      { headers: auth },
+      true,
+    );
+    if (listedRes.res === null)
       throw new Error(`Post monitor list stopped (${listedRes.stopReason})`);
-    }
     const listed = (await listedRes.res.json()) as {
       monitors?: Array<{ id: string; postId: string }>;
       hasMore?: boolean;
@@ -382,8 +382,8 @@ if (rawMonitorRes.status === 201 && typeof monitorBody.id === "string") {
       break;
     }
     const nextCursor = typeof listed.nextCursor === "string" ? listed.nextCursor : "";
-    if (listed.hasMore !== true || nextCursor === "" || seenMonitorCursors.has(nextCursor)) break;
-    seenMonitorCursors.add(nextCursor);
+    if (listed.hasMore !== true || nextCursor === "" || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
     monitorCursor = nextCursor;
   }
   if (monitorId === "") throw new Error("Existing post monitor not found");
@@ -391,18 +391,13 @@ if (rawMonitorRes.status === 201 && typeof monitorBody.id === "string") {
   throw new Error(`Post monitor create failed with HTTP ${rawMonitorRes.status}`);
 }
 
-if (existsSync(secretFile)) {
-  throw new Error(`Refusing to overwrite existing secret file ${secretFile}`);
-}
+if (existsSync(secretFile)) throw new Error(`Refusing to overwrite ${secretFile}`);
 const webhookRes = await fetchWithRetry(
   `${baseUrl}/webhooks`,
   {
     method: "POST",
     headers: jsonHeaders,
-    body: JSON.stringify({
-      url: "https://your-server.com/xquik/post-events",
-      eventTypes: ["post.reply.new", "post.quote.new", "post.likes.changed"],
-    }),
+    body: JSON.stringify({ url: "https://your-server.com/xquik/post-events", eventTypes }),
   },
   false,
 );
@@ -416,13 +411,7 @@ writeFileSync(secretFile, `${secret}\n`, { flag: "wx", mode: 0o600 });
 chmodSync(secretFile, 0o600);
 
 process.stdout.write(
-  `${JSON.stringify({
-    followersLoaded: followers.length,
-    complete,
-    stopReason,
-    monitorId,
-    webhookId: webhook.id,
-  })}\n`,
+  `${JSON.stringify({ followersLoaded: followers.length, complete, stopReason, monitorId, webhookId: webhook.id })}\n`,
 );
 ```
 
@@ -450,17 +439,9 @@ FIVE_MINUTES_MS = 300_000
 _seen_nonces: dict[str, int] = {}
 
 
-def verify_xquik_webhook(
-    raw_body: bytes,
-    timestamp: str,
-    nonce: str,
-    signature: str,
-    secret: str,
-) -> bool:
+def verify_xquik_webhook(raw_body: bytes, timestamp: str, nonce: str, signature: str, secret: str) -> bool:
     cleaned = secret.strip()
-    if not cleaned or not (timestamp and nonce and signature):
-        return False
-    if not (timestamp.isascii() and timestamp.isdigit()):
+    if not cleaned or not (timestamp and nonce and signature) or not (timestamp.isascii() and timestamp.isdigit()):
         return False
     now_ms = int(time.time() * 1000)
     if abs(now_ms - int(timestamp)) > FIVE_MINUTES_MS:
@@ -489,12 +470,13 @@ const apiKey = (process.env.XQUIK_API_KEY ?? "").trim();
 if (apiKey === "") throw new Error("XQUIK_API_KEY is required");
 
 const keyFile = process.env.XQUIK_POST_KEY_FILE ?? "./pallyy-publish.idempotency-key";
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const maxPolls = 30;
 const maxRetries = 3;
 
 function retryMs(header: string | null, attempt: number): number {
-  if (header !== null) {
-    const raw = header.trim();
+  const raw = header?.trim() ?? "";
+  if (raw !== "") {
     const secs = Number(raw);
     if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
     const ts = Date.parse(raw);
@@ -524,12 +506,12 @@ async function pollAction(url: string): Promise<Response> {
         signal: AbortSignal.timeout(90_000),
       });
     } catch (err) {
-      if (attempt === maxRetries) throw new Error(`Poll network or timeout error: ${String(err)}`);
-      await new Promise((r) => setTimeout(r, retryMs(null, attempt)));
+      if (attempt === maxRetries) throw new Error(`Poll error: ${String(err)}`);
+      await sleep(retryMs(null, attempt));
       continue;
     }
     if ((res.status === 429 || res.status >= 500) && attempt < maxRetries) {
-      await new Promise((r) => setTimeout(r, retryMs(res.headers.get("retry-after"), attempt)));
+      await sleep(retryMs(res.headers.get("retry-after"), attempt));
       continue;
     }
     return res;
@@ -570,24 +552,17 @@ let action = (await res.json().catch(() => ({}))) as {
 
 if (res.status !== 200 && res.status !== 202) {
   if (action.safeToRetry === true) rmSync(keyFile, { force: true });
-  if (res.status === 401) throw new Error("HTTP 401: invalid or revoked XQUIK_API_KEY");
-  if (res.status === 402) throw new Error("HTTP 402: insufficient credits");
-  if (res.status === 424) {
-    throw new Error(`HTTP 424: upstream X failure (${action.error ?? "unknown"})`);
-  }
   throw new Error(`Publish failed with HTTP ${res.status} (${action.error ?? "unknown"})`);
 }
 
 for (let poll = 0; action.terminal !== true && action.statusUrl && poll < maxPolls; poll += 1) {
-  await new Promise((r) => setTimeout(r, Math.min(action.pollAfterMs ?? 2000, 15_000)));
+  await sleep(Math.min(action.pollAfterMs ?? 2000, 15_000));
   const pollUrl = action.statusUrl.startsWith("http")
     ? action.statusUrl
     : `${apiOrigin}${action.statusUrl}`;
   const pollRes = await pollAction(pollUrl);
-  if (pollRes.status === 401) throw new Error("HTTP 401: invalid or revoked XQUIK_API_KEY");
-  if (pollRes.status !== 200 && pollRes.status !== 202) {
+  if (pollRes.status !== 200 && pollRes.status !== 202)
     throw new Error(`Status poll failed with HTTP ${pollRes.status}`);
-  }
   action = (await pollRes.json()) as typeof action;
 }
 
