@@ -149,7 +149,7 @@ Connected X accounts serve only posting and write actions.
 | Store post draft           | Calendar placeholder draft       | `POST /api/v1/drafts`              | `full` scope. Stores up to 25,000 characters at 0 credits.               |
 | Publish post directly to X | Manual notification reminder     | `POST /api/v1/x/tweets`            | `write` or `full` scope. Uses connected X account and `Idempotency-Key`. |
 | Poll durable write status  | Manual confirmation on X         | `GET /api/v1/x/write-actions/{id}` | `write` or `full` scope. Poll `statusUrl` until `terminal` is `true`.    |
-| Monitor brand X replies    | No X inbox or X listening        | `POST /api/v1/monitors`            | `monitors` or `full` scope. Continuous account event stream.             |
+| Monitor brand X replies    | No X inbox or X listening        | `POST /api/v1/monitors/keywords`   | `monitors` or `full` scope. Keyword monitor for incoming brand replies.  |
 | Deliver signed X webhooks  | None                             | `POST /api/v1/webhooks`            | `monitors` or `full` scope. HMAC-SHA256 webhooks with 30-day retries.    |
 | Read public X timeline     | Native X reporting discontinued  | `GET /api/v1/x/users/{id}/tweets`  | `read`, `paid_reads`, or `full`. Standard `pageSize` 1 to 100.           |
 | Export public X followers  | None                             | `POST /api/v1/extractions`         | `exports` or `full` scope. Async CSV, JSON, XLSX, MD, PDF, and TXT.      |
@@ -162,7 +162,8 @@ Connected X accounts serve only posting and write actions.
 
 Preflight [Get Credits](/api-reference/credits/get) before saving a zero-credit draft on [Create Draft](/api-reference/drafts/create).
 Publish from a connected X account on [Create Tweet](/api-reference/x-write/create-tweet) using a persisted UUID v4 `Idempotency-Key`.
-Start an account monitor on [Create Monitor](/api-reference/monitors/create) and register a receiver on [Create Webhook](/api-reference/webhooks/create).
+Start a keyword monitor on [Create Keyword Monitor](/api-reference/monitors/create-keyword) and register a receiver on [Create Webhook](/api-reference/webhooks/create).
+A keyword query such as `@your_connected_handle -from:your_connected_handle` tracks incoming replies to your brand rather than replies your brand sends.
 Omit `Idempotency-Key` on monitor and webhook creation calls.
 Save keys and secrets at mode `0600` without overwriting existing files, and never print secrets to stdout.
 
@@ -198,18 +199,36 @@ if [ ! -s "${KEY_FILE}" ]; then
 fi
 IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "${KEY_FILE}")
 
-curl -fsS --connect-timeout 15 --max-time 90 -X POST "${BASE_URL}/x/tweets" \
+WRITE_RAW=$(curl -sS --connect-timeout 15 --max-time 90 -w '\n%{http_code}' -X POST "${BASE_URL}/x/tweets" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Idempotency-Key: ${IDEMPOTENCY_KEY:?missing key}" \
   -H "Content-Type: application/json" \
-  -d '{"account": "your_connected_handle", "text": "Q4 product launch notes are live."}' \
-  | jq -c '{writeActionId: (.writeActionId // .id), status, terminal, statusUrl}'
+  -d '{"account": "your_connected_handle", "text": "Q4 product launch notes are live."}')
+WRITE_STATUS="${WRITE_RAW##*$'\n'}"
+WRITE_BODY="${WRITE_RAW%$'\n'*}"
+if [ "$(printf '%s' "${WRITE_BODY}" | jq -r '.status == "success" or .safeToRetry == true' 2>/dev/null || true)" = "true" ]; then
+  rm -f "${KEY_FILE}"
+fi
+if [ "${WRITE_STATUS}" != "200" ] && [ "${WRITE_STATUS}" != "202" ]; then
+  printf 'Publish failed with HTTP %s\n' "${WRITE_STATUS}" >&2
+  exit 1
+fi
+printf '%s\n' "${WRITE_BODY}" | jq -c '{writeActionId: (.writeActionId // .id), status, terminal, statusUrl}'
 
-curl -fsS --connect-timeout 15 --max-time 90 -X POST "${BASE_URL}/monitors" \
+MONITOR_RAW=$(curl -sS --connect-timeout 15 --max-time 90 -w '\n%{http_code}' -X POST "${BASE_URL}/monitors/keywords" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"username": "your_connected_handle", "name": "Brand replies", "eventTypes": ["tweet.reply", "tweet.quote"]}' \
-  | jq -c '{monitorId: .id, username, isActive}'
+  -d '{"query": "@your_connected_handle -from:your_connected_handle", "name": "Brand replies", "eventTypes": ["tweet.reply", "tweet.quote"]}')
+MONITOR_STATUS="${MONITOR_RAW##*$'\n'}"
+MONITOR_BODY="${MONITOR_RAW%$'\n'*}"
+if [ "${MONITOR_STATUS}" = "201" ]; then
+  printf '%s\n' "${MONITOR_BODY}" | jq -c '{monitorId: .id, query, isActive}'
+elif [ "${MONITOR_STATUS}" = "409" ] && [ "$(printf '%s' "${MONITOR_BODY}" | jq -r '.error // empty' 2>/dev/null || true)" = "monitor_already_exists" ]; then
+  printf '{"monitorStatus":"already_exists"}\n'
+else
+  printf 'Keyword monitor create failed with HTTP %s\n' "${MONITOR_STATUS}" >&2
+  exit 1
+fi
 
 if [ -e "${SECRET_FILE}" ]; then
   printf 'Refusing to overwrite existing secret file %s\n' "${SECRET_FILE}" >&2
@@ -248,9 +267,9 @@ function retryMs(header: string | null, attempt: number): number {
   if (header !== null) {
     const raw = header.trim();
     const secs = Number(raw);
-    if (Number.isFinite(secs) && secs > 0) return Math.min(secs * 1000, 30_000);
+    if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
     const ts = Date.parse(raw);
-    if (Number.isFinite(ts) && ts > Date.now()) return Math.min(ts - Date.now(), 30_000);
+    if (Number.isFinite(ts) && ts > Date.now()) return ts - Date.now();
   }
   return Math.min(1000 * 2 ** attempt, 10_000);
 }
@@ -340,15 +359,11 @@ const posted = await callJson(
   },
   false,
 );
-if (posted.status === 402) {
-  rmSync(keyFile, { force: true });
-  throw new Error("Publish: HTTP 402 insufficient credits");
-}
-checkFatal(posted.status, posted.body, "Publish");
 if (posted.status !== 200 && posted.status !== 202) {
-  if (posted.body.terminal === true && posted.body.safeToRetry === true) {
+  if (posted.body.safeToRetry === true) {
     rmSync(keyFile, { force: true });
   }
+  checkFatal(posted.status, posted.body, "Publish");
   throw new Error(`Publish failed with HTTP ${posted.status}`);
 }
 
@@ -368,19 +383,20 @@ for (let poll = 0; poll < maxPolls; poll += 1) {
   action = polled.body;
 }
 if (action.terminal !== true || action.status !== "success") {
-  if (action.terminal === true && action.safeToRetry === true) rmSync(keyFile, { force: true });
+  if (action.safeToRetry === true) rmSync(keyFile, { force: true });
   throw new Error(`Publish ended with status ${String(action.status ?? "unknown")}`);
 }
 rmSync(keyFile, { force: true });
 
+const replyQuery = "@your_connected_handle -from:your_connected_handle";
 let monitorId = "";
 const monitorRes = await callJson(
-  `${baseUrl}/monitors`,
+  `${baseUrl}/monitors/keywords`,
   {
     method: "POST",
     headers: jsonHeaders,
     body: JSON.stringify({
-      username: "your_connected_handle",
+      query: replyQuery,
       name: "Brand replies",
       eventTypes: ["tweet.reply", "tweet.quote"],
     }),
@@ -390,16 +406,19 @@ const monitorRes = await callJson(
 if (monitorRes.status === 201) {
   monitorId = String(monitorRes.body.id ?? "");
 } else if (monitorRes.status === 409 && monitorRes.body.error === "monitor_already_exists") {
+  const normalizedQuery = replyQuery.trim().replace(/\s+/g, " ").toLowerCase();
   const seen = new Set<string>();
   let cursor = "";
   for (let page = 0; page < maxMonitorPages; page += 1) {
-    const url = new URL(`${baseUrl}/monitors`);
+    const url = new URL(`${baseUrl}/monitors/keywords`);
     url.searchParams.set("limit", "200");
     if (cursor !== "") url.searchParams.set("cursor", cursor);
     const listed = await callJson(url.toString(), { headers: auth }, true);
-    checkFatal(listed.status, listed.body, "Monitor list");
-    const items = (listed.body.monitors ?? []) as Array<{ id: string; username: string }>;
-    const found = items.find((m) => m.username.toLowerCase() === "your_connected_handle");
+    checkFatal(listed.status, listed.body, "Keyword monitor list");
+    const items = (listed.body.monitors ?? []) as Array<{ id: string; query: string }>;
+    const found = items.find(
+      (m) => m.query.trim().replace(/\s+/g, " ").toLowerCase() === normalizedQuery,
+    );
     if (found) {
       monitorId = found.id;
       break;
@@ -409,12 +428,15 @@ if (monitorRes.status === 201) {
     seen.add(next);
     cursor = next;
   }
-  if (monitorId === "") throw new Error("Existing account monitor not found");
+  if (monitorId === "") throw new Error("Existing keyword monitor not found");
 } else {
-  checkFatal(monitorRes.status, monitorRes.body, "Monitor create");
-  throw new Error(`Monitor create failed with HTTP ${monitorRes.status}`);
+  checkFatal(monitorRes.status, monitorRes.body, "Keyword monitor create");
+  throw new Error(`Keyword monitor create failed with HTTP ${monitorRes.status}`);
 }
 
+if (existsSync(secretFile)) {
+  throw new Error(`Refusing to overwrite existing secret file ${secretFile}`);
+}
 const webhook = await callJson(
   `${baseUrl}/webhooks`,
   {
@@ -465,6 +487,7 @@ import email.utils
 import hashlib
 import hmac
 import json
+import math
 import os
 import time
 import urllib.error
@@ -513,8 +536,8 @@ def retry_delay_s(header: str | None, attempt: int) -> float:
         raw = header.strip()
         try:
             secs = float(raw)
-            if secs > 0:
-                return min(secs, 30.0)
+            if math.isfinite(secs) and secs > 0:
+                return secs
         except ValueError:
             try:
                 parsed = email.utils.parsedate_to_datetime(raw)
@@ -522,7 +545,7 @@ def retry_delay_s(header: str | None, attempt: int) -> float:
                     parsed = parsed.replace(tzinfo=timezone.utc)
                 delta = (parsed - datetime.now(timezone.utc)).total_seconds()
                 if delta > 0:
-                    return min(delta, 30.0)
+                    return delta
             except (TypeError, ValueError):
                 pass
     return min(float(2**attempt), 10.0)

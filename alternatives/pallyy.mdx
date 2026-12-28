@@ -189,14 +189,24 @@ curl -fsS --connect-timeout 15 --max-time 90 --get "${BASE_URL}/x/users/NASA/fol
   --data-urlencode "pageSize=50" \
   | jq -c '{returned: (.users | length), hasMore: (.has_more // .has_next_page // false), nextCursor: .next_cursor}'
 
-curl -fsS --connect-timeout 15 --max-time 90 -X POST "${BASE_URL}/monitors/posts" \
+MONITOR_RAW=$(curl -sS --connect-timeout 15 --max-time 90 -w '\n%{http_code}' -X POST "${BASE_URL}/monitors/posts" \
   -H "x-api-key: ${XQUIK_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
     "post": "https://x.com/NASA/status/1845876543210987654",
     "name": "Launch post engagement",
     "eventTypes": ["post.reply.new", "post.quote.new", "post.likes.changed"]
-  }' | jq -c '{monitorId: .id, postId, isActive}'
+  }')
+MONITOR_STATUS="${MONITOR_RAW##*$'\n'}"
+MONITOR_BODY="${MONITOR_RAW%$'\n'*}"
+if [ "${MONITOR_STATUS}" = "201" ]; then
+  printf '%s\n' "${MONITOR_BODY}" | jq -c '{monitorId: .id, postId, isActive}'
+elif [ "${MONITOR_STATUS}" = "409" ] && [ "$(printf '%s' "${MONITOR_BODY}" | jq -r '.error // empty' 2>/dev/null || true)" = "monitor_already_exists" ]; then
+  printf '{"monitorStatus":"already_exists"}\n'
+else
+  printf 'Post monitor create failed with HTTP %s\n' "${MONITOR_STATUS}" >&2
+  exit 1
+fi
 
 if [ -e "${SECRET_FILE}" ]; then
   printf 'Refusing to overwrite existing secret file %s\n' "${SECRET_FILE}" >&2
@@ -217,7 +227,7 @@ printf '%s\n' "${WEBHOOK}" | jq -c '{webhookId: .id, url, eventTypes}'
 ```
 
 ```typescript TypeScript
-import { chmodSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, writeFileSync } from "node:fs";
 
 const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = (process.env.XQUIK_API_KEY ?? "").trim();
@@ -234,9 +244,9 @@ function retryMs(header: string | null, attempt: number): number {
   if (header !== null) {
     const raw = header.trim();
     const secs = Number(raw);
-    if (Number.isFinite(secs) && secs > 0) return Math.min(secs * 1000, 30_000);
+    if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
     const ts = Date.parse(raw);
-    if (Number.isFinite(ts) && ts > Date.now()) return Math.min(ts - Date.now(), 30_000);
+    if (Number.isFinite(ts) && ts > Date.now()) return ts - Date.now();
   }
   return Math.min(1000 * 2 ** attempt, 10_000);
 }
@@ -332,24 +342,58 @@ for (let page = 0; page < maxPages; page += 1) {
   if (page === maxPages - 1) stopReason = "page_cap_reached";
 }
 
-const monitorRes = await fetchWithRetry(
-  `${baseUrl}/monitors/posts`,
-  {
-    method: "POST",
-    headers: jsonHeaders,
-    body: JSON.stringify({
-      post: "https://x.com/NASA/status/1845876543210987654",
-      name: "Launch post engagement",
-      eventTypes: ["post.reply.new", "post.quote.new", "post.likes.changed"],
-    }),
-  },
-  false,
-);
-if (monitorRes.res === null || monitorRes.res.status !== 201) {
-  throw new Error(`Post monitor create stopped (${monitorRes.stopReason})`);
+const targetPostId = "1845876543210987654";
+const rawMonitorRes = await fetch(`${baseUrl}/monitors/posts`, {
+  method: "POST",
+  headers: jsonHeaders,
+  body: JSON.stringify({
+    post: `https://x.com/NASA/status/${targetPostId}`,
+    name: "Launch post engagement",
+    eventTypes: ["post.reply.new", "post.quote.new", "post.likes.changed"],
+  }),
+  signal: AbortSignal.timeout(90_000),
+});
+const monitorBody = (await rawMonitorRes.json().catch(() => ({}))) as {
+  id?: string;
+  error?: string;
+};
+let monitorId = "";
+if (rawMonitorRes.status === 201 && typeof monitorBody.id === "string") {
+  monitorId = monitorBody.id;
+} else if (rawMonitorRes.status === 409 && monitorBody.error === "monitor_already_exists") {
+  const seenMonitorCursors = new Set<string>();
+  let monitorCursor = "";
+  for (let page = 0; page < 50; page += 1) {
+    const listUrl = new URL(`${baseUrl}/monitors/posts`);
+    listUrl.searchParams.set("limit", "200");
+    if (monitorCursor !== "") listUrl.searchParams.set("cursor", monitorCursor);
+    const listedRes = await fetchWithRetry(listUrl.toString(), { headers: auth }, true);
+    if (listedRes.res === null) {
+      throw new Error(`Post monitor list stopped (${listedRes.stopReason})`);
+    }
+    const listed = (await listedRes.res.json()) as {
+      monitors?: Array<{ id: string; postId: string }>;
+      hasMore?: boolean;
+      nextCursor?: string;
+    };
+    const match = (listed.monitors ?? []).find((item) => item.postId === targetPostId);
+    if (match) {
+      monitorId = match.id;
+      break;
+    }
+    const nextCursor = typeof listed.nextCursor === "string" ? listed.nextCursor : "";
+    if (listed.hasMore !== true || nextCursor === "" || seenMonitorCursors.has(nextCursor)) break;
+    seenMonitorCursors.add(nextCursor);
+    monitorCursor = nextCursor;
+  }
+  if (monitorId === "") throw new Error("Existing post monitor not found");
+} else {
+  throw new Error(`Post monitor create failed with HTTP ${rawMonitorRes.status}`);
 }
-const monitor = (await monitorRes.res.json()) as { id: string };
 
+if (existsSync(secretFile)) {
+  throw new Error(`Refusing to overwrite existing secret file ${secretFile}`);
+}
 const webhookRes = await fetchWithRetry(
   `${baseUrl}/webhooks`,
   {
@@ -376,7 +420,7 @@ process.stdout.write(
     followersLoaded: followers.length,
     complete,
     stopReason,
-    monitorId: monitor.id,
+    monitorId,
     webhookId: webhook.id,
   })}\n`,
 );
@@ -392,7 +436,8 @@ process.stdout.write(
 
 Verify every webhook delivery with [HMAC-SHA256 verification](/webhooks/verification) using raw bytes, constant-time UTF-8 byte comparisons, and a 5-minute replay window.
 When publishing via [Create Tweet](/api-reference/x-write/create-tweet), persist one UUID v4 `Idempotency-Key` at mode `0600` without overwriting an existing key.
-Poll [Get Write Action Status](/api-reference/x-write/get-write-action-status) in a bounded loop until `terminal` is `true`, and remove the key only after terminal success, HTTP `402`, or `safeToRetry: true`.
+Poll [Get Write Action Status](/api-reference/x-write/get-write-action-status) in a bounded loop until `terminal` is `true`.
+Remove the key only when `status` is `"success"` or `safeToRetry` is `true`.
 
 <CodeGroup>
 
@@ -451,9 +496,9 @@ function retryMs(header: string | null, attempt: number): number {
   if (header !== null) {
     const raw = header.trim();
     const secs = Number(raw);
-    if (Number.isFinite(secs) && secs > 0) return Math.min(secs * 1000, 30_000);
+    if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
     const ts = Date.parse(raw);
-    if (Number.isFinite(ts) && ts > Date.now()) return Math.min(ts - Date.now(), 30_000);
+    if (Number.isFinite(ts) && ts > Date.now()) return ts - Date.now();
   }
   return Math.min(1000 * 2 ** attempt, 10_000);
 }
@@ -523,16 +568,13 @@ let action = (await res.json().catch(() => ({}))) as {
   error?: string;
 };
 
-if (res.status === 401) throw new Error("HTTP 401: invalid or revoked XQUIK_API_KEY");
-if (res.status === 402) {
-  rmSync(keyFile, { force: true });
-  throw new Error("HTTP 402: insufficient credits");
-}
-if (res.status === 424) {
-  throw new Error(`HTTP 424: upstream X failure (${action.error ?? "unknown"})`);
-}
 if (res.status !== 200 && res.status !== 202) {
-  if (action.terminal === true && action.safeToRetry === true) rmSync(keyFile, { force: true });
+  if (action.safeToRetry === true) rmSync(keyFile, { force: true });
+  if (res.status === 401) throw new Error("HTTP 401: invalid or revoked XQUIK_API_KEY");
+  if (res.status === 402) throw new Error("HTTP 402: insufficient credits");
+  if (res.status === 424) {
+    throw new Error(`HTTP 424: upstream X failure (${action.error ?? "unknown"})`);
+  }
   throw new Error(`Publish failed with HTTP ${res.status} (${action.error ?? "unknown"})`);
 }
 
@@ -550,7 +592,7 @@ for (let poll = 0; action.terminal !== true && action.statusUrl && poll < maxPol
 }
 
 if (action.terminal !== true || action.status !== "success") {
-  if (action.terminal === true && action.safeToRetry === true) rmSync(keyFile, { force: true });
+  if (action.safeToRetry === true) rmSync(keyFile, { force: true });
   throw new Error(`Publish ended with status ${action.status ?? "unknown"}`);
 }
 
