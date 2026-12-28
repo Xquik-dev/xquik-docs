@@ -38,7 +38,6 @@ const RETIRED_COMPARISON_PAGES = [
   "audiense",
   "black-magic",
   "make",
-  "meltwater",
   "n8n",
   "outstand",
   "pipedream",
