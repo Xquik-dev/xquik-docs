@@ -9,6 +9,11 @@ import { hasDocumentedField } from "./scripts/lib/documented-fields.ts";
 const PROJECT_ROOT = dirname(fileURLToPath(import.meta.url));
 const page = readFileSync(join(PROJECT_ROOT, "api-reference/account/x-identity.mdx"), "utf8");
 const normalizedPage = page.replaceAll(/\s+/gu, " ");
+const clearPage = readFileSync(
+  join(PROJECT_ROOT, "api-reference/account/clear-x-identity.mdx"),
+  "utf8",
+);
+const normalizedClearPage = clearPage.replaceAll(/\s+/gu, " ");
 
 describe("set X identity documentation", (): void => {
   it("pins the OpenAPI security schemes", (): void => {
@@ -62,11 +67,47 @@ describe("set X identity documentation", (): void => {
       noUserIdConversion: normalizedPage.includes(
         "This route does not convert an X (Twitter) ID to a username.",
       ),
+      noUniqueConflict: !page.includes("x_username_taken") && !page.includes("### 409"),
+      sharedHandle: normalizedPage.includes(
+        "Multiple Xquik accounts can declare the same X handle without conflict.",
+      ),
+      clearLink: page.includes("/api-reference/account/clear-x-identity"),
     }).toStrictEqual({
       noConnection: true,
       noLookup: true,
       noOwnership: true,
       noUserIdConversion: true,
+      noUniqueConflict: true,
+      sharedHandle: true,
+      clearLink: true,
+    });
+  });
+});
+
+describe("clear X identity documentation", (): void => {
+  it("pins the OpenAPI security schemes", (): void => {
+    expect.assertions(1);
+
+    expect(docsSecurity("clearXIdentity")).toStrictEqual([{ apiKey: [] }, { oauthBearer: [] }]);
+  });
+
+  it("documents the idempotent clear contract and response field", (): void => {
+    expect.assertions(1);
+
+    expect({
+      responseField: hasDocumentedField(clearPage, "response", "success"),
+      idempotent: normalizedClearPage.includes(
+        'It returns `200` with `{ "success": true }` even when no handle is currently stored.',
+      ),
+      noDisconnect: normalizedClearPage.includes(
+        "It does not disconnect any connected X account, delete cached styles, or change anything on X.",
+      ),
+      setLink: clearPage.includes("/api-reference/account/x-identity"),
+    }).toStrictEqual({
+      responseField: true,
+      idempotent: true,
+      noDisconnect: true,
+      setLink: true,
     });
   });
 });
