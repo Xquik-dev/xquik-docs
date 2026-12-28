@@ -135,123 +135,74 @@ Register a signed receiver on [Create Webhook](/api-reference/webhooks/create) (
 set -euo pipefail
 umask 077
 
-: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
-BASE_URL="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
-ORIGIN="${BASE_URL%/api/v1}"
-STATE_DIR="${XQUIK_STATE_DIR:-${HOME}/.config/xquik}"
-mkdir -p -m 700 "${STATE_DIR}"
-KEY_FILE="${XQUIK_POST_KEY_FILE:-${STATE_DIR}/kontentino-publish.idempotency-key}"
-SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-${STATE_DIR}/kontentino-post-webhook.secret}"
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+ORIGIN="${BASE%/api/v1}"
+DIR="${XQUIK_STATE_DIR:-${HOME}/.config/xquik}"
+mkdir -p -m 700 "$DIR"
+KEY_FILE="${XQUIK_POST_KEY_FILE:-${DIR}/kontentino-publish.idempotency-key}"
+SEC_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-${DIR}/kontentino-post-webhook.secret}"
+AUTH=(-H "x-api-key: ${XQUIK_API_KEY}")
+JSON=("${AUTH[@]}" -H "Content-Type: application/json")
 
-if [ -e "${SECRET_FILE}" ]; then
-  printf 'Refusing to overwrite existing secret file %s\n' "${SECRET_FILE}" >&2
-  exit 1
+[ ! -e "$SEC_FILE" ] || { printf 'Secret exists: %s\n' "$SEC_FILE" >&2; exit 1; }
+BAL=$(curl -fsS --max-time 30 "${BASE}/credits" "${AUTH[@]}" | jq -r '.balance // "0"')
+python3 -c 'import sys; sys.exit(0 if int(sys.argv[1]) >= 60 else "Need >= 60 credits")' "$BAL"
+
+DRAFT_ID=$(curl -fsS --max-time 30 -X POST "${BASE}/drafts" "${JSON[@]}" \
+  -d '{"text":"Q4 campaign metrics are live for client review.","topic":"agency launch"}' | jq -er '.id')
+
+if [ ! -e "$KEY_FILE" ]; then
+  NEW_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())') 2>/dev/null | tr '[:upper:]' '[:lower:]')
+  (set -C && printf '%s\n' "${NEW_KEY:?missing uuid}" > "$KEY_FILE")
+  chmod 600 "$KEY_FILE"
+fi
+KEY=$(tr -d '[:space:]' < "$KEY_FILE")
+[ -n "$KEY" ] || { printf 'Empty key file %s\n' "$KEY_FILE" >&2; exit 1; }
+
+W_RAW=$(curl -sS --max-time 30 -w '\n%{http_code}' -X POST "${BASE}/x/tweets" "${JSON[@]}" \
+  -H "Idempotency-Key: ${KEY}" \
+  -d '{"account":"client_brand_handle","text":"Q4 campaign metrics are live for client review."}')
+W_CODE="${W_RAW##*$'\n'}"; ACTION="${W_RAW%$'\n'*}"
+if [ "$W_CODE" != "200" ] && [ "$W_CODE" != "202" ]; then
+  [ "$(printf '%s' "$ACTION" | jq -r '.safeToRetry == true' 2>/dev/null || true)" = "true" ] && rm -f "$KEY_FILE"
+  printf 'Publish HTTP %s\n' "$W_CODE" >&2; exit 1
 fi
 
-BALANCE=$(curl -fsS --max-time 30 "${BASE_URL}/credits" \
-  -H "x-api-key: ${XQUIK_API_KEY}" | jq -r '.balance // "0"')
-python3 - "$BALANCE" <<'PY'
-import sys
-if int(sys.argv[1]) < 60:
-    raise SystemExit(f"Need 60 credits for this combined workflow, found {sys.argv[1]}")
-PY
-
-DRAFT=$(curl -fsS --max-time 30 -X POST "${BASE_URL}/drafts" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"text": "Q4 campaign metrics are live for client review.", "topic": "agency launch"}')
-DRAFT_ID=$(printf '%s' "${DRAFT}" | jq -er '.id')
-
-if [ ! -e "${KEY_FILE}" ]; then
-  NEW_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())') 2>/dev/null | tr '[:upper:]' '[:lower:]' )
-  (set -C && printf '%s\n' "${NEW_KEY:?missing uuid}" > "${KEY_FILE}")
-  chmod 600 "${KEY_FILE}"
-fi
-IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "${KEY_FILE}")
-if [ -z "${IDEMPOTENCY_KEY}" ]; then
-  printf 'Existing key file %s is empty\n' "${KEY_FILE}" >&2
-  exit 1
-fi
-
-WRITE_RAW=$(curl -sS --max-time 30 -w '\n%{http_code}' -X POST "${BASE_URL}/x/tweets" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Idempotency-Key: ${IDEMPOTENCY_KEY:?missing key}" \
-  -H "Content-Type: application/json" \
-  -d '{"account": "client_brand_handle", "text": "Q4 campaign metrics are live for client review."}')
-WRITE_STATUS="${WRITE_RAW##*$'\n'}"
-WRITE_BODY="${WRITE_RAW%$'\n'*}"
-if [ "${WRITE_STATUS}" != "200" ] && [ "${WRITE_STATUS}" != "202" ]; then
-  if [ "$(printf '%s' "${WRITE_BODY}" | jq -r '.safeToRetry == true' 2>/dev/null || true)" = "true" ]; then
-    rm -f "${KEY_FILE}"
-  fi
-  printf 'Publish failed with HTTP %s\n' "${WRITE_STATUS}" >&2
-  exit 1
-fi
-
-ACTION="${WRITE_BODY}"
 for _ in $(seq 1 30); do
-  if [ "$(printf '%s' "${ACTION}" | jq -r '.terminal == true')" = "true" ]; then
-    break
-  fi
-  STATUS_URL=$(printf '%s' "${ACTION}" | jq -r '.statusUrl // empty')
-  [ -n "${STATUS_URL}" ] || break
+  [ "$(printf '%s' "$ACTION" | jq -r '.terminal == true')" = "true" ] && break
+  SURL=$(printf '%s' "$ACTION" | jq -r '.statusUrl // empty')
+  [ -n "$SURL" ] || break
   sleep 2
-  case "${STATUS_URL}" in
-    http*) POLL_URL="${STATUS_URL}" ;;
-    *) POLL_URL="${ORIGIN}${STATUS_URL}" ;;
-  esac
-  ACTION=$(curl -fsS --max-time 30 "${POLL_URL}" -H "x-api-key: ${XQUIK_API_KEY}")
+  case "$SURL" in http*) PURL="$SURL" ;; *) PURL="${ORIGIN}${SURL}" ;; esac
+  ACTION=$(curl -fsS --max-time 30 "$PURL" "${AUTH[@]}")
 done
-
-FINAL_STATUS=$(printf '%s' "${ACTION}" | jq -r '.status // "unknown"')
-if [ "${FINAL_STATUS}" != "success" ]; then
-  if [ "$(printf '%s' "${ACTION}" | jq -r '.safeToRetry == true' 2>/dev/null || true)" = "true" ]; then
-    rm -f "${KEY_FILE}"
-  fi
-  printf 'Publish ended with status %s\n' "${FINAL_STATUS}" >&2
-  exit 1
+if [ "$(printf '%s' "$ACTION" | jq -r '.status // "unknown"')" != "success" ]; then
+  [ "$(printf '%s' "$ACTION" | jq -r '.safeToRetry == true' 2>/dev/null || true)" = "true" ] && rm -f "$KEY_FILE"
+  printf 'Publish ended %s\n' "$(printf '%s' "$ACTION" | jq -r '.status // "unknown"')" >&2; exit 1
 fi
-rm -f "${KEY_FILE}"
+rm -f "$KEY_FILE"
+TWEET_ID=$(printf '%s' "$ACTION" | jq -er '.result.id // .tweetId')
 
-TWEET_ID=$(printf '%s' "${ACTION}" | jq -er '.result.id // .tweetId')
-
-MONITOR_PAYLOAD=$(jq -n --arg post "${TWEET_ID}" '{
-  post: $post,
-  name: "Client launch reply tracker",
-  eventTypes: ["post.reply.new", "post.quote.new", "post.likes.changed"]
-}')
-MONITOR_RAW=$(curl -sS --max-time 30 -w '\n%{http_code}' -X POST "${BASE_URL}/monitors/posts" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d "${MONITOR_PAYLOAD}")
-MONITOR_STATUS="${MONITOR_RAW##*$'\n'}"
-MONITOR_BODY="${MONITOR_RAW%$'\n'*}"
-if [ "${MONITOR_STATUS}" = "201" ]; then
-  MONITOR_ID=$(printf '%s' "${MONITOR_BODY}" | jq -er '.id')
-elif [ "${MONITOR_STATUS}" = "409" ] && [ "$(printf '%s' "${MONITOR_BODY}" | jq -r '.error // empty' 2>/dev/null || true)" = "monitor_already_exists" ]; then
-  MONITOR_ID="already_exists"
+M_RAW=$(curl -sS --max-time 30 -w '\n%{http_code}' -X POST "${BASE}/monitors/posts" "${JSON[@]}" \
+  -d "$(jq -n --arg p "$TWEET_ID" '{post:$p,name:"Client launch reply tracker",eventTypes:["post.reply.new","post.quote.new","post.likes.changed"]}')")
+M_CODE="${M_RAW##*$'\n'}"; M_BODY="${M_RAW%$'\n'*}"
+if [ "$M_CODE" = "201" ]; then
+  MON_ID=$(printf '%s' "$M_BODY" | jq -er '.id')
+elif [ "$M_CODE" = "409" ] && [ "$(printf '%s' "$M_BODY" | jq -r '.error // empty' 2>/dev/null || true)" = "monitor_already_exists" ]; then
+  MON_ID="already_exists"
 else
-  printf 'Post monitor failed with HTTP %s\n' "${MONITOR_STATUS}" >&2
-  exit 1
+  printf 'Post monitor HTTP %s\n' "$M_CODE" >&2; exit 1
 fi
 
-if [ -e "${SECRET_FILE}" ]; then
-  printf 'Refusing to overwrite existing secret file %s\n' "${SECRET_FILE}" >&2
-  exit 1
-fi
-WEBHOOK=$(curl -fsS --max-time 30 -X POST "${BASE_URL}/webhooks" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"url": "https://hooks.example.com/xquik/post-replies", "eventTypes": ["post.reply.new", "post.quote.new", "post.likes.changed"]}')
-SECRET=$(printf '%s' "${WEBHOOK}" | jq -r '.secret // empty')
-if [ -z "$(printf '%s' "${SECRET}" | tr -d '[:space:]')" ]; then
-  printf 'Webhook response omitted a non-blank signing secret\n' >&2
-  exit 1
-fi
-(set -C && printf '%s\n' "${SECRET}" > "${SECRET_FILE}")
-chmod 600 "${SECRET_FILE}"
-jq -n --arg draftId "${DRAFT_ID}" --arg tweetId "${TWEET_ID}" --arg postMonitorId "${MONITOR_ID}" \
-  '{draftId: $draftId, tweetId: $tweetId, postMonitorId: $postMonitorId}'
+[ ! -e "$SEC_FILE" ] || { printf 'Secret exists: %s\n' "$SEC_FILE" >&2; exit 1; }
+WH=$(curl -fsS --max-time 30 -X POST "${BASE}/webhooks" "${JSON[@]}" \
+  -d '{"url":"https://hooks.example.com/xquik/post-replies","eventTypes":["post.reply.new","post.quote.new","post.likes.changed"]}')
+SECRET=$(printf '%s' "$WH" | jq -r '.secret // empty')
+[ -n "$(printf '%s' "$SECRET" | tr -d '[:space:]')" ] || { printf 'Blank secret\n' >&2; exit 1; }
+(set -C && printf '%s\n' "$SECRET" > "$SEC_FILE")
+chmod 600 "$SEC_FILE"
+jq -n --arg d "$DRAFT_ID" --arg t "$TWEET_ID" --arg m "$MON_ID" '{draftId:$d,tweetId:$t,postMonitorId:$m}'
 ```
 
 ```typescript TypeScript
@@ -260,56 +211,46 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { homedir } from "node:os";
 import path from "node:path";
 
-const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
-const apiOrigin = new URL(baseUrl).origin;
+const base = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const origin = new URL(base).origin;
 const apiKey = (process.env.XQUIK_API_KEY ?? "").trim();
 if (apiKey === "") throw new Error("XQUIK_API_KEY is required");
 
-const stateDir = process.env.XQUIK_STATE_DIR ?? path.join(homedir(), ".config", "xquik");
-mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-chmodSync(stateDir, 0o700);
-const keyFile =
-  process.env.XQUIK_POST_KEY_FILE ?? path.join(stateDir, "kontentino-publish.idempotency-key");
-const secretFile =
-  process.env.XQUIK_WEBHOOK_SECRET_FILE ?? path.join(stateDir, "kontentino-post-webhook.secret");
-const maxRetries = 3;
+const dir = process.env.XQUIK_STATE_DIR ?? path.join(homedir(), ".config", "xquik");
+mkdirSync(dir, { recursive: true, mode: 0o700 });
+chmodSync(dir, 0o700);
+const keyFile = process.env.XQUIK_POST_KEY_FILE ?? path.join(dir, "kontentino.idempotency-key");
+const secFile = process.env.XQUIK_WEBHOOK_SECRET_FILE ?? path.join(dir, "kontentino.secret");
+if (existsSync(secFile)) throw new Error(`Secret exists: ${secFile}`);
 
-if (existsSync(secretFile)) {
-  throw new Error(`Refusing to overwrite existing secret file ${secretFile}`);
-}
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+const cHdrs = { "x-api-key": apiKey, "xquik-api-contract": "2026-04-29" };
+const jHdrs = { ...cHdrs, "Content-Type": "application/json" };
 
-function retryDelayMs(res: Response, attempt: number): number {
+function retryMs(res: Response, attempt: number): number {
   const raw = res.headers.get("retry-after")?.trim() ?? "";
   if (/^\d+(?:\.\d+)?$/u.test(raw)) {
-    const seconds = Number(raw);
-    if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds * 1000);
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
   } else if (raw !== "") {
-    const parsedMs = Date.parse(raw);
-    if (Number.isFinite(parsedMs)) {
-      const delta = parsedMs - Date.now();
-      if (delta > 0) return delta;
-    }
+    const ts = Date.parse(raw);
+    if (Number.isFinite(ts) && ts > Date.now()) return ts - Date.now();
   }
   return Math.min(1000 * 2 ** attempt, 10_000);
 }
 
-async function fetchWithRetry(
-  url: string,
-  init: RequestInit,
-  timeoutMs: number,
-  retryable: boolean,
-): Promise<Response> {
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+async function fetchRetry(url: string, init: RequestInit, retryable: boolean): Promise<Response> {
+  for (let i = 0; i <= 3; i += 1) {
     let res: Response;
     try {
-      res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-    } catch (error) {
-      if (!retryable || attempt === maxRetries) throw new Error(`Network error: ${String(error)}`);
-      await new Promise((resolve) => setTimeout(resolve, Math.min(1000 * 2 ** attempt, 10_000)));
+      res = await fetch(url, { ...init, signal: AbortSignal.timeout(30_000) });
+    } catch (err) {
+      if (!retryable || i === 3) throw new Error(`Network error: ${String(err)}`);
+      await sleep(Math.min(1000 * 2 ** i, 10_000));
       continue;
     }
-    if ((res.status === 429 || res.status >= 500) && retryable && attempt < maxRetries) {
-      await new Promise((resolve) => setTimeout(resolve, retryDelayMs(res, attempt)));
+    if ((res.status === 429 || res.status >= 500) && retryable && i < 3) {
+      await sleep(retryMs(res, i));
       continue;
     }
     return res;
@@ -317,54 +258,44 @@ async function fetchWithRetry(
   throw new Error("Retries exhausted");
 }
 
-const contractHeaders = {
-  "x-api-key": apiKey,
-  "xquik-api-contract": "2026-04-29",
-};
-const baseHeaders = {
-  ...contractHeaders,
-  "Content-Type": "application/json",
-};
+const cRes = await fetchRetry(`${base}/credits`, { headers: cHdrs }, true);
+if (!cRes.ok) throw new Error(`Credits HTTP ${String(cRes.status)}`);
+if (BigInt(((await cRes.json()) as { balance: string }).balance) < 60n) {
+  throw new Error("Need at least 60 credits");
+}
 
-const creditsRes = await fetchWithRetry(`${baseUrl}/credits`, { headers: contractHeaders }, 30_000, true);
-if (!creditsRes.ok) throw new Error(`Credits check failed with HTTP ${String(creditsRes.status)}`);
-const credits = (await creditsRes.json()) as { balance: string };
-if (BigInt(credits.balance) < 60n) throw new Error("Insufficient credits for publish and monitor");
-
-const draftRes = await fetchWithRetry(
-  `${baseUrl}/drafts`,
+const dRes = await fetchRetry(
+  `${base}/drafts`,
   {
     method: "POST",
-    headers: baseHeaders,
+    headers: jHdrs,
     body: JSON.stringify({
       text: "Q4 campaign metrics are live for client review.",
       topic: "agency launch",
     }),
   },
-  30_000,
   false,
 );
-if (!draftRes.ok) throw new Error(`Draft create failed with HTTP ${String(draftRes.status)}`);
-const draft = (await draftRes.json()) as { id: string; text: string };
+if (!dRes.ok) throw new Error(`Draft HTTP ${String(dRes.status)}`);
+const draft = (await dRes.json()) as { id: string; text: string };
 
 if (!existsSync(keyFile)) {
   writeFileSync(keyFile, `${randomUUID()}\n`, { flag: "wx", mode: 0o600 });
   chmodSync(keyFile, 0o600);
 }
-const idempotencyKey = readFileSync(keyFile, "utf8").trim();
-if (idempotencyKey === "") throw new Error("Existing key file is empty");
+const key = readFileSync(keyFile, "utf8").trim();
+if (key === "") throw new Error("Empty key file");
 
-const publishRes = await fetchWithRetry(
-  `${baseUrl}/x/tweets`,
+const pRes = await fetchRetry(
+  `${base}/x/tweets`,
   {
     method: "POST",
-    headers: { ...baseHeaders, "Idempotency-Key": idempotencyKey },
+    headers: { ...jHdrs, "Idempotency-Key": key },
     body: JSON.stringify({ account: "client_brand_handle", text: draft.text }),
   },
-  30_000,
   false,
 );
-let action = (await publishRes.json().catch(() => ({}))) as {
+let action = (await pRes.json().catch(() => ({}))) as {
   status?: string;
   terminal?: boolean;
   safe_to_retry?: boolean;
@@ -373,29 +304,23 @@ let action = (await publishRes.json().catch(() => ({}))) as {
   tweet_id?: string;
   result?: { id?: string };
 };
-if (!publishRes.ok && publishRes.status !== 202) {
+if (!pRes.ok && pRes.status !== 202) {
   if (action.safe_to_retry === true) rmSync(keyFile, { force: true });
-  if (publishRes.status === 401) throw new Error("HTTP 401 check x-api-key and scopes");
-  if (publishRes.status === 402) throw new Error("HTTP 402 insufficient credits");
-  if (publishRes.status === 424) throw new Error("HTTP 424 upstream dependency failed");
-  throw new Error(`Publish failed with HTTP ${String(publishRes.status)}`);
+  throw new Error(`Publish HTTP ${String(pRes.status)}`);
 }
 
-for (let polls = 0; action.terminal !== true && action.status_url && polls < 30; polls += 1) {
-  await new Promise((resolve) => setTimeout(resolve, action.poll_after_ms ?? 2000));
-  const pollUrl = action.status_url.startsWith("http")
+for (let n = 0; action.terminal !== true && action.status_url && n < 30; n += 1) {
+  await sleep(action.poll_after_ms ?? 2000);
+  const pUrl = action.status_url.startsWith("http")
     ? action.status_url
-    : `${apiOrigin}${action.status_url}`;
-  const pollRes = await fetchWithRetry(pollUrl, { headers: contractHeaders }, 30_000, true);
-  if (!pollRes.ok && pollRes.status !== 202) {
-    throw new Error(`Status poll failed with HTTP ${String(pollRes.status)}`);
-  }
+    : `${origin}${action.status_url}`;
+  const pollRes = await fetchRetry(pUrl, { headers: cHdrs }, true);
+  if (!pollRes.ok && pollRes.status !== 202) throw new Error(`Poll HTTP ${String(pollRes.status)}`);
   action = (await pollRes.json()) as typeof action;
 }
-
 if (action.terminal !== true || action.status !== "success") {
   if (action.safe_to_retry === true) rmSync(keyFile, { force: true });
-  throw new Error(`Publish ended with status ${action.status ?? "unknown"}`);
+  throw new Error(`Publish ended ${action.status ?? "unknown"}`);
 }
 rmSync(keyFile, { force: true });
 
@@ -403,91 +328,67 @@ const tweetId = action.result?.id ?? action.tweet_id ?? "";
 if (tweetId === "") throw new Error("Missing published tweet ID");
 
 let postMonitorId = "";
-const postMonitorRes = await fetchWithRetry(
-  `${baseUrl}/monitors/posts`,
+const mRes = await fetchRetry(
+  `${base}/monitors/posts`,
   {
     method: "POST",
-    headers: baseHeaders,
+    headers: jHdrs,
     body: JSON.stringify({
       post: tweetId,
       name: "Client launch reply tracker",
       eventTypes: ["post.reply.new", "post.quote.new", "post.likes.changed"],
     }),
   },
-  30_000,
   false,
 );
-const postMonitorBody = (await postMonitorRes.json().catch(() => ({}))) as {
-  id?: string;
-  error?: string;
-};
-if (postMonitorRes.status === 201 && typeof postMonitorBody.id === "string") {
-  postMonitorId = postMonitorBody.id;
-} else if (postMonitorRes.status === 409 && postMonitorBody.error === "monitor_already_exists") {
+const mBody = (await mRes.json().catch(() => ({}))) as { id?: string; error?: string };
+if (mRes.status === 201 && typeof mBody.id === "string") {
+  postMonitorId = mBody.id;
+} else if (mRes.status === 409 && mBody.error === "monitor_already_exists") {
   const seen = new Set<string>();
   let cursor = "";
-  for (let page = 0; page < 50; page += 1) {
-    const listUrl = new URL(`${baseUrl}/monitors/posts`);
-    listUrl.searchParams.set("limit", "200");
-    if (cursor !== "") listUrl.searchParams.set("cursor", cursor);
-    const listedRes = await fetchWithRetry(
-      listUrl.toString(),
-      { headers: contractHeaders },
-      30_000,
-      true,
-    );
-    if (!listedRes.ok) throw new Error(`Post monitor list failed with HTTP ${String(listedRes.status)}`);
-    const listed = (await listedRes.json()) as {
+  for (let p = 0; p < 50 && postMonitorId === ""; p += 1) {
+    const qs = new URLSearchParams({ limit: "200", ...(cursor ? { cursor } : {}) });
+    const lRes = await fetchRetry(`${base}/monitors/posts?${qs}`, { headers: cHdrs }, true);
+    if (!lRes.ok) throw new Error(`Monitor list HTTP ${String(lRes.status)}`);
+    const lb = (await lRes.json()) as {
       monitors?: Array<{ id: string; post_id: string }>;
       has_more?: boolean;
       next_cursor?: string;
     };
-    const match = (listed.monitors ?? []).find((item) => item.post_id === tweetId);
-    if (match) {
-      postMonitorId = match.id;
-      break;
-    }
-    const nextCursor = typeof listed.next_cursor === "string" ? listed.next_cursor : "";
-    if (listed.has_more !== true || nextCursor === "" || seen.has(nextCursor)) break;
-    seen.add(nextCursor);
-    cursor = nextCursor;
+    const hit = (lb.monitors ?? []).find((item) => item.post_id === tweetId);
+    if (hit) postMonitorId = hit.id;
+    const nxt = lb.next_cursor ?? "";
+    if (!lb.has_more || nxt === "" || seen.has(nxt)) break;
+    seen.add(nxt);
+    cursor = nxt;
   }
   if (postMonitorId === "") throw new Error("Existing post monitor not found");
 } else {
-  throw new Error(`Post monitor failed with HTTP ${String(postMonitorRes.status)}`);
+  throw new Error(`Post monitor HTTP ${String(mRes.status)}`);
 }
 
-if (existsSync(secretFile)) {
-  throw new Error(`Refusing to overwrite existing secret file ${secretFile}`);
-}
-const webhookRes = await fetchWithRetry(
-  `${baseUrl}/webhooks`,
+if (existsSync(secFile)) throw new Error(`Secret exists: ${secFile}`);
+const whRes = await fetchRetry(
+  `${base}/webhooks`,
   {
     method: "POST",
-    headers: baseHeaders,
+    headers: jHdrs,
     body: JSON.stringify({
       url: "https://hooks.example.com/xquik/post-replies",
       eventTypes: ["post.reply.new", "post.quote.new", "post.likes.changed"],
     }),
   },
-  30_000,
   false,
 );
-if (!webhookRes.ok) throw new Error(`Webhook failed with HTTP ${String(webhookRes.status)}`);
-const webhook = (await webhookRes.json()) as { id: string; secret?: string };
-const secret = (webhook.secret ?? "").trim();
-if (secret === "") throw new Error("Webhook response omitted signing secret");
-writeFileSync(secretFile, `${secret}\n`, { flag: "wx", mode: 0o600 });
-chmodSync(secretFile, 0o600);
-
-process.stdout.write(
-  `${JSON.stringify({
-    draftId: draft.id,
-    tweetId,
-    postMonitorId,
-    webhookId: webhook.id,
-  })}\n`,
-);
+if (!whRes.ok) throw new Error(`Webhook HTTP ${String(whRes.status)}`);
+const wh = (await whRes.json()) as { id: string; secret?: string };
+const secret = (wh.secret ?? "").trim();
+if (secret === "") throw new Error("Blank webhook secret");
+writeFileSync(secFile, `${secret}\n`, { flag: "wx", mode: 0o600 });
+chmodSync(secFile, 0o600);
+const out = { draftId: draft.id, tweetId, postMonitorId, webhookId: wh.id };
+process.stdout.write(`${JSON.stringify(out)}\n`);
 ```
 
 ```python Python (webhook verifier)
@@ -562,34 +463,23 @@ printf '%s\n' "${JOB}" | jq -c '{jobId: .id, status, waitUrl}'
 ```
 
 ```python Python
-import json
-import math
-import os
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
+import json, math, os, time, urllib.error, urllib.parse, urllib.request, uuid
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 API_KEY = os.environ.get("XQUIK_API_KEY", "").strip()
-STATE_DIR = Path(os.environ.get("XQUIK_STATE_DIR", str(Path.home() / ".config" / "xquik")))
-STATE_DIR.mkdir(parents=True, exist_ok=True)
-os.chmod(STATE_DIR, 0o700)
-KEY_FILE = Path(
-    os.environ.get("XQUIK_EXTRACT_KEY_FILE", str(STATE_DIR / "client-followers.idempotency-key"))
-)
-MAX_RETRIES = 3
-MAX_POLLS = 60
-
+DIR = Path(os.environ.get("XQUIK_STATE_DIR", str(Path.home() / ".config" / "xquik")))
+DIR.mkdir(parents=True, exist_ok=True)
+os.chmod(DIR, 0o700)
+KEY_FILE = Path(os.environ.get("XQUIK_EXTRACT_KEY_FILE", str(DIR / "client-followers.idempotency-key")))
 if not API_KEY:
     raise RuntimeError("XQUIK_API_KEY is required")
 
-def retry_delay_seconds(retry_after: str | None, attempt: int) -> float:
-    raw = (retry_after or "").strip()
+
+def retry_s(header: str | None, attempt: int) -> float:
+    raw = (header or "").strip()
     if raw:
         try:
             secs = float(raw)
@@ -597,99 +487,74 @@ def retry_delay_seconds(retry_after: str | None, attempt: int) -> float:
                 return secs
         except ValueError:
             try:
-                target = parsedate_to_datetime(raw)
-                if target.tzinfo is None:
-                    target = target.replace(tzinfo=timezone.utc)
-                delta = (target - datetime.now(timezone.utc)).total_seconds()
+                dt = parsedate_to_datetime(raw)
+                dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                delta = (dt - datetime.now(timezone.utc)).total_seconds()
                 if delta > 0:
                     return delta
             except (TypeError, ValueError):
                 pass
-    return min(float(2 ** attempt), 10.0)
+    return min(float(2**attempt), 10.0)
+
 
 def fetch_bytes(method: str, url: str, headers: dict[str, str], body: bytes | None = None) -> bytes:
-    for attempt in range(MAX_RETRIES + 1):
-        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    for i in range(4):
         try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                return resp.read()
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                raise RuntimeError("HTTP 401 check x-api-key and exports scope") from exc
-            if exc.code == 402:
-                raise RuntimeError("HTTP 402 insufficient credits") from exc
-            if exc.code == 424:
-                raise RuntimeError("HTTP 424 upstream dependency failed") from exc
-            if (exc.code == 429 or exc.code >= 500) and attempt < MAX_RETRIES:
-                time.sleep(retry_delay_seconds(exc.headers.get("Retry-After"), attempt))
+            with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers, method=method), timeout=90) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 402, 424):
+                raise RuntimeError(f"HTTP {e.code} on {url}") from e
+            if (e.code == 429 or e.code >= 500) and i < 3:
+                time.sleep(retry_s(e.headers.get("Retry-After"), i))
                 continue
-            raise RuntimeError(f"HTTP {exc.code} on {url}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            if attempt == MAX_RETRIES:
-                raise RuntimeError(f"Network failure on {url}") from exc
-            time.sleep(min(float(2 ** attempt), 10.0))
+            raise RuntimeError(f"HTTP {e.code} on {url}") from e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if i == 3:
+                raise RuntimeError(f"Network error on {url}") from e
+            time.sleep(min(float(2**i), 10.0))
     raise RuntimeError("Retries exhausted")
+
 
 if not KEY_FILE.exists():
     fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        handle = os.fdopen(fd, "w", encoding="utf-8")
+        h = os.fdopen(fd, "w", encoding="utf-8")
     except Exception:
         os.close(fd)
         raise
-    with handle:
-        handle.write(f"{uuid.uuid4()}\n")
-idempotency_key = KEY_FILE.read_text(encoding="utf-8").strip()
-if not idempotency_key:
-    raise RuntimeError("Existing key file is empty")
+    with h:
+        h.write(f"{uuid.uuid4()}\n")
+key = KEY_FILE.read_text(encoding="utf-8").strip()
+if not key:
+    raise RuntimeError("Empty key file")
 
-start_body = json.dumps(
-    {"toolType": "follower_explorer", "targetUsername": "nasa", "resultsLimit": 500}
-).encode("utf-8")
+hdrs = {"x-api-key": API_KEY, "xquik-api-contract": "2026-04-29"}
 started = json.loads(
     fetch_bytes(
         "POST",
-        f"{BASE_URL}/extractions",
-        {
-            "x-api-key": API_KEY,
-            "Content-Type": "application/json",
-            "Idempotency-Key": idempotency_key,
-            "xquik-api-contract": "2026-04-29",
-        },
-        start_body,
+        f"{BASE}/extractions",
+        {**hdrs, "Content-Type": "application/json", "Idempotency-Key": key},
+        json.dumps({"toolType": "follower_explorer", "targetUsername": "nasa", "resultsLimit": 500}).encode("utf-8"),
     ).decode("utf-8")
 )
-
-job_id = str(started["id"])
-status = str(started.get("status", ""))
-poll_delay = float(started.get("poll_after_ms") or 2000) / 1000.0
-
-for _ in range(MAX_POLLS):
+job_id, status = str(started["id"]), str(started.get("status", ""))
+delay = float(started.get("poll_after_ms") or 2000) / 1000.0
+for _ in range(60):
     if status in ("completed", "failed", "canceled"):
         break
-    time.sleep(poll_delay)
-    state = json.loads(
-        fetch_bytes(
-            "GET",
-            f"{BASE_URL}/extractions/{urllib.parse.quote(job_id)}?wait=5&limit=1",
-            {"x-api-key": API_KEY, "xquik-api-contract": "2026-04-29"},
-        ).decode("utf-8")
-    )
-    status = str(state["job"]["status"])
-    poll_delay = float(state.get("poll_after_ms") or 2000) / 1000.0
+    time.sleep(delay)
+    st = json.loads(fetch_bytes("GET", f"{BASE}/extractions/{urllib.parse.quote(job_id)}?wait=5&limit=1", hdrs).decode("utf-8"))
+    status, delay = str(st["job"]["status"]), float(st.get("poll_after_ms") or 2000) / 1000.0
 
 if status in ("failed", "canceled"):
     KEY_FILE.unlink(missing_ok=True)
-    raise RuntimeError(f"Extraction ended with status {status}")
+    raise RuntimeError(f"Extraction {status}")
 if status != "completed":
-    raise RuntimeError(f"Extraction still {status} after {MAX_POLLS} polls")
+    raise RuntimeError(f"Extraction still {status} after 60 polls")
 
-csv_bytes = fetch_bytes(
-    "GET",
-    f"{BASE_URL}/extractions/{urllib.parse.quote(job_id)}/export?format=csv",
-    {"x-api-key": API_KEY},
-)
+csv_bytes = fetch_bytes("GET", f"{BASE}/extractions/{urllib.parse.quote(job_id)}/export?format=csv", {"x-api-key": API_KEY})
 Path("./client-followers.csv").write_bytes(csv_bytes)
 KEY_FILE.unlink(missing_ok=True)
 print(json.dumps({"jobId": job_id, "bytes": len(csv_bytes)}))
@@ -737,22 +602,22 @@ Verify zero-credit draft storage, multi-account publishing, post reply alerts, a
 
   <Card title="Tweets, followers, and exports" icon="download">
 
-    24 extraction tools cover tweets, replies, quotes, reposts, likes, followers, following, verified followers, communities, lists, Spaces, articles, and search. Export results to CSV, JSON, XLSX, HTML, Markdown, PDF, TXT, or API responses.
+    24 extraction tools cover tweets, replies, quotes, followers, communities, lists, and Spaces with CSV, JSON, XLSX, HTML, Markdown, PDF, and TXT exports.
 
   </Card>
   <Card title="Automation and writes" icon="workflow">
 
-    25 X write actions run from connected X accounts only. They cover posts, replies, media uploads, likes, reposts, follows, DMs, profile updates, and community actions.
+    25 X write actions run from connected X accounts only, covering posts, replies, media uploads, likes, reposts, follows, DMs, and profile updates.
 
   </Card>
   <Card title="Monitoring and delivery" icon="bell">
 
-    Continuous account, keyword, and post monitors cost 30 credits per active monitor-hour. Store events, poll them, stream over SSE, or deliver through signed HMAC-SHA256 webhooks.
+    Continuous account, keyword, and post monitors cost 30 credits per active monitor-hour with stored events, SSE streams, and signed HMAC-SHA256 webhooks.
 
   </Card>
   <Card title="Developer tools" icon="code-xml">
 
-    Choose REST, 8 official SDKs, CLI, Terraform, 27 Apify Actors, remote MCP, guest wallets, or direct MPP 402 reads. Credit records show each request's exact cost.
+    Use REST, 8 official SDKs, CLI, Terraform, 27 Apify Actors, remote MCP, guest wallets, or direct MPP 402 reads with exact credit tracking.
 
   </Card>
 </CardGroup>

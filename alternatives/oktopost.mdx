@@ -221,37 +221,28 @@ printf '%s\n' "${WEBHOOK}" | jq -c '{webhookId: .id, url, eventTypes}'
 ```
 
 ```python Python
-import hashlib
-import hmac
-import json
-import math
-import os
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
+import hashlib, hmac, json, math, os, time
+import urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 API_KEY = os.environ.get("XQUIK_API_KEY", "").strip()
 STATE_DIR = Path(os.environ.get("XQUIK_STATE_DIR", str(Path.home() / ".config" / "xquik")))
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 os.chmod(STATE_DIR, 0o700)
-SECRET_FILE = Path(
-    os.environ.get("XQUIK_WEBHOOK_SECRET_FILE", str(STATE_DIR / "xquik-oktopost-webhook.secret"))
-)
-FIVE_MINUTES_MS = 300_000
-MAX_RETRIES = 3
+SEC_FILE = Path(os.environ.get("XQUIK_WEBHOOK_SECRET_FILE", str(STATE_DIR / "xquik-oktopost-webhook.secret")))
+FIVE_MIN_MS = 300_000
 
 if not API_KEY:
     raise RuntimeError("XQUIK_API_KEY is required")
-if SECRET_FILE.exists():
-    raise RuntimeError(f"Refusing to overwrite existing secret file {SECRET_FILE}")
+if SEC_FILE.exists():
+    raise RuntimeError(f"Secret exists: {SEC_FILE}")
 
-def retry_delay_seconds(retry_after: str | None, attempt: int) -> float:
-    raw = (retry_after or "").strip()
+
+def retry_s(header: str | None, attempt: int) -> float:
+    raw = (header or "").strip()
     if raw:
         try:
             secs = float(raw)
@@ -259,142 +250,98 @@ def retry_delay_seconds(retry_after: str | None, attempt: int) -> float:
                 return secs
         except ValueError:
             try:
-                target = parsedate_to_datetime(raw)
-                if target.tzinfo is None:
-                    target = target.replace(tzinfo=timezone.utc)
-                delta = (target - datetime.now(timezone.utc)).total_seconds()
+                dt = parsedate_to_datetime(raw)
+                dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                delta = (dt - datetime.now(timezone.utc)).total_seconds()
                 if delta > 0:
                     return delta
             except (TypeError, ValueError):
                 pass
-    return min(float(2 ** attempt), 10.0)
+    return min(float(2**attempt), 10.0)
 
-def request_json(
-    method: str, endpoint: str, body: dict | None = None, retryable: bool = False
-) -> tuple[int, dict]:
-    headers = {"x-api-key": API_KEY, "xquik-api-contract": "2026-04-29"}
-    data = None
+
+def req_json(method: str, path: str, body: dict | None = None, retryable: bool = False) -> tuple[int, dict]:
+    hdrs = {"x-api-key": API_KEY, "xquik-api-contract": "2026-04-29"}
+    data = json.dumps(body).encode("utf-8") if body is not None else None
     if body is not None:
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(body).encode("utf-8")
-
-    for attempt in range(MAX_RETRIES + 1):
-        req = urllib.request.Request(f"{BASE_URL}{endpoint}", data=data, headers=headers, method=method)
+        hdrs["Content-Type"] = "application/json"
+    for i in range(4):
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.status, json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            raw_body = exc.read().decode("utf-8", "replace")
+            with urllib.request.urlopen(urllib.request.Request(f"{BASE}{path}", data=data, headers=hdrs, method=method), timeout=30) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
             try:
-                parsed = json.loads(raw_body)
+                parsed = json.loads(e.read().decode("utf-8", "replace"))
             except ValueError:
                 parsed = {}
-            payload = parsed if isinstance(parsed, dict) else {}
-            if exc.code == 401:
-                raise RuntimeError("HTTP 401 check x-api-key and scopes") from exc
-            if exc.code == 402:
-                raise RuntimeError("HTTP 402 insufficient credits") from exc
-            if exc.code == 424:
-                raise RuntimeError(f"HTTP 424 upstream dependency failed on {endpoint}") from exc
-            if (exc.code == 429 or exc.code >= 500) and retryable and attempt < MAX_RETRIES:
-                time.sleep(retry_delay_seconds(exc.headers.get("Retry-After"), attempt))
+            if e.code in (401, 402, 424):
+                raise RuntimeError(f"HTTP {e.code} on {path}") from e
+            if (e.code == 429 or e.code >= 500) and retryable and i < 3:
+                time.sleep(retry_s(e.headers.get("Retry-After"), i))
                 continue
-            return exc.code, payload
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            if not retryable or attempt == MAX_RETRIES:
-                raise RuntimeError(f"Network failure on {endpoint}") from exc
-            time.sleep(min(float(2 ** attempt), 10.0))
-    raise RuntimeError(f"Retries exhausted on {endpoint}")
+            return e.code, parsed if isinstance(parsed, dict) else {}
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if not retryable or i == 3:
+                raise RuntimeError(f"Network error on {path}") from e
+            time.sleep(min(float(2**i), 10.0))
+    raise RuntimeError(f"Retries exhausted on {path}")
 
-def verify_xquik_signature(
-    raw_body: bytes,
-    timestamp: str,
-    nonce: str,
-    signature: str,
-    signing_secret: str,
-) -> bool:
-    if not signing_secret.strip() or not (timestamp and nonce and signature):
-        return False
-    if not (timestamp.isascii() and timestamp.isdigit()):
-        return False
-    ts = int(timestamp)
-    if abs(int(time.time() * 1000) - ts) > FIVE_MINUTES_MS:
-        return False
-    signing_string = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
-    expected = "sha256=" + hmac.new(
-        signing_secret.encode("utf-8"), signing_string, hashlib.sha256
-    ).hexdigest()
-    return hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8", "replace"))
 
-credits_status, credits = request_json("GET", "/credits", retryable=True)
-if credits_status != 200 or int(credits.get("balance", "0")) < 30:
-    raise RuntimeError("Need at least 30 credits to start a monitor")
+def verify_xquik_signature(raw: bytes, ts: str, nonce: str, sig: str, secret: str) -> bool:
+    if not (secret.strip() and ts and nonce and sig and ts.isascii() and ts.isdigit()):
+        return False
+    if abs(int(time.time() * 1000) - int(ts)) > FIVE_MIN_MS:
+        return False
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), f"{ts}.{nonce}.".encode("utf-8") + raw, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected.encode("utf-8"), sig.encode("utf-8", "replace"))
 
-monitor_status, monitor_body = request_json(
-    "POST",
-    "/monitors",
-    {
-        "username": "nasa",
-        "name": "NASA account activity",
-        "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"],
-    },
-)
+
+c_code, credits = req_json("GET", "/credits", retryable=True)
+if c_code != 200 or int(credits.get("balance", "0")) < 30:
+    raise RuntimeError("Need at least 30 credits")
+
+m_code, m_body = req_json("POST", "/monitors", {"username": "nasa", "name": "NASA account activity", "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]})
 monitor_id = ""
-if monitor_status == 201 and isinstance(monitor_body.get("id"), str):
-    monitor_id = monitor_body["id"]
-elif monitor_status == 409 and monitor_body.get("error") == "monitor_already_exists":
-    seen_cursors: set[str] = set()
-    cursor = ""
+if m_code == 201 and isinstance(m_body.get("id"), str):
+    monitor_id = m_body["id"]
+elif m_code == 409 and m_body.get("error") == "monitor_already_exists":
+    seen, cursor = set(), ""
     for _ in range(50):
-        params = {"limit": "200", **({"cursor": cursor} if cursor else {})}
-        list_status, list_body = request_json(
-            "GET", f"/monitors?{urllib.parse.urlencode(params)}", retryable=True
-        )
-        if list_status != 200:
-            raise RuntimeError(f"Monitor list failed with HTTP {list_status}")
-        for item in list_body.get("monitors") or []:
+        l_code, lb = req_json("GET", f"/monitors?{urllib.parse.urlencode({'limit': '200', **({'cursor': cursor} if cursor else {})})}", retryable=True)
+        if l_code != 200:
+            raise RuntimeError(f"Monitor list HTTP {l_code}")
+        for item in lb.get("monitors") or []:
             if str(item.get("username") or "").lower() == "nasa":
                 monitor_id = str(item.get("id") or "")
                 break
-        if monitor_id:
+        nxt = str(lb.get("next_cursor") or "")
+        if monitor_id or not lb.get("has_more") or not nxt or nxt in seen:
             break
-        nxt = str(list_body.get("next_cursor") or "")
-        if not list_body.get("has_more") or not nxt or nxt in seen_cursors:
-            break
-        seen_cursors.add(nxt)
+        seen.add(nxt)
         cursor = nxt
     if not monitor_id:
         raise RuntimeError("Existing account monitor not found")
 else:
-    raise RuntimeError(f"Monitor create failed with HTTP {monitor_status}")
+    raise RuntimeError(f"Monitor HTTP {m_code}")
 
-if SECRET_FILE.exists():
-    raise RuntimeError(f"Refusing to overwrite existing secret file {SECRET_FILE}")
-webhook_status, webhook = request_json(
-    "POST",
-    "/webhooks",
-    {
-        "url": "https://hooks.example.com/xquik/events",
-        "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"],
-    },
-)
-if webhook_status != 201:
-    raise RuntimeError(f"Webhook create failed with HTTP {webhook_status}")
-secret = str(webhook.get("secret") or "").strip()
+if SEC_FILE.exists():
+    raise RuntimeError(f"Secret exists: {SEC_FILE}")
+wh_code, wh = req_json("POST", "/webhooks", {"url": "https://hooks.example.com/xquik/events", "eventTypes": ["tweet.new", "tweet.reply", "tweet.quote"]})
+if wh_code != 201:
+    raise RuntimeError(f"Webhook HTTP {wh_code}")
+secret = str(wh.get("secret") or "").strip()
 if not secret:
-    raise RuntimeError("Webhook response omitted signing secret")
-
-fd = os.open(SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    raise RuntimeError("Blank webhook secret")
+fd = os.open(SEC_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 try:
     os.fchmod(fd, 0o600)
-    handle = os.fdopen(fd, "w", encoding="utf-8")
+    h = os.fdopen(fd, "w", encoding="utf-8")
 except Exception:
     os.close(fd)
     raise
-with handle:
-    handle.write(f"{secret}\n")
-
-print(json.dumps({"monitorId": monitor_id, "webhookId": webhook["id"]}))
+with h:
+    h.write(f"{secret}\n")
+print(json.dumps({"monitorId": monitor_id, "webhookId": wh["id"]}))
 ```
 
 </CodeGroup>
@@ -602,7 +549,7 @@ Verify open tweet search, continuous monitor latency, HMAC-SHA256 webhook signat
 ### Does Oktopost offer a public API and MCP server?
 
 Yes.
-Oktopost provides REST v2, REST v3, HMAC-SHA1 account webhooks, a TypeScript SDK, an MIT-licensed MCP server, and an Apache-2.0 Claude plugin scoped to your Oktopost workspace.
+Oktopost offers REST v2, REST v3, HMAC-SHA1 account webhooks, a TypeScript SDK, an MIT-licensed MCP server, and an Apache-2.0 Claude plugin.
 Xquik complements or replaces Oktopost for X by adding open tweet search, public follower and reply exports, continuous X monitors, and self-serve per-result pricing.
 
 ### Do public X searches and monitors require a connected X account on Xquik?

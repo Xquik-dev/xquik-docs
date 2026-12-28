@@ -159,35 +159,30 @@ curl -fsS --max-time 90 -X POST "${BASE_URL}/x/analysis/sentiment" \
 ```
 
 ```typescript TypeScript
-const baseUrl = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
+const base = process.env.XQUIK_API_BASE ?? "https://xquik.com/api/v1";
 const apiKey = (process.env.XQUIK_API_KEY ?? "").trim();
 if (apiKey === "") throw new Error("XQUIK_API_KEY is required");
 
 const query = '"social media scheduling" -is:retweet lang:en';
-const maxPages = 4;
-const maxRetries = 3;
-const requestedPageSize = 50;
-let remainingBudget = 150;
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+let budget = 150;
 
-function retryDelayMs(res: Response, attempt: number): number {
+function retryMs(res: Response, attempt: number): number {
   const raw = res.headers.get("retry-after")?.trim() ?? "";
   if (/^\d+(?:\.\d+)?$/u.test(raw)) {
-    const seconds = Number(raw);
-    if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds * 1000);
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs * 1000);
   } else if (raw !== "") {
-    const parsedMs = Date.parse(raw);
-    if (Number.isFinite(parsedMs)) {
-      const delta = parsedMs - Date.now();
-      if (delta > 0) return delta;
-    }
+    const ts = Date.parse(raw);
+    if (Number.isFinite(ts) && ts > Date.now()) return ts - Date.now();
   }
   return Math.min(1000 * 2 ** attempt, 10_000);
 }
 
 async function callRead(
   url: URL,
-): Promise<{ ok: true; res: Response } | { ok: false; stopReason: string }> {
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+): Promise<{ ok: true; res: Response } | { ok: false; stop: string }> {
+  for (let i = 0; i <= 3; i += 1) {
     let res: Response;
     try {
       res = await fetch(url, {
@@ -195,102 +190,87 @@ async function callRead(
         signal: AbortSignal.timeout(90_000),
       });
     } catch {
-      if (attempt === maxRetries) return { ok: false, stopReason: "network_timeout" };
-      await new Promise((resolve) => setTimeout(resolve, Math.min(1000 * 2 ** attempt, 10_000)));
+      if (i === 3) return { ok: false, stop: "network_timeout" };
+      await sleep(Math.min(1000 * 2 ** i, 10_000));
       continue;
     }
     if (res.ok) return { ok: true, res };
-    if (res.status === 401) return { ok: false, stopReason: "unauthenticated" };
-    if (res.status === 402) return { ok: false, stopReason: "insufficient_credits" };
-    if (res.status === 424) return { ok: false, stopReason: "upstream_dependency_failed" };
-    if ((res.status === 429 || res.status >= 500) && attempt < maxRetries) {
-      await new Promise((resolve) => setTimeout(resolve, retryDelayMs(res, attempt)));
+    if (res.status === 401) return { ok: false, stop: "unauthenticated" };
+    if (res.status === 402) return { ok: false, stop: "insufficient_credits" };
+    if (res.status === 424) return { ok: false, stop: "upstream_dependency_failed" };
+    if ((res.status === 429 || res.status >= 500) && i < 3) {
+      await sleep(retryMs(res, i));
       continue;
     }
-    return { ok: false, stopReason: `http_${String(res.status)}` };
+    return { ok: false, stop: `http_${String(res.status)}` };
   }
-  return { ok: false, stopReason: "retries_exhausted" };
+  return { ok: false, stop: "retries_exhausted" };
 }
 
 const collected = new Set<string>();
-const seenCursors = new Set<string>();
+const seen = new Set<string>();
 let cursor = "";
 let complete = false;
 let stopReason = "page_cap";
 
-for (let page = 0; page < maxPages; page += 1) {
-  if (remainingBudget <= 0) {
+for (let p = 0; p < 4; p += 1) {
+  if (budget <= 0) {
     stopReason = "budget_exhausted";
     break;
   }
-  const pageLimit = Math.max(1, Math.min(requestedPageSize, remainingBudget, 10_000));
-  const url = new URL(`${baseUrl}/x/tweets/search`);
-  url.searchParams.set("q", query);
-  url.searchParams.set("queryType", "Latest");
-  url.searchParams.set("limit", String(pageLimit));
-  if (cursor !== "") url.searchParams.set("cursor", cursor);
-
-  const outcome = await callRead(url);
-  if (!outcome.ok) {
-    stopReason = outcome.stopReason;
+  const u = new URL(`${base}/x/tweets/search`);
+  u.searchParams.set("q", query);
+  u.searchParams.set("queryType", "Latest");
+  u.searchParams.set("limit", String(Math.max(1, Math.min(50, budget, 10_000))));
+  if (cursor !== "") u.searchParams.set("cursor", cursor);
+  const out = await callRead(u);
+  if (!out.ok) {
+    stopReason = out.stop;
     break;
   }
-  const data = (await outcome.res.json()) as {
+  const data = (await out.res.json()) as {
     tweets?: Array<{ id?: string }>;
     has_more?: boolean;
     has_next_page?: boolean;
     next_cursor?: string | null;
   };
   const tweets = data.tweets ?? [];
-  for (const tweet of tweets) {
-    if (tweet.id) collected.add(tweet.id);
+  for (const t of tweets) {
+    if (t.id) collected.add(t.id);
   }
-  remainingBudget = Math.max(0, remainingBudget - tweets.length);
-
+  budget = Math.max(0, budget - tweets.length);
   const hasMore = data.has_more ?? data.has_next_page ?? false;
-  const nextCursor = (data.next_cursor ?? "").trim();
-  if (!hasMore || nextCursor === "") {
+  const next = (data.next_cursor ?? "").trim();
+  if (!hasMore || next === "") {
     complete = true;
     stopReason = "reached_end";
     break;
   }
-  if (seenCursors.has(nextCursor)) {
+  if (seen.has(next)) {
     stopReason = "repeated_cursor";
     break;
   }
-  seenCursors.add(nextCursor);
-  cursor = nextCursor;
+  seen.add(next);
+  cursor = next;
 }
-
-process.stdout.write(
-  `${JSON.stringify({ tweets: collected.size, complete, stopReason, remainingBudget })}\n`,
-);
+const summary = { tweets: collected.size, complete, stopReason, remainingBudget: budget };
+process.stdout.write(`${JSON.stringify(summary)}\n`);
 ```
 
 ```python Python
-import json
-import math
-import os
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
+import json, math, os, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 API_KEY = os.environ.get("XQUIK_API_KEY", "").strip()
 if not API_KEY:
     raise RuntimeError("XQUIK_API_KEY is required")
+QUERY, budget = '"social media scheduling" -is:retweet lang:en', 150
 
-QUERY = '"social media scheduling" -is:retweet lang:en'
-MAX_PAGES = 4
-MAX_RETRIES = 3
-REQUESTED_PAGE_SIZE = 50
-remaining_budget = 150
 
-def retry_delay_seconds(retry_after: str | None, attempt: int) -> float:
-    raw = (retry_after or "").strip()
+def retry_s(header: str | None, attempt: int) -> float:
+    raw = (header or "").strip()
     if raw:
         try:
             secs = float(raw)
@@ -298,80 +278,62 @@ def retry_delay_seconds(retry_after: str | None, attempt: int) -> float:
                 return secs
         except ValueError:
             try:
-                target = parsedate_to_datetime(raw)
-                if target.tzinfo is None:
-                    target = target.replace(tzinfo=timezone.utc)
-                delta = (target - datetime.now(timezone.utc)).total_seconds()
+                dt = parsedate_to_datetime(raw)
+                dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                delta = (dt - datetime.now(timezone.utc)).total_seconds()
                 if delta > 0:
                     return delta
             except (TypeError, ValueError):
                 pass
-    return min(float(2 ** attempt), 10.0)
+    return min(float(2**attempt), 10.0)
+
 
 def call_read(url: str) -> tuple[dict | None, str]:
-    headers = {"x-api-key": API_KEY, "xquik-api-contract": "2026-04-29"}
-    for attempt in range(MAX_RETRIES + 1):
-        req = urllib.request.Request(url, headers=headers, method="GET")
+    hdrs = {"x-api-key": API_KEY, "xquik-api-contract": "2026-04-29"}
+    for i in range(4):
         try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                return json.loads(resp.read().decode("utf-8")), ""
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                return None, "unauthenticated"
-            if exc.code == 402:
-                return None, "insufficient_credits"
-            if exc.code == 424:
-                return None, "upstream_dependency_failed"
-            if (exc.code == 429 or exc.code >= 500) and attempt < MAX_RETRIES:
-                time.sleep(retry_delay_seconds(exc.headers.get("Retry-After"), attempt))
+            with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=90) as r:
+                return json.loads(r.read().decode("utf-8")), ""
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 402, 424):
+                return None, {401: "unauthenticated", 402: "insufficient_credits", 424: "upstream_dependency_failed"}[e.code]
+            if (e.code == 429 or e.code >= 500) and i < 3:
+                time.sleep(retry_s(e.headers.get("Retry-After"), i))
                 continue
-            return None, f"http_{exc.code}"
+            return None, f"http_{e.code}"
         except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt == MAX_RETRIES:
+            if i == 3:
                 return None, "network_timeout"
-            time.sleep(min(float(2 ** attempt), 10.0))
+            time.sleep(min(float(2**i), 10.0))
     return None, "retries_exhausted"
 
-collected: set[str] = set()
-seen_cursors: set[str] = set()
-cursor = ""
-complete = False
-stop_reason = "page_cap"
 
-for _ in range(MAX_PAGES):
-    if remaining_budget <= 0:
-        stop_reason = "budget_exhausted"
+collected, seen, cursor, complete, stop = set(), set(), "", False, "page_cap"
+for _ in range(4):
+    if budget <= 0:
+        stop = "budget_exhausted"
         break
-    page_limit = max(1, min(REQUESTED_PAGE_SIZE, remaining_budget, 10_000))
-    params = {"q": QUERY, "queryType": "Latest", "limit": str(page_limit)}
-    if cursor:
-        params["cursor"] = cursor
-    url = f"{BASE_URL}/x/tweets/search?{urllib.parse.urlencode(params)}"
-    data, err = call_read(url)
+    q = {"q": QUERY, "queryType": "Latest", "limit": str(max(1, min(50, budget))), **({"cursor": cursor} if cursor else {})}
+    data, err = call_read(f"{BASE}/x/tweets/search?{urllib.parse.urlencode(q)}")
     if data is None:
-        stop_reason = err
+        stop = err
         break
-
     tweets = data.get("tweets") or []
-    for tweet in tweets:
-        tid = tweet.get("id")
-        if tid:
-            collected.add(str(tid))
-    remaining_budget = max(0, remaining_budget - len(tweets))
-
+    for t in tweets:
+        if t.get("id"):
+            collected.add(str(t["id"]))
+    budget = max(0, budget - len(tweets))
     has_more = bool(data.get("has_more") if "has_more" in data else data.get("has_next_page"))
-    next_cursor = (data.get("next_cursor") or "").strip()
-    if not has_more or not next_cursor:
-        complete = True
-        stop_reason = "reached_end"
+    nxt = (data.get("next_cursor") or "").strip()
+    if not has_more or not nxt:
+        complete, stop = True, "reached_end"
         break
-    if next_cursor in seen_cursors:
-        stop_reason = "repeated_cursor"
+    if nxt in seen:
+        stop = "repeated_cursor"
         break
-    seen_cursors.add(next_cursor)
-    cursor = next_cursor
-
-print(json.dumps({"tweets": len(collected), "complete": complete, "stopReason": stop_reason}))
+    seen.add(nxt)
+    cursor = nxt
+print(json.dumps({"tweets": len(collected), "complete": complete, "stopReason": stop}))
 ```
 
 </CodeGroup>
@@ -395,122 +357,78 @@ Save the webhook `secret` at mode `0600` without overwriting an existing file, a
 set -euo pipefail
 umask 077
 
-: "${XQUIK_API_KEY:?Set XQUIK_API_KEY before running}"
-BASE_URL="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
-STATE_DIR="${XQUIK_STATE_DIR:-${HOME}/.config/xquik}"
-mkdir -p -m 700 "${STATE_DIR}"
-KEY_FILE="${XQUIK_LINK_POST_KEY_FILE:-${STATE_DIR}/smarterqueue-link-post.idempotency-key}"
-SECRET_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-${STATE_DIR}/smarterqueue-keyword-webhook.secret}"
+: "${XQUIK_API_KEY:?Set XQUIK_API_KEY}"
+BASE="${XQUIK_API_BASE:-https://xquik.com/api/v1}"
+DIR="${XQUIK_STATE_DIR:-${HOME}/.config/xquik}"
+mkdir -p -m 700 "$DIR"
+KEY_FILE="${XQUIK_LINK_POST_KEY_FILE:-${DIR}/smarterqueue-link-post.idempotency-key}"
+SEC_FILE="${XQUIK_WEBHOOK_SECRET_FILE:-${DIR}/smarterqueue-keyword-webhook.secret}"
+JSON=(-H "x-api-key: ${XQUIK_API_KEY}" -H "Content-Type: application/json")
 
-if [ -e "${SECRET_FILE}" ]; then
-  printf 'Refusing to overwrite existing secret file %s\n' "${SECRET_FILE}" >&2
-  exit 1
-fi
+[ ! -e "$SEC_FILE" ] || { printf 'Secret exists: %s\n' "$SEC_FILE" >&2; exit 1; }
 
-MONITOR_RAW=$(curl -sS --max-time 30 -w '\n%{http_code}' -X POST "${BASE_URL}/monitors/keywords" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "query": "from:your_competitor_handle -is:retweet",
-    "name": "Competitor author posts",
-    "eventTypes": ["tweet.new", "tweet.quote"]
-  }')
-MONITOR_STATUS="${MONITOR_RAW##*$'\n'}"
-MONITOR_BODY="${MONITOR_RAW%$'\n'*}"
-if [ "${MONITOR_STATUS}" = "201" ]; then
-  printf '%s\n' "${MONITOR_BODY}" | jq -c '{monitorId: .id, query, isActive}'
-elif [ "${MONITOR_STATUS}" = "409" ] && [ "$(printf '%s' "${MONITOR_BODY}" | jq -r '.error // empty' 2>/dev/null || true)" = "monitor_already_exists" ]; then
+M_RAW=$(curl -sS --max-time 30 -w '\n%{http_code}' -X POST "${BASE}/monitors/keywords" "${JSON[@]}" \
+  -d '{"query":"from:your_competitor_handle -is:retweet","name":"Competitor author posts","eventTypes":["tweet.new","tweet.quote"]}')
+M_CODE="${M_RAW##*$'\n'}"; M_BODY="${M_RAW%$'\n'*}"
+if [ "$M_CODE" = "201" ]; then
+  printf '%s\n' "$M_BODY" | jq -c '{monitorId: .id, query, isActive}'
+elif [ "$M_CODE" = "409" ] && [ "$(printf '%s' "$M_BODY" | jq -r '.error // empty' 2>/dev/null || true)" = "monitor_already_exists" ]; then
   printf '{"monitorStatus":"already_exists"}\n'
 else
-  printf 'Keyword monitor create failed with HTTP %s\n' "${MONITOR_STATUS}" >&2
-  exit 1
+  printf 'Keyword monitor HTTP %s\n' "$M_CODE" >&2; exit 1
 fi
 
-if [ ! -e "${KEY_FILE}" ]; then
-  NEW_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())') 2>/dev/null | tr '[:upper:]' '[:lower:]' )
-  (set -C && printf '%s\n' "${NEW_KEY:?missing uuid}" > "${KEY_FILE}")
-  chmod 600 "${KEY_FILE}"
+if [ ! -e "$KEY_FILE" ]; then
+  NEW_KEY=$( (uuidgen || cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())') 2>/dev/null | tr '[:upper:]' '[:lower:]')
+  (set -C && printf '%s\n' "${NEW_KEY:?missing uuid}" > "$KEY_FILE")
+  chmod 600 "$KEY_FILE"
 fi
-IDEMPOTENCY_KEY=$(tr -d '[:space:]' < "${KEY_FILE}")
-if [ -z "${IDEMPOTENCY_KEY}" ]; then
-  printf 'Existing key file %s is empty\n' "${KEY_FILE}" >&2
-  exit 1
-fi
+KEY=$(tr -d '[:space:]' < "$KEY_FILE")
+[ -n "$KEY" ] || { printf 'Empty key file %s\n' "$KEY_FILE" >&2; exit 1; }
 
-WRITE_RAW=$(curl -sS --max-time 30 -w '\n%{http_code}' -X POST "${BASE_URL}/x/tweets" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Idempotency-Key: ${IDEMPOTENCY_KEY:?missing key}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "account": "your_connected_handle",
-    "text": "New engineering guide is live at https://docs.xquik.com/x-api-quickstart"
-  }')
-WRITE_STATUS="${WRITE_RAW##*$'\n'}"
-WRITE_BODY="${WRITE_RAW%$'\n'*}"
-if [ "$(printf '%s' "${WRITE_BODY}" | jq -r '.status == "success" or .safeToRetry == true' 2>/dev/null || true)" = "true" ]; then
-  rm -f "${KEY_FILE}"
+W_RAW=$(curl -sS --max-time 30 -w '\n%{http_code}' -X POST "${BASE}/x/tweets" "${JSON[@]}" \
+  -H "Idempotency-Key: ${KEY}" \
+  -d '{"account":"your_connected_handle","text":"New engineering guide is live at https://docs.xquik.com/x-api-quickstart"}')
+W_CODE="${W_RAW##*$'\n'}"; W_BODY="${W_RAW%$'\n'*}"
+if [ "$(printf '%s' "$W_BODY" | jq -r '.status == "success" or .safeToRetry == true' 2>/dev/null || true)" = "true" ]; then
+  rm -f "$KEY_FILE"
 fi
-if [ "${WRITE_STATUS}" != "200" ] && [ "${WRITE_STATUS}" != "202" ]; then
-  printf 'Publish failed with HTTP %s\n' "${WRITE_STATUS}" >&2
-  exit 1
-fi
-printf '%s\n' "${WRITE_BODY}" | jq -c '{writeActionId: .id, status, terminal}'
+[ "$W_CODE" = "200" ] || [ "$W_CODE" = "202" ] || { printf 'Publish HTTP %s\n' "$W_CODE" >&2; exit 1; }
+printf '%s\n' "$W_BODY" | jq -c '{writeActionId: .id, status, terminal}'
 
-if [ -e "${SECRET_FILE}" ]; then
-  printf 'Refusing to overwrite existing secret file %s\n' "${SECRET_FILE}" >&2
-  exit 1
-fi
-WEBHOOK=$(curl -fsS --max-time 30 -X POST "${BASE_URL}/webhooks" \
-  -H "x-api-key: ${XQUIK_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "url": "https://hooks.example.com/xquik/keywords",
-    "eventTypes": ["tweet.new", "tweet.quote"]
-  }')
-SECRET=$(printf '%s' "${WEBHOOK}" | jq -r '.secret // empty')
-if [ -z "$(printf '%s' "${SECRET}" | tr -d '[:space:]')" ]; then
-  printf 'Webhook response omitted a non-blank signing secret\n' >&2
-  exit 1
-fi
-(set -C && printf '%s\n' "${SECRET}" > "${SECRET_FILE}")
-chmod 600 "${SECRET_FILE}"
-printf '%s\n' "${WEBHOOK}" | jq -c '{webhookId: .id, url, eventTypes}'
+[ ! -e "$SEC_FILE" ] || { printf 'Secret exists: %s\n' "$SEC_FILE" >&2; exit 1; }
+WH=$(curl -fsS --max-time 30 -X POST "${BASE}/webhooks" "${JSON[@]}" \
+  -d '{"url":"https://hooks.example.com/xquik/keywords","eventTypes":["tweet.new","tweet.quote"]}')
+SECRET=$(printf '%s' "$WH" | jq -r '.secret // empty')
+[ -n "$(printf '%s' "$SECRET" | tr -d '[:space:]')" ] || { printf 'Blank secret\n' >&2; exit 1; }
+(set -C && printf '%s\n' "$SECRET" > "$SEC_FILE")
+chmod 600 "$SEC_FILE"
+printf '%s\n' "$WH" | jq -c '{webhookId: .id, url, eventTypes}'
 ```
 
 ```python Python
-import hashlib
-import hmac
-import json
-import math
-import os
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
+import hashlib, hmac, json, math, os, time
+import urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-BASE_URL = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
+BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com/api/v1")
 API_KEY = os.environ.get("XQUIK_API_KEY", "").strip()
-STATE_DIR = Path(os.environ.get("XQUIK_STATE_DIR", str(Path.home() / ".config" / "xquik")))
-STATE_DIR.mkdir(parents=True, exist_ok=True)
-os.chmod(STATE_DIR, 0o700)
-SECRET_FILE = Path(
-    os.environ.get(
-        "XQUIK_WEBHOOK_SECRET_FILE", str(STATE_DIR / "smarterqueue-keyword-webhook.secret")
-    )
-)
-FIVE_MINUTES_MS = 300_000
-MAX_RETRIES = 3
+DIR = Path(os.environ.get("XQUIK_STATE_DIR", str(Path.home() / ".config" / "xquik")))
+DIR.mkdir(parents=True, exist_ok=True)
+os.chmod(DIR, 0o700)
+SEC_FILE = Path(os.environ.get("XQUIK_WEBHOOK_SECRET_FILE", str(DIR / "smarterqueue-keyword-webhook.secret")))
+FIVE_MIN_MS = 300_000
 
 if not API_KEY:
     raise RuntimeError("XQUIK_API_KEY is required")
-if SECRET_FILE.exists():
-    raise RuntimeError(f"Refusing to overwrite existing secret file {SECRET_FILE}")
+if SEC_FILE.exists():
+    raise RuntimeError(f"Secret exists: {SEC_FILE}")
 
-def retry_delay_seconds(retry_after: str | None, attempt: int) -> float:
-    raw = (retry_after or "").strip()
+
+def retry_s(header: str | None, attempt: int) -> float:
+    raw = (header or "").strip()
     if raw:
         try:
             secs = float(raw)
@@ -518,143 +436,99 @@ def retry_delay_seconds(retry_after: str | None, attempt: int) -> float:
                 return secs
         except ValueError:
             try:
-                target = parsedate_to_datetime(raw)
-                if target.tzinfo is None:
-                    target = target.replace(tzinfo=timezone.utc)
-                delta = (target - datetime.now(timezone.utc)).total_seconds()
+                dt = parsedate_to_datetime(raw)
+                dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                delta = (dt - datetime.now(timezone.utc)).total_seconds()
                 if delta > 0:
                     return delta
             except (TypeError, ValueError):
                 pass
-    return min(float(2 ** attempt), 10.0)
+    return min(float(2**attempt), 10.0)
 
-def request_json(
-    method: str, endpoint: str, body: dict | None = None, retryable: bool = False
-) -> tuple[int, dict]:
-    headers = {"x-api-key": API_KEY, "xquik-api-contract": "2026-04-29"}
-    data = None
+
+def req_json(method: str, path: str, body: dict | None = None, retryable: bool = False) -> tuple[int, dict]:
+    hdrs = {"x-api-key": API_KEY, "xquik-api-contract": "2026-04-29"}
+    data = json.dumps(body).encode("utf-8") if body is not None else None
     if body is not None:
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(body).encode("utf-8")
-
-    for attempt in range(MAX_RETRIES + 1):
-        req = urllib.request.Request(f"{BASE_URL}{endpoint}", data=data, headers=headers, method=method)
+        hdrs["Content-Type"] = "application/json"
+    for i in range(4):
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.status, json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            raw_body = exc.read().decode("utf-8", "replace")
+            with urllib.request.urlopen(urllib.request.Request(f"{BASE}{path}", data=data, headers=hdrs, method=method), timeout=30) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
             try:
-                parsed = json.loads(raw_body)
+                parsed = json.loads(e.read().decode("utf-8", "replace"))
             except ValueError:
                 parsed = {}
-            payload = parsed if isinstance(parsed, dict) else {}
-            if exc.code == 401:
-                raise RuntimeError("HTTP 401 check x-api-key and monitors scope") from exc
-            if exc.code == 402:
-                raise RuntimeError("HTTP 402 insufficient credits") from exc
-            if exc.code == 424:
-                raise RuntimeError(f"HTTP 424 upstream dependency failed on {endpoint}") from exc
-            if (exc.code == 429 or exc.code >= 500) and retryable and attempt < MAX_RETRIES:
-                time.sleep(retry_delay_seconds(exc.headers.get("Retry-After"), attempt))
+            if e.code in (401, 402, 424):
+                raise RuntimeError(f"HTTP {e.code} on {path}") from e
+            if (e.code == 429 or e.code >= 500) and retryable and i < 3:
+                time.sleep(retry_s(e.headers.get("Retry-After"), i))
                 continue
-            return exc.code, payload
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            if not retryable or attempt == MAX_RETRIES:
-                raise RuntimeError(f"Network failure on {endpoint}") from exc
-            time.sleep(min(float(2 ** attempt), 10.0))
-    raise RuntimeError(f"Retries exhausted on {endpoint}")
+            return e.code, parsed if isinstance(parsed, dict) else {}
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if not retryable or i == 3:
+                raise RuntimeError(f"Network error on {path}") from e
+            time.sleep(min(float(2**i), 10.0))
+    raise RuntimeError(f"Retries exhausted on {path}")
 
-def verify_xquik_signature(
-    raw_body: bytes,
-    timestamp: str,
-    nonce: str,
-    signature: str,
-    signing_secret: str,
-) -> bool:
-    if not signing_secret.strip() or not (timestamp and nonce and signature):
-        return False
-    if not (timestamp.isascii() and timestamp.isdigit()):
-        return False
-    if abs(int(time.time() * 1000) - int(timestamp)) > FIVE_MINUTES_MS:
-        return False
-    signing_string = f"{timestamp}.{nonce}.".encode("utf-8") + raw_body
-    expected = "sha256=" + hmac.new(
-        signing_secret.encode("utf-8"), signing_string, hashlib.sha256
-    ).hexdigest()
-    return hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8", "replace"))
 
-credits_status, credits = request_json("GET", "/credits", retryable=True)
-if credits_status != 200 or int(credits.get("balance", "0")) < 30:
-    raise RuntimeError("Need at least 30 credits to start a monitor")
+def verify_xquik_signature(raw: bytes, ts: str, nonce: str, sig: str, secret: str) -> bool:
+    if not (secret.strip() and ts and nonce and sig and ts.isascii() and ts.isdigit()):
+        return False
+    if abs(int(time.time() * 1000) - int(ts)) > FIVE_MIN_MS:
+        return False
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), f"{ts}.{nonce}.".encode("utf-8") + raw, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected.encode("utf-8"), sig.encode("utf-8", "replace"))
 
-monitor_query = "from:your_competitor_handle -is:retweet"
-monitor_status, monitor_body = request_json(
-    "POST",
-    "/monitors/keywords",
-    {
-        "query": monitor_query,
-        "name": "Competitor author posts",
-        "eventTypes": ["tweet.new", "tweet.quote"],
-    },
-)
+
+c_code, credits = req_json("GET", "/credits", retryable=True)
+if c_code != 200 or int(credits.get("balance", "0")) < 30:
+    raise RuntimeError("Need at least 30 credits")
+
+query = "from:your_competitor_handle -is:retweet"
+m_code, m_body = req_json("POST", "/monitors/keywords", {"query": query, "name": "Competitor author posts", "eventTypes": ["tweet.new", "tweet.quote"]})
 monitor_id = ""
-if monitor_status == 201 and isinstance(monitor_body.get("id"), str):
-    monitor_id = monitor_body["id"]
-elif monitor_status == 409 and monitor_body.get("error") == "monitor_already_exists":
-    normalized = " ".join(monitor_query.split()).lower()
-    seen_cursors: set[str] = set()
-    cursor = ""
+if m_code == 201 and isinstance(m_body.get("id"), str):
+    monitor_id = m_body["id"]
+elif m_code == 409 and m_body.get("error") == "monitor_already_exists":
+    norm, seen, cursor = " ".join(query.split()).lower(), set(), ""
     for _ in range(50):
-        params = {"limit": "200", **({"cursor": cursor} if cursor else {})}
-        list_status, list_body = request_json(
-            "GET", f"/monitors/keywords?{urllib.parse.urlencode(params)}", retryable=True
-        )
-        if list_status != 200:
-            raise RuntimeError(f"Keyword monitor list failed with HTTP {list_status}")
-        for item in list_body.get("monitors") or []:
-            if " ".join(str(item.get("query") or "").split()).lower() == normalized:
+        l_code, lb = req_json("GET", f"/monitors/keywords?{urllib.parse.urlencode({'limit': '200', **({'cursor': cursor} if cursor else {})})}", retryable=True)
+        if l_code != 200:
+            raise RuntimeError(f"Monitor list HTTP {l_code}")
+        for item in lb.get("monitors") or []:
+            if " ".join(str(item.get("query") or "").split()).lower() == norm:
                 monitor_id = str(item.get("id") or "")
                 break
-        if monitor_id:
+        nxt = str(lb.get("next_cursor") or "")
+        if monitor_id or not lb.get("has_more") or not nxt or nxt in seen:
             break
-        nxt = str(list_body.get("next_cursor") or "")
-        if not list_body.get("has_more") or not nxt or nxt in seen_cursors:
-            break
-        seen_cursors.add(nxt)
+        seen.add(nxt)
         cursor = nxt
     if not monitor_id:
         raise RuntimeError("Existing keyword monitor not found")
 else:
-    raise RuntimeError(f"Keyword monitor create failed with HTTP {monitor_status}")
+    raise RuntimeError(f"Keyword monitor HTTP {m_code}")
 
-if SECRET_FILE.exists():
-    raise RuntimeError(f"Refusing to overwrite existing secret file {SECRET_FILE}")
-webhook_status, webhook = request_json(
-    "POST",
-    "/webhooks",
-    {
-        "url": "https://hooks.example.com/xquik/keywords",
-        "eventTypes": ["tweet.new", "tweet.quote"],
-    },
-)
-if webhook_status != 201:
-    raise RuntimeError(f"Webhook create failed with HTTP {webhook_status}")
-secret = str(webhook.get("secret") or "").strip()
+if SEC_FILE.exists():
+    raise RuntimeError(f"Secret exists: {SEC_FILE}")
+wh_code, wh = req_json("POST", "/webhooks", {"url": "https://hooks.example.com/xquik/keywords", "eventTypes": ["tweet.new", "tweet.quote"]})
+if wh_code != 201:
+    raise RuntimeError(f"Webhook HTTP {wh_code}")
+secret = str(wh.get("secret") or "").strip()
 if not secret:
-    raise RuntimeError("Webhook response omitted signing secret")
-
-fd = os.open(SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    raise RuntimeError("Blank webhook secret")
+fd = os.open(SEC_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 try:
     os.fchmod(fd, 0o600)
-    handle = os.fdopen(fd, "w", encoding="utf-8")
+    h = os.fdopen(fd, "w", encoding="utf-8")
 except Exception:
     os.close(fd)
     raise
-with handle:
-    handle.write(f"{secret}\n")
-
-print(json.dumps({"monitorId": monitor_id, "webhookId": webhook["id"]}))
+with h:
+    h.write(f"{secret}\n")
+print(json.dumps({"monitorId": monitor_id, "webhookId": wh["id"]}))
 ```
 
 </CodeGroup>
