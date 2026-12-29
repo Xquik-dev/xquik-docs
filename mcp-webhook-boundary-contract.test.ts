@@ -10,13 +10,17 @@ const EXCLUDED_ROUTES = [
 
 const MCP_BOUNDARY_PAGES = [
   "mcp/execute-monitor-examples.mdx",
+  "mcp/overview.mdx",
   "mcp/tools.mdx",
   "mcp/agent-handoff.mdx",
+  "guides/twitter-mcp-inspector-streamable-http-rust.mdx",
+  "guides/composio-migration.mdx",
   "skill.md",
 ] as const;
 
 const WEBHOOK_REFERENCE_EXCLUSIONS = [
   ["api-reference/webhooks/create.mdx", "POST /api/v1/webhooks"],
+  ["api-reference/webhooks/update.mdx", "PATCH /api/v1/webhooks/{id}"],
   ["api-reference/webhooks/telegram.mdx", "POST /api/v1/webhooks/telegram"],
 ] as const;
 
@@ -57,5 +61,16 @@ describe("MCP webhook destination boundary", (): void => {
     expect(content).toContain(route);
     expect(content).toMatch(/MCP (?:also )?excludes/u);
     expect(content).toContain("https://dashboard.xquik.com/en/monitors/webhooks");
+  });
+
+  it("directs webhook URL and event-type edits to direct REST in update docs", (): void => {
+    expect.assertions(3);
+
+    const updateDoc = read("api-reference/webhooks/update.mdx");
+    expect(updateDoc).toContain(
+      "Call this route directly over REST to update a webhook URL or event types.",
+    );
+    expect(updateDoc).not.toContain("Update webhooks in the [webhooks dashboard]");
+    expect(updateDoc).not.toContain("Manage webhook destinations in the [webhooks dashboard]");
   });
 });
