@@ -62,4 +62,15 @@ describe("MCP webhook destination boundary", (): void => {
     expect(content).toMatch(/MCP (?:also )?excludes/u);
     expect(content).toContain("https://dashboard.xquik.com/en/monitors/webhooks");
   });
+
+  it("directs webhook URL and event-type edits to direct REST in update docs", (): void => {
+    expect.assertions(3);
+
+    const updateDoc = read("api-reference/webhooks/update.mdx");
+    expect(updateDoc).toContain(
+      "Call this route directly over REST to update a webhook URL or event types.",
+    );
+    expect(updateDoc).not.toContain("Update webhooks in the [webhooks dashboard]");
+    expect(updateDoc).not.toContain("Manage webhook destinations in the [webhooks dashboard]");
+  });
 });
