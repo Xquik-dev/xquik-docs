@@ -131,6 +131,7 @@ function blankOutFencedCode(body: string): string {
 export function proseOnly(body: string): string {
   let text = blankOutFencedCode(body);
   text = blankOutPattern(text, /^import\s.*\bfrom\s+["'][^"'\n]+["'];?[ \t]*$/gmu);
+  text = blankOutPattern(text, /^export\s+const\s[^\n]*\{\n[\s\S]*?^\};$/gmu);
   text = blankOutPattern(text, /^export\s+(?:const|default|function|let)\s.*$/gmu);
   text = blankOutPattern(text, /<!--[\s\S]*?-->/gu);
   text = blankOutPattern(text, /(`+)[\s\S]*?\1/gu, CODE_MASK);
