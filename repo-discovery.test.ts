@@ -126,7 +126,7 @@ const REQUIRED_INTRODUCTION_SNIPPETS = [
   "upload media",
   "monitor tweets every 1 second",
   "send signed webhooks",
-  "Free trending topics and news from Xquik's own infrastructure.",
+  "Free trending topics and news. Filter by category, region, and time window.",
   "## Use Xquik with AI agents",
   "[llms.txt](/llms.txt)",
   "[Context7 library](https://context7.com/xquik-dev/xquik-docs)",
@@ -1783,8 +1783,7 @@ const REQUIRED_SKILL_CONFIDENTIALITY_SNIPPETS = [
   "- **Trending data.** Access current X trends worldwide or for any WOEID listed by `GET /x/trends/locations`, plus Radar topics.",
 ] as const;
 
-const FORBIDDEN_SKILL_CONFIDENTIALITY_PATTERN =
-  /radar topics from (?!Xquik's own infrastructure\.)[^\n.]+(?:,| and )[^\n.]+/u;
+const FORBIDDEN_SKILL_CONFIDENTIALITY_PATTERN = /radar topics from [^\n.]+(?:,| and )[^\n.]+/u;
 
 const REQUIRED_MCP_CONTRACT_SNIPPETS = [
   "Supported browsers expose a read-only WebMCP tool on the homepage. It searches the public OpenAPI contract without calling an endpoint.",
@@ -12229,7 +12228,7 @@ describe("repository discovery", (): void => {
 
     expect([
       ...collectSnippetFindings(introduction, "Introduction public radar copy", [
-        "Free trending topics and news from Xquik's own infrastructure.",
+        "Free trending topics and news. Filter by category, region, and time window.",
       ]),
       ...FORBIDDEN_INTRODUCTION_CONFIDENTIALITY_SNIPPETS.flatMap(
         (snippet): readonly DiscoveryFinding[] =>
