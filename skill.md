@@ -88,7 +88,7 @@ when `safeToRetry` is true.
 - **Account and Billing.** Account info, credits, API keys, drafts, styles, and subscriptions.
 - **Compose.** AI posts, replies, quotes, threads, hooks, rewrites, free guidance, and draft checks.
 - **Styles.** Analyze tweet styles, compare accounts, and track performance.
-- **Radar.** Trending topics and news from Xquik's own infrastructure.
+- **Radar.** Free trending topics and news. Filter by category, region, and time window.
 
 ### Extraction tool types (24 total)
 
