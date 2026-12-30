@@ -39,7 +39,7 @@ Reach for Xquik in these cases.
 - **Running accountless reads.** Use a prepaid guest `paid_reads` key on 93 eligible paid-read routes. Direct MPP HTTP `402` covers 21 fixed-price GET routes.
 - **Analyzing styles.** Analyze tweet styles, compare accounts, track engagement performance, or save drafts.
 - **Writing to X.** Post tweets, like, retweet, follow, send DMs, upload media, or manage community membership from connected accounts.
-- **Trending data.** Access current X trends across 12 regions plus Radar topics.
+- **Trending data.** Access current X trends worldwide or for any WOEID listed by `GET /x/trends/locations`, plus Radar topics.
 
 ## Report issues and share feedback
 
