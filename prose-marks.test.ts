@@ -78,6 +78,16 @@ describe("Prose marks", (): void => {
     { name: "inline code", source: "Send `x-api-key: xq_key` or `a;b`.\n", kinds: [] },
     { name: "fenced code", source: "Run this.\n\n```yaml\nkey: value\n```\n", kinds: [] },
     {
+      name: "an exported component",
+      source: "export const Box = () => {\n  const size = 1;\n  return size;\n};\n",
+      kinds: [],
+    },
+    {
+      name: "a sentence after an exported component",
+      source: "export const Box = () => {\n  return 1;\n};\n\nKeep it short; split it.\n",
+      kinds: ["sentence"],
+    },
+    {
       name: "component props",
       source: '<Card title="Step 1: install" href="/a;b">\nRead it.\n</Card>\n',
       kinds: [],
