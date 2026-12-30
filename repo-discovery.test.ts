@@ -1780,7 +1780,7 @@ const FORBIDDEN_SKILL_MCP_HANDOFF_SNIPPETS = [
 ] as const;
 
 const REQUIRED_SKILL_CONFIDENTIALITY_SNIPPETS = [
-  "- **Trending data.** Access current X trends across 12 regions plus Radar topics.",
+  "- **Trending data.** Access current X trends worldwide or for any WOEID listed by `GET /x/trends/locations`, plus Radar topics.",
 ] as const;
 
 const FORBIDDEN_SKILL_CONFIDENTIALITY_PATTERN =
@@ -6373,7 +6373,7 @@ const REQUIRED_EXTRACTION_WORKFLOW_SNIPPETS = [
 
 const REQUIRED_RESPONSE_FORMATS_EXPORTS_SNIPPETS = [
   'title: "X (Twitter) API CSV, JSON & XLSX export formats"',
-  "Export tweets, followers, following, replies, profiles, and draw rows through JSON pages or CSV, JSON, XLSX, Markdown, PDF, and TXT files with checkpoints.",
+  "Export tweets, followers, following, replies, profiles, and draw rows as JSON pages or CSV, HTML, JSON, XLSX, Markdown, PDF, and TXT files with checkpoints.",
   '"Twitter API CSV export"',
   '"Twitter API JSON"',
   "It does not download tweet images or",
@@ -6473,7 +6473,7 @@ const REQUIRED_TRENDS_REGION_SNIPPETS = [
 
 const REQUIRED_TRENDS_GUIDE_COPY_SNIPPETS = [
   'description: "Find ranked X (Twitter) trends by WOEID region and keep each query and rank. Then search matching tweets with cursor pagination. Includes exact API steps."',
-  "Xquik returns ranked X (Twitter) trends for 12 supported WOEID regions.",
+  "Xquik returns ranked X (Twitter) trends worldwide or for any WOEID listed by `GET /x/trends/locations`.",
   "Use each trend's",
   "`query` with [Search Tweets](/api-reference/x/search-tweets)",
   "Each trend includes a `name`, optional `description`, optional `rank`, and",
@@ -6760,7 +6760,7 @@ const FORBIDDEN_DRAW_DETAIL_SNIPPETS = [
 const REQUIRED_DRAW_EXPORT_RESPONSE_SNIPPETS = [
   'title: "Export giveaway winners as CSV, X (Twitter) API docs"',
   'sidebarTitle: "Export draw"',
-  'description: "Export selected Twitter giveaway winners or inspected reply entries. Download CSV, XLSX, JSON, Markdown, PDF, or text. Keep all columns, order, and filenames."',
+  'description: "Export Twitter giveaway winners or inspected reply entries. Download CSV, HTML, XLSX, JSON, Markdown, PDF, or TXT. Keep all columns, order, and filenames."',
   'keywords: [ "Twitter giveaway CSV", "giveaway winner export", "Twitter giveaway winner list", "Twitter giveaway picker", "giveaway winner picker", "X giveaway results export", "contest entries export", "download giveaway winners", "giveaway audit file", ]',
   "## Export Twitter giveaway winners or entries",
   "Use `type=winners` for selected primary and backup winners.",
