@@ -11349,17 +11349,18 @@ const REQUIRED_HYPEFURY_ALTERNATIVE_SNIPPETS = [
   "## Source-backed Hypefury scope",
   "Hypefury's pricing page lists 3 paid plans (Flexible, Creator, and Pro).",
   "Flexible costs USD 6 a month per platform (USD 60 yearly per platform).",
-  "Creator costs USD 19 a month (USD 190 yearly) and includes all 7 platforms.",
+  "Creator costs USD 19 a month (USD 190 yearly) and includes all 6 supported publishing platforms.",
   "Pro costs USD 39 a month (USD 390 yearly) with up to 5 workspaces and up to 2 ghostwriters or managers.",
   "Hypefury Sonar social listening for 5 keywords across Reddit, YouTube, LinkedIn, and X",
-  "Instagram, Facebook, Threads, LinkedIn, TikTok, Bluesky, and X (Twitter).",
-  "X connects through your own X developer app, where X bills you directly for posting.",
+  "Hypefury dropped X (Twitter) publishing, scheduling, and X Auto-DM support in 2026, shifting publishing to 6 platforms (Bluesky, Threads, LinkedIn, Instagram, TikTok, and Facebook Pages).",
+  "Only Pro Sonar retains X keyword listening, so teams needing X posting, replies, or DMs need a dedicated X API such as Xquik.",
   "Validate REST, SDK, webhook, and data export handoff needs before buying.",
 ] as const;
 
 const REQUIRED_TWEET_HUNTER_ALTERNATIVE_SNIPPETS = [
   "## Pricing, plans, and DM limits",
-  "all-in-one AI X tool. The page says it is for growing an audience and brand on X",
+  "Tweet Hunter closed new trials and subscriptions on 2026-12-15, ends Auto-DM on 2026-12-31, shuts down permanently on 2027-01-31, and deletes user data at the end of February 2027.",
+  "all-in-one AI X tool for growing an audience and brand on X",
   "Discover monthly plan with 1 X account",
   "3,000 Auto-DMs/month, auto-plug, auto-retweet, and X (Twitter) analytics",
   "Grow monthly plan with 5 X accounts",
