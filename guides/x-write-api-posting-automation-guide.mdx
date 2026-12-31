@@ -1,0 +1,403 @@
+---
+title: "X (Twitter) write API and posting automation guide"
+sidebarTitle: "X write and posting API"
+description: "Automate X (Twitter) posting, replies, media uploads, DMs, and likes across 26 Xquik write endpoints. Posts cost 30 credits with durable idempotency keys."
+keywords:
+  [
+    "X write API guide",
+    "Twitter posting automation API",
+    "POST /x/tweets API",
+    "Twitter media upload API",
+    "X API idempotency key writes",
+    "Twitter DM API automation",
+    "Xquik write actions status",
+    "billing.signInCredits Xquik",
+    "programmatic Twitter posting Python",
+    "X API alternative",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Publish posts, upload media, send DMs, and automate actions across 26 write endpoints.
+Public reads need no X developer account and no connected X account.
+Posting and other writes need a connected X account.
+
+{"\n"}
+
+Connect your X handle once in [Xquik X accounts](https://dashboard.xquik.com/en/x-accounts) before calling write routes.
+Without a connected account, write routes return HTTP `404 account_not_found` at 0 credits.
+Text-only posts and replies on `POST /api/v1/x/tweets` cost 30 credits.
+That equals USD 0.0045 PAYG or USD 0.0036 on Business.
+Standard write actions cost 10 credits, and status polling costs 0 credits.
+No free tier or free credits exist on `xquik.com` or marketplaces.
+
+<section>
+
+## Map all 26 X write endpoints and pricing
+
+Xquik exposes 1 post route, 24 other writes, and 1 status route.
+Every write route requires an `Idempotency-Key` header and a connected `account` username or ID.
+
+| Write group           | Endpoints                                                                                | Credit cost                          | Notes                                                                 |
+| --------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------ | --------------------------------------------------------------------- |
+| Post or reply (1)     | `POST /api/v1/x/tweets`                                                                  | 30 credits (+2/started MB media)     | Supports `text`, `reply_to_tweet_id`, `community_id`, `is_note_tweet` |
+| Status polling (1)    | `GET /api/v1/x/write-actions/{id}`                                                       | 0 credits                            | Returns `status`, `terminal`, `safeToRetry`, and `billing`            |
+| Tweet actions (7)     | `DELETE /api/v1/x/tweets/{id}`, `like`, `bookmark`, `retweet` (`POST`/`DELETE`)          | 10 credits each                      | Undo routes use `DELETE` on the same path                             |
+| User actions (7)      | `follow`, `block`, `mute` (`POST`/`DELETE`), `POST /api/v1/x/users/{id}/remove-follower` | 10 credits each                      | Follow, unfollow, and remove-follower share 20/min and 400/day        |
+| Direct messages (2)   | `POST /api/v1/x/dm/{userId}`, `DELETE /api/v1/x/dm/{userId}/messages/{messageId}`        | 10 credits each                      | Delete removes only your copy (`422 x_dm_not_deleted` costs 0)        |
+| Media and profile (4) | `POST /api/v1/x/media`, `PATCH /api/v1/x/profile`, `/avatar`, `/banner`                  | 10 credits each                      | Upload multipart or HTTPS URL up to 95 MB                             |
+| Communities (4)       | `POST /api/v1/x/communities`, `DELETE /{id}`, `POST`/`DELETE /{id}/join`                 | 10 credits (`POST` returns 422 at 0) | X closed Community creation in April 2026                             |
+
+{"\n"}
+
+Know two honest product boundaries before designing your automation architecture.
+Xquik has no built-in post scheduler.
+Save drafts free on `POST /api/v1/drafts`, then publish via cron, Actions, or n8n.
+Xquik also has no built-in auto-DM sequence runner.
+Wire your own monitor webhook or worker loop to call `POST /api/v1/x/dm/{userId}` on approved triggers.
+
+</section>
+
+<section>
+
+## Upload media and publish with durable idempotency
+
+`POST /api/v1/x/tweets` accepts public HTTPS URLs in `media` or uploaded IDs in `media_ids`.
+Send `media` or `media_ids`, never both in the same request.
+For local images, GIFs, or videos, upload via `POST /api/v1/x/media` (95 MB max).
+Set `is_long_video=true` only for multipart `video/mp4` files longer than 140 seconds.
+Uploaded `mediaId` values stay valid for 24 hours and also work on `POST /api/v1/x/dm/{userId}`.
+
+{"\n"}
+
+Persist a unique UUID v4 `Idempotency-Key` to disk before every write request.
+Idempotency protection lasts at least 90 days per key.
+A matching repeat returns the first response with `idempotent: true` at 0 credits.
+Send `Prefer: wait=60` (up to 85 seconds) to reduce polling round trips.
+If Xquik returns HTTP `202`, poll `statusUrl` until `terminal` becomes `true`.
+Never send a fresh `Idempotency-Key` while `terminal` is `false`.
+
+<CodeGroup>
+
+```python Python
+import os
+import time
+import uuid
+from pathlib import Path
+import requests
+
+API_KEY = os.environ["XQUIK_API_KEY"]
+ACCOUNT = os.environ["XQUIK_CONNECTED_ACCOUNT"]
+BASE_URL = "https://xquik.com/api/v1"
+HEADERS = {"x-api-key": API_KEY}
+
+def load_or_create_key(path: Path) -> str:
+    if path.exists():
+        existing = path.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    key = str(uuid.uuid4())
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, f"{key}\n".encode("utf-8"))
+    finally:
+        os.close(fd)
+    return key
+
+def wait_for_terminal(action: dict) -> dict:
+    current = action
+    for _ in range(60):
+        if current.get("terminal", False):
+            return current
+        delay_ms = current.get("pollAfterMs") or 2000
+        time.sleep(max(1.0, delay_ms / 1000.0))
+        status_url = current["statusUrl"]
+        poll_url = status_url if status_url.startswith("http") else f"https://xquik.com{status_url}"
+        poll = requests.get(poll_url, headers=HEADERS, timeout=30)
+        if poll.status_code in {429, 502, 503}:
+            continue
+        poll.raise_for_status()
+        current = poll.json()
+    raise RuntimeError(f"Write action {current.get('id')} remained non-terminal")
+
+media_key_file = Path(".upload-media.idempotency-key")
+media_key = load_or_create_key(media_key_file)
+with Path("release-chart.png").open("rb") as fh:
+    upload_res = requests.post(
+        f"{BASE_URL}/x/media",
+        headers={**HEADERS, "Idempotency-Key": media_key, "Prefer": "wait=60"},
+        data={"account": ACCOUNT},
+        files={"file": ("release-chart.png", fh, "image/png")},
+        timeout=90,
+    )
+if upload_res.status_code not in (200, 202):
+    upload_res.raise_for_status()
+upload_done = wait_for_terminal(upload_res.json())
+if upload_done["status"] == "success" or upload_done.get("safeToRetry") is True:
+    media_key_file.unlink(missing_ok=True)
+if upload_done["status"] != "success":
+    raise RuntimeError(f"Media upload ended with {upload_done['status']}")
+media_id = (upload_done.get("result") or {}).get("id") or upload_done.get("mediaId")
+if not media_id:
+    raise RuntimeError("Missing mediaId in upload response")
+
+tweet_key_file = Path(".create-tweet.idempotency-key")
+tweet_key = load_or_create_key(tweet_key_file)
+tweet_res = requests.post(
+    f"{BASE_URL}/x/tweets",
+    headers={**HEADERS, "Idempotency-Key": tweet_key, "Prefer": "wait=60"},
+    json={
+        "account": ACCOUNT,
+        "text": "Quarterly benchmarks are live.",
+        "media_ids": [media_id],
+    },
+    timeout=90,
+)
+if tweet_res.status_code not in (200, 202):
+    tweet_res.raise_for_status()
+tweet_done = wait_for_terminal(tweet_res.json())
+if tweet_done["status"] == "success" or tweet_done.get("safeToRetry") is True:
+    tweet_key_file.unlink(missing_ok=True)
+if tweet_done["status"] != "success":
+    raise RuntimeError(f"Tweet write ended with {tweet_done['status']}")
+
+print({
+    "status": tweet_done["status"],
+    "tweetId": (tweet_done.get("result") or {}).get("id") or tweet_done.get("tweetId"),
+    "chargedCredits": tweet_done["billing"]["chargedCredits"],
+    "signInCredits": tweet_done["billing"].get("signInCredits"),
+})
+```
+
+```ts TypeScript
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+
+interface WriteAction {
+  readonly id: string;
+  readonly status: string;
+  readonly terminal: boolean;
+  readonly safeToRetry: boolean;
+  readonly statusUrl: string;
+  readonly pollAfterMs: number | null;
+  readonly tweetId?: string | null;
+  readonly result: { readonly id?: string } | null;
+  readonly billing: {
+    readonly chargedCredits: string;
+    readonly signInCredits?: string;
+  };
+}
+
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+const account = process.env.XQUIK_CONNECTED_ACCOUNT ?? "";
+if (!apiKey || !account) throw new Error("Set XQUIK_API_KEY and XQUIK_CONNECTED_ACCOUNT.");
+
+const keyFile = ".post-tweet.idempotency-key";
+const idemKey = existsSync(keyFile)
+  ? readFileSync(keyFile, "utf8").trim()
+  : (() => {
+      const fresh = randomUUID();
+      writeFileSync(keyFile, `${fresh}\n`, { encoding: "utf8", mode: 0o600 });
+      return fresh;
+    })();
+
+const res = await fetch("https://xquik.com/api/v1/x/tweets", {
+  method: "POST",
+  headers: {
+    "x-api-key": apiKey,
+    "Content-Type": "application/json",
+    "Idempotency-Key": idemKey,
+    Prefer: "wait=60",
+  },
+  body: JSON.stringify({
+    account,
+    text: "Shipping the new API release today.",
+  }),
+  signal: AbortSignal.timeout(90_000),
+});
+
+if (!res.ok && res.status !== 202) throw new Error(`HTTP ${res.status}`);
+let action = (await res.json()) as WriteAction;
+
+for (let attempt = 0; attempt < 60 && !action.terminal; attempt += 1) {
+  await new Promise((resolve) => setTimeout(resolve, Math.max(1000, action.pollAfterMs ?? 2000)));
+  const pollUrl = action.statusUrl.startsWith("http")
+    ? action.statusUrl
+    : `https://xquik.com${action.statusUrl}`;
+  const poll = await fetch(pollUrl, {
+    headers: { "x-api-key": apiKey },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if ([429, 502, 503].includes(poll.status)) continue;
+  if (!poll.ok && poll.status !== 202) throw new Error(`Poll failed HTTP ${poll.status}`);
+  action = (await poll.json()) as WriteAction;
+}
+if (!action.terminal) throw new Error(`Write action ${action.id} remained non-terminal`);
+
+if (action.status === "success" || action.safeToRetry) unlinkSync(keyFile);
+if (action.status !== "success") throw new Error(`Write action ended with ${action.status}`);
+
+process.stdout.write(
+  `${JSON.stringify({
+    status: action.status,
+    tweetId: action.result?.id ?? action.tweetId ?? null,
+    chargedCredits: action.billing.chargedCredits,
+    signInCredits: action.billing.signInCredits ?? "0",
+  })}\n`,
+);
+```
+
+```bash cURL
+KEY_FILE=".post-tweet.idempotency-key"
+if [ -s "$KEY_FILE" ]; then
+  IDEMPOTENCY_KEY=$(cat "$KEY_FILE")
+else
+  IDEMPOTENCY_KEY=$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid || python3 -c 'import uuid; print(uuid.uuid4())') | tr '[:upper:]' '[:lower:]' )
+  (umask 077 && printf '%s\n' "$IDEMPOTENCY_KEY" > "$KEY_FILE")
+fi
+
+PAYLOAD=$(jq -n --arg account "${XQUIK_CONNECTED_ACCOUNT}" --arg text "Release notes are live." '{account: $account, text: $text}')
+ACTION=$(curl -fsS -X POST "https://xquik.com/api/v1/x/tweets" \
+  -H "x-api-key: ${XQUIK_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
+  -H "Prefer: wait=60" \
+  -d "$PAYLOAD")
+
+TERMINAL=$(printf '%s' "$ACTION" | jq -r '.terminal')
+STATUS_URL=$(printf '%s' "$ACTION" | jq -r '.statusUrl')
+for _ in $(seq 1 60); do
+  if [ "$TERMINAL" = "true" ]; then break; fi
+  sleep 2
+  POLL_URL="$STATUS_URL"
+  case "$POLL_URL" in http*) ;; *) POLL_URL="https://xquik.com${POLL_URL}" ;; esac
+  ACTION=$(curl -fsS "$POLL_URL" -H "x-api-key: ${XQUIK_API_KEY}")
+  TERMINAL=$(printf '%s' "$ACTION" | jq -r '.terminal')
+done
+if [ "$TERMINAL" != "true" ]; then exit 1; fi
+
+if printf '%s' "$ACTION" | jq -e '.status == "success" or .safeToRetry == true' >/dev/null; then
+  rm -f "$KEY_FILE"
+fi
+printf '%s\n' "$ACTION" | jq '{status, tweetId: (.result.id // .tweetId), billing}'
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+## Track `billing.signInCredits` and rate limits
+
+Account for both write credits and occasional X sign-in credits in your billing ledger.
+Failed and pending writes always charge 0 write credits.
+If a write requires a fresh X sign-in first, that sign-in costs 10 credits.
+Xquik checks balance affordability for both sign-in and write before charging.
+If the sign-in itself fails, Xquik refunds those sign-in credits automatically.
+
+{"\n"}
+
+A completed sign-in stays charged in `billing.signInCredits` even if X refuses the write.
+Fresh sign-ins cap at 20 credits per write (`10` or `20` credits).
+The `billing.chargedCredits` field covers only the settled write and excludes `billing.signInCredits`.
+Xquik omits `billing.signInCredits` whenever no sign-in fee stays charged.
+
+| Action                                     | Credits     | PAYG cost  | Business cost |
+| ------------------------------------------ | ----------- | ---------- | ------------- |
+| Text-only post or reply                    | 30          | USD 0.0045 | USD 0.0036    |
+| Post with 4.2 MB video (+5 started MB)     | 40          | USD 0.0060 | USD 0.0048    |
+| Upload media file (`POST /api/v1/x/media`) | 10          | USD 0.0015 | USD 0.0012    |
+| Like, repost, bookmark, follow, or DM      | 10          | USD 0.0015 | USD 0.0012    |
+| Fresh X sign-in before write (when needed) | 10 (max 20) | USD 0.0015 | USD 0.0012    |
+| Poll `GET /api/v1/x/write-actions/{id}`    | 0           | USD 0.0000 | USD 0.0000    |
+
+{"\n"}
+
+Connected X writes allow 120 actions per minute per Xquik account.
+Follow, unfollow, and remove-follower share 20 calls per minute and 400 daily.
+When X rate-limits follows or DMs, Xquik returns `429` at 0 credits.
+That hold lasts until X's reset, up to 24 hours, or 15 minutes otherwise.
+Always honor `Retry-After` and `nextAction.afterMs` before retrying.
+
+<Callout icon="coins" color="#16a34a">
+
+Retry with a new `Idempotency-Key` only when `safeToRetry` is `true` and `nextAction.requiresNewIdempotencyKey` is `true`.
+Keep your original key on network timeouts so Xquik never double-posts.
+
+</Callout>
+
+</section>
+
+<section>
+
+## Frequently asked questions
+
+### Does Xquik include a built-in post scheduler or auto-DM drip tool?
+
+No.
+Xquik provides durable write APIs, not a built-in scheduler or automated DM sequence engine.
+For scheduled posts, store private drafts at 0 credits using `POST /api/v1/drafts`.
+Trigger `POST /api/v1/x/tweets` from your own cron job, GitHub Action, n8n, or worker queue.
+For triggered DMs, pair Xquik monitors and webhooks with `POST /api/v1/x/dm/{userId}`.
+Keep each outbound call paced inside X's upstream limits and your own approval rules.
+Read [drafts and scheduling API](/guides/twitter-drafts-scheduling-api) for a full queue blueprint.
+
+### Why did `billing.signInCredits` appear when my write failed?
+
+X occasionally expires session cookies and requires a fresh sign-in before accepting a write.
+Xquik checks balance affordability first and charges 10 credits for each fresh sign-in attempt.
+If the sign-in itself fails, Xquik refunds those credits automatically.
+If sign-in succeeds and X refuses the write, the write costs 0 credits.
+However, the completed sign-in remains billed in `billing.signInCredits` (10 or 20 credits).
+`billing.chargedCredits` reflects only the write itself and never includes `billing.signInCredits`.
+Read [billing and pricing](/guides/billing#x-sign-in-fee) for complete ledger rules.
+
+### Should I pass `media` URLs or upload through `POST /api/v1/x/media` first?
+
+Pass public HTTPS URLs in `media` on `POST /api/v1/x/tweets` when assets are already hosted.
+Use `POST /api/v1/x/media` for local files, private assets, DM attachments, or videos over 140 seconds.
+`POST /api/v1/x/media` costs 10 credits and returns a `mediaId` valid for 24 hours.
+Both `media` and `media_ids` on `POST /api/v1/x/tweets` add 2 credits per started MB.
+Never send both `media` and `media_ids` in the same tweet payload.
+Direct message attachments on `POST /api/v1/x/dm/{userId}` accept exactly 1 uploaded ID in `media_ids`.
+Review [media upload workflow](/guides/media-upload-workflow) for video size limits.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Create tweet reference" icon="send" href="/api-reference/x-write/create-tweet">
+    Inspect every `POST /x/tweets` field, reply rule, Community guard, and error code.
+  </Card>
+  <Card
+    title="Write action status reference"
+    icon="activity"
+    href="/api-reference/x-write/get-write-action-status"
+  >
+    Review all 6 write states, `safeToRetry` flags, and `nextAction` recovery directives.
+  </Card>
+  <Card title="Thread posting API" icon="list" href="/guides/twitter-thread-posting-api">
+    Chain multi-post threads safely with `reply_to_tweet_id` and saved idempotency keys.
+  </Card>
+  <Card title="Media upload workflow" icon="upload" href="/guides/media-upload-workflow">
+    Upload images, GIFs, and MP4 videos in 1 call instead of 4 steps.
+  </Card>
+</CardGroup>
+
+{"\n"}
+
+Run confirmation-gated writes inside coding agents using [x-twitter-mcp](https://github.com/Xquik-dev/x-twitter-mcp).
+Connect an account at [Xquik X accounts](https://dashboard.xquik.com/en/x-accounts) or visit [Xquik](https://xquik.com/en).
+
+{"\n"}
+
+Xquik is an independent third-party service. Not affiliated with X Corp. "Twitter" and "X" are trademarks of X Corp.
+
+</section>
