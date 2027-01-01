@@ -126,7 +126,7 @@ SDK clients and X (Twitter) automation guides sit beside them.
 | How do I verify signed webhooks?             | [Webhook Guide](https://docs.xquik.com/webhooks/overview)                         |
 | How do I post or reply?                      | [Create Tweet API](https://docs.xquik.com/api-reference/x-write/create-tweet)     |
 | How do I send DMs with returned message IDs? | [Direct Message Workflow](https://docs.xquik.com/guides/direct-message-workflow)  |
-| How do I run Apify dataset workflows?        | [Xquik on Apify](https://apify.com/xquik)                                         |
+| How do I run Apify dataset workflows?        | [Apify Actors Guide](https://docs.xquik.com/guides/best-apify-x-scrapers-guide)   |
 | How does Xquik compare with the X API?       | [X API Alternative Guide](https://docs.xquik.com/alternatives/x-api)              |
 | How can an AI agent use Xquik?               | [MCP Server Guide](https://docs.xquik.com/mcp/overview)                           |
 
