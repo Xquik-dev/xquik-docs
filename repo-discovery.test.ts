@@ -1038,7 +1038,7 @@ const REQUIRED_CSHARP_SDK_WORKFLOW_SNIPPETS = [
   "Shared logs and handoffs should store `message_id`, optional `media_id`, `account`, `user_id`, and lifecycle status.",
   "Leave `ReplyToMessageID` unset because the REST endpoint rejects DM reply threading.",
   "Use public media URLs with `client.X.Tweets.Create`.",
-  "Do not pass uploaded `media.MediaID` values to tweet creation.",
+  "Do not pass uploaded `media.MediaID` values in `Media`.",
   "Throws `XTwitterScraperBadRequestException`.",
   "Throws `XTwitterScraperRateLimitException`.",
   "Throws `XTwitterScraper5xxException`.",
@@ -1199,7 +1199,7 @@ const FORBIDDEN_PHP_SDK_WEAK_SEARCH_SNIPPETS = [
 ] as const;
 
 const REQUIRED_JAVA_SDK_WORKFLOW_SNIPPETS = [
-  'implementation("com.xquik.api:x-twitter-scraper-java:0.11.1")',
+  'implementation("com.xquik.api:x-twitter-scraper-java:0.12.0")',
   "<groupId>com.xquik.api</groupId>",
   "<artifactId>x-twitter-scraper-java</artifactId>",
   "Search tweets and write durable JSON Lines handoff rows.",
@@ -1363,7 +1363,7 @@ const FORBIDDEN_JAVA_SDK_WEAK_SEARCH_SNIPPETS = [
 ] as const;
 
 const REQUIRED_KOTLIN_SDK_WORKFLOW_SNIPPETS = [
-  'implementation("com.xquik.api:x-twitter-scraper-kotlin:0.9.3")',
+  'implementation("com.xquik.api:x-twitter-scraper-kotlin:0.10.0")',
   "<groupId>com.xquik.api</groupId>",
   "<artifactId>x-twitter-scraper-kotlin</artifactId>",
   "Search tweets and write durable JSON Lines handoff rows.",
@@ -1489,7 +1489,7 @@ const REQUIRED_KOTLIN_SDK_WORKFLOW_SNIPPETS = [
   "val replyHandoff = createTweetHandoff(",
   "`client.x().media().upload`",
   "`POST /x/media`",
-  '.file(Paths.get("handoff.png"))',
+  'Files.newInputStream(Paths.get("handoff.png")).use { image ->',
   "`media.mediaId()`",
   "`.addMediaId()`",
   "dm.messageId()",
@@ -1507,7 +1507,7 @@ const REQUIRED_KOTLIN_SDK_WORKFLOW_SNIPPETS = [
   "Store `id`, `request.hash`, `billing`, `result`, and `statusUrl`",
   "Retry only when `safeToRetry` is true, using a new key.",
   "Use public media URLs with `client.x().tweets().create`.",
-  "Do not pass uploaded `media.mediaId()` values to tweet creation.",
+  "In `0.10.0+`, pass uploaded `media.mediaId()` values through `.addMediaId()` instead of `.addMedia()`.",
   "Throws `BadRequestException`.",
   "Throws `RateLimitException`.",
   "Throws `InternalServerException`.",
