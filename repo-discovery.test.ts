@@ -124,7 +124,7 @@ const REQUIRED_INTRODUCTION_SNIPPETS = [
   "scrape follower lists",
   "post tweets",
   "upload media",
-  "monitor tweets every 1 second",
+  "monitor tweets continuously",
   "send signed webhooks",
   "Free trending topics and news. Filter by category, region, and time window.",
   "## Use Xquik with AI agents",
@@ -144,7 +144,7 @@ const FORBIDDEN_INTRODUCTION_CONFIDENTIALITY_SNIPPETS = [
 const REQUIRED_QUICKSTART_SNIPPETS = [
   "X (Twitter) API quickstart",
   "`GET /account`",
-  "monitor tweets every 1 second",
+  "monitor tweets continuously",
   "`POST /monitors`",
   "`POST /webhooks`",
   '<Step title="Fund your account">',
@@ -1632,8 +1632,7 @@ const REQUIRED_LLMS_SNIPPETS = [
 const REQUIRED_SKILL_RATE_LIMIT_SNIPPETS = [
   "### Rate limits",
   "- **Read.** `GET`, `HEAD`, and `OPTIONS` share a 500 per 1s user bucket.",
-  "- **Change.** Other methods on Xquik resources share a 6,000 per 60s user bucket.",
-  "- **X action.** Connected X account actions share a 120 per 60s user bucket.",
+  "- **Change.** Other methods on Xquik resources and connected X writes share a 6,000 per 60s user bucket.",
   "Exceeding limits returns `429 Too Many Requests` with a `Retry-After` header.",
 ] as const;
 
@@ -1648,7 +1647,7 @@ const PUBLIC_READ_RATE_LIMIT_EXPECTATIONS = [
   {
     file: "guides/rate-limits.mdx",
     required: [
-      "**Standard limits.** 500 reads per second, 6,000 changes per minute, and 120",
+      "**Standard limits.** 500 reads per second and 6,000 changes per minute,",
       "`GET`, `HEAD`, and `OPTIONS` allow 500 requests per 1 second.",
       "Read bucket: 500 requests per 1 second",
       "reservoir: 450,",
@@ -1681,7 +1680,7 @@ const PUBLIC_READ_RATE_LIMIT_EXPECTATIONS = [
   {
     file: "x-api-quickstart.mdx",
     required: [
-      "500 reads per 1 second. They allow 6,000 changes and 120 X (Twitter) actions per 60 seconds",
+      "500 reads per 1 second. They allow 6,000 changes per 60 seconds across Xquik resources and connected X writes.",
     ],
     forbidden: ["60 reads/1s, 30 writes/60s, 15 deletes/60s"],
   },
@@ -1694,8 +1693,7 @@ const PUBLIC_READ_RATE_LIMIT_EXPECTATIONS = [
     file: "guides/troubleshooting.mdx",
     required: [
       "`GET`, `HEAD`, and `OPTIONS` share 500 requests per 1 second.",
-      "Other methods on Xquik resources share 6,000 requests per 60 seconds.",
-      "Actions through a connected X (Twitter) account share 120 requests per 60 seconds.",
+      "Other methods on Xquik resources and connected X writes share 6,000 requests per 60 seconds.",
     ],
     forbidden: [
       "`GET`, `HEAD`, and `OPTIONS` share a limit of 60 requests per 1 second.",
@@ -1707,8 +1705,7 @@ const PUBLIC_READ_RATE_LIMIT_EXPECTATIONS = [
     file: "guides/architecture.mdx",
     required: [
       "`GET`, `HEAD`, and `OPTIONS` share a standard user limit. It is 500 requests per 1 second.",
-      "Other methods on Xquik resources share a standard user limit. It is 6,000 requests per 60 seconds.",
-      "Actions through a connected X account allow 120 requests per 60 seconds.",
+      "Other methods on Xquik resources and connected X writes share a standard user limit. It is 6,000 requests per 60 seconds.",
     ],
     forbidden: [
       "standard user limit of 10 requests per",
@@ -2651,7 +2648,7 @@ const FORBIDDEN_SEARCH_TWEETS_QUERY_PARAM_SNIPPETS = ["/x/tweets/search?query="]
 const REQUIRED_RATE_LIMIT_TROUBLESHOOTING_SNIPPETS = [
   "Respect `Retry-After`. Otherwise start at 1 second, add jitter, and stop after 3 retries.",
   "Requests sent before the rate limit resets keep returning `429` until `Retry-After` elapses.",
-  "Standard read throttles return `Retry-After: 1`. Standard change and X action",
+  "Standard read throttles return `Retry-After: 1`. Standard change throttles",
   "Account connection returns the remaining",
   "window. A login cooldown returns its own remaining duration.",
   '"error": "rate_limit_exceeded"',
@@ -2674,7 +2671,7 @@ const FORBIDDEN_RATE_LIMIT_TROUBLESHOOTING_SNIPPETS = [
 const REQUIRED_TWITTER_RATE_LIMIT_GUIDE_SNIPPETS = [
   'title: "Fix X (Twitter) rate limit exceeded & 429 errors"',
   "Standard API keys for one account share the same buckets.",
-  "| Follow or remove follower | `POST /x/users/{id}/follow` and `POST /x/users/{id}/remove-follower` | 20 actions per minute and 400 per day, shared |",
+  "Connected X account write actions share the 6,000 changes per minute bucket.",
   "| Connect or reconnect X account | `POST /x/accounts` and `POST /x/accounts/{id}/reauth`",
   "The window starts with your first request. It does not follow wall-clock seconds.",
   "## Xquik limits versus official X API limits",
@@ -3256,7 +3253,7 @@ const REQUIRED_UNFOLLOW_TWITTER_API_SNIPPETS = [
   "Each request unfollows 1 target user ID.",
   "Each request names 1 connected X account.",
   "[Unfollow User endpoint](https://docs.x.com/x-api/users/unfollow-user)",
-  "20 requests per minute and 400 per day",
+  "6,000 changes per minute",
   "const unfollowReceipt = await response.json();",
   "unfollow_receipt = response.json()",
   "var unfollowReceipt map[string]interface{}",
@@ -3294,8 +3291,7 @@ const REQUIRED_REMOVE_FOLLOWER_API_SNIPPETS = [
   '"how to remove followers on Twitter"',
   '"how do you remove a follower from Twitter"',
   "[manual follower removal](https://help.x.com/en/using-x/following-faqs)",
-  "20 requests per minute and 400 per day",
-  "120 requests per minute",
+  "6,000 changes per minute",
   "const removalReceipt = await response.json();",
   "removal_receipt = response.json()",
   "var removalReceipt map[string]interface{}",
@@ -7877,11 +7873,9 @@ const REQUIRED_ARCHITECTURE_RATE_LIMIT_SNIPPETS = [
   '<Card title="Read bucket" icon="database">',
   "`GET`, `HEAD`, and `OPTIONS` share a standard user limit. It is 500 requests per 1 second.",
   '<Card title="Change bucket" icon="pen-line">',
-  "Other methods on Xquik resources share a standard user limit. It is 6,000 requests per 60 seconds.",
-  '<Card title="X action bucket" icon="send">',
-  "Actions through a connected X account allow 120 requests per 60 seconds.",
+  "Other methods on Xquik resources and connected X writes share a standard user limit. It is 6,000 requests per 60 seconds.",
   '<Card title="Retry window" icon="timer">',
-  "Throttled reads return `Retry-After: 1`. Throttled changes and X (Twitter) actions",
+  "Throttled reads return `Retry-After: 1`. Throttled changes return up to",
 ] as const;
 
 const REQUIRED_ARCHITECTURE_BILLING_SNIPPETS = [
@@ -7889,7 +7883,7 @@ const REQUIRED_ARCHITECTURE_BILLING_SNIPPETS = [
   "Starter, Pro, and Business plans run from USD 20 to USD 199 per month",
   "include monthly credits.",
   '<Card title="Active monitors" icon="radio">',
-  "Monitor slots are unlimited. Active monitors check every 1 second",
+  "Monitor slots are unlimited. Active monitors poll continuously",
   "Active account and post monitors cost 40 credits per active monitor-hour, and keyword monitors cost 60.",
   '<Card title="Credit top-ups" icon="wallet">',
   "Top up from USD 10.",
@@ -7925,7 +7919,7 @@ const REQUIRED_ARCHITECTURE_LIMITATION_SNIPPETS = [
   '<Card title="Webhook retries" icon="rotate-ccw">',
   "Xquik retries each failed delivery for up to 30 days. Then the delivery shows `exhausted`. Only you can pause or delete a webhook. Events expire 30 days after Xquik creates them.",
   '<Card title="Monitor slots" icon="activity">',
-  "Monitor slots are unlimited. Active monitors check every 1 second",
+  "Monitor slots are unlimited. Active monitors poll continuously",
   "Active account and post monitors cost 40 credits per active monitor-hour, and keyword monitors cost 60.",
 ] as const;
 
@@ -8193,7 +8187,7 @@ const REQUIRED_SEND_DM_API_SNIPPETS = [
   "It does not send group messages or accept public media URLs.",
   "## Poll and verify the direct message",
   "Wait for `terminal: true` before closing the send job.",
-  "Each account gets 120 X (Twitter) actions per minute.",
+  "Each account gets 6,000 changes per minute on the `change` tier.",
   "## Handle every Twitter DM API response",
   "`422 x_dm_not_allowed` means this sender cannot message that person.",
   "Try another approved sender or ask the person to allow DMs.",
@@ -8296,7 +8290,7 @@ const REQUIRED_WORKFLOW_OVERVIEW_SNIPPETS = [
   "`POST /monitors` for accounts or `POST /monitors/keywords` for search queries",
   "account alerts, keyword alerts, support routing, warehouse ingest, or queue fanout",
   "For query alerts, call `POST /monitors/keywords` with `query` and `eventTypes` instead of `username`.",
-  "Account and keyword monitors both check every 1 second while active. Both can deliver events to the same signed webhooks.",
+  "Account and keyword monitors both poll continuously while active. Both can deliver events to the same signed webhooks.",
   "`deliveryId`, `streamEventId`, `eventType`, and tweet data",
   "Store the one-time `secret` returned by `POST /webhooks`. Verify `X-Xquik-Signature` against the raw body before accepting the event.",
   "#### Receiver storage handoff",
@@ -8568,7 +8562,7 @@ const REQUIRED_BRAND_MONITORING_WORKFLOW_SNIPPETS = [
   "## Answer common Twitter monitoring questions",
   "### What is the best API to track Twitter keyword mentions?",
   "### How do I monitor a keyword on Twitter in real time?",
-  "Twitter keyword monitor checks for matching tweets every 1 second.",
+  "Twitter keyword monitor polls for matching tweets continuously.",
   "### Twitter mention tracking tool",
   "Xquik provides a Twitter mention tracking tool for webhook review queues.",
   "Marketing teams can route matching tweets to their",
@@ -8621,7 +8615,7 @@ const REQUIRED_BRAND_MONITORING_WORKFLOW_SNIPPETS = [
   "## Maintain account and keyword monitors",
   "Compare each monitor's event types with webhook subscriptions.",
   "## Cost and retry notes",
-  "Active account and keyword monitors check every 1 second.",
+  "Active account and keyword monitors poll continuously.",
   "Active account and post monitors cost 40 credits per active monitor-hour (960/day). Active keyword monitors cost 60 credits per active monitor-hour (1,440/day)",
   "Stored event listing is free.",
   "Pause inactive monitors with `PATCH /api/v1/monitors/{id}`",
@@ -8693,7 +8687,7 @@ const REQUIRED_NO_CODE_WORKFLOW_HANDOFF_SNIPPETS = [
   "automation supports code steps. An n8n Twitter node connects HTTP actions.",
   "Each guide includes pre-built HTTP patterns for complex workflows.",
   "## Cost and retry notes",
-  "Active account and keyword monitors check every 1 second.",
+  "Active account and keyword monitors poll continuously.",
   "Active account and post monitors cost 40 credits per active monitor-hour, and active keyword monitors cost 60.",
   "Extraction jobs return `202` with `id`, `toolType`, and `status`.",
   "## Handle webhook retries and missed events",
