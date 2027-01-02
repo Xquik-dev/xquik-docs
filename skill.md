@@ -70,7 +70,7 @@ Generate one new UUID for the REST `Idempotency-Key` per ticket or reply. Reuse 
 ### Rate limits
 
 - **Read.** `GET`, `HEAD`, and `OPTIONS` share a 500 per 1s user bucket.
-- **Change.** Other methods on Xquik resources and connected X writes share a 6,000 per 60s user bucket.
+- **Writes and changes.** No Xquik per-minute change cap applies. Action-specific guards and upstream X write limits still apply.
 
 Exceeding limits returns `429 Too Many Requests` with a `Retry-After` header.
 Retry safe reads only on `429` and temporary `5xx` responses. For writes, poll
