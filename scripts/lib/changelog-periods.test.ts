@@ -1,4 +1,4 @@
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import { archiveNewestFirst, parseChangelog, splitChangelog } from "./changelog-periods.ts";
@@ -36,7 +36,7 @@ const entries = periods.chain((labels) =>
 );
 
 describe("splitChangelog", () => {
-  it("keeps the newest period whole and moves each older one to its own page", (): void => {
+  it("keeps the newest period whole and moves each older one to its own page", async (): Promise<void> => {
     expect.assertions(1);
     const property = fc.property(entries, (list) => {
       const { pages, root } = splitChangelog(changelog(list), new Map());
@@ -47,17 +47,17 @@ describe("splitChangelog", () => {
       });
       return root.includes(newest?.[1] ?? "") && placed && pages.size === older.length;
     });
-    expect(() => fc.assert(property)).not.toThrow();
+    await expect(fc.assert(property)).resolves.toBeUndefined();
   });
 
-  it("changes nothing on a second run", (): void => {
+  it("changes nothing on a second run", async (): Promise<void> => {
     expect.assertions(1);
     const property = fc.property(entries, (list) => {
       const first = splitChangelog(changelog(list), new Map());
       const second = splitChangelog(first.root, first.pages);
       return second.root === first.root && [...second.pages].join() === [...first.pages].join();
     });
-    expect(() => fc.assert(property)).not.toThrow();
+    await expect(fc.assert(property)).resolves.toBeUndefined();
   });
 
   it("names each period page by year and month", (): void => {
