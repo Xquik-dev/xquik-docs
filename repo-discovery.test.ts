@@ -9965,6 +9965,12 @@ const FORBIDDEN_ZAPIER_GUIDE_SNIPPETS = [
 
 const REQUIRED_PIPEDREAM_GUIDE_SNIPPETS = [
   'title: "Pipedream workflows for X (Twitter) API and webhooks"',
+  "Pipedream permanently shut down Pipedream Workflows and String on 2026-12-17.",
+  "Pipedream permanently deletes all Workflows data on 2027-04-30.",
+  "Pipedream Connect, including the Connect API, MCP servers, and API Proxy, remains active and supported.",
+  "https://connect.pipedream.com/@/workflows-export",
+  "/guides/twitter-serverless-webhooks-cloudflare-aws-lambda",
+  "## Pipedream workflow shutdown and migration options",
   "## Choose a Pipedream automation pattern",
   "The workflow uses prebuilt actions for Slack, Google Sheets, and CRM handoffs.",
   "`GET /x/users/{id}` returns the profile fields required for enrichment.",
