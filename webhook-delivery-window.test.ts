@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -111,7 +111,7 @@ describe("webhook delivery window", () => {
     ).toStrictEqual([[7], [7, 30, 7]]);
   });
 
-  it("finds the window a card body names, whatever line opens the card's block", (): void => {
+  it("finds the window a card body names, whatever line opens the card's block", async (): Promise<void> => {
     expect.assertions(1);
     const property = fc.property(
       fc.integer({ max: 400, min: 1 }),
@@ -125,7 +125,7 @@ describe("webhook delivery window", () => {
       },
     );
 
-    expect(() => fc.assert(property)).not.toThrow();
+    await expect(fc.assert(property)).resolves.toBeUndefined();
   });
 
   it("reads the delivery sentences in every spec string", (): void => {
@@ -171,7 +171,7 @@ describe("webhook delivery window", () => {
     ]);
   });
 
-  it("finds the lifetime any event sentence names", (): void => {
+  it("finds the lifetime any event sentence names", async (): Promise<void> => {
     expect.assertions(1);
     const property = fc.property(
       fc.integer({ max: 400, min: 1 }),
@@ -189,7 +189,7 @@ describe("webhook delivery window", () => {
       },
     );
 
-    expect(() => fc.assert(property)).not.toThrow();
+    await expect(fc.assert(property)).resolves.toBeUndefined();
   });
 
   it("finds any sentence claiming events outlive their 30-day creation cutoff", (): void => {
@@ -207,7 +207,7 @@ describe("webhook delivery window", () => {
     ]);
   });
 
-  it("finds the window any delivery sentence names", (): void => {
+  it("finds the window any delivery sentence names", async (): Promise<void> => {
     expect.assertions(1);
     const property = fc.property(
       fc.integer({ max: 400, min: 1 }),
@@ -222,6 +222,6 @@ describe("webhook delivery window", () => {
       },
     );
 
-    expect(() => fc.assert(property)).not.toThrow();
+    await expect(fc.assert(property)).resolves.toBeUndefined();
   });
 });
