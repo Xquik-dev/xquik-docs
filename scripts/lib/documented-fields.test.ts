@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { documentedFields, leafName } from "./documented-fields.ts";
 
 const PAGE = `Intro
@@ -40,9 +40,9 @@ describe("documentedFields", () => {
     ]);
   });
 
-  it("reads any field name it wrote back", (): void => {
+  it("reads any field name it wrote back", async (): Promise<void> => {
     expect.assertions(1);
-    fc.assert(
+    await fc.assert(
       fc.property(fc.stringMatching(/^[A-Za-z][\w.-]{0,20}$/u), (name): boolean => {
         const rows = `| Header | Type | Required | Description |\n| --- | --- | --- | --- |\n| \`${name}\` | \`string\` | No | Text. |`;
         return documentedFields(rows)[0]?.name === name;
