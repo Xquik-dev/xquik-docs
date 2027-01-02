@@ -49,8 +49,6 @@ const RETIRED_COMPARISON_PAGES = [
   "talkwalker",
   "taplio",
   "trypost",
-  "tweetstream",
-  "twitterapis",
   "zapier",
 ] as const;
 

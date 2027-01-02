@@ -1,0 +1,341 @@
+---
+title: "X (Twitter) batch user, tweet, and timeline API"
+sidebarTitle: "Batch lookup API"
+description: "Look up X (Twitter) user profiles, tweet IDs, and multi-account timelines in batch calls via Xquik REST API. Pay USD 0.15 per 1,000 returned rows only."
+keywords:
+  [
+    "X batch user lookup API",
+    "Twitter batch tweet lookup API",
+    "Twitter bulk profile enrichment API",
+    "X multi-account timeline API",
+    "GET /x/users/batch",
+    "GET /x/tweets",
+    "GET /x/users/batch/tweets",
+    "bulk X user lookup Python",
+    "Twitter batch API TypeScript",
+    "X API alternative",
+  ]
+---
+
+import LlmsDirective from "/snippets/llms-directive.mdx";
+
+<LlmsDirective />
+
+Fetch many X (Twitter) user profiles, tweet records, or multi-account timelines in single calls.
+Public reads need no X developer account and no connected X account.
+Posting and other writes need a connected X account.
+
+{"\n"}
+
+Xquik exposes 3 dedicated batch REST endpoints under one API key.
+Use `GET /api/v1/x/users/batch` for profiles, `GET /api/v1/x/tweets` for posts, and `GET /api/v1/x/users/batch/tweets` for timelines.
+Each unique returned row costs 1 credit (`USD 0.15/1k` PAYG).
+Business lowers that rate to USD 0.120 per 1,000 credits.
+Bank transfers over USD 1,000 cost USD 0.10 per 1,000 credits.
+Duplicate inputs bill once. Missing, suspended, protected, filtered, and failed rows cost 0 credits.
+No free tier or free credits exist on `xquik.com` or marketplaces.
+
+<section>
+
+## Choose the right batch read endpoint
+
+Pick the batch route that matches your input identifiers and downstream schema.
+Every batch route accepts comma-separated IDs or URLs and reports unresolved items separately.
+
+| Batch endpoint                     | Input parameter                      | Billing rule                  | Unresolved status arrays                                                                |
+| ---------------------------------- | ------------------------------------ | ----------------------------- | --------------------------------------------------------------------------------------- |
+| `GET /api/v1/x/users/batch`        | `ids` or `usernames` (not both)      | 1 credit per returned profile | `unavailable_ids`, `not_found_ids`, `suspended_ids`, `failed_ids`, `unprocessed_ids`    |
+| `GET /api/v1/x/tweets`             | `ids` (tweet IDs or status URLs)     | 1 credit per returned tweet   | `failed_ids`, `unprocessed_ids`, `skipped`                                              |
+| `GET /api/v1/x/users/batch/tweets` | `ids` or `usernames` plus `pageSize` | 1 credit per returned tweet   | `unavailable_ids`, `not_found_ids`, `suspended_ids`, `protected_ids`, `unprocessed_ids` |
+
+{"\n"}
+
+Keep query strings under edge URL limits by chunking 100 items per call.
+`GET /api/v1/x/users/batch` deduplicates usernames case-insensitively and preserves first-seen order.
+`GET /api/v1/x/users/batch/tweets` accepts `pageSize` from `1` to `300` posts per user (default `20`).
+All 3 routes support `fields` and `omit` parameters so responses stay compact.
+Every batch route accepts account `x-api-key`, OAuth 2.1, or guest `paid_reads` tokens.
+
+</section>
+
+<section>
+
+## Filter profiles before billing on batch user lookups
+
+`GET /api/v1/x/users/batch` runs 18 server-side profile filters before deducting credits.
+Rows dropped by filters increment `filtered_count` and cost 0 credits.
+
+| Filter parameter                    | Type         | Example value            | Pipeline use                                      |
+| ----------------------------------- | ------------ | ------------------------ | ------------------------------------------------- |
+| `minFollowers` / `maxFollowers`     | Whole number | `minFollowers=1000`      | Drop tiny or mega accounts before CRM sync        |
+| `minStatuses` / `minAccountAgeDays` | Whole number | `minAccountAgeDays=90`   | Filter newly created or empty accounts            |
+| `verifiedOnly` / `blueVerifiedOnly` | Boolean      | `blueVerifiedOnly=true`  | Isolate verified creators or business profiles    |
+| `hasEmail` / `businessEmailOnly`    | Boolean      | `businessEmailOnly=true` | Keep accounts listing public work email addresses |
+| `hasWebsite` / `hasLocation`        | Boolean      | `hasWebsite=true`        | Enrich B2B lead lists with company domains        |
+| `bioContains` / `locationContains`  | String       | `bioContains=founder`    | Match role keywords without paying for noise      |
+
+{"\n"}
+
+Pass `fields=id,username,name,followers,description` when your database stores only selected columns.
+If your credit balance runs low mid-batch, Xquik returns affordable rows cleanly.
+Remaining items return in `unprocessed_ids` at 0 credits so you can resume later.
+If zero rows are affordable, Xquik returns HTTP `402 insufficient_credits`.
+
+</section>
+
+<section>
+
+## Chunk, deduplicate, and retry batch lookups safely
+
+Normalize handles case-insensitively before sending requests so you never repeat failed chunks.
+Retry only `failed_ids` on transient faults, and pause before retrying `unprocessed_ids` after low-balance stops.
+Never retry `not_found_ids`, `suspended_ids`, or `protected_ids`.
+
+<CodeGroup>
+
+```python Chunked batch user lookup with retry separation (Python)
+import json
+import os
+import requests
+
+API_KEY = os.environ["XQUIK_API_KEY"]
+BASE_URL = "https://xquik.com/api/v1"
+HEADERS = {"x-api-key": API_KEY}
+
+
+def normalize_handles(raw_handles):
+    seen = set()
+    cleaned = []
+    for item in raw_handles:
+        handle = item.strip().lstrip("@").lower()
+        if handle and handle not in seen:
+            seen.add(handle)
+            cleaned.append(handle)
+    return cleaned
+
+
+def fetch_users_in_chunks(handles, chunk_size=100):
+    profiles = []
+    permanent_skips = {"not_found": [], "suspended": [], "unavailable": []}
+    retryable = {"failed": [], "unprocessed": []}
+    total_filtered = 0
+    total_charged = 0
+
+    for offset in range(0, len(handles), chunk_size):
+        chunk = handles[offset : offset + chunk_size]
+        res = requests.get(
+            f"{BASE_URL}/x/users/batch",
+            headers=HEADERS,
+            params={
+                "usernames": ",".join(chunk),
+                "minFollowers": 1000,
+                "fields": "id,username,name,followers,verified,description",
+            },
+            timeout=30,
+        )
+        if res.status_code == 402:
+            retryable["unprocessed"].extend(handles[offset:])
+            break
+        res.raise_for_status()
+        data = res.json()
+        profiles.extend(data.get("users", []))
+        total_filtered += int(data.get("filtered_count", 0))
+        total_charged += int(res.headers.get("X-Xquik-Credits-Charged", "0"))
+        permanent_skips["not_found"].extend(data.get("not_found_ids", []))
+        permanent_skips["suspended"].extend(data.get("suspended_ids", []))
+        permanent_skips["unavailable"].extend(data.get("unavailable_ids", []))
+        retryable["failed"].extend(data.get("failed_ids", []))
+        retryable["unprocessed"].extend(data.get("unprocessed_ids", []))
+
+    return {
+        "returned": len(profiles),
+        "filtered_count": total_filtered,
+        "charged_credits": total_charged,
+        "permanent_skips": permanent_skips,
+        "retryable": retryable,
+    }
+
+
+if __name__ == "__main__":
+    targets = normalize_handles(["@NASA", "nasa", "SpaceX", "OpenAI"])
+    print(json.dumps(fetch_users_in_chunks(targets), indent=2))
+```
+
+```ts Batch tweet and multi-account timeline fetch (TypeScript)
+interface BatchTweetsPayload {
+  readonly tweets: ReadonlyArray<{ readonly id: string; readonly text: string }>;
+  readonly failed_ids?: readonly string[];
+  readonly unprocessed_ids?: readonly string[];
+}
+
+interface BatchUserTweetsPayload {
+  readonly tweets: ReadonlyArray<{
+    readonly id: string;
+    readonly text: string;
+    readonly author?: { readonly username?: string };
+  }>;
+  readonly protected_ids?: readonly string[];
+  readonly not_found_ids?: readonly string[];
+  readonly unprocessed_ids?: readonly string[];
+}
+
+const apiKey = process.env.XQUIK_API_KEY ?? "";
+if (!apiKey) throw new Error("Set XQUIK_API_KEY first.");
+const headers = { "x-api-key": apiKey };
+const baseUrl = "https://xquik.com/api/v1";
+
+const tweetIds = ["2102882545427714266", "2106061652617568263"];
+const tweetsRes = await fetch(`${baseUrl}/x/tweets?ids=${encodeURIComponent(tweetIds.join(","))}`, {
+  headers,
+  signal: AbortSignal.timeout(30_000),
+});
+if (!tweetsRes.ok) throw new Error(`Batch tweets failed with HTTP ${tweetsRes.status}`);
+const tweetsData = (await tweetsRes.json()) as BatchTweetsPayload;
+
+const timelineParams = new URLSearchParams({
+  usernames: ["nasa", "openai"].join(","),
+  pageSize: "10",
+  fields: "id,text,createdAt,likeCount,author.username",
+});
+const timelineRes = await fetch(`${baseUrl}/x/users/batch/tweets?${timelineParams}`, {
+  headers,
+  signal: AbortSignal.timeout(30_000),
+});
+if (!timelineRes.ok) throw new Error(`Batch timelines failed with HTTP ${timelineRes.status}`);
+const timelineData = (await timelineRes.json()) as BatchUserTweetsPayload;
+
+process.stdout.write(
+  `${JSON.stringify({
+    hydratedTweets: tweetsData.tweets.length,
+    tweetRetryIds: tweetsData.failed_ids ?? [],
+    timelineTweets: timelineData.tweets.length,
+    timelineProtected: timelineData.protected_ids ?? [],
+    timelineUnprocessed: timelineData.unprocessed_ids ?? [],
+  })}\n`,
+);
+```
+
+```bash cURL batch lookup with field projection
+set -euo pipefail
+
+curl -fsSG "https://xquik.com/api/v1/x/users/batch" \
+  --data-urlencode "usernames=nasa,openai,spacex" \
+  --data-urlencode "fields=id,username,followers,verified" \
+  -H "x-api-key: ${XQUIK_API_KEY}" | jq '{
+    returned: (.users | length),
+    filtered_count: (.filtered_count // 0),
+    not_found_ids: (.not_found_ids // []),
+    failed_ids: (.failed_ids // []),
+    unprocessed_ids: (.unprocessed_ids // [])
+  }'
+```
+
+</CodeGroup>
+
+<Callout icon="coins" color="#5c3327">
+
+Read `X-Xquik-Credits-Charged` on every batch response to reconcile unit spend automatically.
+Filtered rows, deleted tweets, and protected profiles stay at 0 credits.
+
+</Callout>
+
+</section>
+
+<section>
+
+## Estimate batch costs and compare against single-item loops
+
+Batch routes use the exact same 1-credit row rate as single-item endpoints.
+They cut HTTP round-trips by up to 100x while keeping per-row billing identical.
+
+| Workload size                        | Credits billed | PAYG cost | Business cost | Wire over USD 1,000 |
+| ------------------------------------ | -------------- | --------- | ------------- | ------------------- |
+| 100 profiles (1 batch call)          | 100            | USD 0.015 | USD 0.012     | USD 0.010           |
+| 1,000 tweet IDs (10 calls)           | 1,000          | USD 0.150 | USD 0.120     | USD 0.100           |
+| 50 accounts x 20 newest posts        | 1,000          | USD 0.150 | USD 0.120     | USD 0.100           |
+| 10,000 CRM profile enrichments       | 10,000         | USD 1.500 | USD 1.200     | USD 1.000           |
+| Missing, suspended, or filtered rows | 0              | USD 0.000 | USD 0.000     | USD 0.000           |
+
+{"\n"}
+
+PAYG top-ups start at USD 10 for 66,666 non-expiring credits.
+Starter costs USD 20 monthly for 140,000 carry-over credits (`USD 0.143/1k`).
+Pro costs USD 99 monthly for 770,000 carry-over credits (`USD 0.129/1k`).
+Business costs USD 199 monthly for 1,670,000 carry-over credits (`USD 0.120/1k`).
+
+{"\n"}
+
+Read buckets allow 500 requests per second per account.
+If you hit HTTP `429` or `503`, wait for `Retry-After` seconds unless `x-should-retry` is `false`.
+For recurring multi-account tracking, switch from batch timeline polling to flat hourly monitors.
+Account monitors cost 40 credits/hour and push signed HMAC-SHA256 webhooks with 30-day retries.
+
+</section>
+
+<section>
+
+## FAQ
+
+### Should I send `ids` or `usernames` to batch user routes?
+
+Send either `ids` or `usernames` on `GET /api/v1/x/users/batch` and `GET /api/v1/x/users/batch/tweets`.
+Never send both parameters in the same request.
+`ids` also accepts mixed numeric IDs and handles, and deduplicates entries automatically.
+Prefer numeric X user IDs for CRM joins because IDs survive username renames.
+
+### How does `GET /api/v1/x/tweets` handle deleted or malformed entries?
+
+Malformed inputs appear in `skipped` with a reason and cost 0 credits.
+Posts that fail to load return in `failed_ids` at 0 credits for retry.
+If zero valid tweet IDs remain in the request, Xquik returns HTTP `400 invalid_tweet_id`.
+Duplicate tweet IDs inside one batch request bill once.
+
+### When should I switch from `GET /api/v1/x/users/batch/tweets` to monitors?
+
+Use `GET /api/v1/x/users/batch/tweets` for ad-hoc snapshots or infrequent multi-account refreshes.
+Each returned tweet costs 1 credit on every poll.
+Switch to `POST /api/v1/monitors` when you need live alerts for new posts or replies.
+Account monitors cost a flat 40 credits/hour with signed webhooks and SSE included.
+
+### Can I enrich 10,000 accounts with spreadsheet exports automatically?
+
+Yes.
+For asynchronous bulk runs across up to 10,000 handles, launch `POST /api/v1/extractions`.
+Save an `Idempotency-Key` before starting the job, then export CSV, XLSX, or JSON free.
+Review [extraction workflow](/guides/extraction-workflow) for durable multi-target jobs.
+
+</section>
+
+<section>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Batch users reference" icon="users" href="/api-reference/x/batch-users">
+    Inspect every user filter, field selector, and unresolved ID array on `GET /x/users/batch`.
+  </Card>
+  <Card title="Batch tweets reference" icon="database" href="/api-reference/x/batch-tweets">
+    Review tweet ID deduplication, `skipped` reasons, and `failed_ids` handling on `GET /x/tweets`.
+  </Card>
+  <Card
+    title="Batch user timelines reference"
+    icon="layers"
+    href="/api-reference/x/batch-user-tweets"
+  >
+    Fetch newest posts across many accounts in order with `pageSize` from 1 to 300.
+  </Card>
+  <Card title="Billing and pricing" icon="coins" href="/guides/billing">
+    Compare USD 10 PAYG, carry-over plans, wire transfers over USD 1,000, and wallets.
+  </Card>
+</CardGroup>
+
+{"\n"}
+
+Run batch lookups from coding agents using [x-twitter-mcp](https://github.com/Xquik-dev/x-twitter-mcp).
+Manage keys at [Xquik API keys](https://dashboard.xquik.com/en/api-keys) or visit [Xquik](https://xquik.com/en).
+
+{"\n"}
+
+Xquik is an independent third-party service. Not affiliated with X Corp. "Twitter" and "X" are trademarks of X Corp.
+
+</section>

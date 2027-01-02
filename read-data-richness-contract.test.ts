@@ -26,6 +26,7 @@ const TWEET_FIELDS = [
   "isReply",
   "isRetweet",
   "isLimitedReply",
+  "isCopy",
   "isQuoteStatus",
   "conversationId",
   "source",

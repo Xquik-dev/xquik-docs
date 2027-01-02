@@ -126,7 +126,7 @@ SDK clients and X (Twitter) automation guides sit beside them.
 | How do I verify signed webhooks?             | [Webhook Guide](https://docs.xquik.com/webhooks/overview)                         |
 | How do I post or reply?                      | [Create Tweet API](https://docs.xquik.com/api-reference/x-write/create-tweet)     |
 | How do I send DMs with returned message IDs? | [Direct Message Workflow](https://docs.xquik.com/guides/direct-message-workflow)  |
-| How do I run Apify dataset workflows?        | [Xquik on Apify](https://apify.com/xquik)                                         |
+| How do I run Apify dataset workflows?        | [Apify Actors Guide](https://docs.xquik.com/guides/best-apify-x-scrapers-guide)   |
 | How does Xquik compare with the X API?       | [X API Alternative Guide](https://docs.xquik.com/alternatives/x-api)              |
 | How can an AI agent use Xquik?               | [MCP Server Guide](https://docs.xquik.com/mcp/overview)                           |
 
@@ -207,7 +207,7 @@ These docs cover that API, not the official X API.
 - Twitter agent plugins for [OpenClaw](https://github.com/Xquik-dev/tweetclaw) & [Hermes Agent](https://github.com/Xquik-dev/hermes-tweet).
 - X (Twitter) integrations for [n8n](https://github.com/Xquik-dev/n8n-nodes-xquik), [Prefect](https://github.com/Xquik-dev/prefect-xquik), [Haystack](https://github.com/Xquik-dev/xquik-haystack) & [Paperclip](https://github.com/Xquik-dev/paperclip-plugin-xquik).
 - X (Twitter) integrations for [Terraform](https://github.com/Xquik-dev/terraform-provider-x-twitter-scraper), [Convex](https://github.com/Xquik-dev/xquik-convex), [Supabase](https://github.com/Xquik-dev/xquik-supabase) & [Strapi](https://github.com/Xquik-dev/strapi-plugin-xquik).
-- X (Twitter) MCP and editor tools for [AI agents](https://github.com/Xquik-dev/xquik-mcp), [VS Code](https://github.com/Xquik-dev/xquik-vscode) & [Raycast](https://github.com/Xquik-dev/xquik-raycast).
+- X (Twitter) MCP and editor tools for [AI agents](https://github.com/Xquik-dev/x-twitter-mcp), [VS Code](https://github.com/Xquik-dev/xquik-vscode) & [Raycast](https://github.com/Xquik-dev/xquik-raycast).
 - [Twitter advanced search operators](https://github.com/Xquik-dev/x-twitter-advanced-search) with tested examples.
 - [Xquik X API & Twitter scraper](https://xquik.com/en) and its [main dashboard](https://dashboard.xquik.com/en/login).
 
