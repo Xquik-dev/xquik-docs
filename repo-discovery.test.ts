@@ -1632,7 +1632,7 @@ const REQUIRED_LLMS_SNIPPETS = [
 const REQUIRED_SKILL_RATE_LIMIT_SNIPPETS = [
   "### Rate limits",
   "- **Read.** `GET`, `HEAD`, and `OPTIONS` share a 500 per 1s user bucket.",
-  "- **Change.** Other methods on Xquik resources and connected X writes share a 6,000 per 60s user bucket.",
+  "- **Writes and changes.** No Xquik per-minute change cap applies. Action-specific guards and upstream X write limits still apply.",
   "Exceeding limits returns `429 Too Many Requests` with a `Retry-After` header.",
 ] as const;
 
@@ -1647,7 +1647,7 @@ const PUBLIC_READ_RATE_LIMIT_EXPECTATIONS = [
   {
     file: "guides/rate-limits.mdx",
     required: [
-      "**Standard limits.** 500 reads per second and 6,000 changes per minute,",
+      "**Standard limits.** 500 GET, HEAD, and OPTIONS requests per second per account",
       "`GET`, `HEAD`, and `OPTIONS` allow 500 requests per 1 second.",
       "Read bucket: 500 requests per 1 second",
       "reservoir: 450,",
@@ -1680,7 +1680,7 @@ const PUBLIC_READ_RATE_LIMIT_EXPECTATIONS = [
   {
     file: "x-api-quickstart.mdx",
     required: [
-      "500 reads per 1 second. They allow 6,000 changes per 60 seconds across Xquik resources and connected X writes.",
+      "Standard read limits allow 500 GET, HEAD, and OPTIONS requests per 1 second across all API keys.",
     ],
     forbidden: ["60 reads/1s, 30 writes/60s, 15 deletes/60s"],
   },
@@ -1693,7 +1693,7 @@ const PUBLIC_READ_RATE_LIMIT_EXPECTATIONS = [
     file: "guides/troubleshooting.mdx",
     required: [
       "`GET`, `HEAD`, and `OPTIONS` share 500 requests per 1 second.",
-      "Other methods on Xquik resources and connected X writes share 6,000 requests per 60 seconds.",
+      "`POST`, `PUT`, `PATCH`, and `DELETE` have no Xquik per-minute change cap.",
     ],
     forbidden: [
       "`GET`, `HEAD`, and `OPTIONS` share a limit of 60 requests per 1 second.",
@@ -1705,7 +1705,7 @@ const PUBLIC_READ_RATE_LIMIT_EXPECTATIONS = [
     file: "guides/architecture.mdx",
     required: [
       "`GET`, `HEAD`, and `OPTIONS` share a standard user limit. It is 500 requests per 1 second.",
-      "Other methods on Xquik resources and connected X writes share a standard user limit. It is 6,000 requests per 60 seconds.",
+      "`POST`, `PUT`, `PATCH`, and `DELETE` have no Xquik per-minute change cap.",
     ],
     forbidden: [
       "standard user limit of 10 requests per",
@@ -2648,7 +2648,7 @@ const FORBIDDEN_SEARCH_TWEETS_QUERY_PARAM_SNIPPETS = ["/x/tweets/search?query="]
 const REQUIRED_RATE_LIMIT_TROUBLESHOOTING_SNIPPETS = [
   "Respect `Retry-After`. Otherwise start at 1 second, add jitter, and stop after 3 retries.",
   "Requests sent before the rate limit resets keep returning `429` until `Retry-After` elapses.",
-  "Standard read throttles return `Retry-After: 1`. Standard change throttles",
+  "Standard read throttles return `Retry-After: 1`. Account connection returns",
   "Account connection returns the remaining",
   "window. A login cooldown returns its own remaining duration.",
   '"error": "rate_limit_exceeded"',
@@ -2670,8 +2670,8 @@ const FORBIDDEN_RATE_LIMIT_TROUBLESHOOTING_SNIPPETS = [
 
 const REQUIRED_TWITTER_RATE_LIMIT_GUIDE_SNIPPETS = [
   'title: "Fix X (Twitter) rate limit exceeded & 429 errors"',
-  "Standard API keys for one account share the same buckets.",
-  "Connected X account write actions share the 6,000 changes per minute bucket.",
+  "Standard Xquik read limits allow 500 GET, HEAD, and OPTIONS requests per second per account across all API keys.",
+  "Resource changes and connected X writes have no separate Xquik account counter, though X still enforces its own write limits.",
   "| Connect or reconnect X account | `POST /x/accounts` and `POST /x/accounts/{id}/reauth`",
   "The window starts with your first request. It does not follow wall-clock seconds.",
   "## Xquik limits versus official X API limits",
@@ -2689,6 +2689,7 @@ const FORBIDDEN_TWITTER_RATE_LIMIT_GUIDE_SNIPPETS = [
   "3 attempts per 15 minutes",
   "10 requests per 1 second",
   "120 requests per 60 seconds for reads",
+  "6,000 changes per minute",
 ] as const;
 
 const REQUIRED_TROUBLESHOOTING_RECOVERY_SNIPPETS = [
@@ -3253,7 +3254,7 @@ const REQUIRED_UNFOLLOW_TWITTER_API_SNIPPETS = [
   "Each request unfollows 1 target user ID.",
   "Each request names 1 connected X account.",
   "[Unfollow User endpoint](https://docs.x.com/x-api/users/unfollow-user)",
-  "6,000 changes per minute",
+  "Xquik enforces no separate per-minute change cap.",
   "const unfollowReceipt = await response.json();",
   "unfollow_receipt = response.json()",
   "var unfollowReceipt map[string]interface{}",
@@ -3291,7 +3292,7 @@ const REQUIRED_REMOVE_FOLLOWER_API_SNIPPETS = [
   '"how to remove followers on Twitter"',
   '"how do you remove a follower from Twitter"',
   "[manual follower removal](https://help.x.com/en/using-x/following-faqs)",
-  "6,000 changes per minute",
+  "Xquik enforces no separate per-minute change cap",
   "const removalReceipt = await response.json();",
   "removal_receipt = response.json()",
   "var removalReceipt map[string]interface{}",
@@ -7872,10 +7873,10 @@ const REQUIRED_ARCHITECTURE_DATA_ISOLATION_SNIPPETS = [
 const REQUIRED_ARCHITECTURE_RATE_LIMIT_SNIPPETS = [
   '<Card title="Read bucket" icon="database">',
   "`GET`, `HEAD`, and `OPTIONS` share a standard user limit. It is 500 requests per 1 second.",
-  '<Card title="Change bucket" icon="pen-line">',
-  "Other methods on Xquik resources and connected X writes share a standard user limit. It is 6,000 requests per 60 seconds.",
+  '<Card title="Writes and changes" icon="pen-line">',
+  "`POST`, `PUT`, `PATCH`, and `DELETE` have no Xquik per-minute change cap.",
   '<Card title="Retry window" icon="timer">',
-  "Throttled reads return `Retry-After: 1`. Throttled changes return up to",
+  "Throttled reads return `Retry-After: 1`. Action-specific guards and upstream",
 ] as const;
 
 const REQUIRED_ARCHITECTURE_BILLING_SNIPPETS = [
@@ -8187,7 +8188,7 @@ const REQUIRED_SEND_DM_API_SNIPPETS = [
   "It does not send group messages or accept public media URLs.",
   "## Poll and verify the direct message",
   "Wait for `terminal: true` before closing the send job.",
-  "Each account gets 6,000 changes per minute on the `change` tier.",
+  "Xquik enforces no separate per-minute change cap.",
   "## Handle every Twitter DM API response",
   "`422 x_dm_not_allowed` means this sender cannot message that person.",
   "Try another approved sender or ask the person to allow DMs.",
