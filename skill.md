@@ -39,7 +39,7 @@ Reach for Xquik in these cases.
 - **Running accountless reads.** Use a prepaid guest `paid_reads` key on 93 eligible paid-read routes. Direct MPP HTTP `402` covers 21 fixed-price GET routes.
 - **Analyzing styles.** Analyze tweet styles, compare accounts, track engagement performance, or save drafts.
 - **Writing to X.** Post tweets, like, retweet, follow, send DMs, upload media, or manage community membership from connected accounts.
-- **Trending data.** Access current X trends across 12 regions plus Radar topics.
+- **Trending data.** Access current X trends worldwide or for any WOEID listed by `GET /x/trends/locations`, plus Radar topics.
 
 ## Report issues and share feedback
 
@@ -70,8 +70,7 @@ Generate one new UUID for the REST `Idempotency-Key` per ticket or reply. Reuse 
 ### Rate limits
 
 - **Read.** `GET`, `HEAD`, and `OPTIONS` share a 500 per 1s user bucket.
-- **Change.** Other methods on Xquik resources share a 6,000 per 60s user bucket.
-- **X action.** Connected X account actions share a 120 per 60s user bucket.
+- **Writes and changes.** No Xquik per-minute change cap applies. Action-specific guards and upstream X write limits still apply.
 
 Exceeding limits returns `429 Too Many Requests` with a `Retry-After` header.
 Retry safe reads only on `429` and temporary `5xx` responses. For writes, poll
@@ -88,7 +87,7 @@ when `safeToRetry` is true.
 - **Account and Billing.** Account info, credits, API keys, drafts, styles, and subscriptions.
 - **Compose.** AI posts, replies, quotes, threads, hooks, rewrites, free guidance, and draft checks.
 - **Styles.** Analyze tweet styles, compare accounts, and track performance.
-- **Radar.** Trending topics and news from Xquik's own infrastructure.
+- **Radar.** Free trending topics and news. Filter by category, region, and time window.
 
 ### Extraction tool types (24 total)
 
