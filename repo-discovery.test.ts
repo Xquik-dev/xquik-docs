@@ -124,9 +124,9 @@ const REQUIRED_INTRODUCTION_SNIPPETS = [
   "scrape follower lists",
   "post tweets",
   "upload media",
-  "monitor tweets every 1 second",
+  "monitor tweets continuously",
   "send signed webhooks",
-  "Free trending topics and news from Xquik's own infrastructure.",
+  "Free trending topics and news. Filter by category, region, and time window.",
   "## Use Xquik with AI agents",
   "[llms.txt](/llms.txt)",
   "[Context7 library](https://context7.com/xquik-dev/xquik-docs)",
@@ -144,7 +144,7 @@ const FORBIDDEN_INTRODUCTION_CONFIDENTIALITY_SNIPPETS = [
 const REQUIRED_QUICKSTART_SNIPPETS = [
   "X (Twitter) API quickstart",
   "`GET /account`",
-  "monitor tweets every 1 second",
+  "monitor tweets continuously",
   "`POST /monitors`",
   "`POST /webhooks`",
   '<Step title="Fund your account">',
@@ -228,7 +228,7 @@ const REQUIRED_SDK_OVERVIEW_SNIPPETS = [
   "The cost is 1 credit per follower extracted or returned.",
   "A text-only write costs 30 credits. Attached media adds 2 credits per started MB across all files.",
   "The cost is 10 credits per media upload plus 10 credits per",
-  "monitors cost 30 credits per monitor-hour.",
+  "Active account and post monitors cost 40 credits per monitor-hour, and active keyword monitors cost 60 credits per monitor-hour.",
   "[MCP Server](/mcp/overview)",
   'export X_TWITTER_SCRAPER_API_KEY="xq_YOUR_KEY_HERE"',
   "SDKs accept OAuth 2.1 bearer tokens where the generated SDK exposes `X_TWITTER_SCRAPER_BEARER_TOKEN`.",
@@ -263,7 +263,7 @@ const REQUIRED_TYPESCRIPT_SDK_WORKFLOW_SNIPPETS = [
   "`client.x.tweets.search`",
   "`GET /x/tweets/search`",
   "`TweetSearchParams`",
-  'const query = "from:nasa webhook OR SDK";',
+  'const query = "from:nasa space";',
   "let pageIndex = 0;",
   "const pageCursor = cursor ?? null;",
   'source: "xquik.typescript.search"',
@@ -518,7 +518,7 @@ const REQUIRED_PYTHON_SDK_WORKFLOW_SNIPPETS = [
   "`client.x.tweets.search`",
   "`GET /x/tweets/search`",
   "`TweetSearchParams`",
-  'query = "from:nasa webhook OR SDK"',
+  'query = "from:nasa space"',
   "page_index = 0",
   "page_cursor = cursor",
   '"source": "xquik.python.search"',
@@ -646,7 +646,7 @@ const REQUIRED_RUBY_SDK_WORKFLOW_SNIPPETS = [
   "created_at: tweet.created_at",
   "puts(JSON.generate(row))",
   "## Tweet search workflow to CSV, JSON Lines, or XLSX",
-  'query = "from:nasa webhook OR SDK"',
+  'query = "from:nasa space"',
   '"source" => "xquik.ruby.search"',
   '"query" => query',
   '"tweet_id" => tweet.id',
@@ -1038,7 +1038,7 @@ const REQUIRED_CSHARP_SDK_WORKFLOW_SNIPPETS = [
   "Shared logs and handoffs should store `message_id`, optional `media_id`, `account`, `user_id`, and lifecycle status.",
   "Leave `ReplyToMessageID` unset because the REST endpoint rejects DM reply threading.",
   "Use public media URLs with `client.X.Tweets.Create`.",
-  "Do not pass uploaded `media.MediaID` values to tweet creation.",
+  "Do not pass uploaded `media.MediaID` values in `Media`.",
   "Throws `XTwitterScraperBadRequestException`.",
   "Throws `XTwitterScraperRateLimitException`.",
   "Throws `XTwitterScraper5xxException`.",
@@ -1063,7 +1063,7 @@ const REQUIRED_PHP_SDK_WORKFLOW_SNIPPETS = [
   "$tweet->createdAt",
   "echo json_encode($row, JSON_THROW_ON_ERROR) . PHP_EOL;",
   "## Tweet search workflow to JSON Lines, CSV, or XLSX",
-  "$query = 'from:nasa webhook OR SDK';",
+  "$query = 'from:nasa space';",
   "'source' => 'xquik.php.search'",
   "'query' => $query",
   "'tweet_id' => $tweet->id",
@@ -1199,7 +1199,7 @@ const FORBIDDEN_PHP_SDK_WEAK_SEARCH_SNIPPETS = [
 ] as const;
 
 const REQUIRED_JAVA_SDK_WORKFLOW_SNIPPETS = [
-  'implementation("com.xquik.api:x-twitter-scraper-java:0.11.1")',
+  'implementation("com.xquik.api:x-twitter-scraper-java:0.12.0")',
   "<groupId>com.xquik.api</groupId>",
   "<artifactId>x-twitter-scraper-java</artifactId>",
   "Search tweets and write durable JSON Lines handoff rows.",
@@ -1363,7 +1363,7 @@ const FORBIDDEN_JAVA_SDK_WEAK_SEARCH_SNIPPETS = [
 ] as const;
 
 const REQUIRED_KOTLIN_SDK_WORKFLOW_SNIPPETS = [
-  'implementation("com.xquik.api:x-twitter-scraper-kotlin:0.9.3")',
+  'implementation("com.xquik.api:x-twitter-scraper-kotlin:0.10.0")',
   "<groupId>com.xquik.api</groupId>",
   "<artifactId>x-twitter-scraper-kotlin</artifactId>",
   "Search tweets and write durable JSON Lines handoff rows.",
@@ -1489,7 +1489,7 @@ const REQUIRED_KOTLIN_SDK_WORKFLOW_SNIPPETS = [
   "val replyHandoff = createTweetHandoff(",
   "`client.x().media().upload`",
   "`POST /x/media`",
-  '.file(Paths.get("handoff.png"))',
+  'Files.newInputStream(Paths.get("handoff.png")).use { image ->',
   "`media.mediaId()`",
   "`.addMediaId()`",
   "dm.messageId()",
@@ -1507,7 +1507,7 @@ const REQUIRED_KOTLIN_SDK_WORKFLOW_SNIPPETS = [
   "Store `id`, `request.hash`, `billing`, `result`, and `statusUrl`",
   "Retry only when `safeToRetry` is true, using a new key.",
   "Use public media URLs with `client.x().tweets().create`.",
-  "Do not pass uploaded `media.mediaId()` values to tweet creation.",
+  "In `0.10.0+`, pass uploaded `media.mediaId()` values through `.addMediaId()` instead of `.addMedia()`.",
   "Throws `BadRequestException`.",
   "Throws `RateLimitException`.",
   "Throws `InternalServerException`.",
@@ -1577,8 +1577,8 @@ const REQUIRED_TERRAFORM_PROVIDER_WORKFLOW_SNIPPETS = [
   "`tweet.new`",
   "`tweet.reply`",
   "Webhook operations are free.",
-  "Active monitors poll continuously and cost 30",
-  "credits per monitor-hour.",
+  "Active monitors poll continuously",
+  "Active account and post monitors cost 40 credits per monitor-hour, and active keyword monitors cost 60 credits per monitor-hour.",
   "Terraform state can contain the webhook `secret` returned at creation time.",
   "`sensitive = true`",
   "## Workflow to declare media tweets and replies",
@@ -1632,8 +1632,7 @@ const REQUIRED_LLMS_SNIPPETS = [
 const REQUIRED_SKILL_RATE_LIMIT_SNIPPETS = [
   "### Rate limits",
   "- **Read.** `GET`, `HEAD`, and `OPTIONS` share a 500 per 1s user bucket.",
-  "- **Change.** Other methods on Xquik resources share a 6,000 per 60s user bucket.",
-  "- **X action.** Connected X account actions share a 120 per 60s user bucket.",
+  "- **Writes and changes.** No Xquik per-minute change cap applies. Action-specific guards and upstream X write limits still apply.",
   "Exceeding limits returns `429 Too Many Requests` with a `Retry-After` header.",
 ] as const;
 
@@ -1648,7 +1647,7 @@ const PUBLIC_READ_RATE_LIMIT_EXPECTATIONS = [
   {
     file: "guides/rate-limits.mdx",
     required: [
-      "**Standard limits.** 500 reads per second, 6,000 changes per minute, and 120",
+      "**Standard limits.** 500 GET, HEAD, and OPTIONS requests per second per account",
       "`GET`, `HEAD`, and `OPTIONS` allow 500 requests per 1 second.",
       "Read bucket: 500 requests per 1 second",
       "reservoir: 450,",
@@ -1681,7 +1680,7 @@ const PUBLIC_READ_RATE_LIMIT_EXPECTATIONS = [
   {
     file: "x-api-quickstart.mdx",
     required: [
-      "500 reads per 1 second. They allow 6,000 changes and 120 X (Twitter) actions per 60 seconds",
+      "Standard read limits allow 500 GET, HEAD, and OPTIONS requests per 1 second across all API keys.",
     ],
     forbidden: ["60 reads/1s, 30 writes/60s, 15 deletes/60s"],
   },
@@ -1694,8 +1693,7 @@ const PUBLIC_READ_RATE_LIMIT_EXPECTATIONS = [
     file: "guides/troubleshooting.mdx",
     required: [
       "`GET`, `HEAD`, and `OPTIONS` share 500 requests per 1 second.",
-      "Other methods on Xquik resources share 6,000 requests per 60 seconds.",
-      "Actions through a connected X (Twitter) account share 120 requests per 60 seconds.",
+      "`POST`, `PUT`, `PATCH`, and `DELETE` have no Xquik per-minute change cap.",
     ],
     forbidden: [
       "`GET`, `HEAD`, and `OPTIONS` share a limit of 60 requests per 1 second.",
@@ -1707,8 +1705,7 @@ const PUBLIC_READ_RATE_LIMIT_EXPECTATIONS = [
     file: "guides/architecture.mdx",
     required: [
       "`GET`, `HEAD`, and `OPTIONS` share a standard user limit. It is 500 requests per 1 second.",
-      "Other methods on Xquik resources share a standard user limit. It is 6,000 requests per 60 seconds.",
-      "Actions through a connected X account allow 120 requests per 60 seconds.",
+      "`POST`, `PUT`, `PATCH`, and `DELETE` have no Xquik per-minute change cap.",
     ],
     forbidden: [
       "standard user limit of 10 requests per",
@@ -1780,11 +1777,10 @@ const FORBIDDEN_SKILL_MCP_HANDOFF_SNIPPETS = [
 ] as const;
 
 const REQUIRED_SKILL_CONFIDENTIALITY_SNIPPETS = [
-  "- **Trending data.** Access current X trends across 12 regions plus Radar topics.",
+  "- **Trending data.** Access current X trends worldwide or for any WOEID listed by `GET /x/trends/locations`, plus Radar topics.",
 ] as const;
 
-const FORBIDDEN_SKILL_CONFIDENTIALITY_PATTERN =
-  /radar topics from (?!Xquik's own infrastructure\.)[^\n.]+(?:,| and )[^\n.]+/u;
+const FORBIDDEN_SKILL_CONFIDENTIALITY_PATTERN = /radar topics from [^\n.]+(?:,| and )[^\n.]+/u;
 
 const REQUIRED_MCP_CONTRACT_SNIPPETS = [
   "Supported browsers expose a read-only WebMCP tool on the homepage. It searches the public OpenAPI contract without calling an endpoint.",
@@ -1955,7 +1951,7 @@ const REQUIRED_MCP_CONTRACT_SNIPPETS = [
   '<Card title="X accounts and writes" icon="send">',
   "Operations across `x-accounts` and `x-write` inspect connected accounts and run write actions. They post tweets, like, retweet, follow, and remove followers. They also send and delete DMs, upload media, update profiles, and manage communities.",
   '<Card title="Monitor billing" icon="radio">',
-  "Active monitors cost 30 credits per monitor-hour. Creating one requires enough available credits.",
+  "Active account and post monitors cost 40 credits per monitor-hour, and active keyword monitors cost 60. Creating one requires enough available credits.",
 ] as const;
 
 const REQUIRED_OAUTH_AGENT_DISCOVERY_SNIPPETS = [
@@ -2266,7 +2262,7 @@ const REQUIRED_BILLING_MONITOR_SNIPPETS = [
   "Each media upload call costs 10 credits.",
   '<Card title="Monitor tweets to webhooks" icon="radio">',
   "signed webhooks",
-  "Each active monitor costs 30 credits per monitor-hour, or 720 credits per day.",
+  "Active account and post monitors cost 40 credits per monitor-hour (960 per day), and keyword monitors cost 60 (1,440 per day).",
   '<Card title="Recover from 402" icon="credit-card">',
   "Inspect `payment_options`. Ask the user to choose and confirm.",
   "### Monitor pricing",
@@ -2275,7 +2271,7 @@ const REQUIRED_BILLING_MONITOR_SNIPPETS = [
   '<Card title="Keyword monitor slots" icon="search">',
   "Keyword monitor slots are unlimited.",
   '<Card title="Active monitor hour" icon="clock">',
-  "Each active monitor costs 30 credits per monitor-hour.",
+  "Active account and post monitors cost 40 credits per monitor-hour, and active keyword monitors cost 60 credits per monitor-hour.",
   '<Card title="Check interval" icon="timer">',
   "Active account monitors check accounts that posted within 2 hours every 1 to 3 seconds.",
   "Quieter accounts check about every 10 seconds.",
@@ -2283,22 +2279,22 @@ const REQUIRED_BILLING_MONITOR_SNIPPETS = [
   "Author-only keyword monitors check every 30 seconds, while general keyword searches can take an hour or more.",
   '<Card title="Webhook and event delivery" icon="radio">',
   "Active monitor billing includes webhook and event deliveries.",
-  "Creating or reactivating an account monitor requires at least 30 available credits",
+  "Creating or reactivating an account monitor requires at least 40 available credits",
   "the username lookup is free",
-  "Creating or reactivating a keyword monitor also requires at least 30 available credits",
+  "Creating or reactivating a keyword monitor requires at least 60 available credits",
   "New active monitors are due for billing immediately",
   "`nextBillingAt`",
-  "`monitorsUsed` includes active account monitors and active keyword monitors. So do `monitorBilling.activeHourlyBurn` and `monitorBilling.activeDailyEstimate`.",
+  "`monitorsUsed` includes active account monitors and active keyword monitors. `monitorBilling.activeHourlyBurn` and `monitorBilling.activeDailyEstimate` include active account, keyword, and post monitors.",
   "### Plan monitor credits before you monitor tweets",
   "Use `GET /account` before creating more tweet monitors or tweet alerts.",
-  "Each active account monitor or keyword monitor adds `30` credits to `monitorBilling.activeHourlyBurn`. It also adds `720` credits to `monitorBilling.activeDailyEstimate`.",
+  "Each active account or post monitor adds `40` credits to `monitorBilling.activeHourlyBurn` (`960` to `activeDailyEstimate`). Each active keyword monitor adds `60` credits hourly (`1,440` daily).",
   '<Card title="1 active monitor" icon="radio">',
-  "The hourly cost is 30 credits. The daily estimate is 720 credits.",
+  "An account or post monitor costs 40 credits per hour (960 per day). A keyword monitor costs 60 credits per hour (1,440 per day).",
   '<Card title="5 active monitors" icon="activity">',
-  "The hourly cost is 150 credits. The daily estimate is 3,600 credits.",
+  "5 account or post monitors cost 200 credits per hour (4,800 per day). 5 keyword monitors cost 300 credits per hour (7,200 per day).",
   '<Card title="10 active monitors" icon="gauge">',
-  "The hourly cost is 300 credits. The daily estimate is 7,200 credits.",
-  "Keep at least 30 credits before creating or reactivating one more monitor.",
+  "10 account or post monitors cost 400 credits per hour (9,600 per day). 10 keyword monitors cost 600 credits per hour (14,400 per day).",
+  "The daily estimate equals 24 hours of hourly burn.",
   "If `creditInfo.balance` is below the next hourly burn, top up before enabling more monitors.",
   "### Extractions & draws",
   '<Card title="Tweet-style results" icon="message-square">',
@@ -2652,7 +2648,7 @@ const FORBIDDEN_SEARCH_TWEETS_QUERY_PARAM_SNIPPETS = ["/x/tweets/search?query="]
 const REQUIRED_RATE_LIMIT_TROUBLESHOOTING_SNIPPETS = [
   "Respect `Retry-After`. Otherwise start at 1 second, add jitter, and stop after 3 retries.",
   "Requests sent before the rate limit resets keep returning `429` until `Retry-After` elapses.",
-  "Standard read throttles return `Retry-After: 1`. Standard change and X action",
+  "Standard read throttles return `Retry-After: 1`. Account connection returns",
   "Account connection returns the remaining",
   "window. A login cooldown returns its own remaining duration.",
   '"error": "rate_limit_exceeded"',
@@ -2674,8 +2670,8 @@ const FORBIDDEN_RATE_LIMIT_TROUBLESHOOTING_SNIPPETS = [
 
 const REQUIRED_TWITTER_RATE_LIMIT_GUIDE_SNIPPETS = [
   'title: "Fix X (Twitter) rate limit exceeded & 429 errors"',
-  "Standard API keys for one account share the same buckets.",
-  "| Follow or remove follower | `POST /x/users/{id}/follow` and `POST /x/users/{id}/remove-follower` | 20 actions per minute and 400 per day, shared |",
+  "Standard Xquik read limits allow 500 GET, HEAD, and OPTIONS requests per second per account across all API keys.",
+  "Resource changes and connected X writes have no separate Xquik account counter, though X still enforces its own write limits.",
   "| Connect or reconnect X account | `POST /x/accounts` and `POST /x/accounts/{id}/reauth`",
   "The window starts with your first request. It does not follow wall-clock seconds.",
   "## Xquik limits versus official X API limits",
@@ -2693,6 +2689,7 @@ const FORBIDDEN_TWITTER_RATE_LIMIT_GUIDE_SNIPPETS = [
   "3 attempts per 15 minutes",
   "10 requests per 1 second",
   "120 requests per 60 seconds for reads",
+  "6,000 changes per minute",
 ] as const;
 
 const REQUIRED_TROUBLESHOOTING_RECOVERY_SNIPPETS = [
@@ -3257,7 +3254,7 @@ const REQUIRED_UNFOLLOW_TWITTER_API_SNIPPETS = [
   "Each request unfollows 1 target user ID.",
   "Each request names 1 connected X account.",
   "[Unfollow User endpoint](https://docs.x.com/x-api/users/unfollow-user)",
-  "20 requests per minute and 400 per day",
+  "Xquik enforces no separate per-minute change cap.",
   "const unfollowReceipt = await response.json();",
   "unfollow_receipt = response.json()",
   "var unfollowReceipt map[string]interface{}",
@@ -3295,8 +3292,7 @@ const REQUIRED_REMOVE_FOLLOWER_API_SNIPPETS = [
   '"how to remove followers on Twitter"',
   '"how do you remove a follower from Twitter"',
   "[manual follower removal](https://help.x.com/en/using-x/following-faqs)",
-  "20 requests per minute and 400 per day",
-  "120 requests per minute",
+  "Xquik enforces no separate per-minute change cap",
   "const removalReceipt = await response.json();",
   "removal_receipt = response.json()",
   "var removalReceipt map[string]interface{}",
@@ -6373,7 +6369,7 @@ const REQUIRED_EXTRACTION_WORKFLOW_SNIPPETS = [
 
 const REQUIRED_RESPONSE_FORMATS_EXPORTS_SNIPPETS = [
   'title: "X (Twitter) API CSV, JSON & XLSX export formats"',
-  "Export tweets, followers, following, replies, profiles, and draw rows through JSON pages or CSV, JSON, XLSX, Markdown, PDF, and TXT files with checkpoints.",
+  "Export tweets, followers, following, replies, profiles, and draw rows as JSON pages or CSV, HTML, JSON, XLSX, Markdown, PDF, and TXT files with checkpoints.",
   '"Twitter API CSV export"',
   '"Twitter API JSON"',
   "It does not download tweet images or",
@@ -6473,7 +6469,7 @@ const REQUIRED_TRENDS_REGION_SNIPPETS = [
 
 const REQUIRED_TRENDS_GUIDE_COPY_SNIPPETS = [
   'description: "Find ranked X (Twitter) trends by WOEID region and keep each query and rank. Then search matching tweets with cursor pagination. Includes exact API steps."',
-  "Xquik returns ranked X (Twitter) trends for 12 supported WOEID regions.",
+  "Xquik returns ranked X (Twitter) trends worldwide or for any WOEID listed by `GET /x/trends/locations`.",
   "Use each trend's",
   "`query` with [Search Tweets](/api-reference/x/search-tweets)",
   "Each trend includes a `name`, optional `description`, optional `rank`, and",
@@ -6760,7 +6756,7 @@ const FORBIDDEN_DRAW_DETAIL_SNIPPETS = [
 const REQUIRED_DRAW_EXPORT_RESPONSE_SNIPPETS = [
   'title: "Export giveaway winners as CSV, X (Twitter) API docs"',
   'sidebarTitle: "Export draw"',
-  'description: "Export selected Twitter giveaway winners or inspected reply entries. Download CSV, XLSX, JSON, Markdown, PDF, or text. Keep all columns, order, and filenames."',
+  'description: "Export Twitter giveaway winners or inspected reply entries. Download CSV, HTML, XLSX, JSON, Markdown, PDF, or TXT. Keep all columns, order, and filenames."',
   'keywords: [ "Twitter giveaway CSV", "giveaway winner export", "Twitter giveaway winner list", "Twitter giveaway picker", "giveaway winner picker", "X giveaway results export", "contest entries export", "download giveaway winners", "giveaway audit file", ]',
   "## Export Twitter giveaway winners or entries",
   "Use `type=winners` for selected primary and backup winners.",
@@ -7102,7 +7098,7 @@ const REQUIRED_DOWNLOAD_MEDIA_API_HANDOFF_SNIPPETS = [
   "`cacheHit: true` means the single-tweet request used cached media and is free.",
   '<Card title="Bulk result" icon="list-checks">',
   "Store `requested_tweet_ids`, `successful_tweet_count` from `totalTweets`, and `media_item_count` from `totalMedia`.",
-  "`totalTweets` counts successful tweets with media after the route skips invalid or failed IDs.",
+  "`totalTweets` counts successful tweets with media after skipping posts without media or failed fetches.",
   '<Card title="Input mode" icon="list-filter">',
   "When it contains at least 1 string, bulk mode ignores `tweetInput`, `tweetId`, and `tweetUrl`.",
   '<Card title="Posts left over" icon="list-ordered">',
@@ -7877,12 +7873,10 @@ const REQUIRED_ARCHITECTURE_DATA_ISOLATION_SNIPPETS = [
 const REQUIRED_ARCHITECTURE_RATE_LIMIT_SNIPPETS = [
   '<Card title="Read bucket" icon="database">',
   "`GET`, `HEAD`, and `OPTIONS` share a standard user limit. It is 500 requests per 1 second.",
-  '<Card title="Change bucket" icon="pen-line">',
-  "Other methods on Xquik resources share a standard user limit. It is 6,000 requests per 60 seconds.",
-  '<Card title="X action bucket" icon="send">',
-  "Actions through a connected X account allow 120 requests per 60 seconds.",
+  '<Card title="Writes and changes" icon="pen-line">',
+  "`POST`, `PUT`, `PATCH`, and `DELETE` have no Xquik per-minute change cap.",
   '<Card title="Retry window" icon="timer">',
-  "Throttled reads return `Retry-After: 1`. Throttled changes and X (Twitter) actions",
+  "Throttled reads return `Retry-After: 1`. Action-specific guards and upstream",
 ] as const;
 
 const REQUIRED_ARCHITECTURE_BILLING_SNIPPETS = [
@@ -7890,8 +7884,8 @@ const REQUIRED_ARCHITECTURE_BILLING_SNIPPETS = [
   "Starter, Pro, and Business plans run from USD 20 to USD 199 per month",
   "include monthly credits.",
   '<Card title="Active monitors" icon="radio">',
-  "Monitor slots are unlimited. Active monitors check every 1 second",
-  "cost 30 credits per active monitor-hour.",
+  "Monitor slots are unlimited. Active monitors poll continuously",
+  "Active account and post monitors cost 40 credits per active monitor-hour, and keyword monitors cost 60.",
   '<Card title="Credit top-ups" icon="wallet">',
   "Top up from USD 10.",
   "Credits cost USD 0.00015 each.",
@@ -7926,8 +7920,8 @@ const REQUIRED_ARCHITECTURE_LIMITATION_SNIPPETS = [
   '<Card title="Webhook retries" icon="rotate-ccw">',
   "Xquik retries each failed delivery for up to 30 days. Then the delivery shows `exhausted`. Only you can pause or delete a webhook. Events expire 30 days after Xquik creates them.",
   '<Card title="Monitor slots" icon="activity">',
-  "Active monitors check every 1 second",
-  "cost 30 credits per active monitor-hour.",
+  "Monitor slots are unlimited. Active monitors poll continuously",
+  "Active account and post monitors cost 40 credits per active monitor-hour, and keyword monitors cost 60.",
 ] as const;
 
 const FORBIDDEN_ARCHITECTURE_LIMITATION_SNIPPETS = [
@@ -8194,7 +8188,7 @@ const REQUIRED_SEND_DM_API_SNIPPETS = [
   "It does not send group messages or accept public media URLs.",
   "## Poll and verify the direct message",
   "Wait for `terminal: true` before closing the send job.",
-  "Each account gets 120 X (Twitter) actions per minute.",
+  "Xquik enforces no separate per-minute change cap.",
   "## Handle every Twitter DM API response",
   "`422 x_dm_not_allowed` means this sender cannot message that person.",
   "Try another approved sender or ask the person to allow DMs.",
@@ -8297,7 +8291,7 @@ const REQUIRED_WORKFLOW_OVERVIEW_SNIPPETS = [
   "`POST /monitors` for accounts or `POST /monitors/keywords` for search queries",
   "account alerts, keyword alerts, support routing, warehouse ingest, or queue fanout",
   "For query alerts, call `POST /monitors/keywords` with `query` and `eventTypes` instead of `username`.",
-  "Account and keyword monitors both check every 1 second while active. Both can deliver events to the same signed webhooks.",
+  "Account and keyword monitors both poll continuously while active. Both can deliver events to the same signed webhooks.",
   "`deliveryId`, `streamEventId`, `eventType`, and tweet data",
   "Store the one-time `secret` returned by `POST /webhooks`. Verify `X-Xquik-Signature` against the raw body before accepting the event.",
   "#### Receiver storage handoff",
@@ -8314,7 +8308,7 @@ const REQUIRED_WORKFLOW_OVERVIEW_SNIPPETS = [
   '"full_headers"',
   "Return `2xx` for duplicate `deliveryId` or `streamEventId` after signature verification.",
   "Store raw request bytes only long enough to verify `X-Xquik-Signature`",
-  "Each active monitor-hour costs 30 credits. The rate includes webhook delivery",
+  "Each active monitor-hour costs 40 credits for account or post monitors, and 60 for keyword monitors. The rate includes webhook delivery.",
   "### 5. Post media tweets or replies",
   "`POST /x/tweets` with `media`",
   "Do not call `POST /x/media` first for tweet posts when the media is already public",
@@ -8345,7 +8339,7 @@ const REQUIRED_WORKFLOW_OVERVIEW_SNIPPETS = [
   "A text-only post costs 30 credits. Attached media adds 2 credits per started MB",
   "`POST /compose` with `step`",
   "CSV, JSON, XLSX, or paginated JSON",
-  "30 credits per hour",
+  "Active account and post monitors cost 40 credits per hour, and keyword monitors cost 60.",
   "Compose, refine, and score cost no credits",
   "## Focused workflow pages",
   "Choose a path, then open its examples, SDK guidance, and error recovery.",
@@ -8556,7 +8550,7 @@ const REQUIRED_TARGET_AUDIENCE_DISCOVERY_WORKFLOW_SNIPPETS = [
 const REQUIRED_BRAND_MONITORING_WORKFLOW_SNIPPETS = [
   'title: "Twitter brand monitoring with keywords and webhooks"',
   "sidebarTitle: Brand monitoring",
-  "Monitor Twitter accounts, keywords, mentions, hashtags, products, and campaigns every second. Deliver signed webhook alerts with replayable stored events.",
+  "Monitor Twitter accounts, keywords, mentions, hashtags, products, and campaigns continuously. Deliver signed webhook alerts with replayable stored events.",
   "## Pick the monitor path",
   '<Card title="Account monitor" icon="radio">',
   "`POST /api/v1/monitors`",
@@ -8569,7 +8563,7 @@ const REQUIRED_BRAND_MONITORING_WORKFLOW_SNIPPETS = [
   "## Answer common Twitter monitoring questions",
   "### What is the best API to track Twitter keyword mentions?",
   "### How do I monitor a keyword on Twitter in real time?",
-  "Twitter keyword monitor checks for matching tweets every 1 second.",
+  "Twitter keyword monitor polls for matching tweets continuously.",
   "### Twitter mention tracking tool",
   "Xquik provides a Twitter mention tracking tool for webhook review queues.",
   "Marketing teams can route matching tweets to their",
@@ -8622,7 +8616,8 @@ const REQUIRED_BRAND_MONITORING_WORKFLOW_SNIPPETS = [
   "## Maintain account and keyword monitors",
   "Compare each monitor's event types with webhook subscriptions.",
   "## Cost and retry notes",
-  "Active account and keyword monitors check every 1 second. They cost 30 credits",
+  "Active account and keyword monitors poll continuously.",
+  "Active account and post monitors cost 40 credits per active monitor-hour (960/day). Active keyword monitors cost 60 credits per active monitor-hour (1,440/day)",
   "Stored event listing is free.",
   "Pause inactive monitors with `PATCH /api/v1/monitors/{id}`",
 ] as const;
@@ -8693,7 +8688,8 @@ const REQUIRED_NO_CODE_WORKFLOW_HANDOFF_SNIPPETS = [
   "automation supports code steps. An n8n Twitter node connects HTTP actions.",
   "Each guide includes pre-built HTTP patterns for complex workflows.",
   "## Cost and retry notes",
-  "Active account and keyword monitors check every 1 second. They cost 30 credits",
+  "Active account and keyword monitors poll continuously.",
+  "Active account and post monitors cost 40 credits per active monitor-hour, and active keyword monitors cost 60.",
   "Extraction jobs return `202` with `id`, `toolType`, and `status`.",
   "## Handle webhook retries and missed events",
   "Webhook deliveries retry with backoff for up to 30 days. Return `2xx` for events your workflow skips. Webhook health exposes `deliveryStatus`, `consecutiveFailures`, and `failureHardCap`. `needs_attention` does not stop retries.",
@@ -8925,8 +8921,8 @@ const REQUIRED_KEYWORD_MONITOR_API_HANDOFF_SNIPPETS = [
   LIST_DELIVERIES_LINK,
   "Do not use `x_event_id` as",
   "Active keyword monitors check author-only queries every 30 seconds, while general keyword searches can take an hour or more.",
-  "Active keyword monitors cost 30 credits per active monitor-hour.",
-  "Creation or reactivation requires 30 available credits.",
+  "Active keyword monitors cost 60 credits per active monitor-hour.",
+  "Creation or reactivation requires 60 available credits.",
   "## How do I monitor Twitter keywords with an API?",
   "Your application needs no open stream connection.",
   "## How do I choose Twitter keywords to monitor?",
@@ -9044,7 +9040,7 @@ const REQUIRED_KEYWORD_MONITOR_LIST_API_HANDOFF_SNIPPETS = [
   '<Card title="Active burn" icon="activity">',
   "Filter monitors where `isActive` is `true`.",
   "Each active keyword monitor",
-  "bills 30 credits per active monitor-hour",
+  "bills 60 credits per active monitor-hour",
   "`nextBillingAt` to schedule",
   "credit checks or pause stale alerts.",
   '<Card title="Webhook alignment" icon="webhook">',
@@ -9367,11 +9363,11 @@ const REQUIRED_ACCOUNT_MONITOR_API_HANDOFF_SNIPPETS = [
   "Use `POST /monitors` for X (Twitter) API monitoring from one username.",
   "Active account monitors check accounts that posted within 2 hours every 1 to 3 seconds.",
   "They check quieter accounts about every 10 seconds.",
-  "Each active hour costs 30 credits.",
+  "Each active hour costs 40 credits.",
   "### What should a webhook receiver save?",
   "Use the delivery ID to stop",
   "the same job twice.",
-  "You need 30 available credits to create or restore a monitor.",
+  "You need 40 available credits to create or restore a monitor.",
   "They pay for the first active hour. The username lookup is free.",
   "`PATCH /monitors/{id}`",
   AUTHORIZATION_PARAM,
@@ -9570,7 +9566,7 @@ const REQUIRED_ACCOUNT_MONITOR_LIST_API_HANDOFF_SNIPPETS = [
   '<Card title="Active billing" icon="activity">',
   "Filter monitors where `isActive` is `true`.",
   "Each active account monitor",
-  "bills 30 credits per active monitor-hour",
+  "bills 40 credits per active monitor-hour",
   "`nextBillingAt` to schedule",
   "credit checks or pause stale alerts.",
   '<Card title="Webhook alignment" icon="webhook">',
@@ -9873,7 +9869,7 @@ const REQUIRED_ZAPIER_GUIDE_SNIPPETS = [
   "need custom acceptance or replay rules.",
   '<Card title="Extraction polling trigger" icon="database">',
   "Return completed job `id`, `toolType`, and `status`.",
-  "Store normalized IDs, status, `has_more`, and `next_cursor`.",
+  "Store normalized IDs and status. Map REST `hasMore` to `has_more` and `nextCursor` to `next_cursor`, or send `xquik-api-contract: 2026-04-29`.",
   "## Test coverage",
   '<Card title="Auth header injection" icon="shield-check">',
   "Every request includes `x-api-key` from `bundle.authData.apiKey`.",
@@ -10021,7 +10017,7 @@ const REQUIRED_PIPEDREAM_GUIDE_SNIPPETS = [
   "Pipedream exports and source metadata pass stable fields between workflow steps.",
   "Destinations should receive normalized fields, not complete API responses.",
   '<Card title="Search tweets action" icon="search">',
-  "Export `tweet_count`, `has_more`, and `next_cursor`. Return tweet rows with `tweet_id`, `text`, `author_username`, `created_at`, and optional `url`.",
+  "Export `tweet_count`, `has_more`, and `next_cursor`. Map default REST `has_next_page` to `has_more`, or send `xquik-api-contract: 2026-04-29`. Return tweet rows with `tweet_id`, `text`, `author_username`, `created_at`, and optional `url`.",
   '<Card title="User profile action" icon="users">',
   "Export `user_id`, `username`, `name`, `followers`, `verified`, and `profile_picture`. Return one profile row for `GET /x/users/{id}`.",
   '<Card title="Trend rows" icon="trending-up">',
@@ -10039,12 +10035,12 @@ const REQUIRED_PIPEDREAM_GUIDE_SNIPPETS = [
   "Emit `deliveryId` for endpoint-level retry deduplication. Emit `streamEventId` for event-level deduplication across endpoint changes, and `occurredAt` as `ts`.",
   '<Card title="Stored event replay" icon="activity">',
   "Call `GET /api/v1/events` with `cursor` when a workflow needs replay.",
-  "Export `event_id`, `type`, `monitor_id`, `monitor_type`, `occurred_at`, `has_more`, and `next_cursor`.",
+  "Export `type`, and map `id` to `event_id`, `monitorId` to `monitor_id`, and `monitorType` to `monitor_type`. Map `occurredAt` to `occurred_at`, `hasMore` to `has_more`, and `nextCursor` to `next_cursor`, or send `xquik-api-contract: 2026-04-29`.",
   '<Card title="Receiver acceptance" icon="copy-check">',
   "Return `2xx` after accepting duplicate `deliveryId` or `streamEventId`.",
   "Treat endpoint signing values, raw request body, raw signature, and full headers as private. Exclude them from step exports, logs, and data stores. Also exclude them from Slack messages, CRM rows, and retry queues.",
   '<Card title="Extraction polling source" icon="database">',
-  "Emit completed job `id`, `tool_type`, and `status`. Fetch detail rows and carry `has_more` plus `next_cursor` into warehouse batches.",
+  "Emit completed job `id`, `toolType` as `tool_type`, and `status`. Fetch detail rows from `GET /api/v1/extractions/{id}`, and carry `has_more` plus `next_cursor` into warehouse batches. Map REST `hasMore` and `nextCursor`, or send `xquik-api-contract: 2026-04-29`.",
   "## Source 1. Monitor event webhook",
   '<Card title="Event ID" icon="fingerprint">',
   "Map Pipedream `id` to `streamEventId` for event-level deduplication, or `deliveryId` for endpoint-level deduplication.",
@@ -11035,7 +11031,7 @@ const REQUIRED_N8N_GUIDE_SNIPPETS = [
   "Return `2xx` after accepting duplicate `deliveryId` or `streamEventId`.",
   "Treat endpoint signing values, raw request body, raw signature, and full headers as private. Exclude them from n8n executions, data stores, Slack messages, Sheets rows, and retry queues.",
   '<Card title="Extraction job" icon="database">',
-  "Before batch loops fetch detail rows, store `id` as `extraction_id` and `toolType` as `tool_type`. Also store `status`, `has_more`, and `next_cursor` before those loops.",
+  "Before batch loops fetch detail rows, store `id` as `extraction_id` and `toolType` as `tool_type`. Store `status`, map `hasMore` to `has_more` and `nextCursor` to `next_cursor`, or send `xquik-api-contract: 2026-04-29`.",
   "Use this when a Slack channel should receive activity from monitored accounts. That activity is new tweets, replies, quotes, or retweets.",
   '<Card title="Webhook trigger" icon="webhook">',
   "Receive Xquik monitor events on the production Webhook URL.",
@@ -11177,7 +11173,7 @@ const REQUIRED_MAKE_GUIDE_SNIPPETS = [
   "Store monitor `id`, `username`, `xUserId`, `eventTypes`, `isActive`, and `nextBillingAt`. Store webhook `id`, `url`, `eventTypes`, and the one-time `secret`.",
   "For Make storage rows, map production `deliveryId` to `delivery_id` for receiver retry deduplication. Map `streamEventId` to `stream_event_id` when one monitor event should process once across endpoint changes.",
   '<Card title="Extraction jobs" icon="database">',
-  "Store `id`, `tool_type`, and `status` from `POST /extractions`. Poll `GET /extractions/{id}`, then carry `has_more` and `next_cursor`.",
+  "Store `id`, `toolType` as `tool_type`, and `status` from `POST /extractions`. Poll `GET /extractions/{id}`, then map `hasMore` to `has_more` and `nextCursor` to `next_cursor`, or send `xquik-api-contract: 2026-04-29`.",
   '<Card title="Webhook event deduplication" icon="fingerprint">',
   "Store `deliveryId` for endpoint-level retry deduplication. Store `streamEventId` when one monitor event must process once across receiver changes.",
   '<Card title="Stored event replay" icon="activity">',
@@ -11312,7 +11308,7 @@ const REQUIRED_TWEETDECK_ALTERNATIVE_SNIPPETS = [
   "X Pro help lists a full post composer, scheduled posts, and advanced search. It adds top or latest post order, Decks, and a column creator. Video docking and account switching are included too.",
   "Search tweets, fetch users, export followers, and post tweets. Also upload media, send DMs, monitor keywords, and receive a webhook event",
   "Compare columns, saved searches, tweet IDs, author IDs, timestamps, and post results. Also compare export formats, webhook payloads, and the handoff to your production system.",
-  "Active Xquik monitors cost 30 credits per hour while enabled. Webhook plus stored-event delivery is included.",
+  "Active Xquik account and post monitors cost 40 credits per hour, and keyword monitors cost 60. Webhook and stored-event delivery are included.",
   "Official X Pro help",
   "Official X Premium terms",
 ] as const;
@@ -11349,17 +11345,18 @@ const REQUIRED_HYPEFURY_ALTERNATIVE_SNIPPETS = [
   "## Source-backed Hypefury scope",
   "Hypefury's pricing page lists 3 paid plans (Flexible, Creator, and Pro).",
   "Flexible costs USD 6 a month per platform (USD 60 yearly per platform).",
-  "Creator costs USD 19 a month (USD 190 yearly) and includes all 7 platforms.",
+  "Creator costs USD 19 a month (USD 190 yearly) and includes all 6 supported publishing platforms.",
   "Pro costs USD 39 a month (USD 390 yearly) with up to 5 workspaces and up to 2 ghostwriters or managers.",
   "Hypefury Sonar social listening for 5 keywords across Reddit, YouTube, LinkedIn, and X",
-  "Instagram, Facebook, Threads, LinkedIn, TikTok, Bluesky, and X (Twitter).",
-  "X connects through your own X developer app, where X bills you directly for posting.",
+  "Hypefury dropped X (Twitter) publishing, scheduling, and X Auto-DM support in 2026, shifting publishing to 6 platforms (Bluesky, Threads, LinkedIn, Instagram, TikTok, and Facebook Pages).",
+  "Only Pro Sonar retains X keyword listening, so teams needing X posting, replies, or DMs need a dedicated X API such as Xquik.",
   "Validate REST, SDK, webhook, and data export handoff needs before buying.",
 ] as const;
 
 const REQUIRED_TWEET_HUNTER_ALTERNATIVE_SNIPPETS = [
   "## Pricing, plans, and DM limits",
-  "all-in-one AI X tool. The page says it is for growing an audience and brand on X",
+  "Tweet Hunter closed new trials and subscriptions on 2026-12-15, ends Auto-DM on 2026-12-31, shuts down permanently on 2027-01-31, and deletes user data at the end of February 2027.",
+  "all-in-one AI X tool for growing an audience and brand on X",
   "Discover monthly plan with 1 X account",
   "3,000 Auto-DMs/month, auto-plug, auto-retweet, and X (Twitter) analytics",
   "Grow monthly plan with 5 X accounts",
@@ -12226,7 +12223,7 @@ describe("repository discovery", (): void => {
 
     expect([
       ...collectSnippetFindings(introduction, "Introduction public radar copy", [
-        "Free trending topics and news from Xquik's own infrastructure.",
+        "Free trending topics and news. Filter by category, region, and time window.",
       ]),
       ...FORBIDDEN_INTRODUCTION_CONFIDENTIALITY_SNIPPETS.flatMap(
         (snippet): readonly DiscoveryFinding[] =>
