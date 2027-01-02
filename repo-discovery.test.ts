@@ -2648,7 +2648,7 @@ const FORBIDDEN_SEARCH_TWEETS_QUERY_PARAM_SNIPPETS = ["/x/tweets/search?query="]
 const REQUIRED_RATE_LIMIT_TROUBLESHOOTING_SNIPPETS = [
   "Respect `Retry-After`. Otherwise start at 1 second, add jitter, and stop after 3 retries.",
   "Requests sent before the rate limit resets keep returning `429` until `Retry-After` elapses.",
-  "Standard read throttles return `Retry-After: 1`. Standard change throttles",
+  "Standard read throttles return `Retry-After: 1`. Account connection returns",
   "Account connection returns the remaining",
   "window. A login cooldown returns its own remaining duration.",
   '"error": "rate_limit_exceeded"',
