@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -85,7 +85,7 @@ describe("audit", () => {
     ).toStrictEqual(EXCEPTIONS.map((exception) => [true, exception.version, true]));
   });
 
-  it("excuses only the exact advisory, package & version, before expiry & any fixed release", (): void => {
+  it("excuses only the exact advisory, package & version, before expiry & any fixed release", async (): Promise<void> => {
     expect.assertions(1);
     const exception: Exception = {
       addedAt: "1970-01-01T00:00:00Z",
@@ -103,23 +103,20 @@ describe("audit", () => {
       name: fc.constantFrom("left", "right"),
       version: fc.constantFrom("1.0.0", "2.0.0"),
     });
-    const run = fc.check(
-      fc.property(
-        finding,
-        fc.integer({ max: 28 * DAY_MS, min: 0 }),
-        (drawn: Readonly<Finding>, now: number) => {
-          const exact =
-            drawn.id === "GHSA-a" &&
-            drawn.name === "left" &&
-            drawn.version === "1.0.0" &&
-            !drawn.fixReleased &&
-            now < 14 * DAY_MS;
-          return (exceptionFor(drawn, now, [exception]) !== undefined) === exact;
-        },
-      ),
-      { seed: 20_261_117 },
+    const property = fc.property(
+      finding,
+      fc.integer({ max: 28 * DAY_MS, min: 0 }),
+      (drawn: Readonly<Finding>, now: number) => {
+        const exact =
+          drawn.id === "GHSA-a" &&
+          drawn.name === "left" &&
+          drawn.version === "1.0.0" &&
+          !drawn.fixReleased &&
+          now < 14 * DAY_MS;
+        return (exceptionFor(drawn, now, [exception]) !== undefined) === exact;
+      },
     );
-    expect(run.counterexample).toBeNull();
+    await expect(fc.assert(property, { seed: 20_261_117 })).resolves.toBeUndefined();
   });
 });
 
